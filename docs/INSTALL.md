@@ -8,12 +8,11 @@
 
 Готовый установочный образ собирается автоматически в GitHub Actions:
 - Открой репозиторий `https://github.com/Dantiox/ironcell`.
-- Вкладка **Releases** (или последний успешный run во вкладке **Actions** → artifact `ironcell-iso-x86_64`).
-- Скачай `ironcell-alpha-x86_64.iso` и рядом файл `SHA256SUMS.txt`.
-
-Проверь целостность перед запуском:
+- **Вариант А (целый ISO сразу):** вкладка **Actions** → последний зелёный run → artifact **`ironcell-iso-x86_64`** (или через CLI: `gh run download -R Dantiox/ironcell -n ironcell-iso-x86_64`).
+- **Вариант Б (Releases, без срока хранения):** вкладка **Releases** → `alpha-latest`. Так как ISO (~2.5 GiB) превышает лимит GitHub Releases в 2 GiB на один файл, он выложен частями `.part.00`, `.part.01` + `SHA256SUMS.txt`. Склей и проверь:
 
 ```bash
+cat ironcell-alpha-x86_64.iso.part.* > ironcell-alpha-x86_64.iso
 sha256sum -c SHA256SUMS.txt
 ```
 

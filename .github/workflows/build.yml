@@ -167,6 +167,23 @@ jobs:
           path: release/*
           retention-days: 14
 
+      - name: Prepare Release Assets (handle GitHub 2 GiB per-file limit)
+        if: github.event_name != 'pull_request'
+        run: |
+          mkdir -p release_assets
+          ISO_PATH="release/${{ env.ISO_NAME }}"
+          ISO_BYTES="$(stat -c%s "$ISO_PATH")"
+          cp release/SHA256SUMS.txt release_assets/SHA256SUMS.txt
+          if (( ISO_BYTES >= 2000000000 )); then
+            echo "ISO is ${ISO_BYTES} bytes (>2GB limit); splitting into 1800M parts for GitHub Release..."
+            split -b 1800M -d -a 2 "$ISO_PATH" "release_assets/${{ env.ISO_NAME }}.part."
+            (cd release_assets && sha256sum "${{ env.ISO_NAME }}.part."* >> SHA256SUMS.txt)
+          else
+            cp "$ISO_PATH" "release_assets/${{ env.ISO_NAME }}"
+          fi
+          ls -lh release_assets/
+          cat release_assets/SHA256SUMS.txt
+
       - name: Publish GitHub Release (alpha prerelease)
         if: github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v2
@@ -181,6 +198,11 @@ jobs:
             - **OCI image:** `ghcr.io/dantiox/ironcell:latest`
             - **API port:** `9443/tcp` (TLS + Bearer token)
             - **Install guide:** see `docs/INSTALL.md` in this repository.
+
+            If the ISO exceeds GitHub's 2 GiB single-asset limit, it is uploaded as `.part.00`, `.part.01`, etc. Reassemble with:
+            ```bash
+            cat ironcell-alpha-x86_64.iso.part.* > ironcell-alpha-x86_64.iso
+            sha256sum -c SHA256SUMS.txt
+            ```
           files: |
-            release/ironcell-alpha-x86_64.iso
-            release/SHA256SUMS.txt
+            release_assets/*

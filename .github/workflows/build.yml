@@ -119,18 +119,25 @@ jobs:
       - name: Build amd64 installer ISO via bootc-image-builder
         run: |
           mkdir -p output
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           sudo podman run \
             --rm \
             --privileged \
             --pull=newer \
             --security-opt label=disable \
+            --security-opt apparmor=unconfined \
+            --security-opt seccomp=unconfined \
             -v "$(pwd)/output:/output" \
             -v "$(pwd)/disk_config/iso.toml:/config.toml:ro" \
             -v /var/lib/containers/storage:/var/lib/containers/storage \
             quay.io/centos-bootc/bootc-image-builder:latest \
             --type anaconda-iso \
             --rootfs btrfs \
-            "${{ env.IMAGE_NAME }}:latest"
+            "${{ env.IMAGE_NAME }}:latest" || {
+              echo "=== dmesg tail on failure ==="
+              sudo dmesg | tail -n 40 || true
+              exit 1
+            }
           sudo chown -R "$(id -u):$(id -g)" output
           ls -lhR output
 

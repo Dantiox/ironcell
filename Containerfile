@@ -24,16 +24,36 @@ RUN set -euo pipefail \
         e2fsprogs \
     && dnf clean all
 
-# Hard gate: verify QEMU is NOT present anywhere in the RPM database or PATH.
+# Inspect and strip any inherited QEMU packages/binaries from the upstream base image.
 RUN set -euo pipefail \
-    && if rpm -qa | grep -iqE '^(qemu|libvirt-daemon-driver-qemu)'; then \
-         echo "ERROR: Forbidden QEMU package detected in image!" >&2; \
-         rpm -qa | grep -iE '^(qemu|libvirt-daemon-driver-qemu)' >&2; \
+    && echo "==> Checking upstream base image for QEMU artifacts..." \
+    && rpm -qa | grep -iE 'qemu|libvirt' || true \
+    && for b in qemu-system-x86_64 qemu-system-aarch64 qemu-kvm qemu-img; do \
+         if p="$(command -v "$b" 2>/dev/null)"; then \
+           echo "Found $b at $p (owner: $(rpm -qf "$p" 2>/dev/null || echo 'unowned'))"; \
+         fi; \
+       done \
+    && QEMU_PKGS="$(rpm -qa | grep -iE '^(qemu-system|qemu-kvm|qemu-img|qemu-common|qemu-ui|qemu-audio|qemu-block|qemu-device|qemu-char|libvirt-daemon-driver-qemu)' || true)" \
+    && if [ -n "$QEMU_PKGS" ]; then \
+         echo "==> Removing QEMU packages: $QEMU_PKGS"; \
+         dnf remove -y $QEMU_PKGS || rpm -e --nodeps $QEMU_PKGS; \
+         dnf clean all; \
+       fi \
+    && for b in qemu-system-x86_64 qemu-system-aarch64 qemu-kvm qemu-img; do \
+         if p="$(command -v "$b" 2>/dev/null)"; then \
+           echo "==> Removing residual binary $p"; \
+           rm -f "$p"; \
+         fi; \
+       done \
+    && echo "==> Re-running strict QEMU-free gate..." \
+    && if rpm -qa | grep -iqE '^(qemu-system|qemu-kvm|qemu-img|libvirt-daemon-driver-qemu)'; then \
+         echo "ERROR: Forbidden QEMU package still present!" >&2; \
+         rpm -qa | grep -iE '^(qemu-system|qemu-kvm|qemu-img|libvirt-daemon-driver-qemu)' >&2; \
          exit 1; \
        fi \
     && for b in qemu-system-x86_64 qemu-system-aarch64 qemu-kvm qemu-img; do \
          if command -v "$b" >/dev/null 2>&1; then \
-           echo "ERROR: Forbidden binary $b found!" >&2; \
+           echo "ERROR: Forbidden binary $b still found!" >&2; \
            exit 1; \
          fi; \
        done

@@ -112,9 +112,10 @@ RUN set -euo pipefail \
        fi \
     && mkdir -p /etc/ironcell/auth /etc/ironcell/tls /var/lib/ironcell/vms /var/log/ironcell /run/ironcell/vms \
     && chmod 0700 /etc/ironcell/auth /etc/ironcell/tls \
-    && grep -vE '^(NAME|PRETTY_NAME|HOME_URL)=' /usr/lib/os-release > /tmp/os-release.new \
-    && printf 'NAME="IronCell OS"\nPRETTY_NAME="IronCell OS 0.1.0-alpha.1 (secureblue IoT + Cloud Hypervisor)"\nHOME_URL="https://github.com/Dantiox/ironcell"\n' >> /tmp/os-release.new \
-    && mv /tmp/os-release.new /usr/lib/os-release
+    && grep -vE '^(NAME|ID|ID_LIKE|PRETTY_NAME|HOME_URL|VARIANT|VARIANT_ID)=' /usr/lib/os-release > /tmp/os-release.new \
+    && printf 'NAME="IronCell OS"\nID=fedora\nID_LIKE="secureblue fedora"\nVARIANT="IronCell OS"\nVARIANT_ID=ironcell\nPRETTY_NAME="IronCell OS 0.1.0-alpha.1 (secureblue IoT + Cloud Hypervisor)"\nHOME_URL="https://github.com/Dantiox/ironcell"\n' >> /tmp/os-release.new \
+    && mv /tmp/os-release.new /usr/lib/os-release \
+    && cat /etc/os-release
 
 LABEL org.opencontainers.image.title="IronCell OS" \
       org.opencontainers.image.description="Hardened QEMU-free hypervisor OS on secureblue IoT with Cloud Hypervisor" \

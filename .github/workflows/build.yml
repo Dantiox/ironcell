@@ -119,7 +119,13 @@ jobs:
       - name: Build amd64 installer ISO via bootc-image-builder
         run: |
           mkdir -p output
+          # Ubuntu runners ship the `unpriv_bwrap` AppArmor profile which blocks osbuild's internal bwrap mounts.
+          # Unload AppArmor profiles on this ephemeral CI runner only (target IronCell OS keeps SELinux enforcing).
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo aa-teardown || {
+            sudo apparmor_parser -R /etc/apparmor.d/bwrap 2>/dev/null || true
+            sudo apparmor_parser -R /etc/apparmor.d/unpriv_bwrap 2>/dev/null || true
+          }
           sudo podman run \
             --rm \
             --privileged \

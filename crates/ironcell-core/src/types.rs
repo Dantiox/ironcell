@@ -1,0 +1,227 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Shared REST API request/response DTOs.
+
+use crate::placement::{PlacementDecision, PlacementMode};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CellKind {
+    Shared,
+    Stack,
+    Isolated,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CellState {
+    Stopped,
+    Starting,
+    Running,
+    Degraded,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CellInfo {
+    pub name: String,
+    pub kind: CellKind,
+    pub state: CellState,
+    pub vcpus: u32,
+    pub memory_mib: u64,
+    pub reserved_memory_mib: u64,
+    pub disk_gib: u64,
+    pub ip_address: Option<String>,
+    pub socket_path: String,
+    pub pid: Option<u32>,
+    pub container_count: usize,
+    pub created_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateCellRequest {
+    pub name: String,
+    #[serde(default = "default_cell_kind")]
+    pub kind: CellKind,
+    #[serde(default = "default_vcpus")]
+    pub vcpus: u32,
+    #[serde(default = "default_mem")]
+    pub memory_mib: u64,
+    #[serde(default = "default_disk")]
+    pub disk_gib: u64,
+}
+
+fn default_cell_kind() -> CellKind {
+    CellKind::Isolated
+}
+fn default_vcpus() -> u32 {
+    2
+}
+fn default_mem() -> u64 {
+    1024
+}
+fn default_disk() -> u64 {
+    8
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortMapping {
+    pub host_port: u16,
+    pub container_port: u16,
+    #[serde(default = "default_proto")]
+    pub protocol: String,
+}
+
+fn default_proto() -> String {
+    "tcp".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeployContainerRequest {
+    pub name: String,
+    pub image: String,
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub ports: Vec<PortMapping>,
+    #[serde(default)]
+    pub volumes: Vec<String>,
+    #[serde(default)]
+    pub stack: Option<String>,
+    #[serde(default)]
+    pub placement: PlacementMode,
+    #[serde(default)]
+    pub memory_mib: Option<u64>,
+    #[serde(default)]
+    pub vcpus: Option<u32>,
+    #[serde(default)]
+    pub privileged: bool,
+    #[serde(default)]
+    pub host_network: bool,
+    #[serde(default)]
+    pub sensitive: bool,
+    #[serde(default)]
+    pub devices: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContainerInfo {
+    pub name: String,
+    pub image: String,
+    pub cell_name: String,
+    pub state: String,
+    pub ports: Vec<PortMapping>,
+    #[serde(default)]
+    pub stack: Option<String>,
+    pub memory_mib: u64,
+    pub placement: PlacementDecision,
+    pub created_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortForwardRule {
+    pub host_port: u16,
+    pub container_port: u16,
+    pub protocol: String,
+    pub cell_name: String,
+    pub target_ip: String,
+    pub container_name: String,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostChecks {
+    pub kvm_available: bool,
+    pub cloud_hypervisor_present: bool,
+    pub guest_kernel_present: bool,
+    pub guest_rootfs_present: bool,
+    pub firmware_present: bool,
+    pub nftables_present: bool,
+    pub qemu_absent: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeStatus {
+    pub node_name: String,
+    pub version: String,
+    pub uptime_secs: u64,
+    pub api_tcp_addr: Option<String>,
+    pub api_unix_socket: String,
+    pub tls_fingerprint_sha256: Option<String>,
+    pub cells_total: usize,
+    pub cells_running: usize,
+    pub containers_total: usize,
+    pub port_forwards_total: usize,
+    pub checks: HostChecks,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HealthResponse {
+    pub status: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenRotateResponse {
+    pub token: String,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchDeployRequest {
+    pub containers: Vec<DeployContainerRequest>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchDeployResponse {
+    pub deployed: Vec<ContainerInfo>,
+    pub errors: Vec<BatchDeployError>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchDeployError {
+    pub name: String,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiErrorBody {
+    pub error: String,
+    pub request_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuestRunRequest {
+    pub name: String,
+    pub image: String,
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub ports: Vec<PortMapping>,
+    #[serde(default)]
+    pub memory_mib: Option<u64>,
+    #[serde(default)]
+    pub privileged: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuestContainerSummary {
+    pub name: String,
+    pub image: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuestLogsResponse {
+    pub name: String,
+    pub logs: String,
+}

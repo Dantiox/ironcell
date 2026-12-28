@@ -1,0 +1,47 @@
+# Example batch stack deployed via:
+#   ironcellctl stack /usr/share/doc/ironcell/stack.example.toml
+#
+# Auto-placement behavior:
+# - `web-a` and `web-b` share stack="frontend" -> auto-grouped into microVM `stack-frontend`.
+# - `cache` is low-risk without stack -> auto-packed into `shared-1`.
+# - `db` matches stateful/database heuristic + exposes port 5432 -> auto-isolated into `iso-db`.
+
+[[containers]]
+name = "web-a"
+image = "docker.io/library/nginx:alpine"
+stack = "frontend"
+placement = "auto"
+memory_mib = 128
+
+[[containers.ports]]
+host_port = 8080
+container_port = 80
+protocol = "tcp"
+
+[[containers]]
+name = "web-b"
+image = "docker.io/library/nginx:alpine"
+stack = "frontend"
+placement = "auto"
+memory_mib = 128
+
+[[containers]]
+name = "cache"
+image = "docker.io/library/redis:7-alpine"
+placement = "auto"
+memory_mib = 128
+
+[[containers]]
+name = "db"
+image = "docker.io/library/postgres:17-alpine"
+placement = "auto"
+memory_mib = 512
+sensitive = true
+
+[containers.env]
+POSTGRES_PASSWORD = "change-me-in-lab"
+
+[[containers.ports]]
+host_port = 5432
+container_port = 5432
+protocol = "tcp"

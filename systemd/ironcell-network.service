@@ -1,0 +1,12 @@
+[Unit]
+Description=IronCell Cloud Hypervisor bridge and nftables bootstrap
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/ironcell-network-up
+
+[Install]
+WantedBy=multi-user.target

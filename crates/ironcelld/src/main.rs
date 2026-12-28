@@ -1,0 +1,254 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! IronCell host daemon (`ironcelld`).
+
+mod api;
+mod audit;
+mod network;
+mod vmm;
+
+use crate::api::{build_router, write_secret_file, AppState};
+use crate::audit::AuditLog;
+use crate::network::ensure_bridge_and_nft;
+use anyhow::{Context, Result};
+use clap::Parser;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto::Builder as HttpBuilder;
+use hyper_util::service::TowerToHyperService;
+use ironcell_core::auth::{cert_fingerprint_sha256, generate_token, hash_token};
+use ironcell_core::{AuditEvent, AuditOutcome, Config};
+use rcgen::{generate_simple_self_signed, CertifiedKey};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::ServerConfig;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::net::{TcpListener, UnixListener};
+use tokio::sync::RwLock;
+use tokio_rustls::TlsAcceptor;
+use tower::ServiceExt;
+use tracing::{info, warn};
+
+#[derive(Parser, Debug)]
+#[command(name = "ironcelld", about = "IronCell hardened Cloud Hypervisor orchestrator daemon")]
+struct Args {
+    #[arg(long, default_value = "/etc/ironcell/config.toml")]
+    config: PathBuf,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let args = Args::parse();
+    let cfg = Config::load_or_default(&args.config).map_err(anyhow::Error::msg)?;
+    info!(node = %cfg.node_name, config = %args.config.display(), "starting ironcelld");
+
+    // Best-effort bridge + nftables bootstrap (logs warning if unprivileged or missing tools).
+    if let Err(e) = ensure_bridge_and_nft(&cfg.network).await {
+        warn!(error = %e, "bridge/nftables setup incomplete (continuing in degraded network mode)");
+    }
+
+    let token_hash = ensure_bootstrap_token(&cfg).await?;
+    let (tls_acceptor, fingerprint) = if cfg.api.listen_tcp {
+        let (acc, fp) = load_or_generate_tls(&cfg).await?;
+        (Some(acc), Some(fp))
+    } else {
+        (None, None)
+    };
+
+    write_api_info(&cfg, fingerprint.as_deref()).await;
+
+    let audit = Arc::new(AuditLog::new(cfg.audit_log_path.clone()));
+    audit
+        .record(&AuditEvent::new(
+            AuditEvent::fresh_request_id(),
+            "system",
+            "local",
+            "daemon.start",
+            &cfg.node_name,
+            AuditOutcome::Success,
+            Some(format!(
+                "tcp={} unix={}",
+                if cfg.api.listen_tcp {
+                    cfg.api.tcp_addr.as_str()
+                } else {
+                    "disabled"
+                },
+                cfg.api.unix_socket.display()
+            )),
+        ))
+        .await;
+
+    let persisted = AppState::load_state(&cfg);
+    let state = AppState {
+        cfg: Arc::new(cfg.clone()),
+        started_at: Instant::now(),
+        tls_fingerprint: Arc::new(fingerprint.clone()),
+        token_hash: Arc::new(RwLock::new(token_hash)),
+        audit,
+        store: Arc::new(RwLock::new(persisted)),
+        rate_limiter: Arc::new(RwLock::new(Default::default())),
+    };
+
+    // Unix socket listener (always on).
+    if let Some(parent) = cfg.api.unix_socket.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    if cfg.api.unix_socket.exists() {
+        tokio::fs::remove_file(&cfg.api.unix_socket).await?;
+    }
+    let unix_listener = UnixListener::bind(&cfg.api.unix_socket)
+        .with_context(|| format!("bind unix socket {}", cfg.api.unix_socket.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&cfg.api.unix_socket, std::fs::Permissions::from_mode(0o660));
+    }
+    info!(socket = %cfg.api.unix_socket.display(), "listening on unix socket");
+
+    let unix_app = build_router(state.clone(), true);
+    let unix_task = tokio::spawn(async move {
+        let _ = axum::serve(unix_listener, unix_app).await;
+    });
+
+    let tcp_task = if let (true, Some(acceptor)) = (cfg.api.listen_tcp, tls_acceptor) {
+        let addr: SocketAddr = cfg
+            .api
+            .tcp_addr
+            .parse()
+            .with_context(|| format!("invalid api.tcp_addr '{}'", cfg.api.tcp_addr))?;
+        let listener = TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("bind HTTPS API on {addr}"))?;
+        info!(
+            addr = %addr,
+            tls_fingerprint_sha256 = fingerprint.as_deref().unwrap_or("none"),
+            "listening on HTTPS API"
+        );
+        let tcp_app = build_router(state.clone(), false);
+        Some(tokio::spawn(async move {
+            loop {
+                let Ok((stream, peer_addr)) = listener.accept().await else {
+                    continue;
+                };
+                let acceptor = acceptor.clone();
+                let app = tcp_app.clone();
+                tokio::spawn(async move {
+                    let Ok(tls_stream) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let io = TokioIo::new(tls_stream);
+                    let app_with_peer = app.map_request(move |mut req: axum::http::Request<hyper::body::Incoming>| {
+                        req.extensions_mut().insert(axum::extract::ConnectInfo(peer_addr));
+                        req
+                    });
+                    let service = TowerToHyperService::new(app_with_peer);
+                    let _ = HttpBuilder::new(TokioExecutor::new())
+                        .serve_connection(io, service)
+                        .await;
+                });
+            }
+        }))
+    } else {
+        None
+    };
+
+    tokio::signal::ctrl_c().await?;
+    info!("shutting down ironcelld");
+    unix_task.abort();
+    if let Some(t) = tcp_task {
+        t.abort();
+    }
+    Ok(())
+}
+
+async fn ensure_bootstrap_token(cfg: &Config) -> Result<String> {
+    if cfg.auth.token_hash_file.exists() {
+        let content = tokio::fs::read_to_string(&cfg.auth.token_hash_file).await?;
+        let hash = content.trim().to_ascii_lowercase();
+        if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(hash);
+        }
+        warn!("existing token hash file malformed; regenerating");
+    }
+
+    let token = generate_token().map_err(|e| anyhow::anyhow!("generate CSPRNG API token: {e}"))?;
+    let hash = hash_token(&token);
+    write_secret_file(&cfg.auth.token_hash_file, &format!("{hash}\n"))
+        .await
+        .map_err(anyhow::Error::msg)?;
+    write_secret_file(&cfg.auth.bootstrap_token_file, &format!("{token}\n"))
+        .await
+        .map_err(anyhow::Error::msg)?;
+    info!(
+        bootstrap_token_file = %cfg.auth.bootstrap_token_file.display(),
+        "generated initial API token (stored as SHA-256 hash; plaintext written once with mode 0600)"
+    );
+    Ok(hash)
+}
+
+async fn load_or_generate_tls(cfg: &Config) -> Result<(TlsAcceptor, String)> {
+    if !cfg.api.tls_cert.exists() || !cfg.api.tls_key.exists() {
+        let san = vec![
+            "localhost".to_string(),
+            cfg.node_name.clone(),
+            "127.0.0.1".to_string(),
+        ];
+        let CertifiedKey { cert, key_pair } =
+            generate_simple_self_signed(san).context("generate self-signed TLS cert")?;
+        write_secret_file(&cfg.api.tls_cert, &cert.pem())
+            .await
+            .map_err(anyhow::Error::msg)?;
+        write_secret_file(&cfg.api.tls_key, &key_pair.serialize_pem())
+            .await
+            .map_err(anyhow::Error::msg)?;
+        info!(cert = %cfg.api.tls_cert.display(), "generated self-signed TLS certificate");
+    }
+
+    let cert_bytes = tokio::fs::read(&cfg.api.tls_cert).await?;
+    let key_bytes = tokio::fs::read(&cfg.api.tls_key).await?;
+
+    let mut cert_cursor = std::io::Cursor::new(cert_bytes);
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_cursor)
+        .collect::<std::result::Result<_, _>>()
+        .context("parse TLS cert PEM")?;
+    let first_der = certs.first().context("empty TLS certificate file")?.as_ref();
+    let fingerprint = cert_fingerprint_sha256(first_der);
+
+    let mut key_cursor = std::io::Cursor::new(key_bytes);
+    let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_cursor)
+        .context("parse TLS private key PEM")?
+        .context("missing private key in TLS key file")?;
+
+    let server_cfg = ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .context("configure rustls ServerConfig")?;
+
+    Ok((TlsAcceptor::from(Arc::new(server_cfg)), fingerprint))
+}
+
+async fn write_api_info(cfg: &Config, fingerprint: Option<&str>) {
+    let info = serde_json::json!({
+        "node_name": cfg.node_name,
+        "unix_socket": cfg.api.unix_socket,
+        "tcp_addr": if cfg.api.listen_tcp { Some(&cfg.api.tcp_addr) } else { None },
+        "tls_fingerprint_sha256": fingerprint,
+        "bootstrap_token_file": cfg.auth.bootstrap_token_file,
+    });
+    if let Some(parent) = cfg.api.info_file.parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(&info) {
+        let _ = tokio::fs::write(&cfg.api.info_file, bytes).await;
+    }
+}

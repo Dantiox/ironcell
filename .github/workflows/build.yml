@@ -1,0 +1,167 @@
+name: Build IronCell OS (OCI + amd64 ISO)
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  IMAGE_NAME: ghcr.io/dantiox/ironcell
+  ISO_NAME: ironcell-alpha-x86_64.iso
+
+jobs:
+  rust-build:
+    name: Build & Test Rust Workspace (x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --workspace
+
+      - name: Build release binaries
+        run: |
+          cargo build --workspace --release
+          mkdir -p dist/bin
+          cp target/release/ironcelld target/release/ironcell-guestd \
+             target/release/ironcellctl target/release/ironcell-tui \
+             target/release/ironcell-setup dist/bin/
+          ls -lh dist/bin/
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: ironcell-bins-x86_64
+          path: dist/bin/
+          retention-days: 7
+
+  build-image-and-iso:
+    name: Build secureblue OCI Image & Anaconda ISO
+    needs: rust-build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Install Podman and image build tools
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y podman e2fsprogs uidmap slirp4netns curl
+          sudo mkdir -p /etc/containers
+          printf '[storage]\ndriver = "overlay"\nrunroot = "/run/containers/storage"\ngraphroot = "/var/lib/containers/storage"\n' | sudo tee /etc/containers/storage.conf
+
+      - name: Download Rust binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: ironcell-bins-x86_64
+          path: dist/bin/
+
+      - name: Ensure executable permissions
+        run: chmod +x dist/bin/* scripts/build-guest.sh scripts/ironcell-network-up.sh
+
+      - name: Build guest microVM kernel and rootfs.ext4
+        run: |
+          sudo bash scripts/build-guest.sh dist/guest dist/bin/ironcell-guestd
+          sudo chown -R "$(id -u):$(id -g)" dist/guest
+
+      - name: Build IronCell OCI image (on secureblue IoT, QEMU-free gate)
+        run: |
+          sudo podman build \
+            --platform linux/amd64 \
+            -t "${{ env.IMAGE_NAME }}:latest" \
+            -t "${{ env.IMAGE_NAME }}:${{ github.sha }}" \
+            -f Containerfile .
+
+      - name: Verify zero QEMU packages/binaries inside image
+        run: |
+          sudo podman run --rm --entrypoint /bin/sh "${{ env.IMAGE_NAME }}:latest" -c '
+            set -eu
+            if rpm -qa | grep -iqE "^(qemu|libvirt-daemon-driver-qemu)"; then
+              echo "FAIL: QEMU RPM found!" >&2
+              exit 1
+            fi
+            /usr/local/bin/cloud-hypervisor --version
+            echo "PASS: QEMU absent, Cloud Hypervisor ready."
+          '
+
+      - name: Push OCI image to GHCR (non-PR)
+        if: github.event_name != 'pull_request'
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | sudo podman login ghcr.io -u "${{ github.actor }}" --password-stdin
+          sudo podman push "${{ env.IMAGE_NAME }}:latest"
+          sudo podman push "${{ env.IMAGE_NAME }}:${{ github.sha }}"
+
+      - name: Build amd64 installer ISO via bootc-image-builder
+        run: |
+          mkdir -p output
+          sudo podman run \
+            --rm \
+            --privileged \
+            --pull=newer \
+            --security-opt label=disable \
+            -v "$(pwd)/output:/output" \
+            -v "$(pwd)/disk_config/iso.toml:/config.toml:ro" \
+            -v /var/lib/containers/storage:/var/lib/containers/storage \
+            quay.io/centos-bootc/bootc-image-builder:latest \
+            --type anaconda-iso \
+            --local \
+            "${{ env.IMAGE_NAME }}:latest"
+          sudo chown -R "$(id -u):$(id -g)" output
+          ls -lhR output
+
+      - name: Package ISO and SHA256SUMS
+        run: |
+          mkdir -p release
+          ISO_SRC="$(find output -name '*.iso' | head -n 1)"
+          if [[ -z "$ISO_SRC" ]]; then
+            echo "ERROR: No .iso produced by bootc-image-builder!" >&2
+            exit 1
+          fi
+          mv "$ISO_SRC" "release/${{ env.ISO_NAME }}"
+          (cd release && sha256sum "${{ env.ISO_NAME }}" > SHA256SUMS.txt)
+          cat release/SHA256SUMS.txt
+          ls -lh release/
+
+      - name: Upload ISO Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ironcell-iso-x86_64
+          path: release/*
+          retention-days: 14
+
+      - name: Publish GitHub Release (alpha prerelease)
+        if: github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'alpha-latest' }}
+          name: IronCell OS Alpha (x86_64 ISO)
+          prerelease: true
+          make_latest: true
+          body: |
+            Automated build of **IronCell OS** (`0.1.0-alpha.1`) on `ghcr.io/secureblue/iot-main-hardened:latest` with **Cloud Hypervisor v55.0** (strictly **no QEMU**).
+
+            - **OCI image:** `ghcr.io/dantiox/ironcell:latest`
+            - **API port:** `9443/tcp` (TLS + Bearer token)
+            - **Install guide:** see `docs/INSTALL.md` in this repository.
+          files: |
+            release/ironcell-alpha-x86_64.iso
+            release/SHA256SUMS.txt

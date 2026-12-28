@@ -1,0 +1,48 @@
+node_name = "ironcell-node"
+audit_log_path = "/var/log/ironcell/audit.jsonl"
+state_dir = "/var/lib/ironcell"
+
+[api]
+unix_socket = "/run/ironcell/api.sock"
+listen_tcp = true
+tcp_addr = "0.0.0.0:9443"
+tls_cert = "/etc/ironcell/tls/cert.pem"
+tls_key = "/etc/ironcell/tls/key.pem"
+info_file = "/run/ironcell/api.info"
+max_body_bytes = 1048576
+rate_limit_per_min = 180
+
+[auth]
+token_hash_file = "/etc/ironcell/auth/token.sha256"
+bootstrap_token_file = "/etc/ironcell/auth/bootstrap-token"
+trust_unix_socket = false
+
+[runtime]
+cloud_hypervisor_bin = "/usr/local/bin/cloud-hypervisor"
+ch_remote_bin = "/usr/local/bin/ch-remote"
+guest_kernel = "/usr/share/ironcell/guest/vmlinux"
+guest_rootfs = "/usr/share/ironcell/guest/rootfs.ext4"
+firmware_path = "/usr/share/ironcell/firmware/hypervisor-fw"
+run_dir = "/run/ironcell/vms"
+guest_agent_port = 9444
+guest_boot_timeout_secs = 45
+
+[network]
+bridge_name = "irbr0"
+bridge_cidr = "10.77.0.1/24"
+subnet_prefix = "10.77.0"
+dhcp_start_octet = 10
+dhcp_end_octet = 240
+nft_table = "ironcell"
+auto_port_forward = true
+external_interface = ""
+
+[placement]
+shared_vcpus = 2
+shared_memory_mib = 1024
+shared_max_containers = 6
+isolated_vcpus = 2
+isolated_memory_mib = 1024
+default_disk_gib = 8
+isolate_risk_threshold = 40
+isolate_memory_threshold_mib = 512

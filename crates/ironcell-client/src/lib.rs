@@ -1,0 +1,500 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Minimal async HTTP/1.1 client for IronCell API supporting:
+//! - Local Unix socket (`unix:///run/ironcell/api.sock`)
+//! - Remote HTTPS with CA cert verification OR explicit SHA-256 certificate pinning
+//! - Plain HTTP for isolated internal guest bridge communication (`http://10.77.0.x:9444`)
+
+use anyhow::{bail, Context, Result};
+use ironcell_core::auth::normalize_fingerprint;
+use ironcell_core::{
+    AuditEvent, BatchDeployRequest, BatchDeployResponse, CellInfo, ContainerInfo,
+    CreateCellRequest, DeployContainerRequest, GuestContainerSummary, GuestLogsResponse,
+    GuestRunRequest, HealthResponse, NodeStatus, PortForwardRule, TokenRotateResponse,
+};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpStream, UnixStream};
+use tokio_rustls::TlsConnector;
+
+#[derive(Debug, Clone)]
+enum Endpoint {
+    Unix { path: PathBuf },
+    Tcp { host: String, port: u16, tls: bool },
+}
+
+#[derive(Clone)]
+pub struct ApiClient {
+    endpoint: Endpoint,
+    token: Option<String>,
+    tls_connector: Option<Arc<TlsConnector>>,
+}
+
+impl ApiClient {
+    pub fn new(
+        api_url: &str,
+        token: Option<String>,
+        ca_cert: Option<&std::path::Path>,
+        pin_sha256: Option<&str>,
+    ) -> Result<Self> {
+        let endpoint = parse_endpoint(api_url)?;
+        let tls_connector = match &endpoint {
+            Endpoint::Tcp { tls: true, .. } => {
+                let cfg = build_tls_config(ca_cert, pin_sha256)?;
+                Some(Arc::new(TlsConnector::from(Arc::new(cfg))))
+            }
+            _ => None,
+        };
+        Ok(Self {
+            endpoint,
+            token,
+            tls_connector,
+        })
+    }
+
+    pub async fn health(&self) -> Result<HealthResponse> {
+        self.request("GET", "/v1/health", Option::<&()>::None).await
+    }
+
+    pub async fn status(&self) -> Result<NodeStatus> {
+        self.request("GET", "/v1/status", Option::<&()>::None).await
+    }
+
+    pub async fn list_cells(&self) -> Result<Vec<CellInfo>> {
+        self.request("GET", "/v1/cells", Option::<&()>::None).await
+    }
+
+    pub async fn create_cell(&self, req: &CreateCellRequest) -> Result<CellInfo> {
+        self.request("POST", "/v1/cells", Some(req)).await
+    }
+
+    pub async fn cell_action(&self, name: &str, action: &str) -> Result<CellInfo> {
+        self.request("POST", &format!("/v1/cells/{name}/{action}"), Option::<&()>::None)
+            .await
+    }
+
+    pub async fn delete_cell(&self, name: &str) -> Result<()> {
+        let _: serde_json::Value = self
+            .request("DELETE", &format!("/v1/cells/{name}"), Option::<&()>::None)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn list_containers(&self) -> Result<Vec<ContainerInfo>> {
+        self.request("GET", "/v1/containers", Option::<&()>::None)
+            .await
+    }
+
+    pub async fn deploy_container(&self, req: &DeployContainerRequest) -> Result<ContainerInfo> {
+        self.request("POST", "/v1/containers", Some(req)).await
+    }
+
+    pub async fn deploy_batch(&self, req: &BatchDeployRequest) -> Result<BatchDeployResponse> {
+        self.request("POST", "/v1/containers/batch", Some(req)).await
+    }
+
+    pub async fn stop_container(&self, name: &str) -> Result<ContainerInfo> {
+        self.request(
+            "POST",
+            &format!("/v1/containers/{name}/stop"),
+            Option::<&()>::None,
+        )
+        .await
+    }
+
+    pub async fn delete_container(&self, name: &str) -> Result<()> {
+        let _: serde_json::Value = self
+            .request(
+                "DELETE",
+                &format!("/v1/containers/{name}"),
+                Option::<&()>::None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn container_logs(&self, name: &str) -> Result<GuestLogsResponse> {
+        self.request(
+            "GET",
+            &format!("/v1/containers/{name}/logs"),
+            Option::<&()>::None,
+        )
+        .await
+    }
+
+    pub async fn list_ports(&self) -> Result<Vec<PortForwardRule>> {
+        self.request("GET", "/v1/ports", Option::<&()>::None).await
+    }
+
+    pub async fn audit_events(&self, limit: usize) -> Result<Vec<AuditEvent>> {
+        self.request(
+            "GET",
+            &format!("/v1/audit?limit={limit}"),
+            Option::<&()>::None,
+        )
+        .await
+    }
+
+    pub async fn rotate_token(&self) -> Result<TokenRotateResponse> {
+        self.request("POST", "/v1/auth/rotate", Option::<&()>::None)
+            .await
+    }
+
+    // Internal helpers for host daemon -> guest agent calls.
+    pub async fn guest_run(&self, req: &GuestRunRequest) -> Result<GuestContainerSummary> {
+        self.request("POST", "/guest/v1/containers", Some(req)).await
+    }
+
+    pub async fn guest_stop(&self, name: &str) -> Result<()> {
+        let _: serde_json::Value = self
+            .request(
+                "POST",
+                &format!("/guest/v1/containers/{name}/stop"),
+                Option::<&()>::None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn guest_remove(&self, name: &str) -> Result<()> {
+        let _: serde_json::Value = self
+            .request(
+                "DELETE",
+                &format!("/guest/v1/containers/{name}"),
+                Option::<&()>::None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn guest_logs(&self, name: &str) -> Result<GuestLogsResponse> {
+        self.request(
+            "GET",
+            &format!("/guest/v1/containers/{name}/logs"),
+            Option::<&()>::None,
+        )
+        .await
+    }
+
+    pub async fn request<B: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&B>,
+    ) -> Result<R> {
+        let payload = match body {
+            Some(b) => serde_json::to_vec(b).context("serialize request body")?,
+            None => Vec::new(),
+        };
+        let host_header = match &self.endpoint {
+            Endpoint::Unix { .. } => "localhost".to_string(),
+            Endpoint::Tcp { host, port, .. } => format!("{host}:{port}"),
+        };
+
+        let mut raw_req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nAccept: application/json\r\n"
+        );
+        if let Some(tok) = &self.token {
+            raw_req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+        }
+        if !payload.is_empty() {
+            raw_req.push_str("Content-Type: application/json\r\n");
+            raw_req.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+        }
+        raw_req.push_str("\r\n");
+
+        let resp_bytes = match &self.endpoint {
+            Endpoint::Unix { path } => {
+                let mut stream = UnixStream::connect(path)
+                    .await
+                    .with_context(|| format!("connect unix socket {}", path.display()))?;
+                exchange(&mut stream, raw_req.as_bytes(), &payload).await?
+            }
+            Endpoint::Tcp {
+                host,
+                port,
+                tls: false,
+            } => {
+                let mut stream = TcpStream::connect((host.as_str(), *port))
+                    .await
+                    .with_context(|| format!("connect tcp {host}:{port}"))?;
+                exchange(&mut stream, raw_req.as_bytes(), &payload).await?
+            }
+            Endpoint::Tcp {
+                host,
+                port,
+                tls: true,
+            } => {
+                let tcp = TcpStream::connect((host.as_str(), *port))
+                    .await
+                    .with_context(|| format!("connect tls {host}:{port}"))?;
+                let server_name = ServerName::try_from(host.clone())
+                    .or_else(|_| ServerName::try_from("localhost".to_string()))
+                    .context("invalid TLS server name")?;
+                let connector = self
+                    .tls_connector
+                    .as_ref()
+                    .context("missing TLS connector")?;
+                let mut tls_stream = connector
+                    .connect(server_name, tcp)
+                    .await
+                    .with_context(|| format!("TLS handshake failed with {host}:{port}"))?;
+                exchange(&mut tls_stream, raw_req.as_bytes(), &payload).await?
+            }
+        };
+
+        let (status, resp_body) = parse_http_response(&resp_bytes)?;
+        if status >= 400 {
+            let msg = String::from_utf8_lossy(&resp_body);
+            bail!("API returned HTTP {status}: {msg}");
+        }
+        serde_json::from_slice(&resp_body)
+            .with_context(|| format!("invalid JSON from {method} {path} (HTTP {status})"))
+    }
+}
+
+async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    headers: &[u8],
+    body: &[u8],
+) -> Result<Vec<u8>> {
+    stream.write_all(headers).await?;
+    if !body.is_empty() {
+        stream.write_all(body).await?;
+    }
+    stream.flush().await?;
+
+    let mut out = Vec::with_capacity(4096);
+    stream.read_to_end(&mut out).await?;
+    Ok(out)
+}
+
+fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>)> {
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .context("malformed HTTP response: missing header terminator")?;
+    let head = std::str::from_utf8(&raw[..sep]).context("non-UTF8 HTTP headers")?;
+    let body_raw = &raw[sep + 4..];
+
+    let mut lines = head.lines();
+    let status_line = lines.next().context("empty HTTP response")?;
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .context("missing HTTP status code")?
+        .parse()
+        .context("invalid HTTP status code")?;
+
+    let is_chunked = lines.any(|l| {
+        l.to_ascii_lowercase().starts_with("transfer-encoding:")
+            && l.to_ascii_lowercase().contains("chunked")
+    });
+    let body = if is_chunked {
+        decode_chunked(body_raw)?
+    } else {
+        body_raw.to_vec()
+    };
+    Ok((status, body))
+}
+
+fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let pos = data
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .context("malformed chunked body")?;
+        let size_str = std::str::from_utf8(&data[..pos])
+            .context("invalid chunk size encoding")?
+            .split(';')
+            .next()
+            .unwrap_or("0")
+            .trim();
+        let size = usize::from_str_radix(size_str, 16).context("invalid hex chunk size")?;
+        data = &data[pos + 2..];
+        if size == 0 {
+            break;
+        }
+        if data.len() < size + 2 {
+            bail!("truncated chunked body");
+        }
+        out.extend_from_slice(&data[..size]);
+        data = &data[size + 2..];
+    }
+    Ok(out)
+}
+
+fn parse_endpoint(url: &str) -> Result<Endpoint> {
+    if let Some(path) = url.strip_prefix("unix://") {
+        return Ok(Endpoint::Unix {
+            path: PathBuf::from(path),
+        });
+    }
+    if let Some(rest) = url.strip_prefix("https://") {
+        return parse_host_port(rest, true, 9443);
+    }
+    if let Some(rest) = url.strip_prefix("http://") {
+        return parse_host_port(rest, false, 80);
+    }
+    if url.starts_with('/') {
+        return Ok(Endpoint::Unix {
+            path: PathBuf::from(url),
+        });
+    }
+    bail!("unsupported API URL '{url}'; expected unix:///..., https://host:port, or http://host:port")
+}
+
+fn parse_host_port(rest: &str, tls: bool, default_port: u16) -> Result<Endpoint> {
+    let authority = rest.split('/').next().unwrap_or(rest);
+    if authority.is_empty() {
+        bail!("missing host in API URL");
+    }
+    if let Some(stripped) = authority.strip_prefix('[') {
+        let (host, after) = stripped
+            .split_once(']')
+            .context("unterminated IPv6 host literal")?;
+        let port = if let Some(p) = after.strip_prefix(':') {
+            p.parse().context("invalid port")?
+        } else {
+            default_port
+        };
+        return Ok(Endpoint::Tcp {
+            host: host.to_string(),
+            port,
+            tls,
+        });
+    }
+    match authority.rsplit_once(':') {
+        Some((h, p)) => Ok(Endpoint::Tcp {
+            host: h.to_string(),
+            port: p.parse().context("invalid port")?,
+            tls,
+        }),
+        None => Ok(Endpoint::Tcp {
+            host: authority.to_string(),
+            port: default_port,
+            tls,
+        }),
+    }
+}
+
+fn build_tls_config(
+    ca_cert: Option<&std::path::Path>,
+    pin_sha256: Option<&str>,
+) -> Result<ClientConfig> {
+    if let Some(pin) = pin_sha256 {
+        let expected = normalize_fingerprint(pin);
+        if expected.len() != 64 {
+            bail!("--tls-pin must be a 64-hex-char SHA-256 certificate fingerprint");
+        }
+        let verifier = Arc::new(PinnedCertVerifier {
+            expected_sha256_hex: expected,
+            provider: Arc::new(rustls::crypto::ring::default_provider()),
+        });
+        return Ok(ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth());
+    }
+
+    let mut roots = RootCertStore::empty();
+    if let Some(ca_path) = ca_cert {
+        let data = std::fs::read(ca_path)
+            .with_context(|| format!("read CA cert {}", ca_path.display()))?;
+        let mut cursor = std::io::Cursor::new(data);
+        for cert in rustls_pemfile::certs(&mut cursor) {
+            roots.add(cert.context("parse PEM CA cert")?)?;
+        }
+    } else {
+        let default_cert = std::path::Path::new("/etc/ironcell/tls/cert.pem");
+        if default_cert.exists() {
+            let data = std::fs::read(default_cert)?;
+            let mut cursor = std::io::Cursor::new(data);
+            for cert in rustls_pemfile::certs(&mut cursor) {
+                roots.add(cert?)?;
+            }
+        } else {
+            bail!(
+                "no CA certificate found; pass --ca-cert <cert.pem> or --tls-pin <SHA256-FINGERPRINT>"
+            );
+        }
+    }
+
+    Ok(
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    )
+}
+
+#[derive(Debug)]
+struct PinnedCertVerifier {
+    expected_sha256_hex: String,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl ServerCertVerifier for PinnedCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        let actual = hex::encode(Sha256::digest(end_entity.as_ref()));
+        if actual == self.expected_sha256_hex {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General(format!(
+                "certificate SHA-256 pin mismatch: expected {}, got {}",
+                self.expected_sha256_hex, actual
+            )))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}

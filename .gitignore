@@ -1,0 +1,16 @@
+/target
+/output
+*.iso
+*.qcow2
+*.raw
+*.img
+*.ext4
+vmlinux
+vmlinuz
+auth/
+tls/
+*.pem
+*.key
+bootstrap-token
+token.sha256
+.env

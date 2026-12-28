@@ -1,0 +1,46 @@
+# Declarative unattended installer template for bootc-image-builder (`--type anaconda-iso`).
+# Copy this to `disk_config/iso.toml`, replace placeholders, and rebuild the ISO.
+# IMPORTANT: Do NOT add `ostreecontainer` — bootc-image-builder injects it automatically.
+
+[customizations.installer.kickstart]
+contents = """
+text
+lang en_US.UTF-8
+keyboard us
+timezone UTC --utc
+
+# Automated GPT partitioning (adjust disk if not sda/vda).
+ignoredisk --only-use=vda
+zerombr
+clearpart --all --initlabel --disklabel=gpt
+reqpart
+part /boot --fstype=ext4 --size=1024
+# For LUKS encryption, append: --encrypted --passphrase=REPLACE_STRONG_PASSPHRASE
+part / --fstype=btrfs --grow
+
+# Lock root and create a wheel administrator with SSH key.
+rootpw --lock
+user --name=admin --groups=wheel --lock
+sshkey --username=admin "ssh-ed25519 AAAA_REPLACE_WITH_YOUR_PUBLIC_KEY admin@ironcell"
+
+# Optional: write declarative IronCell config on first install.
+%post --erroronfail
+mkdir -p /etc/ironcell
+cat <<'EOF' > /etc/ironcell/config.toml
+node_name = "ironcell-vm-01"
+
+[api]
+listen_tcp = true
+tcp_addr = "0.0.0.0:9443"
+
+[placement]
+shared_vcpus = 2
+shared_memory_mib = 1024
+shared_max_containers = 6
+isolate_risk_threshold = 40
+EOF
+chmod 0600 /etc/ironcell/config.toml
+%end
+
+reboot
+"""

@@ -1,0 +1,413 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Automatic microVM placement engine.
+//!
+//! When a user deploys one or more Podman containers with `placement = "auto"`,
+//! IronCell decides whether to pack them into an existing shared Cloud Hypervisor
+//! microVM, group a stack into its own cell, or isolate a workload in a dedicated
+//! microVM based on risk, resource footprint, and affinity.
+
+use crate::config::PlacementConfig;
+use crate::types::{CellInfo, CellKind, CellState, DeployContainerRequest};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PlacementMode {
+    #[default]
+    Auto,
+    Shared,
+    Isolated,
+    Named(String),
+}
+
+impl fmt::Display for PlacementMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::Shared => f.write_str("shared"),
+            Self::Isolated => f.write_str("isolated"),
+            Self::Named(name) => write!(f, "named:{name}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PlacementReason {
+    ExplicitIsolated,
+    ExplicitShared,
+    ExplicitNamed,
+    HighRiskIsolated,
+    HighMemoryIsolated,
+    StackGrouped,
+    SharedPacked,
+    NewSharedPool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlacementDecision {
+    pub cell_name: String,
+    pub create_new_cell: bool,
+    pub cell_kind: CellKind,
+    pub vcpus: u32,
+    pub memory_mib: u64,
+    pub reason: PlacementReason,
+    pub risk_score: u32,
+    pub explanation: String,
+}
+
+/// Computes a transparent risk score for a container workload.
+/// Higher score = stronger reason to isolate in a dedicated microVM (NIST SP 800-190).
+#[must_use]
+pub fn compute_risk_score(req: &DeployContainerRequest) -> (u32, Vec<&'static str>) {
+    let mut score = 0u32;
+    let mut factors = Vec::new();
+
+    if req.sensitive {
+        score += 50;
+        factors.push("marked sensitive");
+    }
+    if req.privileged {
+        score += 60;
+        factors.push("privileged mode");
+    }
+    if req.host_network {
+        score += 45;
+        factors.push("host_network requested");
+    }
+    if !req.devices.is_empty() {
+        score += 45;
+        factors.push("device passthrough requested");
+    }
+    if req.ports.iter().any(|p| p.container_port < 1024) {
+        score += 15;
+        factors.push("exposes low port (<1024)");
+    }
+    if req.volumes.iter().any(|v| v.contains(":/etc") || v.contains(":/var") || v.contains(":/run")) {
+        score += 40;
+        factors.push("mounts sensitive host path");
+    }
+    if !req.ports.is_empty() {
+        score += 10;
+        factors.push("publishes network port");
+    }
+    let img_lower = req.image.to_ascii_lowercase();
+    if img_lower.contains("db")
+        || img_lower.contains("postgres")
+        || img_lower.contains("mariadb")
+        || img_lower.contains("mysql")
+        || img_lower.contains("vault")
+        || img_lower.contains("redis")
+    {
+        score += 30;
+        factors.push("stateful/database/secret image heuristic");
+    }
+
+    (score, factors)
+}
+
+/// Chooses (or plans creation of) a Cloud Hypervisor microVM for `req`.
+#[must_use]
+pub fn decide_placement(
+    req: &DeployContainerRequest,
+    existing_cells: &[CellInfo],
+    cfg: &PlacementConfig,
+) -> PlacementDecision {
+    let (risk_score, risk_factors) = compute_risk_score(req);
+    let requested_mem = req.memory_mib.unwrap_or(128);
+    let requested_vcpus = req.vcpus.unwrap_or(1);
+
+    match &req.placement {
+        PlacementMode::Named(name) => {
+            let exists = existing_cells.iter().any(|c| c.name == *name);
+            return PlacementDecision {
+                cell_name: name.clone(),
+                create_new_cell: !exists,
+                cell_kind: CellKind::Isolated,
+                vcpus: requested_vcpus.max(cfg.isolated_vcpus),
+                memory_mib: requested_mem.max(cfg.isolated_memory_mib),
+                reason: PlacementReason::ExplicitNamed,
+                risk_score,
+                explanation: if exists {
+                    format!("explicitly pinned to existing cell '{name}'")
+                } else {
+                    format!("explicitly pinned to new cell '{name}'")
+                },
+            };
+        }
+        PlacementMode::Isolated => {
+            let name = sanitize_cell_slug(&format!("iso-{}", req.name));
+            let exists = existing_cells.iter().any(|c| c.name == name);
+            return PlacementDecision {
+                cell_name: name,
+                create_new_cell: !exists,
+                cell_kind: CellKind::Isolated,
+                vcpus: requested_vcpus.max(cfg.isolated_vcpus),
+                memory_mib: requested_mem.max(cfg.isolated_memory_mib),
+                reason: PlacementReason::ExplicitIsolated,
+                risk_score,
+                explanation: "explicitly requested dedicated isolated microVM".to_string(),
+            };
+        }
+        PlacementMode::Shared => {
+            return pick_or_create_shared(
+                existing_cells,
+                cfg,
+                requested_mem,
+                risk_score,
+                PlacementReason::ExplicitShared,
+                "explicitly requested shared microVM pool",
+            );
+        }
+        PlacementMode::Auto => {}
+    }
+
+    // Auto mode step 1: isolate high-risk workloads in their own microVM.
+    if risk_score >= cfg.isolate_risk_threshold {
+        let name = sanitize_cell_slug(&format!("iso-{}", req.name));
+        let exists = existing_cells.iter().any(|c| c.name == name);
+        let why = if risk_factors.is_empty() {
+            "policy threshold exceeded".to_string()
+        } else {
+            risk_factors.join(", ")
+        };
+        return PlacementDecision {
+            cell_name: name,
+            create_new_cell: !exists,
+            cell_kind: CellKind::Isolated,
+            vcpus: requested_vcpus.max(cfg.isolated_vcpus),
+            memory_mib: requested_mem.max(cfg.isolated_memory_mib),
+            reason: PlacementReason::HighRiskIsolated,
+            risk_score,
+            explanation: format!(
+                "auto-isolated: risk_score={risk_score} >= {} ({why})",
+                cfg.isolate_risk_threshold
+            ),
+        };
+    }
+
+    // Auto mode step 2: isolate memory-heavy containers so they do not starve shared cells.
+    if requested_mem >= cfg.isolate_memory_threshold_mib {
+        let name = sanitize_cell_slug(&format!("iso-{}", req.name));
+        let exists = existing_cells.iter().any(|c| c.name == name);
+        return PlacementDecision {
+            cell_name: name,
+            create_new_cell: !exists,
+            cell_kind: CellKind::Isolated,
+            vcpus: requested_vcpus.max(cfg.isolated_vcpus),
+            memory_mib: requested_mem.max(cfg.isolated_memory_mib),
+            reason: PlacementReason::HighMemoryIsolated,
+            risk_score,
+            explanation: format!(
+                "auto-isolated: memory {requested_mem} MiB >= {} MiB threshold",
+                cfg.isolate_memory_threshold_mib
+            ),
+        };
+    }
+
+    // Auto mode step 3: group containers declaring the same stack into a dedicated stack microVM.
+    if let Some(stack) = req.stack.as_deref().filter(|s| !s.trim().is_empty()) {
+        let name = sanitize_cell_slug(&format!("stack-{stack}"));
+        let exists = existing_cells.iter().any(|c| c.name == name);
+        return PlacementDecision {
+            cell_name: name,
+            create_new_cell: !exists,
+            cell_kind: CellKind::Stack,
+            vcpus: cfg.shared_vcpus,
+            memory_mib: cfg.shared_memory_mib.max(requested_mem * 2),
+            reason: PlacementReason::StackGrouped,
+            risk_score,
+            explanation: format!(
+                "auto-grouped containers in stack '{stack}' into dedicated microVM (risk_score={risk_score})"
+            ),
+        };
+    }
+
+    // Auto mode step 4: pack normal low-risk workloads into an existing shared microVM (or create one).
+    pick_or_create_shared(
+        existing_cells,
+        cfg,
+        requested_mem,
+        risk_score,
+        PlacementReason::SharedPacked,
+        "auto-packed low-risk container into shared microVM pool",
+    )
+}
+
+fn pick_or_create_shared(
+    existing_cells: &[CellInfo],
+    cfg: &PlacementConfig,
+    requested_mem: u64,
+    risk_score: u32,
+    reuse_reason: PlacementReason,
+    reuse_msg: &str,
+) -> PlacementDecision {
+    let candidate = existing_cells.iter().find(|c| {
+        c.kind == CellKind::Shared
+            && matches!(c.state, CellState::Running | CellState::Starting | CellState::Stopped)
+            && c.container_count < cfg.shared_max_containers
+            && c.memory_mib.saturating_sub(c.reserved_memory_mib) >= requested_mem
+    });
+
+    if let Some(cell) = candidate {
+        PlacementDecision {
+            cell_name: cell.name.clone(),
+            create_new_cell: false,
+            cell_kind: CellKind::Shared,
+            vcpus: cell.vcpus,
+            memory_mib: cell.memory_mib,
+            reason: reuse_reason,
+            risk_score,
+            explanation: format!(
+                "{reuse_msg} '{}' ({}/{} containers, {} MiB free)",
+                cell.name,
+                cell.container_count,
+                cfg.shared_max_containers,
+                cell.memory_mib.saturating_sub(cell.reserved_memory_mib)
+            ),
+        }
+    } else {
+        let mut idx = 1usize;
+        let name = loop {
+            let candidate_name = format!("shared-{idx}");
+            if !existing_cells.iter().any(|c| c.name == candidate_name) {
+                break candidate_name;
+            }
+            idx += 1;
+        };
+        PlacementDecision {
+            cell_name: name.clone(),
+            create_new_cell: true,
+            cell_kind: CellKind::Shared,
+            vcpus: cfg.shared_vcpus,
+            memory_mib: cfg.shared_memory_mib.max(requested_mem * 2),
+            reason: PlacementReason::NewSharedPool,
+            risk_score,
+            explanation: format!(
+                "no shared cell with enough capacity; creating new shared microVM '{name}' ({} vCPU, {} MiB)",
+                cfg.shared_vcpus,
+                cfg.shared_memory_mib.max(requested_mem * 2)
+            ),
+        }
+    }
+}
+
+fn sanitize_cell_slug(raw: &str) -> String {
+    let mut out: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while out.contains("--") {
+        out = out.replace("--", "-");
+    }
+    let trimmed = out.trim_matches('-');
+    let truncated = if trimmed.len() > 40 { &trimmed[..40] } else { trimmed };
+    if truncated.is_empty() {
+        "cell-auto".to_string()
+    } else {
+        truncated.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::PortMapping;
+    use chrono::Utc;
+
+    fn sample_req(name: &str, image: &str) -> DeployContainerRequest {
+        DeployContainerRequest {
+            name: name.to_string(),
+            image: image.to_string(),
+            command: vec![],
+            env: Default::default(),
+            ports: vec![],
+            volumes: vec![],
+            stack: None,
+            placement: PlacementMode::Auto,
+            memory_mib: Some(128),
+            vcpus: Some(1),
+            privileged: false,
+            host_network: false,
+            sensitive: false,
+            devices: vec![],
+        }
+    }
+
+    fn sample_shared_cell(name: &str, containers: usize, reserved: u64) -> CellInfo {
+        CellInfo {
+            name: name.to_string(),
+            kind: CellKind::Shared,
+            state: CellState::Running,
+            vcpus: 2,
+            memory_mib: 1024,
+            reserved_memory_mib: reserved,
+            disk_gib: 8,
+            ip_address: Some("10.77.0.10".to_string()),
+            socket_path: "/run/ironcell/vms/shared-1.sock".to_string(),
+            pid: Some(1234),
+            container_count: containers,
+            created_at: Utc::now(),
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn auto_creates_and_packs_shared_for_low_risk_containers() {
+        let cfg = PlacementConfig::default();
+        let req = sample_req("hello", "docker.io/library/nginx:alpine");
+        let d1 = decide_placement(&req, &[], &cfg);
+        assert!(d1.create_new_cell);
+        assert_eq!(d1.cell_name, "shared-1");
+        assert_eq!(d1.reason, PlacementReason::NewSharedPool);
+
+        let existing = vec![sample_shared_cell("shared-1", 1, 256)];
+        let d2 = decide_placement(&req, &existing, &cfg);
+        assert!(!d2.create_new_cell);
+        assert_eq!(d2.cell_name, "shared-1");
+        assert_eq!(d2.reason, PlacementReason::SharedPacked);
+    }
+
+    #[test]
+    fn auto_isolates_db_with_exposed_port() {
+        let cfg = PlacementConfig::default();
+        let mut req = sample_req("pg", "docker.io/library/postgres:17-alpine");
+        req.ports.push(PortMapping {
+            host_port: 5432,
+            container_port: 5432,
+            protocol: "tcp".to_string(),
+        });
+        let d = decide_placement(&req, &[], &cfg);
+        assert_eq!(d.cell_kind, CellKind::Isolated);
+        assert_eq!(d.reason, PlacementReason::HighRiskIsolated);
+        assert!(d.risk_score >= cfg.isolate_risk_threshold);
+    }
+
+    #[test]
+    fn auto_groups_stack_containers() {
+        let cfg = PlacementConfig::default();
+        let mut req = sample_req("api", "ghcr.io/example/api:1");
+        req.stack = Some("webapp".to_string());
+        let d = decide_placement(&req, &[], &cfg);
+        assert_eq!(d.cell_kind, CellKind::Stack);
+        assert_eq!(d.cell_name, "stack-webapp");
+        assert_eq!(d.reason, PlacementReason::StackGrouped);
+    }
+
+    #[test]
+    fn auto_rolls_over_when_shared_is_full() {
+        let cfg = PlacementConfig::default();
+        let req = sample_req("worker", "docker.io/library/alpine:latest");
+        let existing = vec![sample_shared_cell("shared-1", cfg.shared_max_containers, 512)];
+        let d = decide_placement(&req, &existing, &cfg);
+        assert!(d.create_new_cell);
+        assert_eq!(d.cell_name, "shared-2");
+    }
+}

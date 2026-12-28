@@ -1,0 +1,389 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! `ironcellctl` — thin CLI client strictly communicating over the IronCell REST API.
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use ironcell_client::ApiClient;
+use ironcell_core::{
+    BatchDeployRequest, CellKind, CreateCellRequest, DeployContainerRequest, PlacementMode,
+    PortMapping,
+};
+use std::path::PathBuf;
+
+#[derive(Parser, Debug)]
+#[command(name = "ironcellctl", about = "IronCell API-driven hypervisor CLI")]
+struct Cli {
+    /// API endpoint URL (`unix:///run/ironcell/api.sock` or `https://host:9443`).
+    #[arg(long, env = "IRONCELL_API_URL", default_value = "unix:///run/ironcell/api.sock")]
+    api_url: String,
+
+    /// Bearer token for authentication (falls back to bootstrap-token file on local Unix socket).
+    #[arg(long, env = "IRONCELL_TOKEN")]
+    token: Option<String>,
+
+    /// Path to CA / self-signed server certificate PEM for remote HTTPS.
+    #[arg(long, env = "IRONCELL_CA_CERT")]
+    ca_cert: Option<PathBuf>,
+
+    /// Expected SHA-256 certificate fingerprint for pinned HTTPS connection.
+    #[arg(long, env = "IRONCELL_TLS_PIN")]
+    tls_pin: Option<String>,
+
+    /// Output raw JSON.
+    #[arg(long)]
+    json: bool,
+
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand, Debug)]
+enum Cmd {
+    /// Check API liveness.
+    Health,
+    /// Show node status, host checks, and TLS fingerprint.
+    Status,
+    /// Manage Cloud Hypervisor microVM cells.
+    Cell {
+        #[command(subcommand)]
+        action: CellCmd,
+    },
+    /// Deploy and manage Podman containers auto-placed into microVMs.
+    Container {
+        #[command(subcommand)]
+        action: ContainerCmd,
+    },
+    /// Deploy a batch of containers from a declarative TOML file.
+    Stack {
+        /// Path to TOML file with `[[containers]]` entries.
+        file: PathBuf,
+    },
+    /// Show active nftables port-forwarding rules.
+    Ports,
+    /// Show recent NIST-style JSONL audit events.
+    Audit {
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+    },
+    /// Token management.
+    Token {
+        #[command(subcommand)]
+        action: TokenCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum CellCmd {
+    List,
+    Create {
+        name: String,
+        #[arg(long, default_value = "isolated")]
+        kind: String,
+        #[arg(long, default_value_t = 2)]
+        vcpus: u32,
+        #[arg(long, default_value_t = 1024)]
+        memory_mib: u64,
+        #[arg(long, default_value_t = 8)]
+        disk_gib: u64,
+    },
+    Start { name: String },
+    Stop { name: String },
+    Delete { name: String },
+}
+
+#[derive(Subcommand, Debug)]
+enum ContainerCmd {
+    List,
+    Deploy {
+        /// Container name (`[a-z0-9-]+`).
+        #[arg(long)]
+        name: String,
+        /// OCI image reference.
+        #[arg(long)]
+        image: String,
+        /// Optional stack name for automatic microVM grouping.
+        #[arg(long)]
+        stack: Option<String>,
+        /// Placement policy: auto | shared | isolated | named:<cell>.
+        #[arg(long, default_value = "auto")]
+        placement: String,
+        /// Port forward `HOST:CONTAINER[/proto]`, repeatable.
+        #[arg(long = "port")]
+        ports: Vec<String>,
+        /// Memory request in MiB.
+        #[arg(long)]
+        memory_mib: Option<u64>,
+        /// Mark workload sensitive to force isolation in auto mode.
+        #[arg(long)]
+        sensitive: bool,
+        /// Request privileged container (forces isolation in auto mode).
+        #[arg(long)]
+        privileged: bool,
+    },
+    Stop { name: String },
+    Delete { name: String },
+    Logs { name: String },
+}
+
+#[derive(Subcommand, Debug)]
+enum TokenCmd {
+    /// Show current bootstrap token (if not yet deleted/rotated) and TLS fingerprint.
+    Info,
+    /// Rotate API bearer token and invalidate the previous one.
+    Rotate,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let token = cli.token.or_else(try_read_local_bootstrap_token);
+    let client = ApiClient::new(
+        &cli.api_url,
+        token,
+        cli.ca_cert.as_deref(),
+        cli.tls_pin.as_deref(),
+    )?;
+
+    match cli.cmd {
+        Cmd::Health => {
+            let h = client.health().await?;
+            println!("{}", serde_json::to_string_pretty(&h)?);
+        }
+        Cmd::Status => {
+            let s = client.status().await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&s)?);
+            } else {
+                println!("Node:        {} (v{})", s.node_name, s.version);
+                println!("Uptime:      {}s", s.uptime_secs);
+                println!("Unix API:    {}", s.api_unix_socket);
+                println!("HTTPS API:   {}", s.api_tcp_addr.as_deref().unwrap_or("disabled"));
+                println!(
+                    "TLS SHA256:  {}",
+                    s.tls_fingerprint_sha256.as_deref().unwrap_or("n/a")
+                );
+                println!(
+                    "Workloads:   {} cells ({} running), {} containers, {} port forwards",
+                    s.cells_total, s.cells_running, s.containers_total, s.port_forwards_total
+                );
+                println!("Checks:");
+                println!("  /dev/kvm:         {}", flag(s.checks.kvm_available));
+                println!("  cloud-hypervisor: {}", flag(s.checks.cloud_hypervisor_present));
+                println!("  guest kernel:     {}", flag(s.checks.guest_kernel_present));
+                println!("  guest rootfs:     {}", flag(s.checks.guest_rootfs_present));
+                println!("  firmware:         {}", flag(s.checks.firmware_present));
+                println!("  nftables:         {}", flag(s.checks.nftables_present));
+                println!("  QEMU absent:      {}", flag(s.checks.qemu_absent));
+            }
+        }
+        Cmd::Cell { action } => match action {
+            CellCmd::List => {
+                let cells = client.list_cells().await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&cells)?);
+                } else if cells.is_empty() {
+                    println!("No cells yet.");
+                } else {
+                    println!("{:<18} {:<10} {:<10} {:<14} {:<6} {:<8} {}", "NAME", "KIND", "STATE", "IP", "VCPU", "RAM(M)", "CONTAINERS");
+                    for c in cells {
+                        println!(
+                            "{:<18} {:<10} {:<10} {:<14} {:<6} {:<8} {}",
+                            c.name,
+                            format!("{:?}", c.kind).to_lowercase(),
+                            format!("{:?}", c.state).to_lowercase(),
+                            c.ip_address.as_deref().unwrap_or("-"),
+                            c.vcpus,
+                            c.memory_mib,
+                            c.container_count
+                        );
+                    }
+                }
+            }
+            CellCmd::Create { name, kind, vcpus, memory_mib, disk_gib } => {
+                let kind = match kind.as_str() {
+                    "shared" => CellKind::Shared,
+                    "stack" => CellKind::Stack,
+                    _ => CellKind::Isolated,
+                };
+                let c = client
+                    .create_cell(&CreateCellRequest {
+                        name,
+                        kind,
+                        vcpus,
+                        memory_mib,
+                        disk_gib,
+                    })
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&c)?);
+            }
+            CellCmd::Start { name } => {
+                let c = client.cell_action(&name, "start").await?;
+                println!("{}", serde_json::to_string_pretty(&c)?);
+            }
+            CellCmd::Stop { name } => {
+                let c = client.cell_action(&name, "stop").await?;
+                println!("{}", serde_json::to_string_pretty(&c)?);
+            }
+            CellCmd::Delete { name } => {
+                client.delete_cell(&name).await?;
+                println!("Deleted cell '{name}'");
+            }
+        },
+        Cmd::Container { action } => match action {
+            ContainerCmd::List => {
+                let items = client.list_containers().await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&items)?);
+                } else if items.is_empty() {
+                    println!("No containers yet.");
+                } else {
+                    println!("{:<18} {:<16} {:<10} {:<24} {}", "NAME", "CELL", "STATE", "IMAGE", "PLACEMENT");
+                    for c in items {
+                        println!(
+                            "{:<18} {:<16} {:<10} {:<24} {}",
+                            c.name, c.cell_name, c.state, c.image, c.placement.explanation
+                        );
+                    }
+                }
+            }
+            ContainerCmd::Deploy {
+                name,
+                image,
+                stack,
+                placement,
+                ports,
+                memory_mib,
+                sensitive,
+                privileged,
+            } => {
+                let parsed_ports = ports
+                    .iter()
+                    .map(|p| parse_port(p))
+                    .collect::<Result<Vec<_>>>()?;
+                let mode = parse_placement(&placement);
+                let req = DeployContainerRequest {
+                    name,
+                    image,
+                    command: vec![],
+                    env: Default::default(),
+                    ports: parsed_ports,
+                    volumes: vec![],
+                    stack,
+                    placement: mode,
+                    memory_mib,
+                    vcpus: None,
+                    privileged,
+                    host_network: false,
+                    sensitive,
+                    devices: vec![],
+                };
+                let res = client.deploy_container(&req).await?;
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            }
+            ContainerCmd::Stop { name } => {
+                let res = client.stop_container(&name).await?;
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            }
+            ContainerCmd::Delete { name } => {
+                client.delete_container(&name).await?;
+                println!("Deleted container '{name}'");
+            }
+            ContainerCmd::Logs { name } => {
+                let res = client.container_logs(&name).await?;
+                println!("{}", res.logs);
+            }
+        },
+        Cmd::Stack { file } => {
+            let content = std::fs::read_to_string(&file)
+                .with_context(|| format!("read stack file {}", file.display()))?;
+            let req: BatchDeployRequest = toml::from_str(&content)
+                .with_context(|| format!("parse TOML stack {}", file.display()))?;
+            let res = client.deploy_batch(&req).await?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Cmd::Ports => {
+            let rules = client.list_ports().await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&rules)?);
+            } else if rules.is_empty() {
+                println!("No port forwards configured.");
+            } else {
+                for r in rules {
+                    println!(
+                        "{}:{} -> {}:{} ({}, cell={}, container={}, active={})",
+                        r.protocol, r.host_port, r.target_ip, r.container_port, r.protocol, r.cell_name, r.container_name, r.active
+                    );
+                }
+            }
+        }
+        Cmd::Audit { limit } => {
+            let events = client.audit_events(limit).await?;
+            for e in events {
+                println!(
+                    "{} [{}] {:?} actor={} src={} target={} {}",
+                    e.ts.to_rfc3339(),
+                    e.action,
+                    e.outcome,
+                    e.actor,
+                    e.source,
+                    e.target,
+                    e.detail.unwrap_or_default()
+                );
+            }
+        }
+        Cmd::Token { action } => match action {
+            TokenCmd::Info => {
+                let info = std::fs::read_to_string("/run/ironcell/api.info")
+                    .unwrap_or_else(|_| "api.info not found (is ironcelld running?)".to_string());
+                println!("{info}");
+                if let Ok(tok) = std::fs::read_to_string("/etc/ironcell/auth/bootstrap-token") {
+                    println!("Bootstrap token: {}", tok.trim());
+                } else {
+                    println!("Bootstrap token: already removed/rotated (only SHA-256 hash stored).");
+                }
+            }
+            TokenCmd::Rotate => {
+                let res = client.rotate_token().await?;
+                println!("New token: {}\n{}", res.token, res.note);
+            }
+        },
+    }
+    Ok(())
+}
+
+fn try_read_local_bootstrap_token() -> Option<String> {
+    std::fs::read_to_string("/etc/ironcell/auth/bootstrap-token")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_port(spec: &str) -> Result<PortMapping> {
+    let (ports_part, proto) = match spec.split_once('/') {
+        Some((p, pr)) => (p, pr.to_ascii_lowercase()),
+        None => (spec, "tcp".to_string()),
+    };
+    let (host, container) = ports_part
+        .split_once(':')
+        .with_context(|| format!("invalid port '{spec}'; expected HOST:CONTAINER[/proto]"))?;
+    Ok(PortMapping {
+        host_port: host.parse().context("invalid host port")?,
+        container_port: container.parse().context("invalid container port")?,
+        protocol: proto,
+    })
+}
+
+fn parse_placement(s: &str) -> PlacementMode {
+    if let Some(name) = s.strip_prefix("named:") {
+        return PlacementMode::Named(name.to_string());
+    }
+    match s {
+        "shared" => PlacementMode::Shared,
+        "isolated" => PlacementMode::Isolated,
+        _ => PlacementMode::Auto,
+    }
+}
+
+fn flag(b: bool) -> &'static str {
+    if b { "OK" } else { "MISSING" }
+}

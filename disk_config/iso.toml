@@ -1,0 +1,4 @@
+# Interactive bare-metal-style Anaconda installer ISO configuration.
+# bootc-image-builder automatically injects the `ostreecontainer` directive.
+[customizations.installer.kickstart]
+contents = ""

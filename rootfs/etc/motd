@@ -1,0 +1,19 @@
+
+  ___                  ____     _ _ 
+ |_ _|_ __ ___  _ __  / ___|___| | |
+  | || '__/ _ \| '_ \| |   / _ \ | |
+  | || | | (_) | | | | |__|  __/ | |
+ |___|_|  \___/|_| |_|\____\___|_|_|  (alpha — QEMU-free)
+
+  Base: secureblue IoT + Cloud Hypervisor (rust-vmm) + Podman microVMs
+  API:  HTTPS :9443 (TLS + Bearer token) | unix:///run/ironcell/api.sock
+
+  Quick commands:
+    ironcell-setup              Guided first-boot setup wizard
+    ironcell-tui                Launch TUI admin panel (via REST API)
+    ironcellctl status          Check node health, KVM, and QEMU-free gate
+    ironcellctl token info      Show TLS SHA-256 fingerprint & bootstrap token
+    ironcellctl stack <file>    Deploy a batch of containers automatically
+
+  Docs: /usr/share/doc/ironcell/ (INSTALL.md, API.md, ARCHITECTURE.md, SECURITY.md)
+

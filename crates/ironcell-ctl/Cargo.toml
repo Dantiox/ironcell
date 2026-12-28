@@ -1,0 +1,18 @@
+[package]
+name = "ironcell-ctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ironcellctl"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+ironcell-client = { path = "../ironcell-client" }
+ironcell-core = { path = "../ironcell-core" }
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true

@@ -1,0 +1,33 @@
+[Unit]
+Description=IronCell Hypervisor API Daemon (Cloud Hypervisor + Auto Podman microVMs)
+After=network-online.target ironcell-network.service
+Wants=network-online.target ironcell-network.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/ironcelld --config /etc/ironcell/config.toml
+Restart=on-failure
+RestartSec=3
+
+# Minimal runtime directories
+RuntimeDirectory=ironcell
+RuntimeDirectoryMode=0750
+StateDirectory=ironcell
+StateDirectoryMode=0700
+LogsDirectory=ironcell
+LogsDirectoryMode=0700
+
+# Systemd hardening (preserving only what Cloud Hypervisor, TAP, and nftables require)
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/ironcell /var/log/ironcell /run/ironcell /etc/ironcell
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_CHOWN CAP_DAC_OVERRIDE
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

@@ -66,3 +66,13 @@ curl -sk \
 ```
 
 > Prefer `--cacert /path/to/cert.pem` or `ironcellctl --tls-pin <SHA256>` over `-k` outside quick local smoke tests.
+
+## Deployment results and retries
+
+A failed VM boot returns HTTP 503. The cell remains visible for diagnosis and can be stopped and started again. A guest runtime failure returns HTTP 502. Neither failure registers a new container or installs port forwards. Batch requests report failures per item in `errors`. Check `deployed[].last_error` for partial networking failures. The CLI exits with a nonzero status in either case.
+
+Container names must be unique. Delete an existing container before reusing its name. TCP port 9444 (or the configured guest agent port) is reserved. The guest publishes the host port and maps it to the container port, so two containers in one VM can both serve port 80 on distinct host ports. The API rejects `host_network`, `devices` and `volumes` until the guest supports them.
+
+## Local verification
+
+Run `cargo build --workspace --locked` and `python3 scripts/smoke-api.py`. The test uses temporary state, loopback HTTPS and a Unix socket. It substitutes recording scripts for systemctl and Podman and hides the VMM and host networking tools. Boot and packet forwarding require a separate KVM test.

@@ -85,22 +85,27 @@ pub async fn start_microvm(
 
     let disk_path = cell_disk_path(cfg, &cell.name);
     if !disk_path.exists() {
-        // Clone base guest rootfs image (reflink if supported by btrfs/xfs, falls back to copy).
-        let reflink_ok = Command::new("cp")
-            .args([
-                "--reflink=auto",
-                cfg.runtime.guest_rootfs.to_str().unwrap_or_default(),
-                disk_path.to_str().unwrap_or_default(),
-            ])
-            .status()
-            .await
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if !reflink_ok {
-            tokio::fs::copy(&cfg.runtime.guest_rootfs, &disk_path)
-                .await
-                .context("copy base guest rootfs")?;
+        // Only publish a complete image. Never truncate an existing guest disk.
+        let tmp = vm_dir.join("rootfs.ext4.new");
+        let size = cell.disk_gib.checked_mul(1 << 30).context("disk size overflow")?;
+        if size < tokio::fs::metadata(&cfg.runtime.guest_rootfs).await?.len() {
+            bail!("requested disk is smaller than the guest image");
         }
+        let status = Command::new("cp")
+            .arg("--reflink=auto")
+            .arg(&cfg.runtime.guest_rootfs)
+            .arg(&tmp)
+            .status().await.context("copy base guest rootfs")?;
+        if !status.success() {
+            bail!("failed to clone guest image ({status})");
+        }
+        tokio::fs::OpenOptions::new().write(true).open(&tmp).await?.set_len(size).await?;
+        let output = Command::new("resize2fs").arg(&tmp).output().await
+            .context("grow guest filesystem")?;
+        if !output.status.success() {
+            bail!("resize2fs failed: {}", String::from_utf8_lossy(&output.stderr));
+        }
+        tokio::fs::rename(tmp, &disk_path).await?;
     }
 
     let guest_ip = cell
@@ -124,8 +129,8 @@ pub async fn start_microvm(
 
     let token_hash = hash_token(guest_token);
     let cmdline = format!(
-        "console=ttyS0 root=/dev/vda rw panic=1 ip={guest_ip}::{gateway_ip}:255.255.255.0:{name}:eth0:off ironcell.ip={guest_ip}/24 ironcell.gw={gateway_ip} ironcell.token_hash={token_hash}",
-        name = cell.name
+        "console=ttyS0 root=/dev/vda rw panic=1 rootwait ironcell.port={port} ironcell.ip={guest_ip}/24 ironcell.gw={gateway_ip} ironcell.token_hash={token_hash}",
+        port = cfg.runtime.guest_agent_port
     );
 
     let log_file = std::fs::OpenOptions::new()
@@ -151,14 +156,14 @@ pub async fn start_microvm(
         .arg("--net")
         .arg(format!("tap={tap},mac={mac}"))
         .arg("--serial")
-        .arg("file=/dev/null")
+        .arg(format!("file={}", vm_dir.join("serial.log").display()))
         .arg("--console")
         .arg("off")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::from(log_file))
         .stderr(std::process::Stdio::from(err_file));
 
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("spawn cloud-hypervisor for cell '{}'", cell.name))?;
     let pid = child.id();
@@ -174,11 +179,14 @@ pub async fn start_microvm(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(cfg.runtime.guest_boot_timeout_secs);
     let mut ready = false;
     while tokio::time::Instant::now() < deadline {
-        if client
-            .request::<(), serde_json::Value>("GET", "/guest/v1/health", None)
-            .await
-            .is_ok()
-        {
+        if let Some(status) = child.try_wait()? {
+            cell.pid = None;
+            delete_tap(&tap).await;
+            bail!("Cloud Hypervisor exited ({status}), inspect {}", cell_log_path(cfg, &cell.name).display());
+        }
+        let probe = client
+            .request::<(), serde_json::Value>("GET", "/guest/v1/health", None);
+        if matches!(tokio::time::timeout_at(deadline, probe).await, Ok(Ok(_))) {
             ready = true;
             break;
         }
@@ -201,8 +209,17 @@ pub async fn start_microvm(
     Ok(())
 }
 
+pub fn owns_vm_process(cfg: &Config, cell: &CellInfo) -> bool {
+    let Some(pid) = cell.pid else { return false };
+    let Ok(args) = std::fs::read(format!("/proc/{pid}/cmdline")) else { return false };
+    let mut args = args.split(|&byte| byte == 0);
+    args.next() == Some(cfg.runtime.cloud_hypervisor_bin.as_os_str().as_encoded_bytes())
+        && args.next() == Some(b"--api-socket".as_slice())
+        && args.next() == Some(cell_socket_path(cfg, &cell.name).as_os_str().as_encoded_bytes())
+}
+
 /// Gracefully stops a Cloud Hypervisor microVM via `ch-remote` (fallback SIGTERM).
-pub async fn stop_microvm(cfg: &Config, cell: &mut CellInfo) {
+pub async fn stop_microvm(cfg: &Config, cell: &mut CellInfo) -> Result<()> {
     let sock = Path::new(&cell.socket_path);
     if sock.exists() && cfg.runtime.ch_remote_bin.exists() {
         let _ = Command::new(&cfg.runtime.ch_remote_bin)
@@ -212,16 +229,27 @@ pub async fn stop_microvm(cfg: &Config, cell: &mut CellInfo) {
         tokio::time::sleep(Duration::from_millis(600)).await;
     }
     if let Some(pid) = cell.pid {
-        let _ = Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .output()
-            .await;
+        // A saved PID can be reused after a reboot or an unexpected VMM exit.
+        if owns_vm_process(cfg, cell) {
+            let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).status().await;
+            for _ in 0..30 {
+                if !owns_vm_process(cfg, cell) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            if owns_vm_process(cfg, cell) {
+                bail!("Cloud Hypervisor is still running");
+            }
+        }
     }
     let tap = tap_name_for_cell(&cell.name);
     delete_tap(&tap).await;
     let _ = tokio::fs::remove_file(sock).await;
     cell.pid = None;
+    cell.last_error = None;
     cell.state = CellState::Stopped;
+    Ok(())
 }
 
 /// Cleans up per-cell persistent disk directory when deleting a cell.

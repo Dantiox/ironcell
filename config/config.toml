@@ -18,8 +18,8 @@ bootstrap_token_file = "/etc/ironcell/auth/bootstrap-token"
 trust_unix_socket = false
 
 [runtime]
-cloud_hypervisor_bin = "/usr/local/bin/cloud-hypervisor"
-ch_remote_bin = "/usr/local/bin/ch-remote"
+cloud_hypervisor_bin = "/usr/bin/cloud-hypervisor"
+ch_remote_bin = "/usr/bin/ch-remote"
 guest_kernel = "/usr/share/ironcell/guest/vmlinux"
 guest_rootfs = "/usr/share/ironcell/guest/rootfs.ext4"
 firmware_path = "/usr/share/ironcell/firmware/hypervisor-fw"

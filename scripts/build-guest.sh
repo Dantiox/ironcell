@@ -69,16 +69,26 @@ mkdir -p /dev/pts /dev/shm /run/ironcell-guest /tmp /var/tmp
 mount -t devpts devpts /dev/pts || true
 mount -t tmpfs tmpfs /dev/shm || true
 mount -t tmpfs tmpfs /run || true
-mkdir -p /run/ironcell-guest
+mkdir -p /run/ironcell-guest /sys/fs/cgroup /dev/net
+export HOME=/root
+mount -t cgroup2 none /sys/fs/cgroup
+# Keep PID 1 outside the root cgroup before delegating resource controllers.
+mkdir -p /sys/fs/cgroup/init
+echo $$ > /sys/fs/cgroup/init/cgroup.procs
+for controller in $(cat /sys/fs/cgroup/cgroup.controllers); do
+  echo "+$controller" > /sys/fs/cgroup/cgroup.subtree_control
+done
 
 ip link set lo up || true
 
 IP_CIDR=""
 GW_IP=""
 TOKEN_HASH=""
+AGENT_PORT=9444
 for arg in $(cat /proc/cmdline); do
   case "$arg" in
     ironcell.ip=*) IP_CIDR="${arg#ironcell.ip=}" ;;
+    ironcell.port=*) AGENT_PORT="${arg#ironcell.port=}" ;;
     ironcell.gw=*) GW_IP="${arg#ironcell.gw=}" ;;
     ironcell.token_hash=*) TOKEN_HASH="${arg#ironcell.token_hash=}" ;;
   esac
@@ -97,20 +107,22 @@ if [[ -n "$GW_IP" ]]; then
   ip route add default via "$GW_IP" dev eth0 || true
 fi
 
-if [[ ! -s /etc/resolv.conf ]]; then
+if ! grep -Eq "^nameserver[[:space:]]+[^ ]+" /etc/resolv.conf; then
+  rm -f /etc/resolv.conf
   printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > /etc/resolv.conf
 fi
 
 # Minimal container runtime defaults for microVM environment.
 mkdir -p /etc/containers
 cat > /etc/containers/containers.conf <<'CONF'
-[containers]
+[engine]
 cgroup_manager = "cgroupfs"
+runtime = "crun"
 events_logger = "file"
 CONF
 
 exec /usr/local/bin/ironcell-guestd \
-  --listen 0.0.0.0:9444 \
+  --listen "0.0.0.0:$AGENT_PORT" \
   --token-hash-file /run/ironcell-guest/token.sha256
 EOF
 chmod 0755 "$TMPDIR/rootfs/sbin/init"

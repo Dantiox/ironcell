@@ -215,7 +215,7 @@ pub fn decide_placement(
             create_new_cell: !exists,
             cell_kind: CellKind::Stack,
             vcpus: cfg.shared_vcpus,
-            memory_mib: cfg.shared_memory_mib.max(requested_mem * 2),
+            memory_mib: cfg.shared_memory_mib.max(requested_mem.saturating_mul(2)),
             reason: PlacementReason::StackGrouped,
             risk_score,
             explanation: format!(
@@ -281,13 +281,13 @@ fn pick_or_create_shared(
             create_new_cell: true,
             cell_kind: CellKind::Shared,
             vcpus: cfg.shared_vcpus,
-            memory_mib: cfg.shared_memory_mib.max(requested_mem * 2),
+            memory_mib: cfg.shared_memory_mib.max(requested_mem.saturating_mul(2)),
             reason: PlacementReason::NewSharedPool,
             risk_score,
             explanation: format!(
                 "no shared cell with enough capacity; creating new shared microVM '{name}' ({} vCPU, {} MiB)",
                 cfg.shared_vcpus,
-                cfg.shared_memory_mib.max(requested_mem * 2)
+                cfg.shared_memory_mib.max(requested_mem.saturating_mul(2))
             ),
         }
     }

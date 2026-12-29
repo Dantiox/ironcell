@@ -184,6 +184,8 @@ async fn run_container(
 
     let mut cmd = Command::new("podman");
     cmd.arg("run").arg("-d").arg("--replace");
+    // The pinned Cloud Hypervisor kernel has TUN but no bridge or Netfilter.
+    cmd.arg("--network=slirp4netns:port_handler=slirp4netns");
     cmd.arg("--name").arg(&req.name);
     // Basic NIST SP 800-190 hardening inside the microVM when not explicitly privileged.
     if !req.privileged {
@@ -200,10 +202,9 @@ async fn run_container(
         cmd.arg("-e").arg(format!("{k}={v}"));
     }
     for p in &req.ports {
-        // Expose container port on the microVM interface matching the container port so
-        // host nftables DNAT forwards host_port -> vm_ip:container_port cleanly.
+        // Two services in one VM may both listen on the same container port.
         cmd.arg("-p")
-            .arg(format!("{}:{}/{}", p.container_port, p.container_port, p.protocol));
+            .arg(format!("{}:{}/{}", p.host_port, p.container_port, p.protocol));
     }
     cmd.arg(&req.image);
     for arg in &req.command {

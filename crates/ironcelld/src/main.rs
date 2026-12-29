@@ -85,7 +85,19 @@ async fn main() -> Result<()> {
         ))
         .await;
 
-    let persisted = AppState::load_state(&cfg);
+    let mut persisted = AppState::load_state(&cfg);
+    for cell in persisted.cells.values_mut() {
+        if !vmm::owns_vm_process(&cfg, cell) {
+            cell.pid = None;
+            cell.state = ironcell_core::CellState::Stopped;
+            for container in persisted.containers.values_mut().filter(|c| c.cell_name == cell.name) {
+                container.state = "stopped".into();
+            }
+            for rule in persisted.port_forwards.iter_mut().filter(|r| r.cell_name == cell.name) {
+                rule.active = false;
+            }
+        }
+    }
     let state = AppState {
         cfg: Arc::new(cfg.clone()),
         started_at: Instant::now(),
@@ -93,6 +105,7 @@ async fn main() -> Result<()> {
         token_hash: Arc::new(RwLock::new(token_hash)),
         audit,
         store: Arc::new(RwLock::new(persisted)),
+        mutations: Arc::new(tokio::sync::Mutex::new(())),
         rate_limiter: Arc::new(RwLock::new(Default::default())),
     };
 

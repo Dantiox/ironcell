@@ -33,14 +33,14 @@ fn main() -> Result<()> {
         let cfg = Config::load_from_path(import_path).map_err(anyhow::Error::msg)?;
         write_config(&args.config, &cfg)?;
         println!("Imported declarative config from {} -> {}", import_path.display(), args.config.display());
-        restart_service_if_systemd();
+        restart_service_if_systemd()?;
         print_connection_hint(&cfg);
         return Ok(());
     }
 
     print_hardware_preflight();
 
-    let mut cfg = Config::load_or_default(&args.config).unwrap_or_default();
+    let mut cfg = Config::load_or_default(&args.config).map_err(anyhow::Error::msg)?;
 
     cfg.node_name = prompt_default("1/5 Node hostname/label", &cfg.node_name)?;
     let enable_tcp = prompt_yes_no("2/5 Enable remote HTTPS API listener for host TUI testing?", cfg.api.listen_tcp)?;
@@ -78,7 +78,7 @@ fn main() -> Result<()> {
         write_config(&args.config, &cfg)?;
         println!("Saved {}", args.config.display());
         if prompt_yes_no("Start/restart ironcelld.service now?", true)? {
-            restart_service_if_systemd();
+            restart_service_if_systemd()?;
         }
     } else {
         println!("Aborted without modifying {}.", args.config.display());
@@ -93,7 +93,7 @@ fn print_hardware_preflight() {
     println!("[Preflight Check]");
     let checks = [
         ("/dev/kvm", Path::new("/dev/kvm").exists()),
-        ("cloud-hypervisor", Path::new("/usr/local/bin/cloud-hypervisor").exists()),
+        ("cloud-hypervisor", Path::new("/usr/bin/cloud-hypervisor").exists()),
         ("guest vmlinux", Path::new("/usr/share/ironcell/guest/vmlinux").exists()),
         ("guest rootfs.ext4", Path::new("/usr/share/ironcell/guest/rootfs.ext4").exists()),
         ("hypervisor-fw", Path::new("/usr/share/ironcell/firmware/hypervisor-fw").exists()),
@@ -120,14 +120,18 @@ fn write_config(path: &Path, cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-fn restart_service_if_systemd() {
-    let status = Command::new("systemctl")
-        .args(["enable", "--now", "ironcelld.service"])
-        .status();
-    match status {
-        Ok(s) if s.success() => println!("ironcelld.service enabled and running."),
-        _ => println!("Note: systemctl unavailable or failed — run `systemctl restart ironcelld` manually."),
+fn restart_service_if_systemd() -> Result<()> {
+    for action in ["enable", "restart"] {
+        let status = Command::new("systemctl")
+            .args([action, "ironcelld.service"])
+            .status()
+            .context("configuration saved, failed to run systemctl")?;
+        if !status.success() {
+            anyhow::bail!("configuration saved, systemctl {action} failed ({status})");
+        }
     }
+    println!("ironcelld.service enabled and restarted.");
+    Ok(())
 }
 
 fn print_connection_hint(cfg: &Config) {

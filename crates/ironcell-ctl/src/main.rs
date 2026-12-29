@@ -136,7 +136,12 @@ enum TokenCmd {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let token = cli.token.or_else(try_read_local_bootstrap_token);
+    if cli.api_url.starts_with("http://") {
+        anyhow::bail!("remote administration requires HTTPS");
+    }
+    let token = cli.token.or_else(|| {
+        (cli.api_url == "unix:///run/ironcell/api.sock").then(try_read_local_bootstrap_token).flatten()
+    });
     let client = ApiClient::new(
         &cli.api_url,
         token,
@@ -279,6 +284,9 @@ async fn main() -> Result<()> {
                 };
                 let res = client.deploy_container(&req).await?;
                 println!("{}", serde_json::to_string_pretty(&res)?);
+                if let Some(error) = res.last_error {
+                    anyhow::bail!("{error}");
+                }
             }
             ContainerCmd::Stop { name } => {
                 let res = client.stop_container(&name).await?;
@@ -300,6 +308,10 @@ async fn main() -> Result<()> {
                 .with_context(|| format!("parse TOML stack {}", file.display()))?;
             let res = client.deploy_batch(&req).await?;
             println!("{}", serde_json::to_string_pretty(&res)?);
+            let failed = res.errors.len() + res.deployed.iter().filter(|c| c.last_error.is_some()).count();
+            if failed > 0 {
+                anyhow::bail!("{failed} stack entries failed or have networking errors");
+            }
         }
         Cmd::Ports => {
             let rules = client.list_ports().await?;
@@ -311,7 +323,7 @@ async fn main() -> Result<()> {
                 for r in rules {
                     println!(
                         "{}:{} -> {}:{} ({}, cell={}, container={}, active={})",
-                        r.protocol, r.host_port, r.target_ip, r.container_port, r.protocol, r.cell_name, r.container_name, r.active
+                        r.protocol, r.host_port, r.target_ip, r.host_port, r.protocol, r.cell_name, r.container_name, r.active
                     );
                 }
             }

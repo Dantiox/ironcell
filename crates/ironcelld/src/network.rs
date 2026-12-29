@@ -144,7 +144,7 @@ pub async fn apply_port_forward(cfg: &NetworkConfig, rule: &PortForwardRule) -> 
         "ic:{}:{}:{}:{}",
         rule.cell_name, rule.container_name, rule.protocol, rule.host_port
     );
-    let target = format!("{}:{}", rule.target_ip, rule.container_port);
+    let target = format!("{}:{}", rule.target_ip, rule.host_port);
 
     let mut dnat_args = vec![
         "add",
@@ -156,7 +156,10 @@ pub async fn apply_port_forward(cfg: &NetworkConfig, rule: &PortForwardRule) -> 
     let ext = cfg.external_interface.trim();
     if !ext.is_empty() {
         dnat_args.extend(["iifname", ext]);
+    } else {
+        dnat_args.extend(["iifname", "!=", &cfg.bridge_name]);
     }
+    dnat_args.extend(["fib", "daddr", "type", "local"]);
     let host_port_s = rule.host_port.to_string();
     let comment_arg = format!("\"{comment}\"");
     dnat_args.extend([
@@ -172,8 +175,7 @@ pub async fn apply_port_forward(cfg: &NetworkConfig, rule: &PortForwardRule) -> 
     ]);
     run_checked("nft", &dnat_args).await?;
 
-    let container_port_s = rule.container_port.to_string();
-    run_checked(
+    let result = run_checked(
         "nft",
         &[
             "add",
@@ -186,14 +188,17 @@ pub async fn apply_port_forward(cfg: &NetworkConfig, rule: &PortForwardRule) -> 
             &rule.target_ip,
             &rule.protocol,
             "dport",
-            &container_port_s,
+            &host_port_s,
             "accept",
             "comment",
             &comment_arg,
         ],
     )
-    .await?;
-    Ok(())
+    .await;
+    if result.is_err() {
+        remove_port_forward(cfg, rule).await;
+    }
+    result
 }
 
 /// Removes nftables rules tagged with the container/cell comment handle.
@@ -212,7 +217,7 @@ pub async fn remove_port_forward(cfg: &NetworkConfig, rule: &PortForwardRule) {
         };
         let text = String::from_utf8_lossy(&out.stdout);
         for line in text.lines() {
-            if line.contains(&needle) {
+            if line.contains(&format!("comment \"{needle}\"")) {
                 if let Some(handle) = line.split("# handle ").nth(1).map(str::trim) {
                     let _ = run_checked(
                         "nft",

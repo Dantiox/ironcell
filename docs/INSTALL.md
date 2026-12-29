@@ -160,7 +160,7 @@ sudo ironcell-setup --import /path/to/ironcell.toml
 | `auth.token_hash_file` | path | `"/etc/ironcell/auth/token.sha256"` | SHA-256 хеш активного Bearer-токена (`0600`). |
 | `auth.bootstrap_token_file` | path | `"/etc/ironcell/auth/bootstrap-token"` | Одноразовый файл с токеном первого запуска (`0600`). |
 | `auth.trust_unix_socket` | bool | `false` | Если `true`, доверяет правам `0660` Unix-сокета без Bearer-токена. TCP **всегда** требует токен. |
-| `runtime.cloud_hypervisor_bin` | path | `"/usr/local/bin/cloud-hypervisor"` | Статический бинарник Cloud Hypervisor. |
+| `runtime.cloud_hypervisor_bin` | path | `"/usr/bin/cloud-hypervisor"` | Статический бинарник Cloud Hypervisor. |
 | `runtime.guest_kernel` | path | `"/usr/share/ironcell/guest/vmlinux"` | Гостевое ядро для microVM. |
 | `runtime.guest_rootfs` | path | `"/usr/share/ironcell/guest/rootfs.ext4"` | Базовый образ rootfs с `podman` и `ironcell-guestd`. |
 | `network.bridge_name` | string | `"irbr0"` | Хостовый мост для microVM. |
@@ -180,3 +180,10 @@ sudo ironcell-setup --import /path/to/ironcell.toml
 - Укажи свой диск (`ignoredisk --only-use=vda`), при желании включи LUKS (`--encrypted --passphrase=...`), подставь свой SSH-ключ (`sshkey --username=admin "..."`) и параметры `/etc/ironcell/config.toml` в блоке `%post`.
 - **Не добавляй** `ostreecontainer` вручную — `bootc-image-builder` подставляет его сам.
 - Запусти workflow сборки ISO в GitHub Actions (или локально на x86_64 Linux с `podman`).
+
+## Диагностика первого запуска
+
+- Проверяйте `sudo ironcellctl cell list` и `sudo ironcellctl container list` после запуска стека. При ошибке загрузки VM останется в списке со статусом `degraded`. Для повторной попытки после устранения причины выполните `sudo ironcellctl cell stop ИМЯ` и `sudo ironcellctl cell start ИМЯ`.
+- Вывод Cloud Hypervisor пишется в `/var/lib/ironcell/vms/ИМЯ/console.log`, последовательная консоль гостя — в `serial.log` рядом с ним. Новый диск расширяется до `disk_gib` при создании. Существующие диски сохраняют прежний размер и версию агента.
+- Для проверки проброса на машине, с которой запускается тестовая VM, выполните `curl -f http://127.0.0.1:8080/` после запуска веб-контейнера и настройки NAT. Внутри гостя используется `slirp4netns`, поскольку в [конфигурации ядра](https://github.com/cloud-hypervisor/linux/blob/ch-release-v7.2.8-20261223/arch/x86/configs/ch_defconfig) отключены bridge и Netfilter.
+- Применение настроек перезапускает службу и может остановить работающие VM. Автовосстановления контейнеров после перезагрузки пока нет. При смене порта API отдельно проверьте правила firewalld и проброс порта на внешнем хосте.

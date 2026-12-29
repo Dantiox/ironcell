@@ -16,11 +16,15 @@
     set -euo pipefail
     test "$EUID" -eq 0
     test -d /sys/firmware/efi/efivars
-    for cmd in mokutil sha256sum openssl mktemp timeout; do
+    for cmd in mokutil sha256sum openssl mktemp timeout cmp find; do
         command -v "$cmd" >/dev/null
     done
     work=$(mktemp -d)
-    trap 'rm -- "$work/key.der" 2>/dev/null || true; rmdir -- "$work"' EXIT
+    cleanup() {
+        find "$work" -maxdepth 1 -type f -name '*.der' -delete
+        rmdir -- "$work"
+    }
+    trap cleanup EXIT
     cert=/usr/share/pki/akmods/certs/akmods-secureblue.der
     if [[ -r "$cert" ]]; then
         cp -- "$cert" "$work/key.der"
@@ -34,7 +38,13 @@
     fingerprint=fb8491059eabecf332f6a9e01e3aa35f0832f2f4d43df3f6f5ce2dfdac0ba9a8
     printf '%s  %s\n' "$fingerprint" "$work/key.der" | sha256sum --check -
     openssl x509 -inform DER -in "$work/key.der" -noout -subject -fingerprint -sha256
-    if timeout 10 mokutil --ignore-keyring --test-key "$work/key.der" </dev/null; then
+    (cd "$work" && timeout 10 mokutil --export </dev/null)
+    enrolled=false
+    for der in "$work"/MOK-*.der; do
+        [[ -f "$der" ]] || continue
+        if cmp -s "$work/key.der" "$der"; then enrolled=true; break; fi
+    done
+    if [[ "$enrolled" == true ]]; then
         echo 'Сертификат уже зарегистрирован.'
     else
         mokutil --ignore-keyring --import "$work/key.der"
@@ -53,7 +63,17 @@
 set -euo pipefail
 cert=/usr/share/pki/akmods/certs/akmods-secureblue.der
 timeout 10 mokutil --sb-state </dev/null
-timeout 10 mokutil --ignore-keyring --test-key "$cert" </dev/null
+(
+    work=$(mktemp -d)
+    trap 'find "$work" -maxdepth 1 -type f -name "MOK-*.der" -delete; rmdir -- "$work"' EXIT
+    cd "$work"
+    timeout 10 mokutil --export </dev/null
+    for der in MOK-*.der; do
+        if cmp -s "$cert" "$der"; then echo 'Сертификат зарегистрирован'; exit 0; fi
+    done
+    echo 'Ключ secureblue отсутствует в MOK' >&2
+    exit 1
+)
 uname -r
 ```
 

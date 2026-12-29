@@ -277,6 +277,7 @@ async fn main() -> Result<()> {
                     placement: mode,
                     memory_mib,
                     vcpus: None,
+                    cap_add: vec![],
                     privileged,
                     host_network: false,
                     sensitive,

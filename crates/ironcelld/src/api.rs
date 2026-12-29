@@ -619,6 +619,7 @@ async fn deploy_checked(
         env: body.env,
         ports: body.ports.clone(),
         memory_mib: body.memory_mib,
+        cap_add: body.cap_add,
         privileged: body.privileged,
     };
     client.guest_run(&guest_req).await

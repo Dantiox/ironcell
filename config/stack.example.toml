@@ -11,6 +11,7 @@ name = "web-a"
 image = "docker.io/library/nginx:alpine"
 stack = "frontend"
 placement = "auto"
+cap_add = ["CHOWN", "SETUID", "SETGID", "FOWNER"]
 memory_mib = 128
 
 [[containers.ports]]
@@ -23,18 +24,21 @@ name = "web-b"
 image = "docker.io/library/nginx:alpine"
 stack = "frontend"
 placement = "auto"
+cap_add = ["CHOWN", "SETUID", "SETGID", "FOWNER"]
 memory_mib = 128
 
 [[containers]]
 name = "cache"
 image = "docker.io/library/redis:7-alpine"
 placement = "auto"
+cap_add = ["CHOWN", "SETUID", "SETGID", "FOWNER"]
 memory_mib = 128
 
 [[containers]]
 name = "db"
 image = "docker.io/library/postgres:17-alpine"
 placement = "auto"
+cap_add = ["CHOWN", "SETUID", "SETGID", "FOWNER"]
 memory_mib = 512
 sensitive = true
 

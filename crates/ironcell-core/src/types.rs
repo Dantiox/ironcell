@@ -79,6 +79,27 @@ fn default_proto() -> String {
     "tcp".to_string()
 }
 
+/// Optional capabilities for entrypoints that prepare data directories and drop privileges.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum ContainerCapability {
+    Chown,
+    Setuid,
+    Setgid,
+    Fowner,
+}
+
+impl ContainerCapability {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Chown => "CHOWN",
+            Self::Setuid => "SETUID",
+            Self::Setgid => "SETGID",
+            Self::Fowner => "FOWNER",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeployContainerRequest {
     pub name: String,
@@ -101,6 +122,8 @@ pub struct DeployContainerRequest {
     pub vcpus: Option<u32>,
     #[serde(default)]
     pub privileged: bool,
+    #[serde(default)]
+    pub cap_add: Vec<ContainerCapability>,
     #[serde(default)]
     pub host_network: bool,
     #[serde(default)]
@@ -211,6 +234,8 @@ pub struct GuestRunRequest {
     pub memory_mib: Option<u64>,
     #[serde(default)]
     pub privileged: bool,
+    #[serde(default)]
+    pub cap_add: Vec<ContainerCapability>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

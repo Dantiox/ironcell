@@ -35,6 +35,12 @@ sed '/name = "web-b"/a ports = [{host_port=8081, container_port=80}]
 ctl stack /tmp/stack.toml || failed=1
 ctl cell list
 ctl ports
+sleep 3
+while read -r name ip; do
+  token=$(jq -r --arg name "$name" '.guest_tokens[$name]' /var/lib/ironcell/state.json)
+  curl -fsS --max-time 5 -H "Authorization: Bearer $token" "http://$ip:9444/guest/v1/containers" | jq . || true
+done < <(ctl cell list | jq -r '.[] | select(.state == "running") | [.name,.ip_address] | @tsv')
+curl -fsS --max-time 5 http://10.77.0.10:8080/ | grep -i nginx || true
 for name in web-a web-b cache db; do ctl container logs "$name" || true; done
 test "${failed:-0}" = 0
 ctl container list | jq -e 'length == 4 and all(.state == "running")'

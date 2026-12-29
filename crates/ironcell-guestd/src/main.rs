@@ -183,7 +183,7 @@ async fn run_container(
     }
 
     let mut cmd = Command::new("podman");
-    cmd.arg("run").arg("-d").arg("--replace");
+    cmd.arg("run").arg("-d").arg("--replace").arg("--log-driver=k8s-file");
     // The pinned Cloud Hypervisor kernel has TUN but no bridge or Netfilter.
     cmd.arg("--network=slirp4netns:port_handler=slirp4netns");
     cmd.arg("--name").arg(&req.name);
@@ -192,6 +192,9 @@ async fn run_container(
         cmd.arg("--security-opt=no-new-privileges");
         cmd.arg("--cap-drop=ALL");
         cmd.arg("--cap-add=NET_BIND_SERVICE");
+        for cap in &req.cap_add {
+            cmd.arg(format!("--cap-add={}", cap.as_str()));
+        }
     } else {
         cmd.arg("--privileged");
     }

@@ -37,7 +37,7 @@ jobs:
       - name: Prepare Cloud Hypervisor and Fedora guest
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y podman nftables e2fsprogs
+          sudo apt-get install -y podman nftables e2fsprogs postgresql-client
           mkdir -p dist/bin
           version=$(sed -n 's/^ARG CH_VERSION=//p' Containerfile)
           for pair in cloud-hypervisor:CH_SHA256 ch-remote:CH_REMOTE_SHA256; do

@@ -148,7 +148,7 @@ pub async fn start_microvm(
         .arg("--cmdline")
         .arg(&cmdline)
         .arg("--disk")
-        .arg(format!("path={}", disk_path.display()))
+        .arg(format!("path={},image_type=raw", disk_path.display()))
         .arg("--cpus")
         .arg(format!("boot={}", cell.vcpus))
         .arg("--memory")

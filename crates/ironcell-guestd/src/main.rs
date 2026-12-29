@@ -198,6 +198,9 @@ async fn run_container(
     } else {
         cmd.arg("--privileged");
     }
+    if let Some(user) = &req.user {
+        cmd.arg(format!("--user={user}"));
+    }
     if let Some(mem) = req.memory_mib {
         cmd.arg(format!("--memory={mem}m"));
     }
@@ -223,6 +226,17 @@ async fn run_container(
             StatusCode::INTERNAL_SERVER_ERROR,
             String::from_utf8_lossy(&output.stderr).trim().to_string(),
         ));
+    }
+    // A detached run can succeed even when the entrypoint immediately exits.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let inspected = Command::new("podman")
+        .args(["container", "inspect", "--format", "{{.State.Status}}", &req.name])
+        .output().await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("inspect failed: {e}")))?;
+    let status = String::from_utf8_lossy(&inspected.stdout);
+    if !inspected.status.success() || status.trim() != "running" {
+        return Err(err_resp(StatusCode::BAD_GATEWAY,
+            format!("container {} failed startup (status: {})", req.name, status.trim())));
     }
     Ok((
         StatusCode::CREATED,

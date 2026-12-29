@@ -61,6 +61,7 @@ for i in {1..20}; do
   sleep 1
 done
 ip netns exec client pg_isready -h 192.0.2.1 -p 5432
+ip netns exec client env PGPASSWORD=change-me-in-lab psql -h 192.0.2.1 -U postgres -Atc "SELECT 42" | grep -x 42
 ctl container stop web-a
 ctl container delete web-a
 ctl ports | jq -e 'all(.host_port != 8080)'

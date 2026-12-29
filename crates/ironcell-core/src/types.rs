@@ -125,6 +125,8 @@ pub struct DeployContainerRequest {
     #[serde(default)]
     pub cap_add: Vec<ContainerCapability>,
     #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
     pub host_network: bool,
     #[serde(default)]
     pub sensitive: bool,
@@ -236,6 +238,8 @@ pub struct GuestRunRequest {
     pub privileged: bool,
     #[serde(default)]
     pub cap_add: Vec<ContainerCapability>,
+    #[serde(default)]
+    pub user: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

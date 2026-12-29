@@ -38,7 +38,7 @@ memory_mib = 128
 name = "db"
 image = "docker.io/library/postgres:17-alpine"
 placement = "auto"
-cap_add = ["CHOWN", "SETUID", "SETGID", "FOWNER"]
+user = "postgres"
 memory_mib = 512
 sensitive = true
 

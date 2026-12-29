@@ -71,6 +71,9 @@ with tempfile.TemporaryDirectory() as tmp:
     def fake_command(name):
         script = work / name
         script.write_text(f"#!{shutil.which('sh')}\n" + 'printf "%s\\n" "$@" >> "$TRACE"\n')
+        if name == "podman":
+            with script.open("a") as out:
+                out.write('if [ "$2" = inspect ]; then echo running; fi\n')
         script.chmod(0o700)
 
     trace = work / "args"

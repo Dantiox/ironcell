@@ -334,6 +334,7 @@ mod tests {
             placement: PlacementMode::Auto,
             memory_mib: Some(128),
             vcpus: Some(1),
+            user: None,
             cap_add: vec![],
             privileged: false,
             host_network: false,

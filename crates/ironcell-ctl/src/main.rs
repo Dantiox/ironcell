@@ -113,6 +113,12 @@ enum ContainerCmd {
         /// Memory request in MiB.
         #[arg(long)]
         memory_mib: Option<u64>,
+        /// Run as this user inside the container.
+        #[arg(long)]
+        user: Option<String>,
+        /// Allow a startup capability (CHOWN, SETUID, SETGID or FOWNER).
+        #[arg(long, value_delimiter = ',')]
+        cap_add: Vec<String>,
         /// Mark workload sensitive to force isolation in auto mode.
         #[arg(long)]
         sensitive: bool,
@@ -259,6 +265,8 @@ async fn main() -> Result<()> {
                 ports,
                 memory_mib,
                 sensitive,
+                user,
+                cap_add,
                 privileged,
             } => {
                 let parsed_ports = ports
@@ -277,7 +285,10 @@ async fn main() -> Result<()> {
                     placement: mode,
                     memory_mib,
                     vcpus: None,
-                    cap_add: vec![],
+                    user,
+                    cap_add: cap_add.into_iter().map(|name| {
+                        serde_json::from_value(serde_json::Value::String(name.to_ascii_uppercase()))
+                    }).collect::<serde_json::Result<_>>()?,
                     privileged,
                     host_network: false,
                     sensitive,

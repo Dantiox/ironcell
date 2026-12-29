@@ -1,0 +1,69 @@
+name: IronCell KVM integration
+on:
+  push:
+    branches: [fix/alpha-first-boot]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check hardware virtualization
+        run: |
+          ls -l /dev/kvm /dev/net/tun
+          sudo python3 - <<'PY'
+          import fcntl, os
+          kvm = os.open('/dev/kvm', os.O_RDWR)
+          assert fcntl.ioctl(kvm, 0xAE00) == 12
+          os.close(fcntl.ioctl(kvm, 0xAE01, 0))
+          print('KVM_CREATE_VM succeeded')
+          PY
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Build and test Rust services
+        env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        run: |
+          cargo build --locked --workspace
+          cargo test --locked --workspace
+          python3 scripts/smoke-api.py
+      - name: Prepare Cloud Hypervisor and Fedora guest
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y podman nftables e2fsprogs
+          mkdir -p dist/bin
+          version=$(sed -n 's/^ARG CH_VERSION=//p' Containerfile)
+          for pair in cloud-hypervisor:CH_SHA256 ch-remote:CH_REMOTE_SHA256; do
+            bin=${pair%:*}
+            digest=$(sed -n "s/^ARG ${pair#*:}=//p" Containerfile)
+            curl --retry 3 -fsSL "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/$version/$bin-static" -o "dist/bin/$bin"
+            echo "$digest  dist/bin/$bin" | sha256sum -c -
+            chmod +x "dist/bin/$bin"
+          done
+          sudo bash scripts/build-guest.sh dist/guest target/debug/ironcell-guestd
+      - name: Boot microVMs and test workloads
+        run: sudo env GITHUB_ACTIONS=true timeout 600 bash scripts/kvm-test.sh
+      - name: Collect diagnostic logs
+        if: always()
+        run: |
+          mkdir -p diagnostics
+          sudo bash -c '
+            for f in /var/lib/ironcell/vms/*/*.log /var/log/ironcell/audit.jsonl /tmp/ironcelld.log; do
+              test -f "$f" || continue
+              tail -c 100000 "$f" | sed -E "s/(ironcell.token_hash=|ic_)[a-fA-F0-9]{64}/[redacted]/g" > "diagnostics/$(basename "$(dirname "$f")")-$(basename "$f")"
+            done'
+          sudo nft list table inet ironcell >diagnostics/nft.txt || true
+          for f in diagnostics/*.log; do echo "$f"; tail -30 "$f"; done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kvm-diagnostics
+          path: diagnostics/
+          retention-days: 7

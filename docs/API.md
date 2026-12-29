@@ -58,6 +58,7 @@ curl -sk \
     "name": "hello-web",
     "image": "docker.io/library/nginx:alpine",
     "stack": "frontend",
+    "cap_add": ["CHOWN", "SETUID", "SETGID", "FOWNER"],
     "placement": "auto",
     "memory_mib": 128,
     "ports": [{"host_port": 8080, "container_port": 80, "protocol": "tcp"}]
@@ -76,3 +77,14 @@ Container names must be unique. Delete an existing container before reusing its 
 ## Local verification
 
 Run `cargo build --workspace --locked` and `python3 scripts/smoke-api.py`. The test uses temporary state, loopback HTTPS and a Unix socket. It substitutes recording scripts for systemctl and Podman and hides the VMM and host networking tools. Boot and packet forwarding require a separate KVM test.
+
+
+## Container startup
+
+Use `user` (CLI `--user`) to select an account inside the image. The PostgreSQL example runs as `postgres`. For entrypoints that initialize directories and then switch accounts, `cap_add` accepts a list drawn from `CHOWN`, `SETUID`, `SETGID`, and `FOWNER`. Omit this list unless your image needs it. The CLI accepts `--cap-add CHOWN,SETUID,SETGID,FOWNER`.
+
+After a detached launch the guest checks Podman state once, after 500 ms. This catches immediate exits. A successful response does not guarantee application readiness or monitor later exits. Use the application's own health check before sending traffic.
+
+## KVM integration
+
+The `IronCell KVM integration` workflow uses a disposable Ubuntu amd64 host, the project guest builder, and the same pinned Cloud Hypervisor binary as the image. It uses a network namespace as an external client. The test publishes the second nginx and Redis ports and explicitly keeps Redis in the shared pool, since publishing its port would raise its isolation score. It checks SQL, Redis, HTTP, an immediate startup failure, and teardown. It does not exercise Anaconda, the installed secureblue host policy, or reboot recovery. Do not run the runner provisioning script on an existing host.

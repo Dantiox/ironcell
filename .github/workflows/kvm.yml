@@ -50,6 +50,18 @@ jobs:
           sudo bash scripts/build-guest.sh dist/guest target/debug/ironcell-guestd
       - name: Boot microVMs and test workloads
         run: sudo env GITHUB_ACTIONS=true timeout 600 bash scripts/kvm-test.sh
+      - name: Summarize verified behavior
+        run: |
+          cat >>"$GITHUB_STEP_SUMMARY" <<'EOF'
+          ### IronCell on amd64 KVM
+          - Cloud Hypervisor booted three Fedora guests with the IronCell guest agent.
+          - Four Podman containers passed runtime checks.
+          - Both nginx endpoints served HTTP through DNAT, Redis returned PONG and PostgreSQL returned 42.
+          - An immediate exit failed deployment and left no host port reservation.
+          - Removing one web service preserved the other. Teardown cleared the inventory.
+
+          The host was an Ubuntu runner. This test does not boot the Anaconda ISO.
+          EOF
       - name: Collect diagnostic logs
         if: always()
         run: |

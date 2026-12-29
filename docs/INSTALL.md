@@ -100,6 +100,7 @@ sudo ironcellctl stack /usr/share/doc/ironcell/stack.example.toml
 sudo ironcellctl container deploy \
   --name web \
   --image docker.io/library/nginx:alpine \
+  --cap-add CHOWN,SETUID,SETGID,FOWNER \
   --port 8080:80/tcp
 ```
 

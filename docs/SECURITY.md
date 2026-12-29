@@ -7,7 +7,7 @@ IronCell inherits **`secureblue` IoT** hardening (SELinux enforcing, `hardened_m
 | Area | Control Reference | Current Implementation |
 |---|---|---|
 | Hardware isolation | NIST SP 800-190 (4.3, 4.5) | Container workloads run inside KVM microVMs via `cloud-hypervisor` instead of directly sharing the host kernel. |
-| Least privilege (containers) | NIST SP 800-53 AC-6 | `ironcell-guestd` runs non-privileged Podman containers with `--security-opt=no-new-privileges`, `--cap-drop=ALL`, `--cap-add=NET_BIND_SERVICE`. |
+| Least privilege (containers) | NIST SP 800-53 AC-6 | `ironcell-guestd` runs non-privileged Podman containers with `--security-opt=no-new-privileges`, `--cap-drop=ALL`, `--cap-add=NET_BIND_SERVICE` by default. The example nginx and Redis entrypoints also request CHOWN, SETUID, SETGID and FOWNER inside the container. |
 | Least privilege (daemon) | NIST SP 800-53 AC-6 | `ironcelld.service` applies `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, restricted address families, and minimal capabilities. |
 | Transport protection | NIST SP 800-53 SC-8 / SC-13 | Remote API listens strictly over TLS 1.2/1.3 (`rustls` + `ring`) on non-standard port `9443` with SHA-256 cert pinning support. |
 | Authentication | NIST SP 800-53 IA-2 / IA-5 | 256-bit CSPRNG Bearer token (`ic_...`), stored only as SHA-256 hash (`0600`), verified with `subtle::ConstantTimeEq`. |

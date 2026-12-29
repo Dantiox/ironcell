@@ -38,7 +38,7 @@ ctl ports
 sleep 3
 while read -r name ip; do
   token=$(jq -r --arg name "$name" '.guest_tokens[$name]' /var/lib/ironcell/state.json)
-  curl -fsS --max-time 5 -H "Authorization: Bearer $token" "http://$ip:9444/guest/v1/containers" | jq . || true
+  curl -fsS --max-time 5 -H "Authorization: Bearer $token" "http://$ip:9444/guest/v1/containers" | jq -e 'length > 0 and all(.status == "running")' || failed=1
 done < <(ctl cell list | jq -r '.[] | select(.state == "running") | [.name,.ip_address] | @tsv')
 curl -fsS --max-time 5 http://10.77.0.10:8080/ | grep -i nginx || true
 for name in web-a web-b cache db; do ctl container logs "$name" || true; done
@@ -62,6 +62,23 @@ for i in {1..20}; do
 done
 ip netns exec client pg_isready -h 192.0.2.1 -p 5432
 ip netns exec client env PGPASSWORD=change-me-in-lab psql -h 192.0.2.1 -U postgres -Atc "SELECT 42" | grep -x 42
+# Podman may report a container ID before its entrypoint exits. Verify the
+# API rejects an immediate exit and leaves both inventory and DNAT unchanged.
+cat >/tmp/exit.toml <<'TOML'
+[[containers]]
+name = "exit-test"
+image = "docker.io/library/nginx:alpine"
+stack = "frontend"
+command = ["/bin/sh", "-c", "exit 42"]
+ports = [{host_port=8082, container_port=80}]
+TOML
+if ctl stack /tmp/exit.toml >/tmp/exit.json; then
+  echo "Immediate exit reported as a successful deployment" >&2
+  exit 1
+fi
+jq -e '.deployed == [] and (.errors[0].error | contains("failed startup"))' /tmp/exit.json
+ctl container list | jq -e 'length == 4 and all(.name != "exit-test")'
+ctl ports | jq -e 'all(.host_port != 8082)'
 ctl container stop web-a
 ctl container delete web-a
 ctl ports | jq -e 'all(.host_port != 8080)'

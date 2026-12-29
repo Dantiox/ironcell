@@ -4,6 +4,8 @@
 
 Регистрация MOK расширяет доверие ко всем образам, которые shim примет с этим ключом. Выполняйте её только на целевой машине. Для ВМ нужна собственная постоянная NVRAM с ключами Secure Boot и поддержкой Fedora shim. Повторно используйте тот же файл OVMF VARS на всех этапах. Ключи физического хоста не наследуются. Для подтверждения нужен доступ к экрану и клавиатуре до старта ОС.
 
+Параметр `--ignore-keyring` важен при запуске из уже установленной IronCell. Ядро может знать свой встроенный сертификат даже при пустом списке MOK. В испытаниях сверяли `mokutil --list-enrolled` и `mokutil --sb-state` после полного перезапуска.
+
 ## До первого запуска или после ошибки GRUB
 
 1. На целевой машине загрузите доверенный Fedora Live в режиме UEFI с включённым Secure Boot. Можно использовать уже установленную доверенную систему с shim. Подготовьте интерактивную консоль root, например через `run0`. Убедитесь, что `mokutil --sb-state` показывает `SecureBoot enabled`, а `mokutil --list-new` не содержит чужих ожидающих запросов.
@@ -32,16 +34,16 @@
     fingerprint=fb8491059eabecf332f6a9e01e3aa35f0832f2f4d43df3f6f5ce2dfdac0ba9a8
     printf '%s  %s\n' "$fingerprint" "$work/key.der" | sha256sum --check -
     openssl x509 -inform DER -in "$work/key.der" -noout -subject -fingerprint -sha256
-    if timeout 10 mokutil --test-key "$work/key.der" </dev/null; then
+    if timeout 10 mokutil --ignore-keyring --test-key "$work/key.der" </dev/null; then
         echo 'Сертификат уже зарегистрирован.'
     else
-        mokutil --import "$work/key.der"
+        mokutil --ignore-keyring --import "$work/key.der"
         timeout 10 mokutil --list-new </dev/null
     fi
 )
 ```
 
-3. Если `mokutil --import` запросил пароль, задайте одноразовый пароль для этого действия и запомните его до перезагрузки. Проверьте, что ожидает регистрации только `CN=secureblue secureboot key`. Если запрос не ваш, прервите процедуру.
+3. Если `mokutil --ignore-keyring --import` запросил пароль, задайте одноразовый пароль для этого действия и запомните его до перезагрузки. Проверьте, что ожидает регистрации только `CN=secureblue secureboot key`. Если запрос не ваш, прервите процедуру.
 4. Перезагрузитесь через Fedora shim на том же компьютере. В MokManager выберите **Enroll MOK**, просмотрите сертификат, подтвердите **Continue → Yes**, введите заданный пароль и выберите **Reboot**. Если сертификат уже был зарегистрирован, этот этап пропускается.
 5. Загрузите установленную IronCell или продолжите установку с ISO. Переустанавливать ОС после ошибки подписи обычно не требуется.
 
@@ -51,7 +53,7 @@
 set -euo pipefail
 cert=/usr/share/pki/akmods/certs/akmods-secureblue.der
 timeout 10 mokutil --sb-state </dev/null
-timeout 10 mokutil --test-key "$cert" </dev/null
+timeout 10 mokutil --ignore-keyring --test-key "$cert" </dev/null
 uname -r
 ```
 

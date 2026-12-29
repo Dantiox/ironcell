@@ -195,7 +195,7 @@ async fn main() -> Result<()> {
                 } else if cells.is_empty() {
                     println!("No cells yet.");
                 } else {
-                    println!("{:<18} {:<10} {:<10} {:<14} {:<6} {:<8} {}", "NAME", "KIND", "STATE", "IP", "VCPU", "RAM(M)", "CONTAINERS");
+                    println!("{:<18} {:<10} {:<10} {:<14} {:<6} {:<8} CONTAINERS", "NAME", "KIND", "STATE", "IP", "VCPU", "RAM(M)");
                     for c in cells {
                         println!(
                             "{:<18} {:<10} {:<10} {:<14} {:<6} {:<8} {}",
@@ -248,7 +248,7 @@ async fn main() -> Result<()> {
                 } else if items.is_empty() {
                     println!("No containers yet.");
                 } else {
-                    println!("{:<18} {:<16} {:<10} {:<24} {}", "NAME", "CELL", "STATE", "IMAGE", "PLACEMENT");
+                    println!("{:<18} {:<16} {:<10} {:<24} PLACEMENT", "NAME", "CELL", "STATE", "IMAGE");
                     for c in items {
                         println!(
                             "{:<18} {:<16} {:<10} {:<24} {}",

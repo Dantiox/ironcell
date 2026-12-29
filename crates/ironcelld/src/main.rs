@@ -85,19 +85,8 @@ async fn main() -> Result<()> {
         ))
         .await;
 
-    let mut persisted = AppState::load_state(&cfg);
-    for cell in persisted.cells.values_mut() {
-        if !vmm::owns_vm_process(&cfg, cell) {
-            cell.pid = None;
-            cell.state = ironcell_core::CellState::Stopped;
-            for container in persisted.containers.values_mut().filter(|c| c.cell_name == cell.name) {
-                container.state = "stopped".into();
-            }
-            for rule in persisted.port_forwards.iter_mut().filter(|r| r.cell_name == cell.name) {
-                rule.active = false;
-            }
-        }
-    }
+    let mut persisted = AppState::load_state(&cfg).context("read persisted IronCell state")?;
+    persisted.prepare_recovery(&cfg);
     let state = AppState {
         cfg: Arc::new(cfg.clone()),
         started_at: Instant::now(),
@@ -108,6 +97,14 @@ async fn main() -> Result<()> {
         mutations: Arc::new(tokio::sync::Mutex::new(())),
         rate_limiter: Arc::new(RwLock::new(Default::default())),
     };
+
+    // Allow read-only status while restoring, but serialize all mutations.
+    let recovery_guard = state.mutations.clone().lock_owned().await;
+    let recovery_state = state.clone();
+    tokio::spawn(async move {
+        let _guard = recovery_guard;
+        api::restore_on_startup(&recovery_state).await;
+    });
 
     // Unix socket listener (always on).
     if let Some(parent) = cfg.api.unix_socket.parent() {
@@ -172,12 +169,17 @@ async fn main() -> Result<()> {
         None
     };
 
-    tokio::signal::ctrl_c().await?;
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result?,
+        _ = term.recv() => {}
+    }
     info!("shutting down ironcelld");
     unix_task.abort();
     if let Some(t) = tcp_task {
         t.abort();
     }
+    api::shutdown(&state).await;
     Ok(())
 }
 
@@ -240,7 +242,7 @@ async fn load_or_generate_tls(cfg: &Config) -> Result<(TlsAcceptor, String)> {
         .context("missing private key in TLS key file")?;
 
     let server_cfg = ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()?
     .with_no_client_auth()

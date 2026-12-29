@@ -120,16 +120,16 @@ pub fn decide_placement(
 
     match &req.placement {
         PlacementMode::Named(name) => {
-            let exists = existing_cells.iter().any(|c| c.name == *name);
+            let existing = existing_cells.iter().find(|c| c.name == *name);
             return PlacementDecision {
                 cell_name: name.clone(),
-                create_new_cell: !exists,
-                cell_kind: CellKind::Isolated,
-                vcpus: requested_vcpus.max(cfg.isolated_vcpus),
-                memory_mib: requested_mem.max(cfg.isolated_memory_mib),
+                create_new_cell: existing.is_none(),
+                cell_kind: existing.map_or(CellKind::Isolated, |c| c.kind),
+                vcpus: existing.map_or(requested_vcpus.max(cfg.isolated_vcpus), |c| c.vcpus),
+                memory_mib: existing.map_or(requested_mem.max(cfg.isolated_memory_mib), |c| c.memory_mib),
                 reason: PlacementReason::ExplicitNamed,
                 risk_score,
-                explanation: if exists {
+                explanation: if existing.is_some() {
                     format!("explicitly pinned to existing cell '{name}'")
                 } else {
                     format!("explicitly pinned to new cell '{name}'")
@@ -359,6 +359,19 @@ mod tests {
             created_at: Utc::now(),
             last_error: None,
         }
+    }
+
+    #[test]
+    fn named_cell_reports_existing_kind_and_capacity() {
+        let mut req = sample_req("test", "redis");
+        req.placement = PlacementMode::Named("shared-1".into());
+        let mut cell = sample_shared_cell("shared-1", 1, 128);
+        cell.vcpus = 4;
+        cell.memory_mib = 2048;
+        let result = decide_placement(&req, &[cell], &PlacementConfig::default());
+        assert!(!result.create_new_cell);
+        assert_eq!(result.cell_kind, CellKind::Shared);
+        assert_eq!((result.vcpus, result.memory_mib), (4, 2048));
     }
 
     #[test]

@@ -33,6 +33,9 @@ use tokio::sync::RwLock;
 use tower_http::limit::RequestBodyLimitLayer;
 use tracing::{info, warn};
 
+mod recovery;
+pub use recovery::restore_on_startup;
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct PersistedState {
     pub cells: BTreeMap<String, CellInfo>,
@@ -40,6 +43,15 @@ pub struct PersistedState {
     pub port_forwards: Vec<PortForwardRule>,
     /// Per-VM CSPRNG tokens kept strictly in daemon memory/root-only state (0600).
     pub guest_tokens: BTreeMap<String, String>,
+    /// Intent survives a reboot, unlike observed process state. A cell stop
+    /// suspends its workloads without clearing their individual intent.
+    #[serde(default)]
+    desired_cells: BTreeSet<String>,
+    #[serde(default)]
+    desired_containers: BTreeSet<String>,
+    /// Hash the typed request, never store plaintext environment variables.
+    #[serde(default)]
+    spec_hashes: BTreeMap<String, String>,
 }
 
 #[derive(Clone)]
@@ -55,31 +67,42 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub async fn save_state(&self) {
-        let state_path = self.cfg.state_dir.join("state.json");
-        if let Some(parent) = state_path.parent() {
-            let _ = tokio::fs::create_dir_all(parent).await;
-        }
-        let guard = self.store.read().await;
-        if let Ok(bytes) = serde_json::to_vec_pretty(&*guard) {
-            let tmp = state_path.with_extension("json.tmp");
-            if tokio::fs::write(&tmp, bytes).await.is_ok() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-                }
-                let _ = tokio::fs::rename(&tmp, &state_path).await;
-            }
-        }
+    async fn save_state(&self) -> Result<(), (StatusCode, String)> {
+        self.persist().await.map_err(|error| {
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to persist IronCell state: {error}"))
+        })
     }
 
-    pub fn load_state(cfg: &Config) -> PersistedState {
+    async fn persist(&self) -> anyhow::Result<()> {
+        use tokio::io::AsyncWriteExt;
+        // API mutations and startup recovery share one lock. Publish only a
+        // complete, private snapshot, including the manual stop policy.
+        let dir = &self.cfg.state_dir;
+        tokio::fs::create_dir_all(dir).await?;
+        let bytes = serde_json::to_vec_pretty(&*self.store.read().await)?;
+        let tmp = dir.join(format!("state-{}.tmp", uuid::Uuid::new_v4()));
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true).create_new(true).mode(0o600).open(&tmp).await?;
+        let write = async {
+            file.write_all(&bytes).await?;
+            file.sync_all().await?;
+            tokio::fs::rename(&tmp, dir.join("state.json")).await
+        }.await;
+        if let Err(error) = write {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(error.into());
+        }
+        tokio::fs::File::open(dir).await?.sync_all().await?;
+        Ok(())
+    }
+
+    pub fn load_state(cfg: &Config) -> anyhow::Result<PersistedState> {
         let state_path = cfg.state_dir.join("state.json");
-        std::fs::read(&state_path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        match std::fs::read(&state_path) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(PersistedState::default()),
+            Err(error) => Err(error.into()),
+        }
     }
 }
 
@@ -294,7 +317,7 @@ async fn create_cell(
 
     state.audit.record(&AuditEvent::new(
         &meta.request_id, &meta.actor, &meta.source, "cell.create", &cell.name,
-        if cell.state == CellState::Running { AuditOutcome::Success } else { AuditOutcome::Failure },
+        if cell.state == CellState::Running && cell.last_error.is_none() { AuditOutcome::Success } else { AuditOutcome::Failure },
         Some(format!("state={:?} ip={:?}", cell.state, cell.ip_address)),
     )).await;
     if let Some(error) = &cell.last_error {
@@ -307,6 +330,11 @@ async fn boot_existing(state: &AppState, name: &str) -> Result<CellInfo, (Status
     let (mut cell, token) = {
         let mut store = state.store.write().await;
         let token = store.guest_tokens.get(name).cloned();
+        if store.containers.values().any(|c| c.cell_name == name)
+            && !crate::vmm::cell_disk_path(&state.cfg, name).is_file()
+        {
+            return Err((StatusCode::SERVICE_UNAVAILABLE, "existing cell disk missing; refusing reinitialization".into()));
+        }
         let cell = store.cells.get_mut(name)
             .ok_or_else(|| (StatusCode::NOT_FOUND, "cell not found".into()))?;
         if cell.pid.is_some() || matches!(cell.state, CellState::Running | CellState::Starting) {
@@ -320,8 +348,15 @@ async fn boot_existing(state: &AppState, name: &str) -> Result<CellInfo, (Status
         cell.state = CellState::Degraded;
         cell.last_error = Some(e.to_string());
     }
+    if cell.state == CellState::Running {
+        state.store.write().await.desired_cells.insert(name.to_owned());
+        if let Err(message) = recovery::restore_workloads(state, &cell, &token).await {
+            // The VM itself is healthy. Surface workload failures separately.
+            cell.last_error = Some(message);
+        }
+    }
     state.store.write().await.cells.insert(name.to_owned(), cell.clone());
-    state.save_state().await;
+    state.save_state().await?;
     Ok(cell)
 }
 
@@ -340,13 +375,53 @@ async fn start_cell(
     };
     state.audit.record(&AuditEvent::new(
         &meta.request_id, &meta.actor, &meta.source, "cell.start", &name,
-        if cell.state == CellState::Running { AuditOutcome::Success } else { AuditOutcome::Failure },
+        if cell.state == CellState::Running && cell.last_error.is_none() { AuditOutcome::Success } else { AuditOutcome::Failure },
         cell.last_error.clone(),
     )).await;
     if let Some(error) = &cell.last_error {
         return json_err(StatusCode::SERVICE_UNAVAILABLE, error, &meta.request_id);
     }
     Json(cell).into_response()
+}
+
+async fn quiesce(state: &AppState, cell: &CellInfo) -> anyhow::Result<()> {
+    if !crate::vmm::owns_vm_process(&state.cfg, cell) {
+        return Ok(());
+    }
+    let store = state.store.read().await;
+    if !store.containers.values().any(|c| c.cell_name == cell.name) {
+        return Ok(());
+    }
+    let token = store.guest_tokens.get(&cell.name).cloned()
+        .ok_or_else(|| anyhow::anyhow!("missing guest credentials"))?;
+    drop(store);
+    let ip = cell.ip_address.as_deref().ok_or_else(|| anyhow::anyhow!("missing guest IP"))?;
+    let client = ApiClient::new(
+        &format!("http://{ip}:{}", state.cfg.runtime.guest_agent_port), Some(token), None, None,
+    )?;
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(30),
+        client.request::<(), serde_json::Value>("POST", "/guest/v1/quiesce", None)).await??;
+    anyhow::ensure!(reply["synced"] == true, "guest did not confirm sync");
+    Ok(())
+}
+
+pub async fn shutdown(state: &AppState) {
+    let _guard = state.mutations.lock().await;
+    let mut tasks = tokio::task::JoinSet::new();
+    for mut cell in state.store.read().await.cells.values().cloned() {
+        let state = state.clone();
+        tasks.spawn(async move {
+            if let Err(e) = quiesce(&state, &cell).await {
+                warn!(cell = %cell.name, error = %e, "guest shutdown incomplete");
+            }
+            if let Err(e) = stop_microvm(&state.cfg, &mut cell).await {
+                warn!(cell = %cell.name, error = %e, "VMM shutdown incomplete");
+            }
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        if let Err(e) = result { warn!(error = %e, "shutdown task failed"); }
+    }
 }
 
 async fn stop_cell(
@@ -365,11 +440,15 @@ async fn stop_cell(
         };
         c
     };
+    if let Err(e) = quiesce(&state, &cell).await {
+        return json_err(StatusCode::SERVICE_UNAVAILABLE, &format!("guest sync failed: {e}"), &meta.request_id);
+    }
     if let Err(e) = stop_microvm(&state.cfg, &mut cell).await {
         return json_err(StatusCode::CONFLICT, &e.to_string(), &meta.request_id);
     }
     let rules = {
         let mut store = state.store.write().await;
+        store.desired_cells.remove(&name);
         for container in store.containers.values_mut().filter(|c| c.cell_name == name) {
             container.state = "stopped".into();
         }
@@ -383,7 +462,9 @@ async fn stop_cell(
         let mut store = state.store.write().await;
         store.cells.insert(name.clone(), cell.clone());
     }
-    state.save_state().await;
+    if let Err((status, message)) = state.save_state().await {
+        return json_err(status, &message, &meta.request_id);
+    }
     state.audit.record(&AuditEvent::new(
         &meta.request_id, &meta.actor, &meta.source, "cell.stop", &name,
         AuditOutcome::Success, None,
@@ -424,10 +505,17 @@ async fn delete_cell(
         let mut store = state.store.write().await;
         store.cells.remove(&name);
         store.guest_tokens.remove(&name);
-        store.containers.retain(|_, c| c.cell_name != name);
+        store.desired_cells.remove(&name);
+        let removed: Vec<_> = store.containers.values().filter(|c| c.cell_name == name)
+            .map(|c| c.name.clone()).collect();
+        for container in removed {
+            store.forget_container(&container);
+        }
         store.port_forwards.retain(|r| r.cell_name != name);
     }
-    state.save_state().await;
+    if let Err((status, message)) = state.save_state().await {
+        return json_err(status, &message, &meta.request_id);
+    }
     state.audit.record(&AuditEvent::new(
         &meta.request_id, &meta.actor, &meta.source, "cell.delete", &name,
         AuditOutcome::Success, None,
@@ -527,9 +615,6 @@ async fn deploy_checked(
     // Check host port conflicts before mutating anything.
     {
         let store = state.store.read().await;
-        if store.containers.contains_key(&body.name) {
-            return Err((StatusCode::CONFLICT, "delete the existing container before redeploying".into()));
-        }
         let mut ports = BTreeSet::new();
         for p in &body.ports {
             if !ports.insert((p.host_port, &p.protocol)) ||
@@ -550,6 +635,18 @@ async fn deploy_checked(
                 ));
             }
         }
+    }
+
+    let digest = recovery::spec_hash(&body)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let existing = state.store.read().await.containers.get(&body.name).cloned();
+    if let Some(info) = existing {
+        let result = recovery::reapply(state, info, &digest).await?;
+        state.audit.record(&AuditEvent::new(
+            &meta.request_id, &meta.actor, &meta.source, "container.reapply", &body.name,
+            AuditOutcome::Success, None,
+        )).await;
+        return Ok(result);
     }
 
     // Run automatic placement decision engine.
@@ -667,6 +764,8 @@ async fn deploy_checked(
 
     {
         let mut store = state.store.write().await;
+        store.spec_hashes.insert(body.name.clone(), digest);
+        store.desired_containers.insert(body.name.clone());
         store.containers.insert(body.name.clone(), info.clone());
         if let Some(c) = store.cells.get_mut(&cell.name) {
             c.container_count += 1;
@@ -675,7 +774,7 @@ async fn deploy_checked(
         store.port_forwards.retain(|r| r.container_name != body.name);
         store.port_forwards.extend(new_rules);
     }
-    state.save_state().await;
+    state.save_state().await?;
 
     state
         .audit
@@ -697,6 +796,9 @@ async fn deploy_checked(
         ))
         .await;
 
+    if let Some(error) = last_error {
+        return Err((StatusCode::BAD_GATEWAY, error));
+    }
     Ok(info)
 }
 
@@ -731,11 +833,19 @@ async fn stop_container(
         return json_err(StatusCode::BAD_GATEWAY, &e.to_string(), &meta.request_id);
     }
     info.state = "stopped".to_string();
-    {
+    let rules = {
         let mut store = state.store.write().await;
+        store.desired_containers.remove(&name);
         store.containers.insert(name.clone(), info.clone());
+        store.port_forwards.iter_mut().filter(|r| r.container_name == name)
+            .map(|r| { r.active = false; r.clone() }).collect::<Vec<_>>()
+    };
+    for rule in rules {
+        remove_port_forward(&state.cfg.network, &rule).await;
     }
-    state.save_state().await;
+    if let Err((status, message)) = state.save_state().await {
+        return json_err(status, &message, &meta.request_id);
+    }
     state.audit.record(&AuditEvent::new(
         &meta.request_id, &meta.actor, &meta.source, "container.stop", &name,
         AuditOutcome::Success, None,
@@ -784,14 +894,16 @@ async fn delete_container(
     }
     {
         let mut store = state.store.write().await;
-        store.containers.remove(&name);
+        store.forget_container(&name);
         store.port_forwards.retain(|r| r.container_name != name);
         if let Some(c) = store.cells.get_mut(&info.cell_name) {
             c.container_count = c.container_count.saturating_sub(1);
             c.reserved_memory_mib = c.reserved_memory_mib.saturating_sub(info.memory_mib);
         }
     }
-    state.save_state().await;
+    if let Err((status, message)) = state.save_state().await {
+        return json_err(status, &message, &meta.request_id);
+    }
     state.audit.record(&AuditEvent::new(
         &meta.request_id, &meta.actor, &meta.source, "container.delete", &name,
         AuditOutcome::Success, None,
@@ -934,9 +1046,12 @@ async fn ensure_cell_exists_and_start(
     }
     {
         let mut store = state.store.write().await;
+        if cell.state == CellState::Running {
+            store.desired_cells.insert(name.to_string());
+        }
         store.cells.insert(name.to_string(), cell.clone());
     }
-    state.save_state().await;
+    state.save_state().await.map_err(|(_, message)| message)?;
     Ok(cell)
 }
 

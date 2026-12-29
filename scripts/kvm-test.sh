@@ -7,7 +7,7 @@ mkdir -p /etc/ironcell /var/log/ironcell /run/ironcell
 sed -e "s|/usr/bin/cloud-hypervisor|$PWD/dist/bin/cloud-hypervisor|" \
     -e "s|/usr/bin/ch-remote|$PWD/dist/bin/ch-remote|" \
     -e "s|/usr/share/ironcell/guest|$PWD/dist/guest|g" \
-    -e 's/0.0.0.0:9443/127.0.0.1:9443/' config/config.toml >/etc/ironcell/config.toml
+    -e 's/0.0.0.0:9443/127.0.0.1:9443/;s/listen_tcp = false/listen_tcp = true/' config/config.toml >/etc/ironcell/config.toml
 # Exercise prerouting from an isolated peer, without publishing any service externally.
 ip netns add client
 ip link add ic-host type veth peer name ic-peer netns client
@@ -32,6 +32,11 @@ sed '/name = "web-b"/a ports = [{host_port=8081, container_port=80}]
        s/placement = "auto"/placement = "shared"/
        /name = "cache"/a ports = [{host_port=6379, container_port=6379}]
      }' config/stack.example.toml >/tmp/stack.toml
+cat >>/tmp/stack.toml <<'TOML'
+[[containers.ports]]
+host_port = 5432
+container_port = 5432
+TOML
 ctl stack /tmp/stack.toml || failed=1
 ctl cell list
 ctl ports
@@ -62,6 +67,22 @@ for i in {1..20}; do
 done
 ip netns exec client pg_isready -h 192.0.2.1 -p 5432
 ip netns exec client env PGPASSWORD=change-me-in-lab psql -h 192.0.2.1 -U postgres -Atc "SELECT 42" | grep -x 42
+# Replay must preserve database contents and avoid multiplying DNAT rules.
+db_query() {
+  ip netns exec client env PGPASSWORD=change-me-in-lab PGCONNECT_TIMEOUT=3 psql -X -v ON_ERROR_STOP=1 -h 192.0.2.1 -U postgres -Atc "$1"
+}
+db_query 'CREATE TABLE recovery_test AS SELECT 42 AS value'
+ctl cell stop iso-db
+ctl cell start iso-db
+for i in {1..30}; do
+  ip netns exec client pg_isready -h 192.0.2.1 -p 5432 && break
+  sleep 1
+done
+db_query 'SELECT value FROM recovery_test' | grep -x 42
+ctl stack /tmp/stack.toml
+ctl ports | jq -e 'length == 4 and all(.active)'
+ctl container list | jq -e 'length == 4 and all(.state == "running")'
+db_query 'SELECT value FROM recovery_test' | grep -x 42
 # Podman may report a container ID before its entrypoint exits. Verify the
 # API rejects an immediate exit and leaves both inventory and DNAT unchanged.
 cat >/tmp/exit.toml <<'TOML'

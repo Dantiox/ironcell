@@ -5,7 +5,6 @@ BRIDGE="${IRONCELL_BRIDGE:-irbr0}"
 BRIDGE_CIDR="${IRONCELL_BRIDGE_CIDR:-10.77.0.1/24}"
 SUBNET_CIDR="${IRONCELL_SUBNET_CIDR:-10.77.0.0/24}"
 NFT_TABLE="${IRONCELL_NFT_TABLE:-ironcell}"
-API_PORT="${IRONCELL_API_PORT:-9443}"
 
 if ! ip link show "$BRIDGE" >/dev/null 2>&1; then
   ip link add name "$BRIDGE" type bridge
@@ -24,9 +23,4 @@ EOF
 
 if ! nft list chain inet "${NFT_TABLE}" postrouting | grep -q "${SUBNET_CIDR}"; then
   nft add rule inet "${NFT_TABLE}" postrouting ip saddr "${SUBNET_CIDR}" oifname != "${BRIDGE}" masquerade
-fi
-
-if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
-  firewall-cmd --add-port="${API_PORT}/tcp" --permanent >/dev/null 2>&1 || true
-  firewall-cmd --reload >/dev/null 2>&1 || true
 fi

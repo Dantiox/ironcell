@@ -7,7 +7,7 @@ state_dir = "/var/lib/ironcell"
 
 [api]
 unix_socket = "/run/ironcell/api.sock"
-listen_tcp = true
+listen_tcp = false
 # Non-standard HTTPS port for remote TUI / API access.
 tcp_addr = "0.0.0.0:9443"
 tls_cert = "/etc/ironcell/tls/cert.pem"

@@ -43,9 +43,5 @@ memory_mib = 512
 sensitive = true
 
 [containers.env]
+# Disposable demonstration only. Replace before use and keep PostgreSQL private.
 POSTGRES_PASSWORD = "change-me-in-lab"
-
-[[containers.ports]]
-host_port = 5432
-container_port = 5432
-protocol = "tcp"

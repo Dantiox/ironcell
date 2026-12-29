@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # SPDX-License-Identifier: AGPL-3.0-only
-# IronCell OS (alpha) — hardened QEMU-free hypervisor built on secureblue IoT.
+# IronCell OS (beta) — hardened QEMU-free hypervisor built on secureblue IoT.
 
 ARG BASE_IMAGE=ghcr.io/secureblue/iot-main-hardened:latest
 FROM ${BASE_IMAGE}
@@ -16,6 +16,7 @@ ARG EDK2_SHA256=dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624
 # Install only minimal host networking and diagnostics tooling (strictly no QEMU).
 RUN set -euo pipefail \
     && dnf install -y --setopt=install_weak_deps=False \
+        python3 \
         nftables \
         iproute \
         tmux \
@@ -87,6 +88,14 @@ RUN chmod 0755 /usr/bin/ironcelld /usr/bin/ironcellctl /usr/bin/ironcell-tui /us
 COPY dist/guest/vmlinux /usr/share/ironcell/guest/vmlinux
 COPY dist/guest/rootfs.ext4 /usr/share/ironcell/guest/rootfs.ext4
 
+# Add one signed repository without replacing secureblue's default policy.
+COPY rootfs/usr/share/pki/containers/ironcell-home.pub /usr/share/pki/containers/
+COPY rootfs/usr/share/containers/registries.d/ironcell.yaml /usr/share/containers/registries.d/
+COPY scripts/update-policy.py /tmp/ironcell-policy.py
+RUN python3 /tmp/ironcell-policy.py /usr/share/containers/policy.json > /tmp/ironcell-policy.json \
+    && install -m 0644 /tmp/ironcell-policy.json /usr/share/containers/policy.json \
+    && unlink /tmp/ironcell-policy.py && unlink /tmp/ironcell-policy.json
+
 # Install default configs, examples, docs, and MOTD.
 COPY config/config.toml /etc/ironcell/config.toml
 COPY config/ironcell.example.toml /usr/share/doc/ironcell/ironcell.example.toml
@@ -113,7 +122,7 @@ RUN set -euo pipefail \
     && mkdir -p /etc/ironcell/auth /etc/ironcell/tls /var/lib/ironcell/vms /var/log/ironcell /run/ironcell/vms \
     && chmod 0700 /etc/ironcell/auth /etc/ironcell/tls \
     && grep -vE '^(NAME|ID|ID_LIKE|PRETTY_NAME|HOME_URL|VARIANT|VARIANT_ID)=' /usr/lib/os-release > /tmp/os-release.new \
-    && printf 'NAME="IronCell OS"\nID=fedora\nID_LIKE="secureblue fedora"\nVARIANT="IronCell OS"\nVARIANT_ID=ironcell\nPRETTY_NAME="IronCell OS 0.1.0-alpha.1 (secureblue IoT + Cloud Hypervisor)"\nHOME_URL="https://github.com/Dantiox/ironcell"\n' >> /tmp/os-release.new \
+    && printf 'NAME="IronCell OS"\nID=fedora\nID_LIKE="secureblue fedora"\nVARIANT="IronCell OS"\nVARIANT_ID=ironcell\nPRETTY_NAME="IronCell OS 0.1.0-beta.1 (secureblue IoT + Cloud Hypervisor)"\nHOME_URL="https://github.com/Dantiox/ironcell"\n' >> /tmp/os-release.new \
     && mv /tmp/os-release.new /usr/lib/os-release \
     && cat /etc/os-release
 

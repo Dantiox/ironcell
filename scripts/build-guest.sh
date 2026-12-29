@@ -34,9 +34,9 @@ echo "${KERNEL_SHA256}  ${OUT_DIR}/vmlinux" | sha256sum -c -
 
 echo "==> Building guest rootfs container with podman + ironcell-guestd"
 cat > "${TMPDIR}/Containerfile.guest" <<'EOF'
-FROM quay.io/fedora/fedora-minimal:42
+FROM quay.io/fedora/fedora-minimal:45
 RUN microdnf install -y --setopt=install_weak_deps=0 \
-      podman crun conmon slirp4netns fuse-overlayfs \
+      podman crun conmon passt fuse-overlayfs \
       iproute ca-certificates shadow-utils procps-ng \
       util-linux coreutils findutils bash \
     && microdnf clean all \
@@ -44,7 +44,7 @@ RUN microdnf install -y --setopt=install_weak_deps=0 \
     && if rpm -qa | grep -iq '^qemu'; then echo "QEMU forbidden in guest!"; exit 1; fi
 EOF
 
-GUEST_IMG="localhost/ironcell-guest-builder:alpha"
+GUEST_IMG="localhost/ironcell-guest-builder:beta"
 podman build -t "$GUEST_IMG" -f "${TMPDIR}/Containerfile.guest" "$TMPDIR"
 
 mkdir -p "$TMPDIR/rootfs" "$TMPDIR/mnt"
@@ -121,7 +121,8 @@ runtime = "crun"
 events_logger = "file"
 CONF
 
-exec /usr/local/bin/ironcell-guestd \
+export STORAGE_DRIVER=vfs
+exec unshare --user --map-users=0:0:65536 --map-groups=0:0:65536 --mount --propagation private /usr/local/bin/ironcell-guestd \
   --listen "0.0.0.0:$AGENT_PORT" \
   --token-hash-file /run/ironcell-guest/token.sha256
 EOF

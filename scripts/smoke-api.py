@@ -7,11 +7,12 @@ import os
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 
 root = Path(__file__).resolve().parents[1]
-bins = root / "target/debug"
+bins = Path(os.environ.get("CARGO_TARGET_DIR", root / "target")) / "debug"
 with tempfile.TemporaryDirectory() as tmp:
     work = Path(tmp)
     with socket.socket() as sock:
@@ -20,6 +21,7 @@ with tempfile.TemporaryDirectory() as tmp:
     config = (root / "config/config.toml").read_text()
     for prefix in ("/etc/", "/run/", "/var/", "/usr/"):
         config = config.replace('"' + prefix, '"' + tmp + prefix)
+    config = config.replace("listen_tcp = false", "listen_tcp = true")
     config = config.replace("0.0.0.0:9443", f"127.0.0.1:{port}")
     path = work / "config.toml"
     path.write_text(config)
@@ -81,7 +83,59 @@ with tempfile.TemporaryDirectory() as tmp:
     fake_command("systemctl")
     subprocess.run([bins / "ironcell-setup", "--import", path, "--config", work / "import.toml"],
                    check=True, env=env, capture_output=True, timeout=5)
-    assert trace.read_text().splitlines() == ["enable", "ironcelld.service", "restart", "ironcelld.service"]
+    assert trace.read_text().splitlines() == [
+        "enable", "ironcelld.service", "reload-or-restart", "ironcell-network.service",
+        "restart", "ironcelld.service",
+    ]
+    # Simulate both firewalld views independently. Never touch the host's firewall.
+    firewall = work / "firewall-cmd"
+    firewall.write_text(f"#!{sys.executable}\n" + """
+import sys
+from pathlib import Path
+if sys.argv[1:] == ["--get-default-zone"]:
+    print("testzone")
+    sys.exit(0)
+assert "--zone=testzone" in sys.argv
+view = "permanent" if "--permanent" in sys.argv else "runtime"
+action, port = sys.argv[-1].split("=")
+rule = Path(__file__).parent / (view + "-" + port.replace("/", "-"))
+if action == "--query-port":
+    sys.exit(0 if rule.exists() else 1)
+elif action == "--add-port":
+    rule.touch(exist_ok=False)
+elif action == "--remove-port":
+    rule.unlink()
+else:
+    raise ValueError(action)
+""")
+    firewall.chmod(0o700)
+
+    def sync(addr, enabled=True, success=True):
+        path.write_text(f'[api]\nlisten_tcp = {str(enabled).lower()}\ntcp_addr = "{addr}"\n')
+        result = subprocess.run([bins / "ironcell-setup", "--config", path, "--sync-firewall"],
+                                env=env, capture_output=True, timeout=10)
+        assert (result.returncode == 0) == success, result.stderr
+
+    def rules():
+        return {p.name for p in work.glob("*-tcp")}
+
+    sync("0.0.0.0:9443")
+    assert rules() == {"runtime-9443-tcp", "permanent-9443-tcp"}
+    sync("0.0.0.0:9443")  # repeated boot
+    sync("0.0.0.0:10443")
+    assert rules() == {"runtime-10443-tcp", "permanent-10443-tcp"}
+    sync("0.0.0.0:0", success=False)
+    assert rules() == {"runtime-10443-tcp", "permanent-10443-tcp"}
+    sync("127.0.0.1:9443")
+    assert not rules()
+    (work / "permanent-8443-tcp").touch()
+    sync("[::]:8443")
+    assert rules() == {"runtime-8443-tcp", "permanent-8443-tcp"}
+    sync("[::]:8443", enabled=False)
+    assert rules() == {"permanent-8443-tcp"}
+    sync("[::1]:9443")
+    assert rules() == {"permanent-8443-tcp"}
+    print("API firewall synchronization smoke test passed")
     trace.unlink()
     fake_command("podman")
     digest = work / "guest.sha256"
@@ -108,7 +162,7 @@ with tempfile.TemporaryDirectory() as tmp:
         conn.close()
         args = trace.read_text().splitlines()
         assert "8080:80/tcp" in args and "8081:80/tcp" in args
-        assert args.count("--network=slirp4netns:port_handler=slirp4netns") == 2
+        assert args.count("--network=pasta") == 2
         print("Setup and guest command smoke tests passed")
     finally:
         guest.terminate()

@@ -1,7 +1,7 @@
 name: IronCell KVM integration
 on:
   push:
-    branches: [fix/alpha-first-boot]
+    branches: [fix/alpha-first-boot, beta]
   workflow_dispatch:
 permissions:
   contents: read
@@ -57,6 +57,7 @@ jobs:
           - Cloud Hypervisor booted three Fedora guests with the IronCell guest agent.
           - Four Podman containers passed runtime checks.
           - Both nginx endpoints served HTTP through DNAT, Redis returned PONG and PostgreSQL returned 42.
+          - A database row survived a cell reboot and stack replay.
           - An immediate exit failed deployment and left no host port reservation.
           - Removing one web service preserved the other. Teardown cleared the inventory.
 

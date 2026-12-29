@@ -1,0 +1,411 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Restore existing Podman containers in place. Never recreate their filesystems.
+
+use super::*;
+use sha2::{Digest, Sha256};
+use std::time::Duration;
+
+impl PersistedState {
+    pub fn prepare_recovery(&mut self, cfg: &Config) {
+        // Migrate old state only where intent is unambiguous. Never auto-start
+        // a legacy stopped container, which may have been stopped by the user.
+        for cell in self.cells.values_mut() {
+            if cell.state == CellState::Running {
+                self.desired_cells.insert(cell.name.clone());
+            }
+            if !crate::vmm::owns_vm_process(cfg, cell) {
+                cell.pid = None;
+                cell.state = CellState::Stopped;
+            }
+        }
+        for item in self.containers.values_mut() {
+            if item.state == "running" {
+                self.desired_containers.insert(item.name.clone());
+            }
+            item.state = "stopped".into();
+        }
+        for rule in &mut self.port_forwards {
+            rule.active = false;
+        }
+    }
+
+    pub(super) fn forget_container(&mut self, name: &str) {
+        self.desired_containers.remove(name);
+        self.spec_hashes.remove(name);
+        self.containers.remove(name);
+    }
+
+    fn workloads(&self, cell: &str) -> Vec<String> {
+        self.containers
+            .values()
+            .filter(|c| c.cell_name == cell && self.desired_containers.contains(&c.name))
+            .map(|c| c.name.clone())
+            .collect()
+    }
+}
+
+pub(super) fn spec_hash(req: &DeployContainerRequest) -> serde_json::Result<String> {
+    // All maps in the typed request use deterministic BTreeMap ordering.
+    Ok(hex::encode(Sha256::digest(serde_json::to_vec(req)?)))
+}
+
+pub async fn restore_on_startup(state: &AppState) {
+    let (cells, rules) = {
+        let store = state.store.read().await;
+        (store.desired_cells.clone(), store.port_forwards.clone())
+    };
+    // A daemon restart leaves the host rules intact. Withdraw them before
+    // publishing a service again, including rules for guests that fail to boot.
+    for rule in rules {
+        remove_port_forward(&state.cfg.network, &rule).await;
+    }
+    for name in cells {
+        let active = {
+            let store = state.store.read().await;
+            store.cells.get(&name).filter(|c| c.pid.is_some()).cloned()
+        };
+        let result = if let Some(cell) = active {
+            let token = state.store.read().await.guest_tokens.get(&name).cloned();
+            match token {
+                Some(token) => restore_workloads(state, &cell, &token).await,
+                None => Err("missing guest token".into()),
+            }
+        } else {
+            boot_existing(state, &name)
+                .await
+                .map_err(|(_, e)| e)
+                .and_then(|cell| cell.last_error.map_or(Ok(()), Err))
+        };
+        if let Err(message) = &result {
+            warn!(cell = %name, error = %message, "automatic recovery failed");
+        }
+        state
+            .audit
+            .record(&AuditEvent::new(
+                AuditEvent::fresh_request_id(),
+                "system",
+                "local",
+                "cell.restore",
+                &name,
+                if result.is_ok() {
+                    AuditOutcome::Success
+                } else {
+                    AuditOutcome::Failure
+                },
+                result.err(),
+            ))
+            .await;
+    }
+    if let Err((_, error)) = state.save_state().await {
+        warn!(%error, "failed to save recovery state");
+    }
+}
+
+pub(super) async fn restore_workloads(
+    state: &AppState,
+    cell: &CellInfo,
+    token: &str,
+) -> Result<(), String> {
+    let names = state.store.read().await.workloads(&cell.name);
+    let mut failures = Vec::new();
+    for name in names {
+        if let Err(e) = resume(state, cell, &name, token).await {
+            failures.push(format!("{name}: {e}"));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
+// A repeated deploy of an identical specification is an explicit request to
+// run the existing container. A different or unknown spec must never replace it.
+pub(super) async fn reapply(
+    state: &AppState,
+    info: ContainerInfo,
+    digest: &str,
+) -> Result<ContainerInfo, (StatusCode, String)> {
+    let (cell, token) = {
+        let store = state.store.read().await;
+        match store.spec_hashes.get(&info.name) {
+            Some(saved) if saved == digest => {}
+            Some(_) => {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "container specification changed; existing data preserved".into(),
+                ))
+            }
+            None => {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "legacy container has no specification digest; existing data preserved".into(),
+                ))
+            }
+        }
+        let cell = store
+            .cells
+            .get(&info.cell_name)
+            .cloned()
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "missing cell".into()))?;
+        let token = store
+            .guest_tokens
+            .get(&info.cell_name)
+            .cloned()
+            .ok_or_else(|| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "missing guest token".into(),
+                )
+            })?;
+        (cell, token)
+    };
+    let name = &info.name;
+    let desired = state.store.read().await.desired_containers.contains(name);
+    let needs_boot = cell.pid.is_none();
+    let cell = if needs_boot {
+        boot_existing(state, &cell.name).await?
+    } else {
+        cell
+    };
+    if cell.state != CellState::Running {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            cell.last_error
+                .unwrap_or_else(|| "cell is not running".into()),
+        ));
+    }
+    // boot_existing already resumed all desired workloads, including this one.
+    if needs_boot && desired {
+        let store = state.store.read().await;
+        if let Some(error) = store
+            .containers
+            .get(name)
+            .and_then(|item| item.last_error.clone())
+        {
+            return Err((StatusCode::BAD_GATEWAY, error));
+        }
+    } else {
+        let result = resume(state, &cell, name, &token).await;
+        state.save_state().await?;
+        result.map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+    }
+    let item = state
+        .store
+        .read()
+        .await
+        .containers
+        .get(name)
+        .cloned()
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "container disappeared".into()))?;
+    if item.state != "running" {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            "guest did not resume container".into(),
+        ));
+    }
+    Ok(item)
+}
+
+async fn resume(state: &AppState, cell: &CellInfo, name: &str, token: &str) -> Result<(), String> {
+    validate_container_name(name).map_err(|e| e.to_string())?;
+    let ip = cell.ip_address.as_deref().ok_or("missing guest IP")?;
+    let client = ApiClient::new(
+        &format!("http://{ip}:{}", state.cfg.runtime.guest_agent_port),
+        Some(token.to_owned()),
+        None,
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+    let path = format!("/guest/v1/containers/{name}/start");
+    let started = tokio::time::timeout(
+        Duration::from_secs(30),
+        client.request::<(), serde_json::Value>("POST", &path, None),
+    )
+    .await
+    .map_err(|_| "guest start timed out".to_string())
+    .and_then(|result| result.map_err(|e| e.to_string()))
+    .and_then(|body| {
+        if body["name"] == name && body["status"] == "running" {
+            Ok(())
+        } else {
+            Err("guest did not confirm container startup".into())
+        }
+    });
+    let running = started.is_ok();
+    let mut error = started.err();
+    let mut rules = state
+        .store
+        .read()
+        .await
+        .port_forwards
+        .iter()
+        .filter(|r| r.container_name == name)
+        .cloned()
+        .collect::<Vec<_>>();
+    for rule in &mut rules {
+        if running && state.cfg.network.auto_port_forward {
+            if rule.active {
+                continue;
+            }
+            match apply_port_forward(&state.cfg.network, rule).await {
+                Ok(()) => rule.active = true,
+                Err(e) => error = Some(format!("port forward {} failed: {e}", rule.host_port)),
+            }
+        } else if rule.active {
+            remove_port_forward(&state.cfg.network, rule).await;
+            rule.active = false;
+        }
+    }
+    let mut store = state.store.write().await;
+    if running {
+        store.desired_containers.insert(name.into());
+    }
+    if let Some(item) = store.containers.get_mut(name) {
+        item.state = if running { "running" } else { "stopped" }.into();
+        item.last_error.clone_from(&error);
+    }
+    store.port_forwards.retain(|r| r.container_name != name);
+    store.port_forwards.extend(rules);
+    error.map_or(Ok(()), Err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ironcell_core::CellKind;
+
+    fn fixture() -> anyhow::Result<(PersistedState, DeployContainerRequest)> {
+        let request: DeployContainerRequest = serde_json::from_str(
+            r#"{"name":"web","image":"nginx","env":{"KEY":"private-value"}}"#,
+        )?;
+        let cell = CellInfo {
+            name: "shared-1".into(),
+            kind: CellKind::Shared,
+            state: CellState::Running,
+            vcpus: 2,
+            memory_mib: 1024,
+            reserved_memory_mib: 128,
+            disk_gib: 8,
+            ip_address: Some("127.0.0.1".into()),
+            socket_path: String::new(),
+            pid: None,
+            container_count: 1,
+            created_at: Utc::now(),
+            last_error: None,
+        };
+        let item = ContainerInfo {
+            name: request.name.clone(),
+            image: request.image.clone(),
+            cell_name: cell.name.clone(),
+            state: "running".into(),
+            ports: vec![],
+            stack: None,
+            memory_mib: 128,
+            placement: decide_placement(&request, &[], &Default::default()),
+            created_at: Utc::now(),
+            last_error: None,
+        };
+        let mut store = PersistedState::default();
+        store
+            .guest_tokens
+            .insert(cell.name.clone(), "test-token".into());
+        store.cells.insert(cell.name.clone(), cell);
+        store.containers.insert(item.name.clone(), item);
+        Ok((store, request))
+    }
+
+    #[test]
+    fn legacy_state_and_manual_stops_survive_reboot() -> anyhow::Result<()> {
+        let (store, _) = fixture()?;
+        let mut legacy = serde_json::to_value(store)?;
+        for key in ["desired_cells", "desired_containers", "spec_hashes"] {
+            legacy
+                .as_object_mut()
+                .ok_or_else(|| anyhow::anyhow!("invalid fixture"))?
+                .remove(key);
+        }
+        let mut store: PersistedState = serde_json::from_value(legacy)?;
+        let cfg = Config::default();
+        store.prepare_recovery(&cfg);
+        assert!(store.desired_cells.contains("shared-1"));
+        assert_eq!(store.cells["shared-1"].state, CellState::Stopped);
+        assert_eq!(store.workloads("shared-1"), ["web"]);
+        // Manual cell stop suppresses autostart but retains container intent.
+        store.desired_cells.remove("shared-1");
+        let mut reloaded: PersistedState = serde_json::from_slice(&serde_json::to_vec(&store)?)?;
+        reloaded.prepare_recovery(&cfg);
+        assert!(reloaded.desired_cells.is_empty());
+        assert_eq!(reloaded.workloads("shared-1"), ["web"]);
+        reloaded.desired_containers.remove("web");
+        reloaded.prepare_recovery(&cfg);
+        assert!(reloaded.workloads("shared-1").is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn spec_digest_tracks_secrets_without_persisting_plaintext() -> anyhow::Result<()> {
+        let (mut store, mut request) = fixture()?;
+        let digest = spec_hash(&request)?;
+        store.spec_hashes.insert("web".into(), digest.clone());
+        assert!(!serde_json::to_string(&store)?.contains("private-value"));
+        request.env.insert("KEY".into(), "changed".into());
+        assert_ne!(spec_hash(&request)?, digest);
+        store.forget_container("web");
+        assert!(store.spec_hashes.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restore_uses_authenticated_start_and_never_recreates() -> anyhow::Result<()> {
+        let (mut store, request) = fixture()?;
+        let mut cfg = Config::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        cfg.runtime.guest_agent_port = listener.local_addr()?.port();
+        cfg.state_dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let app = Router::new().route(
+            "/guest/v1/containers/web/start",
+            post(|headers: axum::http::HeaderMap| async move {
+                assert_eq!(headers["authorization"], "Bearer test-token");
+                Json(serde_json::json!({"name":"web","status":"running"}))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let digest = spec_hash(&request)?;
+        store.spec_hashes.insert("web".into(), digest.clone());
+        store.prepare_recovery(&cfg);
+        let mut cell = store.cells["shared-1"].clone();
+        cell.pid = Some(42);
+        cell.state = CellState::Running;
+        store.cells.insert(cell.name.clone(), cell.clone());
+        let state = AppState {
+            audit: Arc::new(AuditLog::new(cfg.state_dir.join("audit"))),
+            cfg: Arc::new(cfg),
+            store: Arc::new(RwLock::new(store)),
+            token_hash: Default::default(),
+            mutations: Default::default(),
+            rate_limiter: Default::default(),
+            started_at: Instant::now(),
+            tls_fingerprint: Default::default(),
+        };
+        restore_workloads(&state, &cell, "test-token")
+            .await
+            .map_err(anyhow::Error::msg)?;
+        let item = state.store.read().await.containers["web"].clone();
+        assert_eq!(item.state, "running");
+        assert!(matches!(
+            reapply(&state, item.clone(), "changed").await,
+            Err((StatusCode::CONFLICT, _))
+        ));
+        assert!(reapply(&state, item, &digest).await.is_ok());
+        let saved = AppState::load_state(&state.cfg)?;
+        assert_eq!(saved.cells["shared-1"].container_count, 1);
+        assert_eq!(saved.cells["shared-1"].reserved_memory_mib, 128);
+        assert_eq!(saved.containers.len(), 1);
+        server.abort();
+        std::fs::remove_file(state.cfg.state_dir.join("state.json"))?;
+        std::fs::remove_dir(&state.cfg.state_dir)?;
+        Ok(())
+    }
+}

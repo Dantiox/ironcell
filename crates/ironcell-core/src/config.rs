@@ -62,7 +62,7 @@ impl Default for ApiConfig {
     fn default() -> Self {
         Self {
             unix_socket: PathBuf::from("/run/ironcell/api.sock"),
-            listen_tcp: true,
+            listen_tcp: false,
             tcp_addr: format!("0.0.0.0:{DEFAULT_API_PORT}"),
             tls_cert: PathBuf::from("/etc/ironcell/tls/cert.pem"),
             tls_key: PathBuf::from("/etc/ironcell/tls/key.pem"),

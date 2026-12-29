@@ -8,6 +8,8 @@ Type=simple
 ExecStart=/usr/bin/ironcelld --config /etc/ironcell/config.toml
 Restart=on-failure
 RestartSec=3
+KillMode=mixed
+TimeoutStopSec=90
 
 # Minimal runtime directories
 RuntimeDirectory=ironcell

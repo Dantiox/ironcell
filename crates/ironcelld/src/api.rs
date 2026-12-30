@@ -433,6 +433,7 @@ pub fn build_router(state: AppState, is_unix: bool) -> Router {
         .route("/v1/catalog/quay/resolve", get(public_quay::resolve))
         .route("/v1/catalog/quay/search", get(quay_search::search))
         .route("/v1/catalog/ghcr/resolve", get(public_quay::resolve_ghcr))
+        .route("/v1/catalog/public/inspect", post(public_hub::inspect))
         .route("/v1/catalog/public/plan", post(stack_plan::public_preview))
         .route("/v1/catalog/public/apply", post(stack_plan::public_apply))
         .route("/v1/containers/{name}/stop", post(stop_container))
@@ -563,7 +564,7 @@ async fn auth_and_ratelimit(
     // sensitive, so it is never put into the URL. It does not enter the
     // mutation lock or maintenance gate.
     let preview = *req.method() == axum::http::Method::POST &&
-        req.extensions().get::<MatchedPath>().is_some_and(|p| matches!(p.as_str(), "/v1/containers/plan" | "/v1/catalog/uptime-kuma/plan" | "/v1/catalog/public/plan"));
+        req.extensions().get::<MatchedPath>().is_some_and(|p| matches!(p.as_str(), "/v1/containers/plan" | "/v1/catalog/uptime-kuma/plan" | "/v1/catalog/public/plan" | "/v1/catalog/public/inspect"));
     let mutation = !preview && !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD);
     let required = req.extensions().get::<MatchedPath>()
         .and_then(|path| required_role(req.method(), path.as_str()));
@@ -2084,7 +2085,7 @@ mod persistence_tests {
         let repository = "library/busybox";
         let tag = "1.36.1";
         let manifest_digest = format!("sha256:{}", "a".repeat(64));
-        let ticket = public_hub::fixture_resolution_ticket("bearer-admin", repository, tag, &manifest_digest);
+        let ticket = public_hub::fixture_install_ticket("bearer-admin", repository, tag, &manifest_digest);
         let body = serde_json::json!({"repository":repository,"tag":tag,"manifest_digest":manifest_digest,
             "resolution_ticket":ticket,"name":"public-test","user_mode":"non_root_default",
             "port":null,"publish_acknowledged":false});
@@ -2104,8 +2105,18 @@ mod persistence_tests {
         assert_eq!(call(app.clone(), "POST", preview_path, None, &body.to_string()).await.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(call(app.clone(), "POST", preview_path, Some(&viewer), &body.to_string()).await.status(), StatusCode::FORBIDDEN);
         assert_eq!(call(app.clone(), "POST", preview_path, Some(&operator), &body.to_string()).await.status(), StatusCode::CONFLICT);
+        let mut old = body.clone();
+        let resolution=public_hub::fixture_resolution_ticket("bearer-admin",repository,tag,&manifest_digest);
+        old["resolution_ticket"]=serde_json::json!(resolution);
+        assert_eq!(call(app.clone(),"POST",preview_path,Some("fixture"),&old.to_string()).await.status(),StatusCode::CONFLICT);
+        let inspect=serde_json::json!({"repository":repository,"tag":tag,"manifest_digest":manifest_digest,"resolution_ticket":"invalid"});
+        for (actor,status) in [(None,StatusCode::UNAUTHORIZED),(Some(viewer.as_str()),StatusCode::CONFLICT),(Some("fixture"),StatusCode::CONFLICT)] {
+            let response=call(app.clone(),"POST","/v1/catalog/public/inspect",actor,&inspect.to_string()).await;
+            assert_eq!(response.status(),status);
+            assert_eq!(response.headers()[header::CACHE_CONTROL],"no-store");
+        }
         let mut op_body = body.clone();
-        op_body["resolution_ticket"] = serde_json::json!(public_hub::fixture_resolution_ticket(&format!("credential:{op_id}"), repository, tag, &manifest_digest));
+        op_body["resolution_ticket"] = serde_json::json!(public_hub::fixture_install_ticket(&format!("credential:{op_id}"), repository, tag, &manifest_digest));
         assert_eq!(plan(app.clone(), preview_path, &op_body, &operator).await.entries[0].action, PlanAction::Create);
         for (key, changed, status) in [
             ("resolution_ticket", serde_json::json!("wrong"), StatusCode::CONFLICT),
@@ -2174,7 +2185,7 @@ mod persistence_tests {
         let repository = "library/busybox";
         let tag = "1.36.1";
         let manifest_digest = format!("sha256:{}", "a".repeat(64));
-        let ticket = public_hub::fixture_resolution_ticket("bearer-admin", repository, tag, &manifest_digest);
+        let ticket = public_hub::fixture_install_ticket("bearer-admin", repository, tag, &manifest_digest);
         let body = serde_json::json!({"repository":repository,"tag":tag,"manifest_digest":manifest_digest,
             "resolution_ticket":ticket,"name":"public-test","user_mode":"non_root_default",
             "port":null,"publish_acknowledged":false});

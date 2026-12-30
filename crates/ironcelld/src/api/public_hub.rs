@@ -2,7 +2,7 @@
 //! Best-effort, anonymous Docker Hub discovery. Discovery never pulls,
 //! deploys, reserves resources or authenticates the publisher.
 use axum::{
-    extract::{rejection::QueryRejection, Query, Request},
+    extract::{rejection::QueryRejection, Query, Request, State},
     http::{header, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -150,6 +150,7 @@ pub(super) async fn no_store(req: Request, next: Next) -> Response {
         req.uri().path(),
         "/v1/catalog/public/search"
             | "/v1/catalog/public/resolve"
+            | "/v1/catalog/public/inspect"
             | "/v1/catalog/public/plan"
             | "/v1/catalog/public/apply"
     );
@@ -409,6 +410,66 @@ pub(super) fn verify_resolution_ticket(
             ticket,
         )
     })
+}
+fn install_payload(actor: &str, repo: &str, tag: &str, digest: &str, config: &str, expiry: i64) -> Option<Vec<u8>> {
+    ticket_payload(actor, repo, tag, digest, expiry)?;
+    if !valid_digest(config) { return None; }
+    serde_json::to_vec(&("ironcell.public-catalog.install.v2", actor, repo, tag, digest, "linux/amd64", config, "none_declared", expiry)).ok()
+}
+fn issue_install(key: &hmac::Key, actor: &str, repo: &str, tag: &str, digest: &str, config: &str, expiry: i64) -> Option<String> {
+    let payload = install_payload(actor, repo, tag, digest, config, expiry)?;
+    let mac = hmac::sign(key, &payload);
+    Some(format!("v2.{expiry}.{}.{}", config.strip_prefix("sha256:")?, hex::encode(mac.as_ref())))
+}
+fn verify_install_at(key: &hmac::Key, now: i64, actor: &str, repo: &str, tag: &str, digest: &str, ticket: &str) -> bool {
+    if ticket.len() > 152 { return false; }
+    let mut parts = ticket.split('.');
+    let (Some("v2"),Some(expiry),Some(config),Some(mac),None)=(parts.next(),parts.next(),parts.next(),parts.next(),parts.next()) else {return false;};
+    let Ok(timestamp)=expiry.parse::<i64>() else {return false;};
+    let Some(maximum)=now.checked_add(TICKET_TTL) else {return false;};
+    if timestamp.to_string()!=expiry || timestamp<=now || timestamp>maximum || mac.len()!=64 || !mac.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)) {return false;}
+    let Some(payload)=install_payload(actor,repo,tag,digest,&format!("sha256:{config}"),timestamp) else {return false;};
+    let Ok(mac)=hex::decode(mac) else {return false;};
+    hmac::verify(key,&payload,&mac).is_ok()
+}
+pub(super) fn verify_install_ticket(actor: &str,repo:&str,tag:&str,digest:&str,ticket:&str)->bool {
+    ticket_key().is_some_and(|key|verify_install_at(key,chrono::Utc::now().timestamp(),actor,repo,tag,digest,ticket))
+}
+#[cfg(test)]
+pub(super) fn fixture_install_ticket(actor: &str,repo:&str,tag:&str,digest:&str)->String {
+    issue_install(ticket_key().expect("test random key"),actor,repo,tag,digest,&format!("sha256:{}", "c".repeat(64)),chrono::Utc::now().timestamp()+TICKET_TTL).expect("fixture metadata")
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InspectRequest { repository:String, tag:String, manifest_digest:String, resolution_ticket:String }
+
+pub(super) async fn inspect(State(state): State<super::AppState>, req: Request) -> Response {
+    use ironcell_client::public_hub::inspection::{inspect, VolumePolicy};
+    let meta=super::meta_of(req.extensions());
+    let invalid=||Failure::Invalid.response(&meta.request_id);
+    let expired=||super::json_err(StatusCode::CONFLICT,"public image lookup expired or mismatched; resolve again",&meta.request_id);
+    let body=tokio::time::timeout(Duration::from_secs(10),axum::body::to_bytes(req.into_body(),state.cfg.api.max_body_bytes.min(4096))).await;
+    let Ok(Ok(bytes))=body else{return invalid();};
+    let Ok(body)=serde_json::from_slice::<InspectRequest>(&bytes) else{return invalid();};
+    if !verify_resolution_ticket(&meta.actor,&body.repository,&body.tag,&body.manifest_digest,&body.resolution_ticket) {return expired();}
+    let Some(expiry)=body.resolution_ticket.split('.').nth(1).and_then(|x|x.parse::<i64>().ok()) else{return expired();};
+    let Ok(_slot)=GATE.slots.try_acquire() else{return Failure::RateLimited.response(&meta.request_id);};
+    if !GATE.reserve(Instant::now()) {return Failure::RateLimited.response(&meta.request_id);}
+    let verified=match tokio::time::timeout(Duration::from_secs(15),inspect(&body.repository,&body.manifest_digest)).await {
+        Ok(Ok(value))=>value,
+        Ok(Err(err))=>return if err.downcast_ref::<HubHttpStatus>().is_some_and(|x|x.0==429){Failure::RateLimited.response(&meta.request_id)}else{Failure::Unavailable.response(&meta.request_id)},
+        Err(_)=>return Failure::TimedOut.response(&meta.request_id),
+    };
+    if !verify_resolution_ticket(&meta.actor,&body.repository,&body.tag,&body.manifest_digest,&body.resolution_ticket) {return expired();}
+    let (volumes,ticket)=match verified.volumes {
+        VolumePolicy::Declared=>("declared",None),
+        VolumePolicy::NoneDeclared=>{
+            let Some(ticket)=ticket_key().and_then(|key|issue_install(key,&meta.actor,&body.repository,&body.tag,&body.manifest_digest,&verified.config_digest,expiry)) else{return Failure::TicketUnavailable.response(&meta.request_id);};
+            ("none_declared",Some(ticket))
+        }
+    };
+    ([(header::CACHE_CONTROL,"no-store")],Json(serde_json::json!({"registry":"docker.io","repository":body.repository,"tag":body.tag,"platform":"linux/amd64","manifest_digest":body.manifest_digest,"config_digest":verified.config_digest,"verification":"metadata_digest_verified","volumes":volumes,"install_ticket":ticket}))).into_response()
 }
 #[cfg(test)]
 pub(super) fn fixture_resolution_ticket(
@@ -868,6 +929,23 @@ mod tests {
                 &bad
             ));
         }
+    }
+
+    #[test]
+    fn install_ticket_exact_domain_actor_config_and_expiry() {
+        let key=hmac::Key::new(hmac::HMAC_SHA256,&[9;32]);
+        let now=1_800_000_000;
+        let digest=format!("sha256:{}","a".repeat(64));
+        let config=format!("sha256:{}","b".repeat(64));
+        let ticket=issue_install(&key,"viewer-a","library/nginx","alpine",&digest,&config,now+120).unwrap();
+        let check=|at,actor,ticket:&str|verify_install_at(&key,at,actor,"library/nginx","alpine",&digest,ticket);
+        assert!(check(now,"viewer-a",&ticket));
+        assert!(!check(now+120,"viewer-a",&ticket));
+        assert!(!check(now,"viewer-b",&ticket));
+        assert!(!check(now,"viewer-a",&ticket.replace(&"b".repeat(64),&"c".repeat(64))));
+        let old=issue_ticket(&key,now,"viewer-a","library/nginx","alpine",&digest).unwrap();
+        assert!(!check(now,"viewer-a",&old));
+        assert!(!verify_at(&key,now,"viewer-a","library/nginx","alpine",&digest,&ticket));
     }
 
     #[test]

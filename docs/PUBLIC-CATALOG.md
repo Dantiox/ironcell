@@ -185,3 +185,45 @@ A successful optional run would prove only this exact image and runtime
 fixture; it is not an installed ISO, signed image or general compatibility
 certificate. Ordinary CI executes offline contract tests and does not
 contact the public metadata API or deploy this candidate.
+
+### Immutable metadata gate for public install
+
+Discovery and copy-reference remain metadata-only. Before a **new generic public**
+install, explicitly POST `/v1/catalog/public/inspect` as the same authenticated
+actor with `repository`, `tag`, `manifest_digest` and the v1
+`resolution_ticket` from resolve. The read-only endpoint contacts Docker Hub
+anonymously by exact digest (not mutable tag), retrieves the manifest and image
+config only, and independently checks the raw SHA-256 digest of both, config
+descriptor byte length, Linux/amd64, and image manifest/descriptor structure.
+No layers are fetched and no image is run. Ambiguous, unsupported, unavailable,
+or corrupted metadata fails closed. Requests are bounded and share discovery's
+upstream concurrency/rate limits. Registry authorization is scoped anonymous
+pull only; a single registry config redirect to the documented
+`production.cloudfront.docker.com` HTTPS origin may be followed without bearer.
+Other CDN origins, redirects, proxy or custom CA configuration are unsupported.
+
+The successful response reports `registry`, `repository`, `tag`, `platform`,
+`manifest_digest`, `config_digest`, `verification: "metadata_digest_verified"`,
+`volumes: "none_declared" | "declared"` and `install_ticket` (string or null).
+An absent, null, or empty image config `Volumes` map permits a new install;
+a declared volume returns a null ticket, and malformed/uninspectable metadata
+returns a fixed error. This deliberately does not claim that runtime mounts
+are absent, nor that an image is safe, scanned, publisher-signed, or supported.
+No raw config, registry token, redirect URL, environment or label values are
+returned.
+
+Plan/apply must now use the v2 `install_ticket` as their existing
+`resolution_ticket` field. The original v1 ticket remains valid only for
+inspection and cannot authorize install. The v2 ticket binds the actor, exact
+repository/tag/manifest/config digests and volume policy, expires no later than
+the original resolve receipt, and cannot survive daemon restart. Keep it
+in memory only. On 409, explicitly resolve and inspect again before reviewing a
+new plan; never retry an apply automatically. Manual, curated and recovery
+paths retain their separate policy; the gate does not retrofit running workloads.
+
+Offline parser/redirect/ticket tests run in ordinary unit suites. An optional
+metadata-only network probe is
+`cargo test -p ironcell-client live_http_echo_config -- --ignored`; it checks
+the existing pinned HTTP Echo linux/amd64 manifest and config without pulling
+layers or launching a container. Actual workload deployment still requires the
+separate opt-in KVM acceptance.

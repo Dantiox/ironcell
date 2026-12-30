@@ -423,7 +423,7 @@ pub(super) async fn catalog_preview(State(state): State<AppState>, req: Request)
 }
 
 fn public_ticket_valid(actor: &str, body: &PublicCatalogRequest) -> bool {
-    super::public_hub::verify_resolution_ticket(actor, &body.repository, &body.tag, &body.manifest_digest, &body.resolution_ticket)
+    super::public_hub::verify_install_ticket(actor, &body.repository, &body.tag, &body.manifest_digest, &body.resolution_ticket)
 }
 
 pub(super) async fn public_preview(State(state): State<AppState>, req: Request) -> Response {
@@ -436,7 +436,7 @@ pub(super) async fn public_preview(State(state): State<AppState>, req: Request) 
         return json_err(StatusCode::BAD_REQUEST, "invalid public image or workload descriptor", &meta.request_id);
     };
     if !public_ticket_valid(&meta.actor, &body) {
-        return json_err(StatusCode::CONFLICT, "public registry resolution expired or mismatched; resolve again", &meta.request_id);
+        return json_err(StatusCode::CONFLICT, "public image inspection expired or mismatched; resolve and inspect again", &meta.request_id);
     }
     let Some(plan) = current_plan(&state, &meta.actor, &[workload], PlanPurpose::Public(&body)).await else {
         return json_err(StatusCode::SERVICE_UNAVAILABLE, "registered inventory exceeds bounded catalog preview", &meta.request_id);
@@ -638,7 +638,7 @@ pub(super) async fn public_apply(State(state): State<AppState>, req: Request) ->
         return json_err(StatusCode::BAD_REQUEST, "invalid public image or workload descriptor", &meta.request_id);
     };
     if !public_ticket_valid(&meta.actor, &body) {
-        return json_err(StatusCode::CONFLICT, "public registry resolution expired or mismatched; resolve again", &meta.request_id);
+        return json_err(StatusCode::CONFLICT, "public image inspection expired or mismatched; resolve and inspect again", &meta.request_id);
     }
     apply_checked_request(&state, &meta, CheckedStackApplyRequest {
         plan_digest, containers: vec![workload],

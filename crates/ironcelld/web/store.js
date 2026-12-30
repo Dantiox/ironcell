@@ -7,6 +7,22 @@
     const { el, api, view } = IC;
     const slug = value => typeof value === "string" && /^[a-z0-9][a-z0-9-]{0,47}$/.test(value) && !/[\r\n]/.test(value);
     const whole = (value, min, max) => Number.isSafeInteger(value) && value >= min && value <= max;
+    const record = value => value !== null && typeof value === "object" && !Array.isArray(value);
+    const digest = value => typeof value === "string" && value.length === 64 && /^[0-9a-f]{64}$/.test(value);
+    const registeredStates = new Set(["running", "stopped", "configured", "exited", "created", "degraded", "unknown"]);
+
+    // Keep the fixed isolated placement expectation in sync with
+    // ironcell_core::placement::sanitize_cell_slug. Long valid names are
+    // shortened using the first six SHA-256 bytes of the original string.
+    async function expectedCell(name) {
+        const raw = "iso-" + name;
+        const normalized = raw.replace(/-{2,}/g, "-").replace(/^-+|-+$/g, "");
+        if (normalized.length <= 48) return normalized;
+        if (!globalThis.crypto?.subtle) throw new Error("cannot check long isolated cell name");
+        const hash = new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(raw)));
+        const suffix = Array.from(hash.slice(0, 6), byte => byte.toString(16).padStart(2, "0")).join("");
+        return normalized.slice(0, 35) + "-" + suffix;
+    }
 
     // Upstream documented image references/HTTP ports; compatibility is not
     // asserted until actual guest deployment. Tags remain mutable.
@@ -102,23 +118,26 @@
             el("div", {}, el("dt", {}, "Данные"), el("dd", {}, "Без постоянных томов и подключений к хосту")));
     }
 
-    function readPlan(result, body) {
-        if (!result || result.mode !== "live_registered_preview" || result.live_guest_checked !== false ||
+    function readPlan(result, body, expected) {
+        if (!record(result) || result.mode !== "live_registered_preview" || result.live_guest_checked !== false ||
             typeof result.maintenance_enabled !== "boolean" || typeof result.persistence_healthy !== "boolean" ||
             !Array.isArray(result.entries) || result.entries.length !== 1) return null;
         const entry = result.entries[0];
-        if (!entry || entry.entry !== 1 || entry.name !== body.name ||
+        if (!record(entry) || entry.entry !== 1 || entry.name !== body.name ||
             !Object.hasOwn(actionLabels, entry.action) ||
             typeof entry.reason !== "string" || !entry.reason || entry.reason.length > 512 ||
             /[\u0000-\u001f\u007f]/.test(entry.reason) ||
             !(entry.registered_cell === null || slug(entry.registered_cell)) ||
+            !(entry.registered_state === null || registeredStates.has(entry.registered_state)) ||
             !(entry.pending_cell === null || slug(entry.pending_cell)) ||
             !(entry.proposed_cell === null || slug(entry.proposed_cell)) ||
             !(entry.creates_cell === null || typeof entry.creates_cell === "boolean")) return null;
         return {
             entry, maintenance: result.maintenance_enabled, persistence: result.persistence_healthy,
-            allowed: entry.action === "create" && entry.registered_cell === null && entry.pending_cell === null &&
-                slug(entry.proposed_cell) && typeof entry.creates_cell === "boolean" &&
+            digest: digest(result.plan_digest) ? result.plan_digest : null,
+            allowed: digest(result.plan_digest) && entry.action === "create" &&
+                entry.registered_cell === null && entry.registered_state === null && entry.pending_cell === null &&
+                entry.proposed_cell === expected && entry.creates_cell === true &&
                 !result.maintenance_enabled && result.persistence_healthy,
         };
     }
@@ -160,21 +179,34 @@
         return "Параметры или текущее состояние узла препятствуют созданию экземпляра.";
     }
 
-    function validDeploymentResult(result, body) {
-        // POST /v1/containers returns ContainerInfo (not a job/status wrapper).
-        // Verify the exact reviewed workload identity/resources/publication
-        // intent before claiming a registered deployment.
-        return result && result.name === body.name && result.image === body.image &&
-            slug(result.cell_name) && result.vcpus === body.vcpus && result.memory_mib === body.memory_mib &&
-            result.placement?.cell_name === result.cell_name && result.placement?.cell_kind === "isolated" &&
-            typeof result.state === "string" &&
-            (result.last_error == null || typeof result.last_error === "string") &&
-            Array.isArray(result.ports) && result.ports.length === body.ports.length &&
-            result.ports.every((port, index) => {
-                const expected = body.ports[index];
-                return port && port.host_port === expected.host_port &&
-                    port.container_port === expected.container_port && port.protocol === expected.protocol;
-            });
+    function checkedReceipt(result, body, expected) {
+        // The guarded endpoint returns exactly one typed outcome, not
+        // ContainerInfo or an asynchronous job. Never reflect free-form
+        // server payloads. A match is not a catalog create.
+        if (!record(result) || result.mode !== "checked_registered_apply" ||
+            typeof result.complete !== "boolean" || result.live_guest_checked !== false ||
+            !Array.isArray(result.entries) || result.entries.length !== 1) return null;
+        const entry = result.entries[0];
+        if (!record(entry) || entry.entry !== 1 || entry.name !== body.name ||
+            !(entry.registered_cell === null || slug(entry.registered_cell)) ||
+            !(entry.registered_state === null || registeredStates.has(entry.registered_state)) ||
+            !(entry.pending_cell === null || slug(entry.pending_cell)) ||
+            !(entry.failure_status === null || whole(entry.failure_status, 400, 599))) return null;
+        if (result.complete === true) {
+            if (entry.action !== "created" || entry.reason !== "registered_deployment_created" ||
+                entry.registered_cell !== expected || entry.registered_state !== "running" ||
+                entry.pending_cell !== null || entry.failure_status !== null) return null;
+            return { complete: true, cell: entry.registered_cell, pending: null };
+        }
+        // One entry cannot legitimately be skipped; a matched existing
+        // workload is disallowed by the reviewed create-only plan.
+        if ((entry.action === "failed" && entry.reason === "deployment_failed_or_uncertain" &&
+            entry.failure_status !== null) ||
+            (entry.action === "drift" && ["registered_plan_changed", "deployment_differed_from_plan"].includes(entry.reason) &&
+            entry.failure_status === null)) {
+            return { complete: false, cell: entry.registered_cell, pending: entry.pending_cell };
+        }
+        return null;
     }
 
     function templateForm(template, setCatalogBusy, isLive) {
@@ -290,16 +322,20 @@
             setBusy(true);
             state("checking", "Проверяем зарегистрированное состояние и логические лимиты узла…");
             try {
+                const expected = await expectedCell(body.name);
+                if (!live() || captured !== generation) return;
                 const result = await api("/v1/containers/plan", {
                     method: "POST", body: { containers: [body] }, responseLimit: 256 * 1024,
                 });
                 if (!live() || captured !== generation) return;
-                const plan = readPlan(result, body);
+                const plan = readPlan(result, body, expected);
                 if (!plan) throw new Error("invalid plan response");
                 const { entry } = plan;
                 const notices = [];
                 if (plan.maintenance) notices.push("Включён режим обслуживания.");
                 if (!plan.persistence) notices.push("Хранилище состояния недоступно.");
+                if (plan.digest === null) notices.push("Демон не предоставил защищённый идентификатор плана.");
+                if (entry.action === "create" && (entry.proposed_cell !== expected || entry.creates_cell !== true)) notices.push("Магазин создаёт только новую ожидаемую изолированную microVM и не переиспользует существующие ячейки.");
                 output.append(
                     el("p", {}, badge(actionLabels[entry.action])),
                     el("p", { className: "muted" }, planReason(entry)),
@@ -308,8 +344,8 @@
                     notices.length ? el("p", { className: "error", role: "alert" }, notices.join(" ")) : null,
                     el("p", { className: "muted" }, "Это предварительная проверка по зарегистрированным данным. Доступность образа, гостя, реального порта и физические ресурсы не проверялись. Резервирования нет."));
                 if (plan.allowed) {
-                    candidate = { body, generation: captured };
-                    state("ready", "План допускает создание. Перепроверьте параметры и отдельно подтвердите развёртывание.");
+                    candidate = { body, generation: captured, digest: plan.digest, cell: expected };
+                    state("ready", "План допускает создание новой ячейки. Перепроверьте параметры и отдельно подтвердите применение плана.");
                 } else {
                     state("blocked", "План не допускает новое развёртывание. Существующие экземпляры не изменяются магазином.");
                 }
@@ -334,6 +370,7 @@
                     changed(); return;
                 }
             } catch (_) { changed(); return; }
+            let attempted = false;
             setBusy(true);
             state("confirming", "Ожидаем явного подтверждения.");
             try {
@@ -341,7 +378,7 @@
                     "Развернуть " + template.name + " как " + body.name + "?\n" +
                     body.image + "\nИзолированная microVM, " + body.vcpus + " vCPU, " + body.memory_mib + " МиБ.\n" +
                     "Публикация: " + requestedPorts(body) + ".\n" +
-                    "Образ не проверен IronCell, тег может измениться. Постоянные тома не поддерживаются.");
+                    "Образ не проверен IronCell, тег может измениться. Постоянные тома не поддерживаются. Сервер применит только точный проверенный план; существующие экземпляры не перезапускаются и не изменяются.");
                 if (!live()) return;
                 if (!accepted) {
                     state("ready", "Развёртывание отменено. Ничего не отправлено.");
@@ -349,19 +386,25 @@
                 }
                 if (!candidate || selected.generation !== generation ||
                     JSON.stringify(readInputs()) !== JSON.stringify(body)) { changed(); return; }
-                candidate = null; // No blind retry after an ambiguous response.
-                state("deploying", "Запрос отправляется узлу. Загрузка образа и запуск могут занять время…");
-                const result = await api("/v1/containers", { method: "POST", body, responseLimit: 256 * 1024 });
+                candidate = null; // A confirmed attempt consumes its reviewed plan.
+                attempted = true;
+                state("deploying", "Применяем точный проверенный план. Загрузка образа и запуск могут занять время…");
+                const result = await api("/v1/containers/apply", {
+                    method: "POST", body: { plan_digest: selected.digest, containers: [body] }, responseLimit: 256 * 1024,
+                });
                 if (!live() || selected.generation !== generation) return;
-                if (!validDeploymentResult(result, body)) {
-                    throw new Error("invalid deployment response");
+                const receipt = checkedReceipt(result, body, selected.cell);
+                if (!receipt) throw new Error("invalid checked deployment receipt");
+                if (!receipt.complete) {
+                    state("partial", "Создание не подтверждено полностью. Возможны сохранённые изменения или незавершённая операция. Проверьте инвентарь; автоматического повтора или отката нет.");
+                    output.replaceChildren(reviewSummary(body),
+                        receipt.cell ? el("p", {}, "Ячейка в реестре: " + receipt.cell) : null,
+                        receipt.pending ? el("p", { className: "error" }, "Незавершённая операция в ячейке: " + receipt.pending) : null);
+                    return;
                 }
-                const confirmed = result.state === "running" && !result.last_error;
-                state(confirmed ? "complete" : "failed", confirmed ?
-                    "Узел подтвердил запуск контейнера. Доступность приложения по сети не проверена." :
-                    "Контейнер зарегистрирован, но состояние запуска или публикации не подтверждено. Проверьте список контейнеров.");
+                state("complete", "Узел подтвердил создание нового запущенного контейнера. Доступность приложения по сети не проверена.");
                 output.replaceChildren(reviewSummary(body),
-                    el("p", {}, "Ячейка: " + result.cell_name),
+                    el("p", {}, "Ячейка: " + receipt.cell),
                     el("p", { className: "muted" }, body.ports.length ?
                         "Порт запрошен. Проверьте активное правило в разделе портов; не открывайте приложение в Интернет без настройки безопасности." :
                         "Публикация порта не запрашивалась."));
@@ -369,7 +412,15 @@
                 if (!live() || selected.generation !== generation || error?.name === "AbortError") return;
                 candidate = null;
                 denied = error?.status === 403;
-                state(denied ? "denied" : "failed", errorMessage(error));
+                if (!attempted) {
+                    state("failed", "Применение не отправлено. Повторите проверку.");
+                } else if (error?.status === 409) {
+                    state("stale", "План устарел или неприменим. Ни одна запись не выполнялась. Проверьте новый план.");
+                } else if ([400, 401, 403, 404, 405, 413, 422, 429].includes(error?.status)) {
+                    state(denied ? "denied" : "failed", errorMessage(error) + " Применение отклонено; для новой попытки получите новый план. Обхода нет.");
+                } else {
+                    state("uncertain", "Результат применения не подтверждён. Изменения могли произойти. Проверьте инвентарь и получите новый план; не повторяйте автоматически.");
+                }
             } finally {
                 if (live()) setBusy(false);
             }
@@ -420,7 +471,7 @@
             el("h2", {}, "Локальный каталог шаблонов"),
             el("p", {}, "Шаблоны со стандартными образами и параметрами из документации проектов. IronCell не проверяет их подписи, происхождение и уязвимости; теги могут измениться. Совместимость с конкретной версией гостя не гарантируется: эти образы не проверены на вашем узле."),
             el("p", { id: "store-persistence-notice", className: "muted" },
-                "Постоянные тома, произвольные подключения к хосту, устройства и сокеты не поддерживаются. Для важных данных храните отдельную резервную копию. Каталог ничего не загружает и не запускает при просмотре."),
+                "Постоянные тома, произвольные подключения к хосту, устройства и сокеты не поддерживаются. Для важных данных храните отдельную резервную копию. Каталог ничего не загружает и не запускает при просмотре. Создание требует точного проверенного плана, без переиспользования существующих ячеек."),
             el("p", { className: "muted" }, "Все приложения запрашивают изолированную microVM. Для проверки и запуска нужны права оператора или администратора. Без публикации порт не открывается на узле.")),
             list, panel);
     });

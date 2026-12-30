@@ -87,6 +87,10 @@ RUN chmod 0755 /usr/bin/ironcelld /usr/bin/ironcellctl /usr/bin/ironcell-tui /us
 # Install guest microVM kernel & rootfs (containing podman + ironcell-guestd).
 COPY dist/guest/vmlinux /usr/share/ironcell/guest/vmlinux
 COPY dist/guest/rootfs.ext4 /usr/share/ironcell/guest/rootfs.ext4
+COPY dist/guest/SHA256SUMS.txt dist/guest/GUEST-BUILD.txt dist/guest/GUEST-RPMS.txt /usr/share/ironcell/guest/
+COPY scripts/verify-guest-assets.py /tmp/verify-guest-assets.py
+RUN python3 /tmp/verify-guest-assets.py /usr/share/ironcell/guest \
+    && rm -f /tmp/verify-guest-assets.py
 
 # Add one signed repository without replacing secureblue's default policy.
 COPY rootfs/usr/share/pki/containers/ironcell-home.pub /usr/share/pki/containers/

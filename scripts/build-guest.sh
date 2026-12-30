@@ -7,6 +7,14 @@ set -euo pipefail
 OUT_DIR="${1:-dist/guest}"
 GUESTD_BIN="${2:-dist/bin/ironcell-guestd}"
 ROOTFS_SIZE_MB="${ROOTFS_SIZE_MB:-768}"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+GUEST_BASE_REPO="quay.io/fedora/fedora-minimal"
+GUEST_BASE_TAG="45"
+SOURCE_REVISION="${IRONCELL_BUILD_COMMIT:-unknown}"
+if [[ "$SOURCE_REVISION" != unknown && ! "$SOURCE_REVISION" =~ ^[0-9a-f]{40}$ ]]; then
+  echo "ERROR: invalid source revision" >&2
+  exit 1
+fi
 
 KERNEL_TAG="ch-release-v7.2.8-20261223"
 KERNEL_NAME="bzImage-x86_64"
@@ -18,8 +26,14 @@ if [[ ! -f "$GUESTD_BIN" ]]; then
 fi
 
 mkdir -p "$OUT_DIR"
+# An interrupted rebuild must not retain an apparently valid old manifest.
+rm -f -- "$OUT_DIR/SHA256SUMS.txt"
 TMPDIR="$(mktemp -d)"
+CONTAINER_ID=""
 cleanup() {
+  if [[ -n "$CONTAINER_ID" ]]; then
+    podman rm "$CONTAINER_ID" >/dev/null 2>&1 || true
+  fi
   if mountpoint -q "$TMPDIR/mnt" 2>/dev/null; then
     umount "$TMPDIR/mnt" || true
   fi
@@ -32,9 +46,20 @@ curl -fsSL -o "${OUT_DIR}/vmlinux" \
   "https://github.com/cloud-hypervisor/linux/releases/download/${KERNEL_TAG}/${KERNEL_NAME}"
 echo "${KERNEL_SHA256}  ${OUT_DIR}/vmlinux" | sha256sum -c -
 
-echo "==> Building guest rootfs container with podman + ironcell-guestd"
+echo "==> Resolve Fedora guest base for this build"
+# Freeze the manifest observed for this build, not a guessed static digest.
+# RPM repositories are still live; recording the resulting package set is build evidence.
+podman pull --arch amd64 --os linux "$GUEST_BASE_REPO:$GUEST_BASE_TAG"
+GUEST_BASE_DIGEST="$(podman image inspect --format '{{.Digest}}' "$GUEST_BASE_REPO:$GUEST_BASE_TAG")"
+if [[ ! "$GUEST_BASE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+  echo "ERROR: missing valid Fedora guest base digest" >&2
+  exit 1
+fi
+GUEST_BASE="$GUEST_BASE_REPO@$GUEST_BASE_DIGEST"
+echo "==> Building guest rootfs container using $GUEST_BASE"
 cat > "${TMPDIR}/Containerfile.guest" <<'EOF'
-FROM quay.io/fedora/fedora-minimal:45
+ARG GUEST_BASE
+FROM ${GUEST_BASE}
 RUN microdnf install -y --setopt=install_weak_deps=0 \
       podman crun conmon passt fuse-overlayfs \
       iproute ca-certificates shadow-utils procps-ng \
@@ -45,12 +70,25 @@ RUN microdnf install -y --setopt=install_weak_deps=0 \
 EOF
 
 GUEST_IMG="localhost/ironcell-guest-builder:beta"
-podman build -t "$GUEST_IMG" -f "${TMPDIR}/Containerfile.guest" "$TMPDIR"
+podman build --platform linux/amd64 --build-arg "GUEST_BASE=$GUEST_BASE" \
+  -t "$GUEST_IMG" -f "${TMPDIR}/Containerfile.guest" "$TMPDIR"
+
+# Record exactly which installed RPMs are included. Run the package query
+# before exporting the image and fail if either query or QEMU gate fails.
+podman run --rm --entrypoint rpm "$GUEST_IMG" -qa \
+  --qf '%{NAME}\t%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\n' \
+  | LC_ALL=C sort > "$OUT_DIR/GUEST-RPMS.txt"
+test -s "$OUT_DIR/GUEST-RPMS.txt"
+if grep -iqE '^(qemu|libvirt-daemon-driver-qemu)' "$OUT_DIR/GUEST-RPMS.txt"; then
+  echo "ERROR: forbidden QEMU RPM in guest package evidence" >&2
+  exit 1
+fi
 
 mkdir -p "$TMPDIR/rootfs" "$TMPDIR/mnt"
 CONTAINER_ID="$(podman create "$GUEST_IMG")"
 podman export "$CONTAINER_ID" | tar -x -C "$TMPDIR/rootfs"
 podman rm "$CONTAINER_ID" >/dev/null
+CONTAINER_ID=""
 
 install -m 0755 "$GUESTD_BIN" "$TMPDIR/rootfs/usr/local/bin/ironcell-guestd"
 
@@ -132,5 +170,22 @@ echo "==> Creating ext4 image (${ROOTFS_SIZE_MB} MiB)"
 truncate -s "${ROOTFS_SIZE_MB}M" "${OUT_DIR}/rootfs.ext4"
 mkfs.ext4 -F -L ironcell-guest -d "$TMPDIR/rootfs" "${OUT_DIR}/rootfs.ext4"
 
+# Verify filesystem consistency and retain build evidence with the artifacts.
+e2fsck -fn "${OUT_DIR}/rootfs.ext4"
+GUESTD_SHA256="$(sha256sum "$TMPDIR/rootfs/usr/local/bin/ironcell-guestd" | cut -d' ' -f1)"
+cat > "$OUT_DIR/GUEST-BUILD.txt" <<EOF
+schema=1
+source_commit=$SOURCE_REVISION
+guest_base=$GUEST_BASE
+guest_base_original_tag=$GUEST_BASE_REPO:$GUEST_BASE_TAG
+guest_arch=amd64
+kernel_release=$KERNEL_TAG
+kernel_sha256=$KERNEL_SHA256
+guestd_sha256=$GUESTD_SHA256
+rootfs_size_mib=$ROOTFS_SIZE_MB
+EOF
+python3 "$SCRIPT_DIR/verify-guest-assets.py" "$OUT_DIR" --write
+
 echo "==> Guest artifacts ready:"
-ls -lh "${OUT_DIR}/vmlinux" "${OUT_DIR}/rootfs.ext4"
+ls -lh "${OUT_DIR}/vmlinux" "${OUT_DIR}/rootfs.ext4" \
+  "${OUT_DIR}/SHA256SUMS.txt" "${OUT_DIR}/GUEST-BUILD.txt" "${OUT_DIR}/GUEST-RPMS.txt"

@@ -9,8 +9,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 env:
   IMAGE_NAME: ghcr.io/dantiox/ironcell
@@ -20,20 +19,24 @@ env:
 jobs:
   rust-build:
     name: Build & Test Rust Workspace (x86_64)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          components: clippy
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --component clippy
+          rustup override set 1.99.1
+          rustc -Vv
 
       - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Run tests
         run: |
+          python3 scripts/test-guest-assets.py
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo test --workspace --locked
 
@@ -53,7 +56,7 @@ jobs:
           ls -lh dist/bin/
 
       - name: Upload binaries
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ironcell-bins-x86_64
           path: dist/bin/
@@ -62,9 +65,14 @@ jobs:
   build-image-and-iso:
     name: Build secureblue OCI Image & Anaconda ISO
     needs: rust-build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Free disk space on runner
         run: |
@@ -79,7 +87,7 @@ jobs:
           printf '[storage]\ndriver = "overlay"\nrunroot = "/run/containers/storage"\ngraphroot = "/var/lib/containers/storage"\n' | sudo tee /etc/containers/storage.conf
 
       - name: Download Rust binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: ironcell-bins-x86_64
           path: dist/bin/
@@ -89,8 +97,20 @@ jobs:
 
       - name: Build guest microVM kernel and rootfs.ext4
         run: |
-          sudo bash scripts/build-guest.sh dist/guest dist/bin/ironcell-guestd
+          sudo env IRONCELL_BUILD_COMMIT="$GITHUB_SHA" bash scripts/build-guest.sh dist/guest dist/bin/ironcell-guestd
           sudo chown -R "$(id -u):$(id -g)" dist/guest
+          python3 scripts/verify-guest-assets.py dist/guest
+
+      - name: Upload guest build evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: guest-build-evidence
+          path: |
+            dist/guest/GUEST-BUILD.txt
+            dist/guest/GUEST-RPMS.txt
+            dist/guest/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Build IronCell OCI image (on secureblue IoT, QEMU-free gate)
         run: |
@@ -170,11 +190,30 @@ jobs:
           ls -lh release/
 
       - name: Upload ISO Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ironcell-iso-x86_64
           path: release/*
           retention-days: 14
+
+  publish-release:
+    name: Publish verified installer release
+    needs: build-image-and-iso
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download ISO artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ironcell-iso-x86_64
+          path: release/
+
+      - name: Verify reassembled ISO checksum before publication
+        run: |
+          cd release
+          sha256sum -c SHA256SUMS.txt
 
       - name: Prepare Release Assets (handle GitHub 2 GiB per-file limit)
         if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
@@ -195,7 +234,7 @@ jobs:
 
       - name: Publish GitHub Release (beta prerelease)
         if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'beta-latest' }}
           name: IronCell OS Beta (x86_64 ISO)

@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Check hardware virtualization
@@ -23,7 +23,12 @@ jobs:
           os.close(fcntl.ioctl(kvm, 0xAE01, 0))
           print('KVM_CREATE_VM succeeded')
           PY
-      - uses: Swatinem/rust-cache@v2
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal
+          rustup override set 1.99.1
+          rustc -Vv
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           cache-on-failure: true
       - name: Build and test Rust services
@@ -31,6 +36,7 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: '0'
           CARGO_PROFILE_TEST_DEBUG: '0'
         run: |
+          python3 scripts/test-guest-assets.py
           cargo build --locked --workspace
           cargo test --locked --workspace
           # GitHub's Ubuntu runners can restrict unprivileged user namespaces.
@@ -51,7 +57,19 @@ jobs:
             echo "$digest  dist/bin/$bin" | sha256sum -c -
             chmod +x "dist/bin/$bin"
           done
-          sudo bash scripts/build-guest.sh dist/guest target/debug/ironcell-guestd
+          sudo env IRONCELL_BUILD_COMMIT="$GITHUB_SHA" bash scripts/build-guest.sh dist/guest target/debug/ironcell-guestd
+          sudo chown -R "$(id -u):$(id -g)" dist/guest
+          python3 scripts/verify-guest-assets.py dist/guest
+      - name: Upload guest build evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: kvm-guest-build-evidence
+          path: |
+            dist/guest/GUEST-BUILD.txt
+            dist/guest/GUEST-RPMS.txt
+            dist/guest/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
       - name: Boot microVMs and test workloads
         run: sudo env GITHUB_ACTIONS=true timeout 600 bash scripts/kvm-test.sh
       - name: Summarize verified behavior
@@ -82,7 +100,7 @@ jobs:
             echo "$f"
             tail -30 "$f"
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: kvm-diagnostics

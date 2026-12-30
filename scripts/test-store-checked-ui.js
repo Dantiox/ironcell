@@ -234,9 +234,10 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
     const image="docker.io/"+repo+"@sha256:"+D;
     const searchReply=(page=1,query="nginx alpine")=>({registry:"docker.io",source:"docker_hub_search",
         query,page,has_more:page<5,observed_at:time,results:[{repository:repo,description:"PRIVATE_RAW <b> https://evil.invalid",official:true,stars:5,pulls:100}]});
+    const ticket="v1.1798632300."+"b".repeat(64);
     const resolveReply=()=>({registry:"docker.io",source:"docker_hub_tag_metadata",repository:repo,tag,
         platform:"linux/amd64",manifest_digest:"sha256:"+D,image_reference:image,
-        verification:"registry_reported_unverified",observed_at:time});
+        verification:"registry_reported_unverified",observed_at:time,resolution_ticket:ticket});
     const currentState=(f,id)=>f.byId(id).attrs["data-state"];
     const searchUi=async f=>f.byId("public-oci-search-form").handlers.submit({preventDefault(){}});
     const resolveUi=async f=>f.byId("public-oci-resolve-form").handlers.submit({preventDefault(){}});
@@ -297,6 +298,10 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
     assert.equal(f.clipboardWrites.length,0);
     await f.byId("public-oci-copy").handlers.click();
     assert.deepEqual(f.clipboardWrites,[image]);
+    assert.ok(!visible(f.host).includes(ticket));
+    const legacy=resolveReply();delete legacy.resolution_ticket;
+    resolvePayload=legacy;await resolveUi(f);
+    assert.equal(f.byId("public-oci-reference").value,image);
     f.change("public-oci-tag","changed");assert.ok(f.byId("public-oci-copy").disabled);
     assert.equal(f.byId("public-oci-reference").value,"");
     f.change("public-oci-tag",tag);
@@ -307,6 +312,8 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
         {...resolveReply(),platform:"linux/arm64"},
         {...resolveReply(),manifest_digest:"sha256:"+D+"\n"},
         {...resolveReply(),verification:"verified"},
+        {...resolveReply(),resolution_ticket:ticket+"\n"},
+        {...resolveReply(),resolution_ticket:"PRIVATE_RAW_PROVIDER"},
         {...resolveReply(),provider_url:"https://evil.invalid"},
     ]){
         resolvePayload=invalid;await resolveUi(f);

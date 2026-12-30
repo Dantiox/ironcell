@@ -516,8 +516,18 @@
             stars: item.stars, pulls: item.pulls }));
     }
     function checkedResolution(payload, repository, tag) {
-        if (!exactKeys(payload, ["registry", "source", "repository", "tag", "platform", "manifest_digest",
-                "image_reference", "verification", "observed_at"]) ||
+        const keys = ["registry", "source", "repository", "tag", "platform", "manifest_digest",
+            "image_reference", "verification", "observed_at"];
+        // Metadata-only older resolvers remain copyable. A new resolver may
+        // supply an opaque installation ticket; discovery does not retain
+        // or display it, and only the exact digest reference can be copied.
+        if (record(payload) && Object.hasOwn(payload, "resolution_ticket")) {
+            keys.push("resolution_ticket");
+            if (typeof payload.resolution_ticket !== "string" ||
+                !/^v1\.[1-9][0-9]{0,18}\.[0-9a-f]{64}$/.test(payload.resolution_ticket) ||
+                /[\r\n]/.test(payload.resolution_ticket)) return null;
+        }
+        if (!exactKeys(payload, keys) ||
             payload.registry !== "docker.io" || payload.source !== "docker_hub_tag_metadata" ||
             payload.repository !== repository || payload.tag !== tag || payload.platform !== "linux/amd64" ||
             payload.verification !== "registry_reported_unverified" || !timestamp(payload.observed_at) ||

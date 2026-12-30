@@ -48,7 +48,7 @@ def exercise_public_oci(cdp, navigate, click, mark, writes_since, wait_http):
             const result={registry:"docker.io",source:"docker_hub_tag_metadata",repository:repo,
                 tag:url.searchParams.get("tag"),platform:"linux/amd64",manifest_digest:digest,
                 image_reference:"docker.io/"+repo+"@"+digest,verification:"registry_reported_unverified",
-                observed_at:observed};
+                observed_at:observed,resolution_ticket:"v1.1798632300."+"b".repeat(64)};
             if(fixture.mode==="invalid") result.image_reference="https://evil.invalid";
             return response(result);
         };
@@ -89,6 +89,7 @@ def exercise_public_oci(cdp, navigate, click, mark, writes_since, wait_http):
                             "window.__publicOciFixture.requests.at(-1).repo==='library/nginx'")
         assert cdp.evaluate("document.querySelector('#public-oci-reference').value==='docker.io/library/nginx@sha256:'+'a'.repeat(64) && "
                             "!document.querySelector('#public-oci-copy').disabled")
+        assert cdp.evaluate("!document.querySelector('#public-oci-panel').innerText.includes('v1.1798632300.')")
         # No OS clipboard interaction is needed for this browser fixture.
         for mode, expected in (("invalid","invalid-response"),("missing","unsupported"),("throttle","rate-limited")):
             cdp.evaluate("window.__publicOciFixture.mode=" + json.dumps(mode))

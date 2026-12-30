@@ -144,7 +144,9 @@ and a fixed reason such as `node_busy`, `pending_deployment`,
 `workload_not_running`, `vmm_unverified`, `invalid_registry`,
 `persistence_unhealthy`, `guest_capability_unavailable`,
 `guest_unavailable` or `metadata_unverified`. A missing registration
-returns 404 and insufficient permissions return 401/403. No volumes are
+returns 404 and insufficient permissions return 401/403. Authenticated
+observation responses, including missing registrations, use
+`Cache-Control: no-store`. No volumes are
 created or modified to perform this check. Deleted workloads and their
 retained orphan data cannot be inspected via this endpoint; the existing
 cell owner pin remains visible in registry responses.

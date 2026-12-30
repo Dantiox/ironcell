@@ -370,14 +370,26 @@ volume_probe() {
     --max-filesize 1024 -fsS -o "$volume_fixture_dir/observed" http://192.0.2.1:18081/
   cmp "$volume_fixture_dir/expected" "$volume_fixture_dir/observed"
 }
+# The disposable daemon does not trust Unix peer identity by default.
+# Pipe the generated bootstrap bearer to curl, never argv or environment.
+# Disable xtrace in the header-producing subshell and curl's config file.
+volume_observation_get() {
+  (
+    set +x
+    local token
+    token=$(< /etc/ironcell/auth/bootstrap-token)
+    [[ "$token" =~ ^ic_[0-9a-f]{64}$ ]] || exit 1
+    printf 'Authorization: Bearer %s\n' "$token"
+  ) | curl -q --noproxy '*' --header @- --unix-socket /run/ironcell/api.sock \
+    --max-time 20 --max-filesize 4096 "$@" http://localhost/v1/containers/volume-data/volumes
+}
 # Read-only metadata observation must neither invent a missing volume nor
 # reveal physical storage IDs, guest paths, addresses, labels or credentials.
 # Exact JSON equality checks the complete response, not just status fields.
 volume_observe() {
   local expected=$1 reason=$2 before
   before=$(sha256sum /var/lib/ironcell/state.json)
-  curl --unix-socket /run/ironcell/api.sock --max-time 20 --max-filesize 4096 -fsS \
-    http://localhost/v1/containers/volume-data/volumes |
+  volume_observation_get -fsS |
     jq -e --arg status "$expected" --arg reason "$reason" \
       '. == {"name":"volume-data","declared_claims":["data"],"status":$status,"reason":$reason}'
   test "$(sha256sum /var/lib/ironcell/state.json)" = "$before"
@@ -385,9 +397,8 @@ volume_observe() {
 volume_observation_missing() {
   local code before
   before=$(sha256sum /var/lib/ironcell/state.json)
-  code=$(curl --unix-socket /run/ironcell/api.sock --max-time 20 --max-filesize 4096 \
-    --silent --show-error -o "$volume_fixture_dir/observation-missing.json" -w '%{http_code}' \
-    http://localhost/v1/containers/volume-data/volumes)
+  code=$(volume_observation_get --silent --show-error \
+    -o "$volume_fixture_dir/observation-missing.json" -w '%{http_code}')
   test "$code" = 404
   jq -e '.error == "container not found" and (keys | sort == ["error","request_id"])' \
     "$volume_fixture_dir/observation-missing.json"

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Bounded observation of declared named-volume metadata, not content.
 use super::{json_err, meta_of, AppState};
-use axum::{extract::{Path, State}, http::{Request, StatusCode}, response::{IntoResponse, Response}, Json};
+use axum::{extract::{Path, State}, http::{header, Request, StatusCode}, response::{IntoResponse, Response}, Json};
 use ironcell_client::ApiClient;
 use ironcell_core::{
     CellKind, CellState, validate_container_name,
@@ -22,7 +22,7 @@ struct Observation {
 }
 
 fn reply(name: String, declared_claims: Vec<String>, status: &'static str, reason: &'static str) -> Response {
-    Json(Observation { name, declared_claims, status, reason }).into_response()
+    ([(header::CACHE_CONTROL, "no-store")], Json(Observation { name, declared_claims, status, reason })).into_response()
 }
 
 async fn inspect_guest(client: &ApiClient, name: &str, volumes: Vec<String>) -> &'static str {
@@ -51,7 +51,8 @@ pub(super) async fn observe(
 ) -> Response {
     let meta = meta_of(req.extensions());
     if validate_container_name(&name).is_err() {
-        return json_err(StatusCode::BAD_REQUEST, "invalid workload name", &meta.request_id);
+        return ([(header::CACHE_CONTROL, "no-store")],
+            json_err(StatusCode::BAD_REQUEST, "invalid workload name", &meta.request_id)).into_response();
     }
     // Never queue a read behind mutations or let lifecycle changes race the
     // observed metadata. Concurrent requests return an explicit unknown.
@@ -59,7 +60,8 @@ pub(super) async fn observe(
     let (info, cell, guest_token, pending, valid_owner_registry) = {
         let store = state.store.read().await;
         let Some(info) = store.containers.get(&name).cloned() else {
-            return json_err(StatusCode::NOT_FOUND, "container not found", &meta.request_id);
+            return ([(header::CACHE_CONTROL, "no-store")],
+                json_err(StatusCode::NOT_FOUND, "container not found", &meta.request_id)).into_response();
         };
         let cell = store.cells.get(&info.cell_name).cloned();
         let token = store.guest_tokens.get(&info.cell_name).cloned();

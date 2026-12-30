@@ -2154,6 +2154,7 @@ mod persistence_tests {
         async fn read(app: Router) -> serde_json::Value {
             let response = call(app, "GET", "/v1/containers/owner/volumes", Some("fixture"), "").await;
             assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
             let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
             let text = std::str::from_utf8(&bytes).unwrap();
             assert!(!text.contains("private-") && !text.contains("10.77") && !text.contains("ironcell-vol-"));
@@ -2186,7 +2187,15 @@ mod persistence_tests {
         }
         assert_eq!(read(app.clone()).await["reason"], "invalid_registry");
         state.store.write().await.containers.get_mut("owner").unwrap().volumes.clear();
-        assert_eq!(read(app).await["status"], "not_declared");
+        assert_eq!(read(app.clone()).await["status"], "not_declared");
+        for (path, status) in [
+            ("/v1/containers/missing/volumes", StatusCode::NOT_FOUND),
+            ("/v1/containers/BAD_NAME/volumes", StatusCode::BAD_REQUEST),
+        ] {
+            let response = call(app.clone(), "GET", path, Some("fixture"), "").await;
+            assert_eq!(response.status(), status);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
         assert!(!state.cfg.state_dir.exists());
     }
 

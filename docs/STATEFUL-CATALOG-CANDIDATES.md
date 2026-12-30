@@ -172,12 +172,19 @@ read-only debugfs. It does not mount or read database contents. The
 different-owner check is a read-only checked plan, not an attempted
 foreign deployment.
 
-The script has only been checked with synthetic/mock tests and actual
-offline CLI manifest validation. **No KVM run of this script, image
-pull, browser setup, private peer reachability, actual file ownership
-or app persistence has been performed.** The versioned selectors and
-networking must be confirmed by the dedicated acceptance run; failure
-means the candidate remains held, not that privileges may be widened.
+In addition to local synthetic/mock and offline CLI manifest checks,
+the held script passed the dedicated manually opted-in KVM
+[run 52822454889](https://github.com/Dantiox/ironcell/actions/runs/52822454889)
+at exact `44a330202ce71b5bd29288e3176fbb002c9a2f39`. The successful
+candidate summary records the pinned amd64 image's first-admin setup,
+non-root DB ownership, stop/start and snapshot restore, owner-pinned
+workload recreation and disposable teardown. This is the held candidate
+fixture, not acceptance of the subsequently added active catalog API/UI
+path at `5c9360e`, for which real KVM validation remains pending.
+The separate [ordinary KVM timing report](PERFORMANCE.md#subsequent-real-kvm-runs-on-the-same-source-commit)
+predates the opted-in fixture within that run and contains no
+candidate-specific performance measurement. No installed appliance,
+application backup or clean-node recovery has been demonstrated.
 The KVM workflow exposes this held fixture only on a manual
 workflow_dispatch with stateful_candidate=true. Push and ordinary
 manual runs do not invoke it or fetch its image. The opt-in job requires

@@ -212,3 +212,48 @@ The fresh-stack verified window includes the deliberate pause and
 application probes; neither it nor the cell start windows isolate VMM
 boot time. No percentile, throughput, saturation, production latency
 SLO or cross-hardware performance claim follows from this report.
+
+### Subsequent real KVM runs on the same source commit
+
+Two successful runs used exact commit
+`44a330202ce71b5bd29288e3176fbb002c9a2f39`, with attempt 1 in both
+cases. The ordinary push run
+[52821288626](https://github.com/Dantiox/ironcell/actions/runs/52821288626)
+uploaded [artifact 18269652599](https://github.com/Dantiox/ironcell/actions/runs/52821288626/artifacts/18269652599).
+The manual opt-in run
+[52822454889](https://github.com/Dantiox/ironcell/actions/runs/52822454889)
+uploaded [artifact 18270537703](https://github.com/Dantiox/ironcell/actions/runs/52822454889/artifacts/18270537703).
+Both ZIP downloads matched their GitHub archive SHA-256 metadata, and the
+reports match the exact run, attempt and source commit and contain all
+thirteen ordinary timing windows:
+
+| Archive | ZIP bytes | ZIP SHA-256 |
+| --- | ---: | --- |
+| 18269652599 | 2649 | `8b26de7ef1dc078e3297560c9b970487204f7d19c0505362752cada105f923c9` |
+| 18270537703 | 2657 | `1434f913dfbf95ca1d4dc60a9860a76e7bfefee1e4a211810700fee4ae0b5717` |
+
+| Ordinary case (elapsed seconds) | Push 52821288626 | Opt-in 52822454889 |
+| --- | ---: | ---: |
+| Fresh stack apply / verified | 23.409 / 29.864 | 21.003 / 27.524 |
+| Existing stopped DB start / verified | 3.233 / 3.319 | 1.774 / 1.915 |
+| Offline snapshot restore/checksum | 12.590 | 15.783 |
+| Restored stopped DB start / verified | 3.202 / 3.275 | 1.811 / 1.922 |
+| Running stack replay / verified | 0.019 / 0.067 | 0.031 / 0.103 |
+| Store read-only plan verified | 0.027 | 0.040 |
+| Isolated NGINX deploy / verified HTTP | 3.262 / 3.289 | 4.424 / 4.462 |
+| Store teardown verified | 5.299 | 5.360 |
+
+In the manual run the separate **Summarize opted-in candidate acceptance**
+step also succeeded, establishing the dedicated held Uptime Kuma fixture
+result for that exact SHA. It ran outside the ordinary timing windows
+and the report was already written before that fixture. Neither ZIP
+contains Uptime Kuma-specific timings, and the acceptance is not evidence
+that the subsequently added shipping catalog endpoint/UI itself passed KVM.
+See [candidate acceptance](STATEFUL-CATALOG-CANDIDATES.md).
+
+Every number here and in the preceding 89179df run is a single observation
+of its corresponding case. Runs share the workload contract but not
+controlled registry pulls, network, caches or hardware conditions. Do not
+interpret differences as an optimization speedup/regression, infer
+percentiles from these three runs, or claim installed-node performance,
+app-specific latency, throughput or capacity from them.

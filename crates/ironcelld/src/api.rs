@@ -48,6 +48,7 @@ pub use maintenance::MaintenanceStore;
 mod snapshots;
 mod recovery;
 mod workload_admission;
+mod volume_observation;
 mod stack_plan;
 pub use recovery::restore_on_startup;
 // Keep the legacy schema for nodes that have never admitted named volumes.
@@ -425,6 +426,7 @@ pub fn build_router(state: AppState, is_unix: bool) -> Router {
         .route("/v1/containers/{name}/stop", post(stop_container))
         .route("/v1/containers/{name}", delete(delete_container))
         .route("/v1/containers/{name}/logs", get(container_logs))
+        .route("/v1/containers/{name}/volumes", get(volume_observation::observe))
         .route("/v1/ports", get(list_ports))
         .route("/v1/audit", get(get_audit))
         .route("/v1/audit/page", get(get_audit_page))
@@ -2124,6 +2126,71 @@ mod persistence_tests {
     }
 
     #[tokio::test]
+    async fn volume_observation_registry_fails_closed_without_guest_or_writes() {
+        let dir = TestDir::new();
+        let state = fixture_state(&dir);
+        let req: DeployContainerRequest = serde_json::from_str(
+            r#"{"name":"owner","image":"alpine","placement":"isolated","volumes":["claim:/private-target"]}"#).unwrap();
+        let decision = ironcell_core::placement::decide_placement(&req, &[], &state.cfg.placement);
+        let cell_name = decision.cell_name.clone();
+        {
+            let mut store = state.store.write().await;
+            store.schema_version = VOLUME_STATE_SCHEMA_VERSION;
+            store.cells.insert(cell_name.clone(), CellInfo {
+                name: cell_name.clone(), kind: decision.cell_kind, state: CellState::Stopped,
+                vcpus: 2, memory_mib: 1024, reserved_memory_mib: 128, disk_gib: 8,
+                ip_address: Some("10.77.0.10".into()), socket_path: "private-socket".into(),
+                pid: None, process_identity: None, container_count: 1, pending_deployments: vec![],
+                volume_owner: Some(req.name.clone()), created_at: Utc::now(), last_error: None,
+            });
+            store.containers.insert(req.name.clone(), ContainerInfo {
+                name: req.name.clone(), image: req.image.clone(), cell_name: cell_name.clone(),
+                state:"stopped".into(), ports:vec![], stack:None, memory_mib:128, vcpus:Some(1),
+                placement:decision, volumes: req.volumes.clone(), created_at:Utc::now(), last_error:None,
+            });
+            store.guest_tokens.insert(cell_name.clone(), "private-token".into());
+        }
+        let app = build_router(state.clone(), false);
+        async fn read(app: Router) -> serde_json::Value {
+            let response = call(app, "GET", "/v1/containers/owner/volumes", Some("fixture"), "").await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            assert!(!text.contains("private-") && !text.contains("10.77") && !text.contains("ironcell-vol-"));
+            serde_json::from_slice(&bytes).unwrap()
+        }
+        let before = serde_json::to_vec(&*state.store.read().await).unwrap();
+        let observed = read(app.clone()).await;
+        assert_eq!(observed, serde_json::json!({"name":"owner","declared_claims":["claim"],"status":"unknown","reason":"workload_not_running"}));
+        assert_eq!(before, serde_json::to_vec(&*state.store.read().await).unwrap());
+        let guard = state.mutation_lock.lock().await;
+        assert_eq!(read(app.clone()).await["reason"], "node_busy");
+        drop(guard);
+        {
+            let mut store = state.store.write().await;
+            store.cells.get_mut(&cell_name).unwrap().state = CellState::Running;
+            store.containers.get_mut("owner").unwrap().state = "running".into();
+        }
+        assert_eq!(read(app.clone()).await["reason"], "vmm_unverified");
+        {
+            let mut store = state.store.write().await;
+            store.pending_deployments.insert("owner".into(), workload_admission::PendingDeployment {
+                cell_name:cell_name.clone(), vmm_identity: None, named_volumes:true, port_intents:vec![],
+            });
+        }
+        assert_eq!(read(app.clone()).await["reason"], "pending_deployment");
+        {
+            let mut store = state.store.write().await;
+            store.pending_deployments.clear();
+            store.cells.get_mut(&cell_name).unwrap().volume_owner = Some("other".into());
+        }
+        assert_eq!(read(app.clone()).await["reason"], "invalid_registry");
+        state.store.write().await.containers.get_mut("owner").unwrap().volumes.clear();
+        assert_eq!(read(app).await["status"], "not_declared");
+        assert!(!state.cfg.state_dir.exists());
+    }
+
+    #[tokio::test]
     async fn real_router_scoped_role_matrix_and_durable_revocation() {
         let dir = TestDir::new();
         let state = fixture_state(&dir);
@@ -2141,6 +2208,7 @@ mod persistence_tests {
             ("POST", "/v1/cells/no-such-cell/stop"), ("POST", "/v1/containers"),
             ("POST", "/v1/containers/batch"), ("POST", "/v1/containers/no-such-cont/stop"),
             ("GET", "/v1/containers/no-such-cont/logs"),
+            ("GET", "/v1/containers/no-such-cont/volumes"),
         ];
         for (method, path) in operator_paths {
             assert_eq!(call(app.clone(), method, path, Some(&viewer), "{").await.status(), StatusCode::FORBIDDEN);

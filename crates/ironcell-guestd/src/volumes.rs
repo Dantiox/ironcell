@@ -194,6 +194,31 @@ pub(super) async fn verify_container(workload: &str, mounts: &[ManagedMount]) ->
     verify_mounts(&bytes, mounts)
 }
 
+/// Observe only metadata; never create, mount, list unrelated volumes or read data.
+/// Caller bounds the whole operation, including all individual inspections.
+pub(super) async fn observe(workload: &str, mounts: &[VolumeMount]) -> Result<()> {
+    observe_with(workload, mounts, |args| async move {
+        inspect(&args.iter().map(String::as_str).collect::<Vec<_>>()).await
+    }).await
+}
+
+async fn observe_with<F, Fut>(workload: &str, mounts: &[VolumeMount], mut read: F) -> Result<()>
+where
+    F: FnMut(Vec<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>>>,
+{
+    ensure!(!mounts.is_empty(), "no named volume declarations");
+    let mut managed = Vec::with_capacity(mounts.len());
+    for volume in mounts {
+        let mount = ManagedMount::new(workload, volume)?;
+        mount.verify_volume(&read(vec!["volume".into(), "inspect".into(), mount.storage.clone()]).await?)?;
+        managed.push(mount);
+    }
+    let bytes = read(vec!["container".into(), "inspect".into(), "--format".into(),
+                          "{{json .Mounts}}".into(), workload.into()]).await?;
+    verify_mounts(&bytes, &managed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,6 +262,31 @@ mod tests {
             .windows(2)
             .any(|w| w == ["--driver", "local"]));
         assert!(!mount.create_args().iter().any(|a| a == "--opt"));
+    }
+
+    #[tokio::test]
+    async fn observation_reads_only_fixed_metadata_and_fails_closed() {
+        let claims = parse_volume_claims(&["claim:/data".into()]).unwrap();
+        let mount = fixture();
+        let volume = json!([{"Name": mount.storage, "Driver":"local", "Scope":"local",
+            "Labels":mount.labels,"Options":{}, "Mountpoint":"/private/guest/mount"}]);
+        let actual = json!([{"Type":"volume","Name":mount.storage,"Destination":"/data","RW":true,
+            "Source":"/private/guest/mount"}]);
+        let volume_args = vec!["volume".to_owned(), "inspect".to_owned(), mount.storage.clone()];
+        let container_args: Vec<String> = ["container", "inspect", "--format", "{{json .Mounts}}", "owner"]
+            .map(String::from).to_vec();
+        let mut calls = Vec::new();
+        observe_with("owner", &claims, |args| {
+            let bytes = if args == volume_args { volume.to_string() } else { actual.to_string() };
+            calls.push(args);
+            std::future::ready(Ok(bytes.into_bytes()))
+        }).await.unwrap();
+        assert_eq!(calls, [volume_args, container_args]);
+        let bad = json!([{"Name": mount.storage, "Driver":"nfs", "Scope":"local", "Labels":mount.labels,"Options":{}}]);
+        let mut count = 0;
+        assert!(observe_with("owner", &claims, |_| { count += 1;
+            std::future::ready(Ok(bad.to_string().into_bytes())) }).await.is_err());
+        assert_eq!(count, 1);
     }
 
     #[test]

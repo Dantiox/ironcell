@@ -14,6 +14,10 @@ use ironcell_core::auth::verify_token_hash;
 use ironcell_core::validate::{
     validate_container_name, validate_guest_request,
 };
+use ironcell_core::volumes::{
+    parse_volume_claims, GuestVolumeObservation, GuestVolumeObservationRequest,
+    VOLUME_OBSERVATION_CAPABILITY,
+};
 use ironcell_core::{GuestContainerSummary, GuestLogsResponse, GuestRunRequest};
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -82,6 +86,7 @@ async fn main() -> Result<()> {
         .route("/guest/v1/containers/{name}/stop", post(stop_container))
         .route("/guest/v1/containers/{name}", delete(remove_container))
         .route("/guest/v1/containers/{name}/logs", get(container_logs))
+        .route("/guest/v1/containers/{name}/volumes/observe", post(observe_volumes).layer(RequestBodyLimitLayer::new(4096)))
         .layer(RequestBodyLimitLayer::new(512 * 1024))
         .with_state(state);
 
@@ -136,7 +141,31 @@ fn check_auth(headers: &HeaderMap, state: &AppState) -> std::result::Result<(), 
 
 async fn health(headers: HeaderMap, State(state): State<AppState>) -> Response {
     if let Err(response) = check_auth(&headers, &state) { return response; }
-    Json(serde_json::json!({"status": "ok", "agent": "ironcell-guestd", "admission_inventory": 1, "named_volume_mounts": ironcell_core::volumes::NAMED_VOLUME_CAPABILITY})).into_response()
+    Json(serde_json::json!({"status": "ok", "agent": "ironcell-guestd", "admission_inventory": 1, "named_volume_mounts": ironcell_core::volumes::NAMED_VOLUME_CAPABILITY, "volume_observation": VOLUME_OBSERVATION_CAPABILITY})).into_response()
+}
+
+async fn observe_volumes(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    request: std::result::Result<Json<GuestVolumeObservationRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if let Err(response) = check_auth(&headers, &state) { return response; }
+    let Ok(Json(request)) = request else {
+        return err_resp(StatusCode::BAD_REQUEST, "invalid volume observation request".into());
+    };
+    let Ok(mounts) = parse_volume_claims(&request.volumes) else {
+        return err_resp(StatusCode::BAD_REQUEST, "invalid volume observation request".into());
+    };
+    if validate_container_name(&name).is_err() || mounts.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "invalid volume observation request".into());
+    }
+    let Ok(_guard) = state.mutation_lock.try_lock() else {
+        return err_resp(StatusCode::CONFLICT, "guest operation busy".into());
+    };
+    let verified = matches!(tokio::time::timeout(std::time::Duration::from_secs(8),
+        volumes::observe(&name, &mounts)).await, Ok(Ok(())));
+    Json(GuestVolumeObservation { verified_metadata: verified }).into_response()
 }
 
 async fn list_containers(
@@ -466,6 +495,25 @@ mod tests {
         assert_eq!(health(headers.clone(), State(state)).await.status(), StatusCode::OK);
         let missing = AppState { token_hash: Arc::new(None), listen_port: 9444, mutation_lock: Default::default() };
         assert_eq!(health(headers, State(missing)).await.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn volume_observation_rejects_unauthorized_invalid_and_busy_before_podman() {
+        let state = AppState { token_hash: Arc::new(Some(hash_token("fixture"))), listen_port: 9444, mutation_lock: Default::default() };
+        let mut headers = HeaderMap::new();
+        let request = || Ok(Json(GuestVolumeObservationRequest { volumes: vec!["claim:/data".into()] }));
+        let response = observe_volumes(headers.clone(), State(state.clone()), Path("owner".into()), request()).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        headers.insert(axum::http::header::AUTHORIZATION, "Bearer fixture".parse().unwrap());
+        for (name, claims) in [("../owner", vec!["claim:/data".into()]), ("owner", vec!["claim:/etc".into()]), ("owner", vec![])] {
+            let response = observe_volumes(headers.clone(), State(state.clone()), Path(name.into()),
+                Ok(Json(GuestVolumeObservationRequest { volumes: claims }))).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        let guard = state.mutation_lock.lock().await;
+        let response = observe_volumes(headers, State(state.clone()), Path("owner".into()), request()).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        drop(guard);
     }
 
     #[tokio::test]

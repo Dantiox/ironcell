@@ -155,7 +155,7 @@ pub async fn ensure_bridge_and_nft(cfg: &NetworkConfig) -> Result<()> {
 
 /// Parse an address once and ensure it is a member of the allocatable pool,
 /// excluding the bridge itself and subnet/broadcast addresses.
-fn guest_address(cfg: &NetworkConfig, ip: &str) -> Result<std::net::Ipv4Addr> {
+pub(crate) fn guest_address(cfg: &NetworkConfig, ip: &str) -> Result<std::net::Ipv4Addr> {
     validate_network(cfg)?;
     let address: std::net::Ipv4Addr = ip.parse().context("invalid guest IP")?;
     let network: std::net::Ipv4Addr = format!("{}.0", cfg.subnet_prefix).parse()?;

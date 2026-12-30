@@ -186,3 +186,19 @@ mod tests {
         assert!(parse_volume_claims(&too_many).is_err());
     }
 }
+
+/// Separate health capability for the read-only metadata observation RPC.
+/// The existing mount capability alone cannot authorize this request.
+pub const VOLUME_OBSERVATION_CAPABILITY: u64 = 1;
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuestVolumeObservationRequest {
+    pub volumes: Vec<String>,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuestVolumeObservation {
+    pub verified_metadata: bool,
+}

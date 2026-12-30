@@ -111,6 +111,57 @@ separate physical space for each named volume. No portable import,
 read-only/shared claim mode, remote volume plugin or volume-level
 snapshot/resize functionality is claimed.
 
+## Read-only observation of registered workload claims
+
+`GET /v1/containers/{name}/volumes` requires an Operator or Admin
+management credential. It accepts a registered canonical workload name
+only, no query parameters or guest storage paths. Example response:
+
+```json
+{
+  "name": "database",
+  "declared_claims": ["data"],
+  "status": "verified_metadata",
+  "reason": "metadata_matches"
+}
+```
+
+The declared claim names come from durable registration (not discovery of
+all storage). A successful observation confirms that, at observation
+time, every declared name resolved to the deterministic owner-labelled
+local volume with empty driver options, and that Podman's inspected
+container mount metadata matched the expected writable destination.
+It does **not** prove an active mount namespace, files or content, sizes,
+application health, free space, persistence across reboot or a usable
+backup. It never returns Podman IDs, actual mount/source paths, labels,
+other volumes, raw guest responses or guest credentials.
+
+The status is all-or-nothing to avoid representing a failed inspection
+as proof that a particular claim is absent. `not_declared` means the
+registered workload has no claims; this is not a storage inventory.
+An unavailable observation returns HTTP 200 with `status: "unknown"`
+and a fixed reason such as `node_busy`, `pending_deployment`,
+`workload_not_running`, `vmm_unverified`, `invalid_registry`,
+`persistence_unhealthy`, `guest_capability_unavailable`,
+`guest_unavailable` or `metadata_unverified`. A missing registration
+returns 404 and insufficient permissions return 401/403. No volumes are
+created or modified to perform this check. Deleted workloads and their
+retained orphan data cannot be inspected via this endpoint; the existing
+cell owner pin remains visible in registry responses.
+
+The node uses its lifecycle lock without queuing, verifies the dedicated
+owner and live VMM process identity, validates the configured guest
+address and uses the existing per-cell authenticated channel. The guest
+must explicitly support the separate observation capability. Old agents
+fail closed. The internal RPC has a 4 KiB input/response bound; the
+guest serializes with lifecycle mutations without queuing and bounds
+the read-only Podman inspection at eight seconds total, with an output
+limit of 64 KiB per command. The host request has separate bounded
+health and observation deadlines (2 + 10 seconds). Local external guest
+root actions and application activity are not controlled by these locks.
+The new endpoint is API-only; the current web inventory continues to
+show declared claims and the registered owner, not observed status.
+
 ## Verification scope
 
 Rust tests cover strict path/claim/namespace validation, host and guest

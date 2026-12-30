@@ -112,10 +112,35 @@ with tempfile.TemporaryDirectory() as tmp:
             assert json.loads(cli(url, "status", secret=viewer))["node_name"] == "ironcell-node"
             assert "403" in cli(url, "cell", "create", "denied", secret=viewer, success=False)
             assert "403" in cli(url, "audit", secret=viewer, success=False)
+        # Viewer may read logical quotas and health, never change storage or
+        # bypass authentication. These are actual Unix and HTTPS listeners.
+        for url in (local, remote):
+            metrics = json.loads(cli(url, "metrics", secret=viewer))
+            assert metrics["allocation"]["cells"] == {"used": 0, "limit": 32}
+            assert metrics["cells"]["total"] == 0 and metrics["ports"]["active"] == 0
+            assert metrics["persistence_healthy"] and not metrics["maintenance_enabled"]
+            diagnostics = json.loads(cli(url, "diagnostics", secret=viewer))
+            assert diagnostics["ready_for_workloads"] is False
+            checks = diagnostics["checks"]
+            assert checks and len({c["id"] for c in checks}) == len(checks)
+            assert all(c["status"] in ("pass", "warn", "fail", "unknown") and c["summary"] for c in checks)
+            assert tmp not in json.dumps(diagnostics) and viewer not in json.dumps(diagnostics)
+            assert "401" in cli(url, "metrics", secret="invalid", success=False)
+            assert "401" in cli(url, "diagnostics", secret="invalid", success=False)
+            assert "403" in cli(url, "snapshot", "delete", "nonexistent", "snapshot", "--confirm",
+                                secret=viewer, success=False)
+        code, headers, payload = https_request("GET", "/v1/metrics/prometheus", viewer)
+        assert code == 200 and b"ironcell_" in payload and viewer.encode() not in payload
+        assert "no-store" in headers["cache-control"]
+        assert https_request("GET", "/v1/metrics/prometheus")[0] == 401
+        assert "--confirm" in cli(local, "snapshot", "delete", "nonexistent", "snapshot", success=False)
+        print("Authenticated metrics, diagnostics and snapshot role checks passed")
         assert not json.loads(cli(remote, "maintenance", "status", secret=viewer))["enabled"]
         assert "403" in cli(remote, "maintenance", "enable", secret=viewer, success=False)
         assert json.loads(cli(remote, "maintenance", "enable"))["enabled"]
         assert json.loads(cli(local, "maintenance", "status", secret=viewer))["enabled"]
+        assert json.loads(cli(local, "metrics", secret=viewer))["maintenance_enabled"]
+        assert json.loads(cli(local, "diagnostics", secret=viewer))["ready_for_workloads"] is False
         assert "503" in cli(local, "cell", "create", "frozen", success=False)
         assert "503" in cli(local, "container", "deploy", "--name", "frozen",
                             "--image", "nginx", success=False)
@@ -143,6 +168,10 @@ with tempfile.TemporaryDirectory() as tmp:
         assert "503" in cli(local, "container", "deploy", "--name", "retry",
                             "--image", "nginx", success=False)
         assert not json.loads(cli(local, "container", "list"))
+        metrics = json.loads(cli(local, "metrics"))
+        assert metrics["allocation"]["cells"]["used"] == len(json.loads(cli(local, "cell", "list")))
+        assert metrics["allocation"]["cells"]["used"] > 0
+        assert metrics["containers"]["total"] == 0
         assert "400" in cli(local, "container", "deploy", "--name", "web",
                             "--image", "nginx", "--placement", "named:invalid_name", success=False)
         assert "HTTPS" in cli(f"http://127.0.0.1:{port}", "status", success=False)

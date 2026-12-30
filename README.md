@@ -35,6 +35,9 @@
 - [docs/SNAPSHOTS.md](docs/SNAPSHOTS.md) — offline same-cell disk snapshots.
 - [docs/AUDIT.md](docs/AUDIT.md) — bounded local audit retention and privacy.
 - [docs/MTLS.md](docs/MTLS.md) — optional management client-certificate authentication.
+- [docs/WEB-ADMIN.md](docs/WEB-ADMIN.md) — optional HTTPS management console.
+- [docs/METRICS.md](docs/METRICS.md) — authenticated logical allocations and aggregate Prometheus gauges.
+- [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md) — read-only node preflight checks.
 
 ## Quick Start (after installing the ISO)
 

@@ -55,11 +55,13 @@ node's bounded local audit log is not independently tamper-proof.
 
 ## Management views
 
+- **Metrics:** logical allocation reservations and limits, aggregate workload/port state, persistence and maintenance. These are not physical utilization measurements.
+- **Diagnostics:** read-only workload preflight with pass/warn/fail/unknown results; not upgrade safety proof.
 - **Overview:** node status, cell and workload counts, host checks, and management endpoint information.
 - **Cells:** list resources; create, start, stop and delete cells. The daemon enforces allocation limits and safe lifecycle state.
 - **Containers:** deploy using the existing placement policy, inspect workload state, view logs, stop and delete workloads; only supported request fields are shown.
 - **Ports:** inspect published mappings and their active state. Port publication is associated with workload deployment.
-- **Snapshots:** list and create offline snapshots of stopped cells, and restore an existing snapshot to the same cell after explicit confirmation. See [snapshot limitations](SNAPSHOTS.md).
+- **Snapshots:** list and create offline snapshots of stopped cells, and restore an existing snapshot to the same cell after explicit confirmation, or explicitly delete a named snapshot without touching the live disk/recovery copy. See [snapshot limitations](SNAPSHOTS.md).
 - **Maintenance, Credentials, Audit:** the management operations described above.
 
 The console is an additional client, not a new orchestration service. It does

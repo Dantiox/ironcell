@@ -52,6 +52,10 @@ enum Cmd {
     Health,
     /// Show node status, host checks, and TLS fingerprint.
     Status,
+    /// Inspect logical node allocation budgets and workload totals.
+    Metrics,
+    /// Inspect read-only node preflight and operational diagnostics.
+    Diagnostics,
     /// Manage Cloud Hypervisor microVM cells.
     Cell {
         #[command(subcommand)]
@@ -177,6 +181,14 @@ enum SnapshotCmd {
         #[arg(long)]
         confirm: bool,
     },
+    /// Permanently delete a named local snapshot only. Does not remove the cell disk.
+    Delete {
+        cell: String,
+        id: String,
+        /// Explicitly confirm removal of this snapshot.
+        #[arg(long)]
+        confirm: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -271,6 +283,43 @@ async fn main() -> Result<()> {
                 println!("  firmware:         {}", flag(s.checks.firmware_present));
                 println!("  nftables:         {}", flag(s.checks.nftables_present));
                 println!("  QEMU absent:      {}", flag(s.checks.qemu_absent));
+            }
+        }
+        Cmd::Metrics => {
+            let metrics = client.metrics().await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&metrics)?);
+            } else {
+                println!("Logical node allocations (not physical utilization):");
+                for (label, usage) in [
+                    ("Cells", &metrics.allocation.cells),
+                    ("vCPU", &metrics.allocation.vcpus),
+                    ("RAM (MiB)", &metrics.allocation.memory_mib),
+                    ("Disk (GiB)", &metrics.allocation.disk_gib),
+                ] {
+                    let suffix = if usage.used > usage.limit { " (OVER LIMIT)" } else { "" };
+                    println!("  {label:<12} {:>12} / {:<12}{suffix}", usage.used, usage.limit);
+                }
+                println!("Cells: {} total, {} running, {} stopped, {} degraded, {} starting, {} other",
+                    metrics.cells.total, metrics.cells.running, metrics.cells.stopped, metrics.cells.degraded,
+                    metrics.cells.starting, metrics.cells.other);
+                println!("Containers: {} total, {} running, {} stopped, {} other",
+                    metrics.containers.total, metrics.containers.running, metrics.containers.stopped, metrics.containers.other);
+                println!("Ports: {} active / {} total", metrics.ports.active, metrics.ports.total);
+                println!("Persistence healthy: {}; maintenance enabled: {}; uptime: {}s",
+                    metrics.persistence_healthy, metrics.maintenance_enabled, metrics.uptime_secs);
+            }
+        }
+        Cmd::Diagnostics => {
+            let diagnostics = client.diagnostics().await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&diagnostics)?);
+            } else {
+                println!("Workload preflight ready: {}", diagnostics.ready_for_workloads);
+                for check in diagnostics.checks {
+                    println!("  {:?}: {} — {}", check.status, check.id, check.summary);
+                }
+                println!("Preflight is not a guarantee of workload success or upgrade safety.");
             }
         }
         Cmd::Cell { action } => match action {
@@ -417,25 +466,29 @@ async fn main() -> Result<()> {
             } else {
                 for r in rules {
                     println!(
-                        "{}:{} -> {}:{} ({}, cell={}, container={}, active={})",
-                        r.protocol, r.host_port, r.target_ip, r.host_port, r.protocol, r.cell_name, r.container_name, r.active
+                        "{}:{} -> {}:{} (container port {}, cell={}, container={}, active={})",
+                        r.protocol, r.host_port, r.target_ip, r.host_port, r.container_port, r.cell_name, r.container_name, r.active
                     );
                 }
             }
         }
         Cmd::Audit { limit } => {
             let events = client.audit_events(limit).await?;
-            for e in events {
-                println!(
-                    "{} [{}] {:?} actor={} src={} target={} {}",
-                    e.ts.to_rfc3339(),
-                    e.action,
-                    e.outcome,
-                    e.actor,
-                    e.source,
-                    e.target,
-                    e.detail.unwrap_or_default()
-                );
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&events)?);
+            } else {
+                for e in events {
+                    println!(
+                        "{} [{}] {:?} actor={} src={} target={} {}",
+                        e.ts.to_rfc3339(),
+                        e.action,
+                        e.outcome,
+                        e.actor,
+                        e.source,
+                        e.target,
+                        e.detail.unwrap_or_default()
+                    );
+                }
             }
         }
         Cmd::Maintenance { action } => {
@@ -458,6 +511,13 @@ async fn main() -> Result<()> {
                     anyhow::bail!("restore replaces the current stopped-cell disk; review the snapshot and pass --confirm");
                 }
                 println!("{}", serde_json::to_string_pretty(&client.restore_snapshot(&cell, &id).await?)?);
+            }
+            SnapshotCmd::Delete { cell, id, confirm } => {
+                if !confirm {
+                    anyhow::bail!("deletion permanently removes this named snapshot; review the snapshot and pass --confirm");
+                }
+                client.delete_snapshot(&cell, &id).await?;
+                println!("{}", serde_json::json!({"deleted": true, "cell_name": cell, "snapshot_id": id}));
             }
         },
         Cmd::Token { action } => match action {

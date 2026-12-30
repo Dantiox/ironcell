@@ -25,6 +25,9 @@ All management interfaces (`ironcellctl`, `ironcell-tui`, and remote host client
 |---|---|---|---|
 | `GET` | `/v1/health` | Public | Liveness check (`{"status":"ok","version":"..."}`). |
 | `GET` | `/v1/status` | Viewer | Node summary, uptime, TLS fingerprint, KVM & QEMU-free checks. |
+| `GET` | `/v1/metrics` | Viewer | Aggregate logical node allocations, capacity limits, workload totals, maintenance/persistence status; see [metrics](METRICS.md). |
+| `GET` | `/v1/metrics/prometheus` | Viewer | Prometheus text-format aggregate gauges, no public scrape endpoint. |
+| `GET` | `/v1/diagnostics` | Viewer | Read-only workload preflight checks with pass/warn/fail/unknown results; see [diagnostics](DIAGNOSTICS.md). |
 | `GET` | `/v1/maintenance` | Viewer | Inspect the durable admission freeze and deferred recovery status. |
 | `POST` | `/v1/maintenance` | Admin | Enable or disable maintenance with `{"enabled":true/false}`. See [maintenance workflow](MAINTENANCE.md). |
 | `GET` | `/v1/cells` | Viewer | List all Cloud Hypervisor microVM cells. |
@@ -32,6 +35,10 @@ All management interfaces (`ironcellctl`, `ironcell-tui`, and remote host client
 | `POST` | `/v1/cells/{name}/start` | Operator | Start an existing stopped/degraded cell. |
 | `POST` | `/v1/cells/{name}/stop` | Operator | Gracefully stop a running cell. |
 | `DELETE` | `/v1/cells/{name}` | Admin | Stop cell, remove nftables rules, delete VM disk and containers. |
+| `GET` | `/v1/cells/{name}/snapshots` | Admin | List local named snapshots (including by known deleted cell name). |
+| `POST` | `/v1/cells/{name}/snapshots/{snapshot}` | Admin | Create a same-cell offline snapshot, honoring configured retention caps (`201`). |
+| `POST` | `/v1/cells/{name}/snapshots/{snapshot}/restore` | Admin | Verify and restore the stopped cell's disk; retain previous disk. |
+| `DELETE` | `/v1/cells/{name}/snapshots/{snapshot}` | Admin | Explicitly remove only the named snapshot (`204`), not the active disk or recovery copy. See [snapshots](SNAPSHOTS.md). |
 | `GET` | `/v1/containers` | Viewer | List deployed containers and their placement explanation. |
 | `POST` | `/v1/containers` | Operator | Deploy a single container (triggers auto-placement + VM boot + DNAT). |
 | `POST` | `/v1/containers/batch` | Operator | Deploy a batch of containers (`{"containers": [...]}`). |

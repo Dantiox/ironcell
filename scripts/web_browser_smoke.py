@@ -187,6 +187,10 @@ def exercise_panel(cdp, admin_token, viewer_token):
         click("#confirm-accept")
 
     login(viewer_token)
+    navigate("metrics", "#metrics-allocation")
+    cdp.wait(exists('[data-resource="cells"]'), "logical capacity rendered")
+    navigate("diagnostics", "#diagnostics-checks")
+    cdp.wait(exists("[data-check-id]"), "node preflight checks rendered")
     navigate("credentials", "#view-content")
     cdp.wait("document.querySelector('#view-content')?.innerText.includes('requires an administrator credential')",
              "viewer denied credential administration")

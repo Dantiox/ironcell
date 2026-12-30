@@ -49,6 +49,8 @@ ironcellctl cell stop my-cell
 ironcellctl snapshot create my-cell before-update
 ironcellctl snapshot list my-cell
 ironcellctl snapshot restore my-cell before-update --confirm
+# Later, explicitly remove only the named snapshot.
+ironcellctl snapshot delete my-cell before-update --confirm
 ```
 
 These administrator-only operations use the existing cell's private local
@@ -59,3 +61,21 @@ stopped cell's current disk; the previous disk is retained as a recovery copy.
 The server verifies the snapshot and same-cell metadata before replacing it.
 Do not start a cell until you have checked the restore result and retained
 recovery information.
+
+
+## Node metrics and diagnostics
+
+These read-only commands accept viewer, operator, or administrator credentials
+and use the same local Unix socket or verified HTTPS connection as other commands.
+
+```sh
+ironcellctl metrics
+ironcellctl --json metrics
+ironcellctl diagnostics
+ironcellctl --json diagnostics
+```
+
+Metrics report logical allocation reservations (including failed and stopped
+cells), not the host's measured CPU, memory, or disk use. Diagnostics perform
+bounded read-only preflight checks; a passing result is not proof of upgrade
+safety, verified boot, or successful workload startup.

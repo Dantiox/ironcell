@@ -8,6 +8,9 @@ sed -e "s|/usr/bin/cloud-hypervisor|$PWD/dist/bin/cloud-hypervisor|" \
     -e "s|/usr/bin/ch-remote|$PWD/dist/bin/ch-remote|" \
     -e "s|/usr/share/ironcell/guest|$PWD/dist/guest|g" \
     -e 's/0.0.0.0:9443/127.0.0.1:9443/;s/listen_tcp = false/listen_tcp = true/' config/config.toml >/etc/ironcell/config.toml
+# Use an intentionally small snapshot count cap to test real admission.
+sed -i 's/^max_snapshots_per_cell = 4$/max_snapshots_per_cell = 1/' /etc/ironcell/config.toml
+grep -qx 'max_snapshots_per_cell = 1' /etc/ironcell/config.toml
 # Exercise prerouting from an isolated peer, without publishing any service externally.
 ip netns add client
 ip link add ic-host type veth peer name ic-peer netns client
@@ -86,6 +89,12 @@ ctl cell stop iso-db
 # The local offline snapshot must preserve the stopped VM's disk and workload identity.
 ctl snapshot create iso-db data-test | jq -e '.snapshot_id == "data-test" and (.sha256 | length == 64)'
 ctl snapshot list iso-db | jq -e 'length == 1 and .[0].snapshot_id == "data-test"'
+if ctl snapshot create iso-db quota-test >/tmp/ironcell-snapshot-limit.json 2>/tmp/ironcell-snapshot-limit.err; then
+  echo "Snapshot count cap was not enforced" >&2
+  exit 1
+fi
+grep -q '409' /tmp/ironcell-snapshot-limit.err
+ctl snapshot list iso-db | jq -e 'length == 1 and .[0].snapshot_id == "data-test"'
 ctl cell start iso-db
 for i in {1..30}; do
   ip netns exec client pg_isready -h 192.0.2.1 -p 5432 && break
@@ -103,6 +112,14 @@ for i in {1..30}; do
 done
 db_query 'SELECT value FROM recovery_test' | grep -x 42
 echo "Offline snapshot and restore recovered PostgreSQL data"
+# Removing the named snapshot must not affect the restored disk or its
+# retained recovery copy. Verify the running database before proceeding.
+ctl snapshot delete iso-db data-test --confirm | jq -e '.deleted == true'
+ctl snapshot list iso-db | jq -e 'length == 0'
+test -f /var/lib/ironcell/vms/iso-db/recovery-*/rootfs.ext4
+db_query 'SELECT value FROM recovery_test' | grep -x 42
+ctl metrics | jq -e '.allocation.cells.used == 3 and .cells.running == 3 and .containers.running == 4 and .ports.active == 4'
+ctl diagnostics | jq -e '(.ready_for_workloads | type == "boolean") and (.checks | length > 0)'
 ctl stack /tmp/stack.toml
 ctl ports | jq -e 'length == 4 and all(.active)'
 ctl container list | jq -e 'length == 4 and all(.state == "running")'

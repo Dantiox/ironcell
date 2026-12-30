@@ -8,6 +8,8 @@ use anyhow::{bail, Context, Result};
 use ironcell_core::auth::normalize_fingerprint;
 use ironcell_core::credentials::{CredentialId, CredentialMetadata, IssueCredentialRequest, IssuedCredential};
 use ironcell_core::management::{MaintenanceStatus, MaintenanceRequest, SnapshotMetadata, SnapshotRestore};
+use ironcell_core::metrics::NodeMetrics;
+use ironcell_core::diagnostics::NodeDiagnostics;
 use ironcell_core::{
     AuditEvent, BatchDeployRequest, BatchDeployResponse, CellInfo, ContainerInfo,
     CreateCellRequest, DeployContainerRequest, GuestContainerSummary, GuestLogsResponse,
@@ -190,6 +192,14 @@ impl ApiClient {
         self.request("DELETE", &format!("/v1/auth/credentials/{id}"), Option::<&()>::None).await
     }
 
+    pub async fn metrics(&self) -> Result<NodeMetrics> {
+        self.request("GET", "/v1/metrics", Option::<&()>::None).await
+    }
+
+    pub async fn diagnostics(&self) -> Result<NodeDiagnostics> {
+        self.request("GET", "/v1/diagnostics", Option::<&()>::None).await
+    }
+
     pub async fn maintenance_status(&self) -> Result<MaintenanceStatus> {
         self.request("GET", "/v1/maintenance", Option::<&()>::None).await
     }
@@ -213,6 +223,12 @@ impl ApiClient {
         ironcell_core::validate_cell_name(cell)?;
         ironcell_core::validate_cell_name(id)?;
         self.request("POST", &format!("/v1/cells/{cell}/snapshots/{id}/restore"), Option::<&()>::None).await
+    }
+
+    pub async fn delete_snapshot(&self, cell: &str, id: &str) -> Result<()> {
+        ironcell_core::validate_cell_name(cell)?;
+        ironcell_core::validate_cell_name(id)?;
+        self.request("DELETE", &format!("/v1/cells/{cell}/snapshots/{id}"), Option::<&()>::None).await
     }
 
     // Internal helpers for host daemon -> guest agent calls.

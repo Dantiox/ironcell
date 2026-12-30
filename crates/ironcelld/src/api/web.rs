@@ -11,6 +11,7 @@ const STYLE: &[u8] = include_bytes!("../../web/style.css");
 const APP: &[u8] = include_bytes!("../../web/app.js");
 const WORKLOADS: &[u8] = include_bytes!("../../web/workloads.js");
 const SETTINGS: &[u8] = include_bytes!("../../web/settings.js");
+const STORE: &[u8] = include_bytes!("../../web/store.js");
 
 fn static_response(content_type: &'static str, bytes: &'static [u8]) -> Response {
     Response::builder()
@@ -40,6 +41,9 @@ async fn workloads() -> Response {
 async fn settings() -> Response {
     static_response("text/javascript; charset=utf-8", SETTINGS)
 }
+async fn store() -> Response {
+    static_response("text/javascript; charset=utf-8", STORE)
+}
 
 /// Explicit route allowlist: there is intentionally no directory server,
 /// wildcard, fallback to HTML, or user-supplied path.
@@ -54,6 +58,7 @@ where
         .route("/admin/app.js", get(app))
         .route("/admin/workloads.js", get(workloads))
         .route("/admin/settings.js", get(settings))
+        .route("/admin/store.js", get(store))
 }
 
 #[cfg(test)]
@@ -131,7 +136,7 @@ mod tests {
             .unwrap()
     }
 
-    const ASSETS: [(&str, &str, &[u8]); 6] = [
+    const ASSETS: [(&str, &str, &[u8]); 7] = [
         ("/admin", "text/html; charset=utf-8", INDEX),
         ("/admin/", "text/html; charset=utf-8", INDEX),
         ("/admin/style.css", "text/css; charset=utf-8", STYLE),
@@ -146,6 +151,7 @@ mod tests {
             "text/javascript; charset=utf-8",
             SETTINGS,
         ),
+        ("/admin/store.js", "text/javascript; charset=utf-8", STORE),
     ];
 
     #[tokio::test]

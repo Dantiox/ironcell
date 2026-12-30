@@ -112,6 +112,9 @@ async fn inventory(client: &ApiClient, new_deploy: bool) -> Result<Vec<GuestCont
     if new_deploy && health["fixed_pids_limit"] != ironcell_core::FIXED_WORKLOAD_PIDS_LIMIT {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "guest does not support the fixed workload PID limit; update/recreate guest before new deployment".into()));
     }
+    if new_deploy && health["vendor_seccomp_policy"] != ironcell_core::VENDOR_SECCOMP_POLICY_VERSION {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "guest does not support the fixed vendor seccomp policy; update/recreate guest before new deployment".into()));
+    }
     let records = tokio::time::timeout(
         Duration::from_secs(10),
         client.request_with_response_limit::<(), Vec<GuestContainerSummary>>(
@@ -452,6 +455,7 @@ mod tests {
         named_volume_capability: Arc<AtomicU8>,
         minimal_capability_version: Arc<AtomicU8>,
         fixed_pids_limit: Arc<std::sync::atomic::AtomicU16>,
+        vendor_seccomp_policy: Arc<AtomicU8>,
         volume_requests: Arc<Mutex<Vec<Vec<String>>>>,
         observe_volume_fence: Arc<Mutex<Option<PathBuf>>>,
     }
@@ -459,6 +463,7 @@ mod tests {
         let version = mock.named_volume_capability.load(Ordering::SeqCst);
         let minimal = mock.minimal_capability_version.load(Ordering::SeqCst);
         let pids = mock.fixed_pids_limit.load(Ordering::SeqCst);
+        let seccomp = mock.vendor_seccomp_policy.load(Ordering::SeqCst);
         let mut report = serde_json::json!({"status":"ok","admission_inventory":1});
         if version != 0 { report["named_volume_mounts"] = serde_json::json!(version); }
         if minimal != 0 { report["minimal_capabilities"] = serde_json::json!(minimal); }
@@ -466,6 +471,11 @@ mod tests {
             report["fixed_pids_limit"] = serde_json::json!("512");
         } else if pids != 0 {
             report["fixed_pids_limit"] = serde_json::json!(pids);
+        }
+        if seccomp == u8::MAX {
+            report["vendor_seccomp_policy"] = serde_json::json!("1");
+        } else if seccomp != 0 {
+            report["vendor_seccomp_policy"] = serde_json::json!(seccomp);
         }
         Json(report)
     }
@@ -545,6 +555,7 @@ mod tests {
         let mock = MockGuest::default();
         mock.minimal_capability_version.store(1, Ordering::SeqCst);
         mock.fixed_pids_limit.store(ironcell_core::FIXED_WORKLOAD_PIDS_LIMIT as u16, Ordering::SeqCst);
+        mock.vendor_seccomp_policy.store(ironcell_core::VENDOR_SECCOMP_POLICY_VERSION as u8, Ordering::SeqCst);
         let server = Router::new()
             .route("/guest/v1/health", get(guest_health))
             .route("/guest/v1/containers", get(guest_list).post(guest_run))
@@ -675,6 +686,41 @@ mod tests {
             r#"{"name":"fixed-pids","image":"alpine","placement":{"named":"test-cell"},"pids_limit":-1}"#).await;
         assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
         assert_eq!(mock.runs.load(Ordering::SeqCst), 0);
+        let result = request(app, "POST", "/v1/containers", body).await;
+        assert_eq!(result.status(), StatusCode::CREATED);
+        assert_eq!(mock.runs.load(Ordering::SeqCst), 1);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn fixed_vendor_seccomp_requires_exact_guest_capability_only_for_new_admission() {
+        let dir = TestDir::new();
+        let (state, mock, task) = fixture(&dir).await;
+        let app = build_router(state.clone(), true);
+        let body = r#"{"name":"fixed-seccomp","image":"alpine","placement":{"named":"test-cell"}}"#;
+        let client = ApiClient::new(
+            &format!("http://127.0.0.1:{}", state.cfg.runtime.guest_agent_port),
+            Some("fixture-guest-token".into()), None, None,
+        ).unwrap();
+        for version in [0, 2, u8::MAX] {
+            mock.vendor_seccomp_policy.store(version, Ordering::SeqCst);
+            let result = request(app.clone(), "POST", "/v1/containers", body).await;
+            assert_eq!(result.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(mock.runs.load(Ordering::SeqCst), 0);
+            let store = state.store.read().await;
+            assert!(store.pending_deployments.is_empty() && store.containers.is_empty());
+            drop(store);
+            assert!(inventory(&client, false).await.is_ok()); // legacy recovery is not fenced
+        }
+        mock.vendor_seccomp_policy.store(ironcell_core::VENDOR_SECCOMP_POLICY_VERSION as u8, Ordering::SeqCst);
+        for bad in [
+            r#"{"name":"fixed-seccomp","image":"alpine","placement":{"named":"test-cell"},"security_opt":"seccomp=unconfined"}"#,
+            r#"{"name":"fixed-seccomp","image":"alpine","placement":{"named":"test-cell"},"seccomp_profile":"/tmp/custom"}"#,
+            r#"{"name":"fixed-seccomp","image":"alpine","placement":{"named":"test-cell"},"systemd":true}"#,
+        ] {
+            assert_eq!(request(app.clone(), "POST", "/v1/containers", bad).await.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(mock.runs.load(Ordering::SeqCst), 0);
+        }
         let result = request(app, "POST", "/v1/containers", body).await;
         assert_eq!(result.status(), StatusCode::CREATED);
         assert_eq!(mock.runs.load(Ordering::SeqCst), 1);

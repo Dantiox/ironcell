@@ -30,6 +30,7 @@ use tokio::process::Command;
 use tower_http::limit::RequestBodyLimitLayer;
 use tracing::{info, warn};
 
+mod security;
 mod volumes;
 
 #[derive(Parser, Debug)]
@@ -54,6 +55,9 @@ struct AppState {
     /// the agent. Without pids, keep existing lifecycle/recovery available
     /// but do not advertise or accept the new workload policy.
     pids_controller_ready: bool,
+    /// The fixed vendor profile and guest kernel filter metadata passed
+    /// preflight. Existing workload lifecycle remains available otherwise.
+    vendor_seccomp_ready: bool,
     /// Serialize guest mutations with the inventory read used for admission
     /// and explicit reconciliation of uncertain host deployment requests.
     mutation_lock: Arc<tokio::sync::Mutex<()>>,
@@ -80,6 +84,7 @@ async fn main() -> Result<()> {
         token_hash: Arc::new(token_hash),
         listen_port,
         pids_controller_ready: pids_controller_ready(),
+        vendor_seccomp_ready: security::available(),
         mutation_lock: Default::default(),
     };
 
@@ -185,6 +190,9 @@ async fn health(headers: HeaderMap, State(state): State<AppState>) -> Response {
     // evidence about the kernel cgroup of an already-created container.
     if state.pids_controller_ready {
         report["fixed_pids_limit"] = serde_json::json!(ironcell_core::FIXED_WORKLOAD_PIDS_LIMIT);
+    }
+    if state.vendor_seccomp_ready {
+        report["vendor_seccomp_policy"] = serde_json::json!(ironcell_core::VENDOR_SECCOMP_POLICY_VERSION);
     }
     Json(report).into_response()
 }
@@ -299,6 +307,10 @@ fn podman_run_command(
     cmd.arg("run").arg("-d").arg("--log-driver=k8s-file").arg("--network=pasta");
     cmd.arg("--name").arg(&req.name);
     cmd.arg("--security-opt=no-new-privileges");
+    cmd.arg(format!("--security-opt=seccomp={}", security::VENDOR_SECCOMP_PROFILE));
+    // Podman auto-systemd mode can mount the cgroup-v2 hierarchy writable.
+    // These are application containers, not privileged system containers.
+    cmd.arg("--systemd=false");
     cmd.arg("--cap-drop=ALL");
     // Fixed policy, not caller-configurable. Only podman run creates a new
     // container; stop/start/recovery of existing containers never recreate.
@@ -340,7 +352,18 @@ async fn run_container(
     let _guard = state.mutation_lock.lock().await;
     // Refuse new runs without a delegated pids controller. Existing
     // containers' start/stop/log/delete paths are deliberately unaffected.
-    if !state.pids_controller_ready || !pids_controller_ready() {
+    // Check both startup observations before either fixed-path recheck. This
+    // keeps old/unsupported guest refusal independent of other local probes.
+    if !state.vendor_seccomp_ready {
+        return Err(err_resp(StatusCode::SERVICE_UNAVAILABLE, "guest vendor seccomp policy unavailable for new workload".into()));
+    }
+    if !state.pids_controller_ready {
+        return Err(err_resp(StatusCode::SERVICE_UNAVAILABLE, "guest pids controller unavailable for new workload".into()));
+    }
+    if !security::available() {
+        return Err(err_resp(StatusCode::SERVICE_UNAVAILABLE, "guest vendor seccomp policy unavailable for new workload".into()));
+    }
+    if !pids_controller_ready() {
         return Err(err_resp(StatusCode::SERVICE_UNAVAILABLE, "guest pids controller unavailable for new workload".into()));
     }
     let mounts = volumes::prepare(&req.name, &claims).await
@@ -572,7 +595,7 @@ mod tests {
 
     #[tokio::test]
     async fn pid_capability_requires_guest_controller_and_refuses_new_run_before_podman() {
-        let mut state = AppState { token_hash: Arc::new(Some(hash_token("fixture"))), listen_port: 9444, pids_controller_ready: true, mutation_lock: Default::default() };
+        let mut state = AppState { token_hash: Arc::new(Some(hash_token("fixture"))), listen_port: 9444, pids_controller_ready: true, vendor_seccomp_ready: true, mutation_lock: Default::default() };
         let mut headers = HeaderMap::new();
         headers.insert(axum::http::header::AUTHORIZATION, "Bearer fixture".parse().unwrap());
         let response = health(headers.clone(), State(state.clone())).await;
@@ -589,6 +612,57 @@ mod tests {
         let request: GuestRunRequest = serde_json::from_value(serde_json::json!({
             "name":"fixed-limit", "image":"alpine"
         })).unwrap();
+        let result = run_container(headers, State(state), Ok(Json(request))).await;
+        assert!(matches!(result, Err(response) if response.status() == StatusCode::SERVICE_UNAVAILABLE));
+    }
+
+    #[test]
+    fn new_workload_vendor_seccomp_and_disabled_systemd_are_fixed_before_image() {
+        let request: GuestRunRequest = serde_json::from_value(serde_json::json!({
+            "name":"fixed-security", "image":"alpine",
+            "command":["echo", "--security-opt=seccomp=unconfined", "--systemd=always"],
+            "cap_add":[], "memory_mib":128, "vcpus":1
+        })).unwrap();
+        let cmd = podman_run_command(&request, None, &[]);
+        let args: Vec<_> = cmd.as_std().get_args().map(|arg| arg.to_str().unwrap()).collect();
+        let image = args.iter().position(|arg| *arg == "alpine").unwrap();
+        let options = &args[..image];
+        assert_eq!(options.iter().filter(|arg| arg.starts_with("--security-opt=seccomp=")).count(), 1);
+        assert!(options.contains(&"--security-opt=seccomp=/usr/share/containers/seccomp.json"));
+        assert!(options.contains(&"--systemd=false"));
+        assert!(options.contains(&"--security-opt=no-new-privileges"));
+        assert!(!options.iter().any(|arg| arg.contains("unconfined") || arg.contains("unmask")));
+        assert_eq!(&args[image + 1..], &["echo", "--security-opt=seccomp=unconfined", "--systemd=always"]);
+        for request in [
+            serde_json::json!({"name":"fixed-security", "image":"alpine", "security_opt":"seccomp=unconfined"}),
+            serde_json::json!({"name":"fixed-security", "image":"alpine", "seccomp_profile":"/tmp/custom.json"}),
+            serde_json::json!({"name":"fixed-security", "image":"alpine", "systemd":true}),
+        ] {
+            assert!(serde_json::from_value::<GuestRunRequest>(request).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn seccomp_capability_refuses_unsupported_new_run_without_live_probes() {
+        let mut state = AppState { token_hash: Arc::new(Some(hash_token("fixture"))), listen_port: 9444, pids_controller_ready: true, vendor_seccomp_ready: true, mutation_lock: Default::default() };
+        let mut headers = HeaderMap::new();
+        headers.insert(axum::http::header::AUTHORIZATION, "Bearer fixture".parse().unwrap());
+        let reply = health(headers.clone(), State(state.clone())).await;
+        let bytes = axum::body::to_bytes(reply.into_body(), 4096).await.unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(report["vendor_seccomp_policy"], ironcell_core::VENDOR_SECCOMP_POLICY_VERSION);
+        state.vendor_seccomp_ready = false;
+        let reply = health(headers.clone(), State(state.clone())).await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(reply.into_body(), 4096).await.unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(report.get("vendor_seccomp_policy").is_none());
+        assert_eq!(report["admission_inventory"], 1);
+        let request: GuestRunRequest = serde_json::from_value(serde_json::json!({
+            "name":"fixed-security", "image":"alpine"
+        })).unwrap();
+        // Startup capability absent: return before fixed-path probes or
+        // volume creation/Podman. No real /proc, /sys or runtime access.
         let result = run_container(headers, State(state), Ok(Json(request))).await;
         assert!(matches!(result, Err(response) if response.status() == StatusCode::SERVICE_UNAVAILABLE));
     }
@@ -621,18 +695,18 @@ mod tests {
 
     #[tokio::test]
     async fn readiness_requires_provisioned_guest_identity() {
-        let state = AppState { token_hash: Arc::new(Some(hash_token("fixture"))), listen_port: 9444, pids_controller_ready: true, mutation_lock: Default::default() };
+        let state = AppState { token_hash: Arc::new(Some(hash_token("fixture"))), listen_port: 9444, pids_controller_ready: true, vendor_seccomp_ready: true, mutation_lock: Default::default() };
         let mut headers = HeaderMap::new();
         assert_eq!(health(headers.clone(), State(state.clone())).await.status(), StatusCode::UNAUTHORIZED);
         headers.insert(axum::http::header::AUTHORIZATION, "Bearer fixture".parse().unwrap());
         assert_eq!(health(headers.clone(), State(state)).await.status(), StatusCode::OK);
-        let missing = AppState { token_hash: Arc::new(None), listen_port: 9444, pids_controller_ready: true, mutation_lock: Default::default() };
+        let missing = AppState { token_hash: Arc::new(None), listen_port: 9444, pids_controller_ready: true, vendor_seccomp_ready: true, mutation_lock: Default::default() };
         assert_eq!(health(headers, State(missing)).await.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]
     async fn volume_observation_rejects_unauthorized_invalid_and_busy_before_podman() {
-        let state = AppState { token_hash: Arc::new(Some(hash_token("fixture"))), listen_port: 9444, pids_controller_ready: true, mutation_lock: Default::default() };
+        let state = AppState { token_hash: Arc::new(Some(hash_token("fixture"))), listen_port: 9444, pids_controller_ready: true, vendor_seccomp_ready: true, mutation_lock: Default::default() };
         let mut headers = HeaderMap::new();
         let request = || Ok(Json(GuestVolumeObservationRequest { volumes: vec!["claim:/data".into()] }));
         let response = observe_volumes(headers.clone(), State(state.clone()), Path("owner".into()), request()).await;
@@ -651,7 +725,7 @@ mod tests {
 
     #[tokio::test]
     async fn privileged_workload_rejected_before_podman_invocation() {
-        let state = AppState { token_hash: Arc::new(Some(hash_token("fixture"))), listen_port: 9444, pids_controller_ready: true, mutation_lock: Default::default() };
+        let state = AppState { token_hash: Arc::new(Some(hash_token("fixture"))), listen_port: 9444, pids_controller_ready: true, vendor_seccomp_ready: true, mutation_lock: Default::default() };
         let mut headers = HeaderMap::new();
         headers.insert(axum::http::header::AUTHORIZATION, "Bearer fixture".parse().unwrap());
         let request: GuestRunRequest = serde_json::from_value(serde_json::json!({

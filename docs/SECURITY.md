@@ -73,9 +73,10 @@ image supports it. An explicit `USER[:GROUP]` accepts bounded names or
 numeric IDs; no host paths, options or control characters are accepted.
 This is not true rootless Podman: the agent runs in its guest's user
 namespace with guest root mapped to UID 0. Container root filesystems
-remain writable by default, and the Podman distribution's ordinary
-seccomp/mask/label defaults are used rather than a separately verified
-custom policy. The outer Cloud Hypervisor guest boundary and host security
+remain writable by default. Newly created workloads explicitly select the
+packaged Fedora vendor seccomp profile, disable Podman's automatic systemd
+mode, and retain the runtime's default mask/label behavior rather than
+accept a caller-provided custom policy. The outer Cloud Hypervisor guest boundary and host security
 policy remain distinct. Arbitrary workload images are not automatically
 signature-verified by IronCell; the host OS signing policy is not proof
 of workload image authenticity.
@@ -104,3 +105,41 @@ recreated or retroactively claimed as limited; start/stop, inventory,
 reconciliation and explicit deletion retain their existing paths even on
 older guests. PID cgroup limits bound tasks (including threads), not memory,
 CPU, disk usage or the guest agent itself.
+
+Newly created workloads use fixed
+`--security-opt=seccomp=/usr/share/containers/seccomp.json` and
+`--systemd=false`. The latter prevents an image init command from
+automatically enabling Podman's systemd mode, which can create additional
+mounts and leave the cgroup-v2 hierarchy writable. Systemd-dependent images
+are not silently retried with that exception enabled. No caller-defined
+seccomp profile, unconfined setting, mask/unmask, or systemd flag is accepted.
+Legacy containers are not recreated or changed.
+
+The guest observes the packaged vendor profile at its fixed path (regular
+root-owned, not group/world writable, bounded read, nonempty duplicate-free
+JSON deny-default profile with syscall rules) and the kernel's available
+seccomp filter actions. It advertises authenticated
+`vendor_seccomp_policy: 1` for the newly created workload policy only after
+those preflights. The node requires the exact capability before new durable
+admission/guest POST, and the guest rechecks the vendor profile/kernel
+metadata before any volume or new container creation. Existing inventory,
+lifecycle and explicit recovery remain available. Neither the file sanity
+check nor health is a cryptographic provenance proof, a custom syscall
+allowlist, or evidence that a specific old/new container's kernel filter
+is active. The trusted guest OS owns the profile; Podman/libseccomp parse
+and apply its complete semantics. A real KVM fixture must observe seccomp
+filter mode and filters, read-only proc/sys/cgroup mounts, and a known
+masked object without reading sensitive proc contents. Missing kernel paths
+are unknown, not proof of masking; default mask paths are not replaced.
+No SELinux-in-guest or full syscall policy claim follows from these checks.
+
+The observed Fedora 45 guest in green KVM run 52821288626 contained
+Podman 6.2.1, containers-common 0.70.0 and libseccomp 2.6.1 (guest build
+evidence artifact 18270562139). See upstream
+[Podman 6.2.1 run](https://docs.podman.io/en/v6.2.1/markdown/podman-run.1.html)
+and [Fedora containers-common file list](https://packages.fedoraproject.org/pkgs/containers-common/containers-common/fedora-45-updates.html)
+for the vendor path and systemd/default mask semantics. The matching
+[upstream common v0.70.0 profile](https://github.com/podman-container-tools/container-libs/blob/common/v0.70.0/common/pkg/seccomp/seccomp.json)
+uses a deny-by-default ERRNO action; its exact distro-packaged bytes are not
+in this inventory. This is a package inventory observation, not a measured
+runtime filter from that earlier run.

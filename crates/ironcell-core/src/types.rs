@@ -102,6 +102,10 @@ pub const MINIMAL_CAPABILITIES_VERSION: u64 = 1;
 /// guest health capability advertises this exact value; it is not a request option.
 pub const FIXED_WORKLOAD_PIDS_LIMIT: u64 = 512;
 
+/// Guest capability version for the fixed packaged vendor seccomp profile
+/// and disabled automatic systemd mode on new Podman containers.
+pub const VENDOR_SECCOMP_POLICY_VERSION: u64 = 1;
+
 /// Explicitly requested, allowlisted capabilities; none are granted by IronCell by default.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]

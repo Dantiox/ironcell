@@ -1,0 +1,16 @@
+[Unit]
+Description=IronCell privileged host update request socket
+Documentation=file:/usr/share/doc/ironcell/OS-UPDATE.md
+
+[Socket]
+ListenStream=/run/ironcell-host-updater.sock
+Accept=yes
+SocketUser=root
+SocketGroup=root
+SocketMode=0600
+RemoveOnStop=yes
+MaxConnections=4
+Backlog=8
+
+[Install]
+WantedBy=sockets.target

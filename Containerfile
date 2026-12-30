@@ -115,12 +115,20 @@ COPY scripts/ironcell-network-up.sh /usr/libexec/ironcell-network-up
 RUN chmod 0755 /usr/libexec/ironcell-network-up
 COPY systemd/ironcelld.service /usr/lib/systemd/system/ironcelld.service
 COPY systemd/ironcell-network.service /usr/lib/systemd/system/ironcell-network.service
+# Root-only socket activation isolates actual bootc operations from the
+# existing restricted ironcelld service; never relax its sandbox.
+COPY --chmod=0644 scripts/ironcell-host-update.py /usr/libexec/ironcell-host-update.py
+COPY --chmod=0644 systemd/ironcell-host-updater.socket /usr/lib/systemd/system/
+COPY --chmod=0644 systemd/ironcell-host-updater@.service /usr/lib/systemd/system/
 COPY rootfs/usr/lib/tmpfiles.d/ironcell.conf /usr/lib/tmpfiles.d/ironcell.conf
 
 # Enable IronCell services and open API port 9443/tcp in firewalld if configured.
+# Mask only known competing automatic OS update units in NEW images;
+# managed staging requires an explicit later reboot by the operator.
 RUN set -euo pipefail \
     && chmod 0600 /etc/ironcell/config.toml \
-    && systemctl enable ironcell-network.service ironcelld.service \
+    && systemctl enable ironcell-network.service ironcelld.service ironcell-host-updater.socket \
+    && systemctl mask bootc-fetch-apply-updates.timer bootc-fetch-apply-updates.service bootc-upgrade.timer bootc-upgrade.service rpm-ostreed-automatic.timer rpm-ostreed-automatic.service upgrade-on-boot.service \
     && if [ -d /usr/lib/firewalld/zones ]; then \
          mkdir -p /etc/firewalld/services; \
        fi \

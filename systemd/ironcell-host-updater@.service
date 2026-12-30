@@ -1,0 +1,21 @@
+[Unit]
+Description=IronCell privileged host update request
+Documentation=file:/usr/share/doc/ironcell/OS-UPDATE.md
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/usr/bin/python3 -I /usr/libexec/ironcell-host-update.py
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+StateDirectory=ironcell-host-updater
+StateDirectoryMode=0700
+UMask=0077
+TimeoutStartSec=25min
+TimeoutStopSec=30s
+KillMode=control-group
+# bootc must be able to stage the host deployment and bootloader metadata.
+# This separate fixed-command service is intentionally not the restricted
+# ironcelld API service. Never grant the API service these write privileges.

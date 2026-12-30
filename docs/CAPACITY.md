@@ -107,6 +107,17 @@ reuse of the pending workload name anywhere on the node, are blocked.
 Existing workload reservations and their normal reapply/stop behavior are
 unchanged. No port forward is published for an unconfirmed creation.
 
+The pending marker also holds the exact inactive DNAT intent identities
+(maximum 128 new automatic publication rules per workload) **before** any
+guest creation or firewall publication. Other workloads cannot reserve a
+pending host port. A request disconnected during publication may have
+installed a rule: the actual nft operation completes under a cancellation-safe
+port mutation lock before withdrawal can run. Pending deletion or cell
+stop/deletion withdraws every intended rule identity, even if its publication
+was not recorded as successful. Failed withdrawal never releases the pending
+reservation. On daemon restart, the managed firewall baseline also closes
+unpublished rules before API admission.
+
 The cell list exposes pending workload names as optional
 `pending_deployments` fields, alongside the normal recorded workload count;
 pending markers are not reported as successfully deployed containers.

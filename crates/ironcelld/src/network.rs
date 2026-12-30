@@ -107,7 +107,17 @@ async fn nft_batch(script: &str) -> Result<()> {
     let mut child = Command::new("nft").args(["-f", "-"])
         .stdin(std::process::Stdio::piped()).stderr(std::process::Stdio::inherit())
         .kill_on_drop(true).spawn().context("spawn nft")?;
-    child.stdin.take().context("nft stdin unavailable")?.write_all(script.as_bytes()).await?;
+    let write = match child.stdin.take() {
+        Some(mut stdin) => stdin.write_all(script.as_bytes()).await.context("write nft batch"),
+        None => Err(anyhow::anyhow!("nft stdin unavailable")),
+    };
+    if let Err(error) = write {
+        // Reap the child before a serialized port mutation releases its
+        // lock. A pipe error must not leave a late process racing cleanup.
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return Err(error);
+    }
     let status = child.wait().await?;
     anyhow::ensure!(status.success(), "nft atomic batch failed: {status}");
     Ok(())
@@ -274,10 +284,29 @@ add rule inet {t} published {iface} ct status dnat ip daddr {ip} {proto} dport {
 "#, proto=rule.protocol, host=rule.host_port, guest=rule.host_port))
 }
 
+// A caller can disconnect while nft is committing. Keep publication and
+// withdrawal ordered until the actual subprocess operation returns, even
+// when the initiating HTTP future is dropped.
+static PORT_MUTATION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn serialized_port_mutation<F, Fut>(operation: F) -> Result<()>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<()>> + Send + 'static,
+{
+    let guard = tokio::time::timeout(std::time::Duration::from_secs(10), PORT_MUTATION_LOCK.lock())
+        .await.context("managed port operation still in progress")?;
+    tokio::spawn(async move {
+        let _guard = guard;
+        operation().await
+    }).await.context("managed port operation task failed")?
+}
+
 /// Install both rules in one nft transaction (no partial DNAT publication).
 pub async fn apply_port_forward(cfg: &NetworkConfig, rule: &PortForwardRule) -> Result<()> {
     anyhow::ensure!(cfg.auto_port_forward, "automatic port forwarding is disabled");
-    nft_batch(&port_rules(cfg, rule)?).await
+    let script = port_rules(cfg, rule)?;
+    serialized_port_mutation(move || async move { nft_batch(&script).await }).await
 }
 
 /// Atomically remove exactly matching rules, not substring matches.
@@ -287,9 +316,12 @@ pub async fn remove_port_forward(cfg: &NetworkConfig, rule: &PortForwardRule) ->
     ironcell_core::validate::validate_container_name(&rule.container_name)?;
     anyhow::ensure!(matches!(rule.protocol.as_str(), "tcp" | "udp"), "invalid port protocol");
     let comment = format!("ic:{}:{}:{}:{}", rule.cell_name, rule.container_name, rule.protocol, rule.host_port);
-    let script = removal_batch(cfg, "inet", &["prerouting", "published"], &comment).await?;
-    if !script.is_empty() { nft_batch(&script).await?; }
-    Ok(())
+    let cfg = cfg.clone();
+    serialized_port_mutation(move || async move {
+        let script = removal_batch(&cfg, "inet", &["prerouting", "published"], &comment).await?;
+        if !script.is_empty() { nft_batch(&script).await?; }
+        Ok(())
+    }).await
 }
 
 async fn run_checked(bin: &str, args: &[&str]) -> Result<()> {
@@ -311,6 +343,36 @@ async fn run_checked(bin: &str, args: &[&str]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn canceled_publication_cannot_be_overtaken_by_pending_withdrawal() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        use tokio::sync::oneshot;
+        let published = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (finish_tx, finish_rx) = oneshot::channel();
+        let flag = published.clone();
+        let launching = tokio::spawn(serialized_port_mutation(move || async move {
+            entered_tx.send(()).unwrap();
+            finish_rx.await.unwrap();
+            flag.store(true, Ordering::SeqCst);
+            Ok(())
+        }));
+        entered_rx.await.unwrap();
+        // Simulate cancellation of deploy handler as the nft transaction
+        // is still in flight. Its actual work must keep the port lock.
+        launching.abort();
+        assert!(launching.await.unwrap_err().is_cancelled());
+        let flag = published.clone();
+        let mut cleanup = tokio::spawn(serialized_port_mutation(move || async move {
+            assert!(flag.swap(false, Ordering::SeqCst), "withdrawal overtook canceled publication");
+            Ok(())
+        }));
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(100), &mut cleanup).await.is_err());
+        finish_tx.send(()).unwrap();
+        cleanup.await.unwrap().unwrap();
+        assert!(!published.load(Ordering::SeqCst));
+    }
+
     /// Real nftables and packet-path test. Never execute in the host network
     /// namespace: caller must create a new unprivileged user+network namespace
     /// and supply the outer network namespace identifier as an explicit guard.

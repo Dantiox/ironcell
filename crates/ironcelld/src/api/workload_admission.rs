@@ -10,11 +10,13 @@ use axum::{
 use ironcell_client::ApiClient;
 use ironcell_core::{
     validate_container_name, workload_capacity::WorkloadUsage, AuditEvent, AuditOutcome, CellInfo,
-    CellState, GuestContainerSummary, GuestRunRequest, ProcessIdentity,
+    CellState, GuestContainerSummary, GuestRunRequest, PortForwardRule, ProcessIdentity,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::time::Duration;
+
+pub(super) const MAX_PENDING_PORT_INTENTS: usize = 128;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub(super) struct PendingDeployment {
@@ -22,6 +24,11 @@ pub(super) struct PendingDeployment {
     /// Needed to distinguish a verified new guest from the guest that may
     /// still be completing an ambiguous creation request.
     pub(super) vmm_identity: Option<ProcessIdentity>,
+    /// Exact managed DNAT identities that may be published after the guest
+    /// POST. Older pending records lack them; startup replaces the managed
+    /// firewall baseline before admitting requests from that legacy state.
+    #[serde(default)]
+    pub(super) port_intents: Vec<PortForwardRule>,
 }
 
 pub(super) fn check_existing(
@@ -177,7 +184,11 @@ pub(super) async fn reserve(
     name: &str,
     memory_mib: u64,
     vcpus: u32,
+    port_intents: &[PortForwardRule],
 ) -> Result<WorkloadUsage, (StatusCode, String)> {
+    if port_intents.len() > MAX_PENDING_PORT_INTENTS {
+        return Err((StatusCode::BAD_REQUEST, "too many port publication intents".into()));
+    }
     let records = inventory(client).await?;
     let projected = {
         let mut store = state.store.write().await;
@@ -208,6 +219,7 @@ pub(super) async fn reserve(
             PendingDeployment {
                 cell_name: cell.name.clone(),
                 vmm_identity: cell.process_identity.clone(),
+                port_intents: port_intents.to_vec(),
             },
         );
         projected
@@ -272,6 +284,14 @@ async fn cleanup_pending_checked(state: &AppState, name: &str) -> Result<(), (St
         ))?;
         (pending, cell, token)
     };
+    // A canceled deployment may already have published any of these
+    // identities. Remove them before clearing the pending admission marker,
+    // even if the guest cannot currently be reached. Failure is fail closed.
+    for rule in &pending.port_intents {
+        crate::network::remove_port_forward(&state.cfg.network, rule)
+            .await
+            .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "pending port withdrawal not confirmed; reservation retained".into()))?;
+    }
     if cell.state != CellState::Running {
         return Err((
             StatusCode::CONFLICT,
@@ -776,6 +796,51 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(mock.runs.load(Ordering::SeqCst), 1);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn pending_publication_intents_survive_ambiguity_and_failed_withdrawal() {
+        let dir = TestDir::new();
+        let (mut state, mock, task) = fixture(&dir).await;
+        // The invalid table fails validation before any nft command; do
+        // not touch the actual host's network in this regression fixture.
+        Arc::make_mut(&mut state.cfg).network.auto_port_forward = true;
+        Arc::make_mut(&mut state.cfg).network.nft_table = "invalid;table".into();
+        mock.mode.store(2, Ordering::SeqCst); // guest created but POST failed
+        let app = build_router(state.clone(), true);
+        let body = |name| serde_json::json!({
+            "name": name, "image":"alpine", "placement":{"named":"test-cell"},
+            "ports":[{"host_port":18080,"container_port":8080,"protocol":"tcp"}]
+        }).to_string();
+        let failed = request(app.clone(), "POST", "/v1/containers", &body("pending-port")).await;
+        assert_eq!(failed.status(), StatusCode::BAD_GATEWAY);
+        let durable = AppState::load_state(&state.cfg).unwrap();
+        let intents = &durable.pending_deployments["pending-port"].port_intents;
+        assert_eq!(intents.len(), 1);
+        assert_eq!(intents[0].host_port, 18080);
+        assert_eq!(intents[0].container_port, 8080);
+        assert_eq!(intents[0].cell_name, "test-cell");
+        assert_eq!(intents[0].container_name, "pending-port");
+        assert!(!intents[0].active);
+        // No other cell can re-reserve this potentially published port.
+        let conflict = request(app.clone(), "POST", "/v1/containers", &body("other-port")).await;
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        assert!(error_message(conflict).await.contains("host port is held"));
+        // Pending DELETE must not release name/port when nft withdrawal
+        // cannot be confirmed, even if guest removal would have succeeded.
+        let cleanup = request(app.clone(), "DELETE", "/v1/containers/pending-port", "").await;
+        assert_eq!(cleanup.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(error_message(cleanup).await.contains("pending port withdrawal not confirmed"));
+        assert_eq!(mock.records.lock().await.len(), 1);
+        assert_eq!(AppState::load_state(&state.cfg).unwrap().pending_deployments["pending-port"].port_intents.len(), 1);
+        // Corrupt persisted rule identity must not permit recovery with an
+        // arbitrary unrelated target/comment.
+        let path = state.cfg.state_dir.join("state.json");
+        let mut stored: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        stored["pending_deployments"]["pending-port"]["port_intents"][0]["container_name"] = serde_json::json!("unrelated");
+        std::fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
+        assert!(AppState::load_state(&state.cfg).is_err());
         task.abort();
     }
 

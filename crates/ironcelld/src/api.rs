@@ -120,14 +120,31 @@ fn read_state(path: &std::path::Path) -> anyhow::Result<PersistedState> {
         .context("invalid persisted IronCell state; refusing to initialize empty state")?;
     anyhow::ensure!(state.schema_version == STATE_SCHEMA_VERSION,
         "unsupported persisted state schema {}", state.schema_version);
+    let mut reserved_ports = state.port_forwards.iter()
+        .map(|rule| (rule.host_port, rule.protocol.as_str())).collect::<BTreeSet<_>>();
     for (name, pending) in &state.pending_deployments {
         anyhow::ensure!(
             validate_container_name(name).is_ok()
                 && validate_cell_name(&pending.cell_name).is_ok()
                 && state.cells.contains_key(&pending.cell_name)
-                && !state.containers.contains_key(name),
+                && !state.containers.contains_key(name)
+                && pending.port_intents.len() <= workload_admission::MAX_PENDING_PORT_INTENTS,
             "invalid pending deployment reservation; operator reconciliation required"
         );
+        let cell = &state.cells[&pending.cell_name];
+        for rule in &pending.port_intents {
+            anyhow::ensure!(
+                rule.cell_name == pending.cell_name && &rule.container_name == name
+                    && !rule.active && cell.ip_address.as_deref() == Some(rule.target_ip.as_str())
+                    && rule.target_ip.parse::<std::net::Ipv4Addr>().is_ok()
+                    && ironcell_core::validate_port_mapping(&ironcell_core::PortMapping {
+                        host_port: rule.host_port, container_port: rule.container_port,
+                        protocol: rule.protocol.clone(),
+                    }, ironcell_core::DEFAULT_API_PORT).is_ok()
+                    && reserved_ports.insert((rule.host_port, rule.protocol.as_str())),
+                "invalid or overlapping pending port reservation; operator reconciliation required"
+            );
+        }
     }
     Ok(state)
 }
@@ -610,8 +627,12 @@ async fn stop_cell(
         for container in store.containers.values_mut().filter(|c| c.cell_name == name) {
             container.state = "stopped".into();
         }
-        store.port_forwards.iter_mut().filter(|r| r.cell_name == name)
-            .map(|r| { r.active = false; r.clone() }).collect::<Vec<_>>()
+        let mut rules = store.port_forwards.iter_mut().filter(|r| r.cell_name == name)
+            .map(|r| { r.active = false; r.clone() }).collect::<Vec<_>>();
+        rules.extend(store.pending_deployments.values()
+            .filter(|pending| pending.cell_name == name)
+            .flat_map(|pending| pending.port_intents.iter().cloned()));
+        rules
     };
     let mut network_error = None;
     for rule in rules {
@@ -653,12 +674,15 @@ async fn delete_cell(
         let Some(c) = store.cells.get(&name).cloned() else {
             return json_err(StatusCode::NOT_FOUND, "cell not found", &meta.request_id);
         };
-        let rules: Vec<PortForwardRule> = store
+        let mut rules: Vec<PortForwardRule> = store
             .port_forwards
             .iter()
             .filter(|r| r.cell_name == name)
             .cloned()
             .collect();
+        rules.extend(store.pending_deployments.values()
+            .filter(|pending| pending.cell_name == name)
+            .flat_map(|pending| pending.port_intents.iter().cloned()));
         (c, rules)
     };
     if let Err(e) = stop_microvm(&state.cfg, &mut cell).await {
@@ -792,6 +816,11 @@ async fn deploy_checked(
                 (p.host_port == state.cfg.runtime.guest_agent_port && p.protocol == "tcp") {
                 return Err((StatusCode::BAD_REQUEST, "duplicate or reserved guest port".into()));
             }
+            if store.pending_deployments.values().flat_map(|pending| &pending.port_intents)
+                .any(|rule| rule.host_port == p.host_port && rule.protocol == p.protocol)
+            {
+                return Err((StatusCode::CONFLICT, "host port is held by an unfinished deployment; explicitly reconcile before reuse".into()));
+            }
             if let Some(conflict) = store.port_forwards.iter().find(|r| {
                 r.host_port == p.host_port
                     && r.protocol == p.protocol
@@ -818,6 +847,10 @@ async fn deploy_checked(
             AuditOutcome::Success, None,
         )).await;
         return Ok(result);
+    }
+
+    if state.cfg.network.auto_port_forward && body.ports.len() > workload_admission::MAX_PENDING_PORT_INTENTS {
+        return Err((StatusCode::BAD_REQUEST, "too many port publication intents".into()));
     }
 
     // Run automatic placement decision engine.
@@ -896,10 +929,22 @@ async fn deploy_checked(
     let url = format!("http://{target_ip}:{}", state.cfg.runtime.guest_agent_port);
     let client = ApiClient::new(&url, Some(guest_token), None, None)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    // Durable reservation before the external guest side effect; inventory
-    // and requested capacity are checked while mutations remain serialized.
+    // Durable reservation before the guest POST and any possible DNAT
+    // publication. The exact rule identities remain recoverable on cancel.
+    let mut new_rules: Vec<PortForwardRule> = body.ports.iter()
+        .filter(|_| state.cfg.network.auto_port_forward)
+        .map(|p| PortForwardRule {
+            host_port: p.host_port,
+            container_port: p.container_port,
+            protocol: p.protocol.clone(),
+            cell_name: cell.name.clone(),
+            target_ip: target_ip.clone(),
+            container_name: body.name.clone(),
+            active: false,
+        }).collect();
     let projected = workload_admission::reserve(
         state, &cell, &client, &body.name, body.memory_mib.unwrap_or(128), body.vcpus.unwrap_or(1),
+        &new_rules,
     ).await?;
     let guest_req = GuestRunRequest {
         name: body.name.clone(),
@@ -919,28 +964,17 @@ async fn deploy_checked(
     }
     let mut last_error = None;
 
-    // Configure nftables DNAT forwards automatically.
-    let mut new_rules = Vec::new();
-    for p in body.ports.iter().filter(|_| state.cfg.network.auto_port_forward) {
-        let mut rule = PortForwardRule {
-            host_port: p.host_port,
-            container_port: p.container_port,
-            protocol: p.protocol.clone(),
-            cell_name: cell.name.clone(),
-            target_ip: target_ip.clone(),
-            container_name: body.name.clone(),
-            active: false,
-        };
-        match apply_port_forward(&state.cfg.network, &rule).await {
+    // Publish only the already durable, reserved rule identities.
+    for rule in &mut new_rules {
+        match apply_port_forward(&state.cfg.network, rule).await {
             Ok(()) => rule.active = true,
             Err(e) => {
-                warn!(port = p.host_port, error = %e, "nftables port forward failed");
+                warn!(port = rule.host_port, error = %e, "nftables port forward failed");
                 if last_error.is_none() {
-                    last_error = Some(format!("port forward {} failed: {e}", p.host_port));
+                    last_error = Some(format!("port forward {} failed: {e}", rule.host_port));
                 }
             }
         }
-        new_rules.push(rule);
     }
 
     let req_mem = body.memory_mib.unwrap_or(128);

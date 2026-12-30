@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! GHCR public-only metadata session. No account credentials or redirect
-//! following. The anonymous token is scoped to one canonical repository
+//! following in manifest lookup. The separate config lookup permits only fixed CDN hosts.
+//! The anonymous token is scoped to one canonical repository
 //! and exists only during this bounded resolution, in process memory.
 use super::public_quay::{self, ManifestBytes, PublicRegistry, RegistryHttpStatus};
 use anyhow::{ensure, Context, Result};
@@ -115,8 +116,13 @@ pub struct GhcrResolution {
 }
 impl GhcrResolution {
     pub async fn parent(repo: &str, tag: &str) -> Result<(Self, ManifestBytes)> {
+        ensure!(public_quay::valid_tag(tag), "invalid public GHCR tag");
+        Self::start(repo, tag).await
+    }
+    async fn start(repo: &str, tag: &str) -> Result<(Self, ManifestBytes)> {
         ensure!(
-            public_quay::valid_repository(repo) && public_quay::valid_tag(tag),
+            public_quay::valid_repository(repo)
+                && (public_quay::valid_tag(tag) || public_quay::valid_digest(tag)),
             "invalid public GHCR selector"
         );
         // First request is anonymous and challenge target is never followed.
@@ -153,6 +159,25 @@ impl GhcrResolution {
         Ok(child)
     }
 }
+/// Exact digest selector only; no mutable tag lookup or credential forwarding
+/// to the config CDN. Authorization and parent selection remain caller policy.
+pub async fn inspect_exact(repo: &str, digest: &str) -> Result<public_quay::VerifiedConfig> {
+    ensure!(
+        public_quay::valid_digest(digest),
+        "invalid exact config manifest digest"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let (session, child) = GhcrResolution::start(repo, digest).await?;
+        ensure!(
+            child.digest == digest,
+            "GHCR manifest differs from exact requested digest"
+        );
+        public_quay::inspect_ghcr_config(&session.repository, &child, &session.token).await
+    })
+    .await
+    .context("exact config lookup timeout")?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

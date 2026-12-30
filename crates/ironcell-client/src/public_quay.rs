@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Strict metadata-only OCI manifest retrieval for the fixed public Quay
-//! and GHCR origins. No user URLs, redirects, private credentials, blobs or pull.
+//! and GHCR origins. No user URLs, private credentials, layer downloads or pull.
+//! Separate exact config inspection permits only reviewed CDN redirects.
 use anyhow::{ensure, Context, Result};
 use rustls::pki_types::ServerName;
 use sha2::{Digest, Sha256};
 use tokio::net::{lookup_host, TcpStream};
+
+mod config;
+pub use config::VerifiedConfig;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PublicRegistry {
@@ -104,7 +108,21 @@ async fn request_bytes(
                 && token.is_some_and(bearer_token_valid)),
         "invalid public registry credential scope"
     );
-    let host = registry.host();
+    request_host(registry.host(), path, accept, token, bound).await
+}
+
+// Only fixed registry hosts and a validated CDN target call this private primitive.
+async fn request_host(
+    host: &'static str,
+    path: &str,
+    accept: &str,
+    token: Option<&str>,
+    bound: usize,
+) -> Result<Vec<u8>> {
+    ensure!(
+        token.is_none() || host == PublicRegistry::Ghcr.host(),
+        "credential target refused"
+    );
     let tls = super::public_hub::tls_connector()?;
     // Resolve only the fixed public origin; connect to a vetted address
     // directly with the unchanged host used as the TLS SNI and Host.
@@ -219,6 +237,25 @@ pub async fn get_manifest(repo: &str, reference: &str) -> Result<ManifestBytes> 
     }
     Ok(manifest)
 }
+/// Exact digest selector only; caller separately establishes parent/platform
+/// selection and authorization before any future install policy.
+pub async fn inspect_exact(repo: &str, digest: &str) -> Result<VerifiedConfig> {
+    ensure!(valid_digest(digest), "invalid exact config manifest digest");
+    tokio::time::timeout(std::time::Duration::from_secs(16), async {
+        let child = get_manifest(repo, digest).await?;
+        config::inspect(PublicRegistry::Quay, repo, &child, None).await
+    })
+    .await
+    .context("exact config lookup timeout")?
+}
+pub(super) async fn inspect_ghcr_config(
+    repo: &str,
+    child: &ManifestBytes,
+    token: &str,
+) -> Result<VerifiedConfig> {
+    config::inspect(PublicRegistry::Ghcr, repo, child, Some(token)).await
+}
+
 pub(super) fn parse_manifest(bytes: &[u8]) -> Result<ManifestBytes> {
     ensure!(bytes.len() <= MAX_RESPONSE, "registry response too large");
     let split = bytes

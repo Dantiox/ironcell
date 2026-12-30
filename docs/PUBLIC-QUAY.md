@@ -111,3 +111,45 @@ so), run:
 This requests one fixed public Prometheus repository search page without
 starting a daemon, reading credentials, pulling a manifest or deploying
 anything.
+
+### Held exact config transport (no API or install activation)
+
+The client includes separate `public_quay::inspect_exact(repository, digest)`
+and `public_ghcr::inspect_exact(repository, digest)` metadata-only operations.
+They accept only canonical repository names and immutable manifest digests,
+not URLs, and return a small `VerifiedConfig` observation (config digest,
+byte count, declared-volume boolean). The caller must establish the parent
+index-to-child platform proof, actor and provider binding, install policy,
+and admission/rate limits separately. No routes or deployment behavior are
+changed by this transport.
+
+The exact child manifest's config descriptor must be a supported Docker
+or OCI image config, bounded to 128 KiB, with no external URL or embedded
+data. Raw config content must exactly match descriptor length and SHA-256,
+and declare Linux/amd64 with no incompatible platform variant. The runtime
+config must be an object; malformed or ambiguous volume declarations and
+case-folded aliases of security-relevant JSON fields are refused. A declared
+volume is only an observation; absence of a declaration does not prove that
+an application is stateless or safe.
+
+Only one absolute HTTPS redirect is allowed for config descriptor GETs,
+never for manifests, tokens, or arbitrary URLs. Documented Quay destinations
+are `cdn.quay.io` and `cdn01.quay.io` through `cdn06.quay.io`; the GHCR
+destination is `pkg-containers.githubusercontent.com`. A separate direct,
+public-IP-checked TLS connection sends no registry Authorization, cookies,
+or caller credentials to the CDN. No second redirect; no signed URLs,
+anonymous tokens or raw image config in output, storage, or logs. Unknown
+destinations or framing fail closed. Sources:
+[Red Hat registry CDN guidance](https://access.redhat.com/kb/7084334),
+[GitHub package domains](https://docs.github.com/en/actions/reference/runners/self-hosted-runners#accessible-domains-by-function),
+[OCI Distribution Specification](https://github.com/opencontainers/distribution-spec/blob/main/spec.md).
+
+The ignored opt-in test
+`cargo test --locked -p ironcell-client live_exact_quay_ghcr_config_metadata -- --ignored --nocapture`
+uses upstream NGINX unprivileged 1.28.0-alpine, a previously independently
+resolved Linux/amd64 child digest on each registry
+(`sha256:a6bd0e0995ab4723fb65068665f8016decb67dc6a6a32eddc415c7d1229cada6`).
+It reads only the exact manifest and config, no image layers; it requires
+public registry/CDN access and may later fail if the digest is removed.
+Matching digests across providers do not authorize a provider alias; they
+are not signature or runtime acceptance evidence.

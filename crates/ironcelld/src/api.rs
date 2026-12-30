@@ -487,7 +487,9 @@ async fn delete_cell(
         return json_err(StatusCode::CONFLICT, &e.to_string(), &meta.request_id);
     }
     for r in &rules_to_remove {
-        remove_port_forward(&state.cfg.network, r).await;
+        if let Err(e) = remove_port_forward(&state.cfg.network, r).await {
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string(), &meta.request_id);
+        }
     }
     if let Err(e) = delete_cell_storage(&state.cfg, &name).await {
         // Keep metadata, credentials and observed stop state if disk cleanup
@@ -848,7 +850,9 @@ async fn delete_container(
         (c, ip, tok, rules)
     };
     for r in &rules {
-        remove_port_forward(&state.cfg.network, r).await;
+        if let Err(e) = remove_port_forward(&state.cfg.network, r).await {
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string(), &meta.request_id);
+        }
     }
     if let Some(ip) = target_ip {
         if let Ok(client) = ApiClient::new(

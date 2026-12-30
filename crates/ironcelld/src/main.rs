@@ -27,7 +27,7 @@ use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::RwLock;
 use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
-use tracing::{info, warn};
+use tracing::info;
 
 #[derive(Parser, Debug)]
 #[command(name = "ironcelld", about = "IronCell hardened Cloud Hypervisor orchestrator daemon")]
@@ -50,12 +50,12 @@ async fn main() -> Result<()> {
     info!(node = %cfg.node_name, config = %args.config.display(), "starting ironcelld");
 
     // Validate durable state before network or authentication side effects.
-    let persisted = AppState::load_state(&cfg)?;
+    let mut persisted = AppState::load_state(&cfg)?;
 
-    // Best-effort bridge + nftables bootstrap (logs warning if unprivileged or missing tools).
-    if let Err(e) = ensure_bridge_and_nft(&cfg.network).await {
-        warn!(error = %e, "bridge/nftables setup incomplete (continuing in degraded network mode)");
-    }
+    // Do not admit workloads until enforcing network policy has been installed.
+    ensure_bridge_and_nft(&cfg.network).await.context("configure IronCell network policy")?;
+    // Never claim a prior port is active after a closed-baseline restart.
+    for rule in &mut persisted.port_forwards { rule.active = false; }
 
     let token_hash = ensure_bootstrap_token(&cfg).await?;
     let (tls_acceptor, fingerprint) = if cfg.api.listen_tcp {

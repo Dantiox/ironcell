@@ -40,6 +40,14 @@ Malformed persisted token hashes or partial certificate identities stop startup
 rather than replacing operator trust. Remote connection and per-IP rate-state
 limits provide bounded admission, not full DoS protection.
 
+The development branch initializes a single owned nft table, isolates TAP
+bridge ports, rejects new guest-to-host inbound traffic, and restricts new
+ingress to explicitly published ports. The initial policy closes previous
+publications at daemon restart rather than trusting persisted status; automated
+republication/reconciliation is still outstanding. It does not erase unrelated
+firewall tables or automatically open the management port in firewalld.
+The disposable Linux network-namespace fixture exercises actual nftables, isolated bridge ports and six allowed/denied TCP paths. Real Cloud Hypervisor guest packet tests remain required before release. Run `bash scripts/test-network-namespace.sh` on a Linux development host with unprivileged user namespaces.
+
 ## Known Alpha Limitations (Do Not Expose Directly to the Internet)
 
 - **No RBAC / multi-user accounts yet:** single admin Bearer token.

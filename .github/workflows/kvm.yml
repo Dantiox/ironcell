@@ -76,6 +76,7 @@ jobs:
           python3 -B scripts/test-kvm-benchmark.py
           python3 -B scripts/test-kvm-capability-status.py
           python3 -B scripts/test-kvm-pids-limit-check.py
+          python3 -B scripts/test-kvm-proc-profile.py
           browser="$(command -v google-chrome || command -v chromium)"
           test -x "$browser"
           sudo unshare -n env IRONCELL_OUTER_NETNS="$(readlink /proc/self/ns/net)" IRONCELL_WEB_BROWSER="$browser" PYTHONDONTWRITEBYTECODE=1 python3 scripts/smoke-api.py
@@ -181,7 +182,7 @@ jobs:
           - An immediate exit failed checked deployment and left no host port reservation.
           - Removing one web service preserved the other. Teardown cleared the inventory.
           - The exact NGINX unprivileged store preset served HTTP through the isolated peer, then cleaned up.
-          - A real non-root high-port workload had zero effective/permitted/bounding capabilities; an explicitly permitted low-port workload had only NET_BIND_SERVICE. Both had NoNewPrivs set, their actual cgroup v2 pids.max was 512, and they served HTTP.
+          - A real non-root high-port workload had zero effective/permitted/bounding capabilities; an explicitly permitted low-port workload had only NET_BIND_SERVICE. Both had NoNewPrivs set, actual Seccomp filter mode 2 and a positive filter count, cgroup v2 pids.max 512, exact readonly /proc/sys and /sys/fs/cgroup mounts, at least one masked proc object with the /dev/null character-device identity, and served HTTP.
           - A guest-local named volume retained exact bytes after workload deletion/recreation and cell stop/start; a different owner and non-isolated volume claims were rejected, then teardown removed the disk and port.
 
           The host was an Ubuntu runner. This test does not boot the Anaconda ISO.

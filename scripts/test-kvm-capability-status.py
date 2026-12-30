@@ -11,7 +11,7 @@ BIND = "0000000000000400"
 
 
 def status(mask, nnp="1"):
-    return f"Name:\tawk\nCapPrm:\t{mask}\nCapEff:\t{mask}\nCapBnd:\t{mask}\nNoNewPrivs:\t{nnp}\n"
+    return f"Name:\tawk\nCapPrm:\t{mask}\nCapEff:\t{mask}\nCapBnd:\t{mask}\nNoNewPrivs:\t{nnp}\nSeccomp:\t2\nSeccomp_filters:\t1\n"
 
 
 def valid(text, expected):
@@ -38,6 +38,16 @@ class CapabilityStatusTests(unittest.TestCase):
         self.assertFalse(valid(status(ZERO, "01"), ZERO))
         self.assertFalse(valid(status(ZERO).replace("NoNewPrivs:\t1\n", ""), ZERO))
         self.assertFalse(valid(status(ZERO) + "NoNewPrivs:\t1\n", ZERO))
+
+    def test_kernel_seccomp_mode_and_positive_filter_count_required(self):
+        text = status(ZERO)
+        self.assertTrue(valid(text.replace("Seccomp_filters:\t1", "Seccomp_filters:\t2"), ZERO))
+        for line, alternative in (("Seccomp:\t2\n", "Seccomp:\t0\n"),
+                                  ("Seccomp_filters:\t1\n", "Seccomp_filters:\t0\n")):
+            for changed in (text.replace(line, ""), text + line, text.replace(line, alternative)):
+                self.assertFalse(valid(changed, ZERO))
+        self.assertFalse(valid(text.replace("Seccomp_filters:\t1", "Seccomp_filters:\t-1"), ZERO))
+        self.assertFalse(valid(text.replace("Seccomp_filters:\t1", "Seccomp_filters:\tgarbage"), ZERO))
 
     def test_extra_capabilities_even_when_bind_requested_rejected(self):
         self.assertFalse(valid(status("0000000000000401"), BIND))

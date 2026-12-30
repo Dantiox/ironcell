@@ -502,22 +502,25 @@ echo "Named volume exact bytes retained after workload recreation and cell resta
 # Mandatory privilege regression, deliberately outside all 13 timing
 # windows. Use the same already-reviewed pinned BusyBox image, no new app
 # template or privileged/host setting. A successful HTTP response is emitted
-# only after actual in-workload /proc/self/status, UID and cgroup v2
-# pids.max checks pass. No fork bomb, process-count stress or configuration
-# mutation is used; both existing workloads must observe exactly 512.
+# only after actual in-workload /proc/self/status, UID, cgroup v2 pids.max,
+# exact readonly mount flags and fixed masked proc object checks pass.
+# No fork bomb, syscall probe, proc write or host configuration mutation.
 cap_awk=$(<scripts/kvm-capability-status.awk)
+cap_mount_awk=$(<scripts/kvm-mountinfo-profile.awk)
 cap_script=$(<scripts/kvm-pids-limit-check.sh)
 cap_script+=$'\n'
-cap_script+='test "$(id -u)" = "$1"; awk -v expected="$2" "$3" /proc/self/status; check_pids_limit /proc/self/cgroup /sys/fs/cgroup; mkdir -p /tmp/ironcell-cap-test; printf "ironcell-capability-profile-verified\n" >/tmp/ironcell-cap-test/index.html; exec /bin/busybox httpd -f -p "$4" -h /tmp/ironcell-cap-test'
+cap_script+=$(<scripts/kvm-proc-profile-check.sh)
+cap_script+=$'\n'
+cap_script+='test "$(id -u)" = "$1"; awk -v expected="$2" "$3" /proc/self/status; check_pids_limit /proc/self/cgroup /sys/fs/cgroup; check_mountinfo_profile /proc/self/mountinfo "$5"; check_masked_proc /proc /dev/null; mkdir -p /tmp/ironcell-cap-test; printf "ironcell-capability-profile-verified\n" >/tmp/ironcell-cap-test/index.html; exec /bin/busybox httpd -f -p "$4" -h /tmp/ironcell-cap-test'
 cap_probe() {
   local host_port=$1
   ip netns exec client curl --noproxy '*' --retry 5 --retry-connrefused --max-time 10 \
     --max-filesize 128 -fsS "http://192.0.2.1:$host_port/" | grep -Fxq 'ironcell-capability-profile-verified'
 }
-cap_zero=$(jq -cn --arg image "$volume_image" --arg script "$cap_script" --arg check "$cap_awk" '
+cap_zero=$(jq -cn --arg image "$volume_image" --arg script "$cap_script" --arg check "$cap_awk" --arg mount_check "$cap_mount_awk" '
   {name:"cap-zero",image:$image,placement:"isolated",vcpus:1,memory_mib:128,
    user:"1000:1000",ports:[{host_port:18100,container_port:8080,protocol:"tcp"}],
-   command:["/bin/sh","-ec",$script,"ironcell-cap-test","1000","0000000000000000",$check,"8080"]}')
+   command:["/bin/sh","-ec",$script,"ironcell-cap-test","1000","0000000000000000",$check,"8080",$mount_check]}')
 # Omit cap_add to exercise the actual zero-cap default. The fixture proves
 # a non-root process identity, not that the whole Podman engine is rootless.
 store_api /v1/containers "$cap_zero" 300 |
@@ -530,10 +533,10 @@ ctl container delete cap-zero
 # low-port test. Linux CAP_NET_BIND_SERVICE is bit 10 (0x400); no other
 # effective, permitted or bounding capability is accepted. Do not infer
 # missing-cap denial of port 80 from a guest's unprivileged-port sysctl.
-cap_bind=$(jq -cn --arg image "$volume_image" --arg script "$cap_script" --arg check "$cap_awk" '
+cap_bind=$(jq -cn --arg image "$volume_image" --arg script "$cap_script" --arg check "$cap_awk" --arg mount_check "$cap_mount_awk" '
   {name:"cap-bind",image:$image,placement:{named:"iso-cap-zero"},vcpus:1,memory_mib:128,
    user:"0:0",cap_add:["NET_BIND_SERVICE"],ports:[{host_port:18101,container_port:80,protocol:"tcp"}],
-   command:["/bin/sh","-ec",$script,"ironcell-cap-test","0","0000000000000400",$check,"80"]}')
+   command:["/bin/sh","-ec",$script,"ironcell-cap-test","0","0000000000000400",$check,"80",$mount_check]}')
 store_api /v1/containers "$cap_bind" 300 |
   jq -e --arg image "$volume_image" '.name == "cap-bind" and .image == $image
     and .cell_name == "iso-cap-zero" and .state == "running" and .last_error == null'
@@ -547,7 +550,7 @@ if nft list chain inet ironcell prerouting | grep -Eq 'dport (18100|18101) '; th
   echo "Capability fixture left a stale DNAT rule" >&2
   exit 1
 fi
-echo "Guest zero-cap non-root high-port and explicit NET_BIND_SERVICE low-port profiles verified with NoNewPrivs, pids.max=512 and real HTTP"
+echo "Guest zero-cap non-root high-port and explicit NET_BIND_SERVICE low-port profiles verified with NoNewPrivs, Seccomp mode 2, pids.max=512, readonly mount and masked-proc checks, and real HTTP"
 
 if [[ -n "$benchmark_log" ]]; then
   python3 -B scripts/kvm-benchmark.py write --acceptance-passed \

@@ -13,7 +13,17 @@ $1 == "NoNewPrivs:" {
     if (NF != 2 || ("x" $2) != "x1" || nnp++)
         failed = 1
 }
+$1 == "Seccomp:" {
+    if (NF != 2 || ("x" $2) != "x2" || seccomp++)
+        failed = 1
+}
+$1 == "Seccomp_filters:" {
+    if (NF != 2 || $2 !~ /^[1-9][0-9]*$/ || filters++)
+        failed = 1
+}
 END {
-    if (failed || caps != 3 || nnp != 1)
+    # The pinned modern kernel must expose both. Do not silently claim
+    # filter-count verification if a different kernel hides the field.
+    if (failed || caps != 3 || nnp != 1 || seccomp != 1 || filters != 1)
         exit 1
 }

@@ -44,6 +44,49 @@ A missing, corrupt, duplicate, unexpected, path-traversing, or symlinked
 manifest/asset entry fails closed. For installed guest assets, the evidence is
 under `/usr/share/ironcell/guest/`.
 
+## Host OCI build evidence
+
+The host OCI build resolves the current Containerfile secureblue tag for
+linux/amd64, passes the observed immutable manifest digest to FROM and
+checks the resolved base image ID after building. This is the same
+resolve-at-build pattern as guest builds: the configured source tag and
+registry trust policy are unchanged, but two builds on different days may
+still select different upstream images. CI records the checked-out source
+commit and local output OCI image ID, not a guessed registry digest.
+
+Before existing publication and ISO generation, the workflow queries the
+actual output image ID with networking disabled. It saves a separate
+`host-build-evidence` workflow artifact with a 14-day retention period:
+
+- `HOST-BUILD.json`: canonical local build observation, source commit,
+  architecture, base source tag, observed base manifest digest and image ID,
+  actual output image ID, and eight installed payload SHA-256 digests.
+- `HOST-RPMS.txt`: complete sorted installed RPM name, numeric epoch, version,
+  release and architecture, as tab-separated records from the final image.
+- `SHA256SUMS.txt`: exact checksums of the two evidence files.
+
+The four installed IronCell executables must match the downloaded CI-built
+inputs. Cloud Hypervisor, ch-remote and the two firmware files must match the
+Containerfile SHA-256 pins. Malformed, duplicate, oversized or missing
+evidence and mismatched input hashes fail the evidence step.
+
+Inspect a downloaded evidence artifact from the Actions run:
+
+```sh
+python3 scripts/host-build-evidence.py verify host-build-evidence/
+python3 scripts/test-host-build-evidence.py
+```
+
+With the same checkout and downloaded binaries, additionally compare input
+expectations using `--commit "$(git rev-parse HEAD)" --containerfile Containerfile
+--bins dist/bin`. The output image ID identifies the runner's stored image
+configuration; it is **not** necessarily the digest of the pushed registry
+manifest. This RPM inventory does not include every unowned/manual file,
+transitive source dependency, runtime-installed package or vulnerability scan.
+The evidence is observed by the same builder, locally checksummed and not
+independently signed; it is neither a complete SBOM nor independent provenance
+or proof of what later boots on physical hardware.
+
 ## Scope of assurance
 
 This is build-time integrity and input/output evidence, not cryptographic

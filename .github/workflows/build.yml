@@ -44,6 +44,7 @@ jobs:
         run: |
           python3 scripts/test-guest-assets.py
           python3 scripts/test-release-assets.py
+          python3 -B scripts/test-host-build-evidence.py
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo test --workspace --locked
           python3 -B scripts/test-api-benchmark.py
@@ -130,12 +131,34 @@ jobs:
           retention-days: 14
 
       - name: Build IronCell OCI image (on secureblue IoT, QEMU-free gate)
+        id: host-build
         run: |
+          # Resolve the current Containerfile default on this runner, just as
+          # the guest build does, then select that immutable manifest for FROM.
+          base_tag="$(sed -n 's/^ARG BASE_IMAGE=//p' Containerfile)"
+          [[ "$base_tag" =~ ^ghcr\.io/secureblue/[a-z0-9_.-]+:[A-Za-z0-9_.-]+$ ]]
+          sudo podman pull --arch amd64 --os linux "$base_tag"
+          base_digest="$(sudo podman image inspect --format '{{.Digest}}' "$base_tag")"
+          [[ "$base_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          base_ref="${base_tag%:*}@$base_digest"
+          base_id="$(sudo podman image inspect --format '{{.Id}}' "$base_tag")"
+          base_id="sha256:${base_id#sha256:}"
+          [[ "$base_id" =~ ^sha256:[0-9a-f]{64}$ ]]
           sudo podman build \
             --platform linux/amd64 \
+            --build-arg "BASE_IMAGE=$base_ref" \
             -t "${{ env.IMAGE_NAME }}:${{ env.CHANNEL }}" \
             -t "${{ env.IMAGE_NAME }}:${{ github.sha }}" \
             -f Containerfile .
+          resolved_id="$(sudo podman image inspect --format '{{.Id}}' "$base_ref")"
+          [[ "sha256:${resolved_id#sha256:}" == "$base_id" ]]
+          image_id="$(sudo podman image inspect --format '{{.Id}}' "${{ env.IMAGE_NAME }}:${{ github.sha }}")"
+          image_id="sha256:${image_id#sha256:}"
+          [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "base_tag=$base_tag" >>"$GITHUB_OUTPUT"
+          echo "base_digest=$base_digest" >>"$GITHUB_OUTPUT"
+          echo "base_image_id=$base_id" >>"$GITHUB_OUTPUT"
+          echo "image_id=$image_id" >>"$GITHUB_OUTPUT"
 
       - name: Verify zero QEMU packages/binaries inside image
         run: |
@@ -154,6 +177,45 @@ jobs:
             /usr/bin/cloud-hypervisor --version
             echo "PASS: QEMU absent, Cloud Hypervisor ready."
           '
+
+      - name: Capture and verify observed host image build evidence
+        timeout-minutes: 10
+        env:
+          BASE_TAG: ${{ steps.host-build.outputs.base_tag }}
+          BASE_DIGEST: ${{ steps.host-build.outputs.base_digest }}
+          BASE_IMAGE_ID: ${{ steps.host-build.outputs.base_image_id }}
+          HOST_IMAGE_ID: ${{ steps.host-build.outputs.image_id }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(sudo podman image inspect --format '{{.Os}}/{{.Architecture}}' "$HOST_IMAGE_ID")" = linux/amd64
+          channel_id="$(sudo podman image inspect --format '{{.Id}}' "${{ env.IMAGE_NAME }}:${{ env.CHANNEL }}")"
+          test "sha256:${channel_id#sha256:}" = "$HOST_IMAGE_ID"
+          # Bound captured output even if an image's tools misbehave. In
+          # this pipefail-enabled shell, truncation cannot silently pass.
+          sudo podman run --rm --network=none --pull=never --entrypoint /usr/bin/rpm \
+            "$HOST_IMAGE_ID" -qa --qf '%{NAME}\t%{EPOCHNUM}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\n' \
+            | head -c 8388609 >"$RUNNER_TEMP/ironcell-host-rpms"
+          sudo podman run --rm --network=none --pull=never --entrypoint /usr/bin/sha256sum \
+            "$HOST_IMAGE_ID" /usr/bin/ironcelld /usr/bin/ironcellctl /usr/bin/ironcell-tui /usr/bin/ironcell-setup \
+            /usr/bin/cloud-hypervisor /usr/bin/ch-remote /usr/share/ironcell/firmware/hypervisor-fw \
+            /usr/share/ironcell/firmware/CLOUDHV.fd \
+            | head -c 4097 >"$RUNNER_TEMP/ironcell-host-payloads"
+          python3 -B scripts/host-build-evidence.py write dist/host-evidence \
+            --commit "$GITHUB_SHA" --containerfile Containerfile --bins dist/bin \
+            --base-tag "$BASE_TAG" --base-digest "$BASE_DIGEST" --base-image-id "$BASE_IMAGE_ID" \
+            --image-id "$HOST_IMAGE_ID" --rpms "$RUNNER_TEMP/ironcell-host-rpms" \
+            --payloads "$RUNNER_TEMP/ironcell-host-payloads"
+          python3 -B scripts/host-build-evidence.py verify dist/host-evidence \
+            --commit "$GITHUB_SHA" --containerfile Containerfile --bins dist/bin
+
+      - name: Upload host build evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: host-build-evidence
+          path: dist/host-evidence/
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Push OCI image to GHCR (non-PR)
         if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))

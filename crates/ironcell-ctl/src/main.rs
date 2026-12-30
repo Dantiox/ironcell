@@ -5,10 +5,12 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use ironcell_client::ApiClient;
 use ironcell_core::{
-    BatchDeployRequest, CellKind, CreateCellRequest, DeployContainerRequest, PlacementMode,
+    CellKind, CreateCellRequest, DeployContainerRequest, PlacementMode,
     PortMapping,
 };
 use std::path::PathBuf;
+
+mod stack;
 
 #[derive(Parser, Debug)]
 #[command(name = "ironcellctl", about = "IronCell API-driven hypervisor CLI")]
@@ -57,6 +59,12 @@ enum Cmd {
     Stack {
         /// Path to TOML file with `[[containers]]` entries.
         file: PathBuf,
+        /// Validate and preview the stack offline, without contacting the API.
+        #[arg(long)]
+        check: bool,
+        /// Read the target node's policy from a local configuration copy (check only).
+        #[arg(long, requires = "check")]
+        policy_config: Option<PathBuf>,
     },
     /// Show active nftables port-forwarding rules.
     Ports,
@@ -142,6 +150,16 @@ enum TokenCmd {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Cmd::Stack { file, check: true, policy_config } = &cli.cmd {
+        let request = stack::read(file)?;
+        let (config, policy) = match policy_config {
+            Some(path) => (ironcell_core::Config::load_from_path(path)
+                .map_err(|_| anyhow::anyhow!("invalid policy configuration; values omitted"))?, "provided_config"),
+            None => (ironcell_core::Config::default(), "defaults"),
+        };
+        println!("{}", serde_json::to_string_pretty(&stack::preflight(&request, &config, policy)?)?);
+        return Ok(());
+    }
     if cli.api_url.starts_with("http://") {
         anyhow::bail!("remote administration requires HTTPS");
     }
@@ -313,11 +331,8 @@ async fn main() -> Result<()> {
                 println!("{}", res.logs);
             }
         },
-        Cmd::Stack { file } => {
-            let content = std::fs::read_to_string(&file)
-                .with_context(|| format!("read stack file {}", file.display()))?;
-            let req: BatchDeployRequest = toml::from_str(&content)
-                .with_context(|| format!("parse TOML stack {}", file.display()))?;
+        Cmd::Stack { file, .. } => {
+            let req = stack::read(&file)?;
             let res = client.deploy_batch(&req).await?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             let failed = res.errors.len() + res.deployed.iter().filter(|c| c.last_error.is_some()).count();

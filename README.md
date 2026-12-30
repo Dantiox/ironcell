@@ -40,6 +40,7 @@
 - [docs/PROMETHEUS-ALERTS.md](docs/PROMETHEUS-ALERTS.md) — optional collector configuration and example alert rules.
 - [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md) — read-only node preflight checks.
 - [docs/RELEASE-INTEGRITY.md](docs/RELEASE-INTEGRITY.md) — strict ISO bundle verification with optional independently trusted digest.
+- [docs/INSTALL-ACCEPTANCE.md](docs/INSTALL-ACCEPTANCE.md) — guarded evidence runner for a freshly installed disposable node.
 
 ## Quick Start (after installing the ISO)
 

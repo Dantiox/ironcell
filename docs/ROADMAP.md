@@ -127,6 +127,8 @@ These are release blockers. Prioritize a correct single node over multi-node or 
 - IC-12: Authenticated measured Linux load averages, host-visible memory and state filesystem availability complement logical allocation metrics; unknown samples remain null/absent. CLI/TUI/web expose both scopes distinctly. Eleven optional Prometheus alert rules have time-series tests for degradation, persistence, scraping, quotas and physical headroom; see [alert rules](PROMETHEUS-ALERTS.md). Per-workload consumption, latency, throughput and remote audit sinks remain open.
 - IC-10: Local root-only confirmed snapshot export stages a sparse, integrity-checked independent copy without changing the daemon or live disk; an owner can verify offline with an independently retained expected SHA-256. Strict bounds, atomic no-overwrite publication and local-filesystem/privacy guards are tested. This is preparation for off-node backup, not automatic encrypted transfer or independent-node restore; see [snapshot export](SNAPSHOTS.md).
 
+- IC-00: A guarded installed-host acceptance runner records explicit booted-image identity, SELinux, KVM, guest asset integrity and QEMU-absence evidence; opt-in disposable workload checks isolated DNAT and verifies teardown. Fixture tests pass, but actual clean ISO installations, reboots, hardware matrix and upgrade/rollback acceptance remain open. See [installed-host acceptance](INSTALL-ACCEPTANCE.md).
+
 **Alpha exit:** IC-00–06 accepted on a clean host. Document exact supported hardware, risk model and remaining limitations. The existing alpha may remain available as experimental; do not describe it as production-safe.
 
 ## Phase 1 — hardened single-node beta (P1; depends on Phase 0)

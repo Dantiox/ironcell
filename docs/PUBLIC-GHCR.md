@@ -69,4 +69,3 @@ cargo test --locked -p ironcelld live_anonymous_ghcr_manifest_metadata -- --igno
 This probe requests only a fixed public Home Assistant stable index and
 its Linux/amd64 child plus the public-scope anonymous token handshake.
 It starts no daemon and downloads no image layers.
-

@@ -26,6 +26,7 @@
 - [docs/API.md](docs/API.md) — REST JSON API endpoints, authentication, certificate pinning, `curl` examples, and remote `ironcell-tui` connection.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — component architecture, auto-placement scoring rules, networking/DNAT, guest agent, and QEMU-free gate.
 - [docs/SECURITY.md](docs/SECURITY.md) — threat model, NIST SP 800-53 / 800-190 / 800-207 mapping, token rotation, and alpha limitations.
+- [docs/ROADMAP.md](docs/ROADMAP.md) — prioritized engineering milestones, upstream design references, and acceptance gates.
 
 ## Quick Start (after installing the ISO)
 

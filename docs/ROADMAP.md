@@ -1,0 +1,180 @@
+# IronCell engineering roadmap
+
+**Baseline:** `0.1.0-alpha.1`, commit [`5165ea0`](https://github.com/Dantiox/ironcell/commit/5165ea09bad87e4f16f79c3b709fa01941259c0b). Reviewed 2026-12-30. This is a proposed engineering plan, not a feature announcement or a security certification. Checkboxes close only when code, documentation and reproducible acceptance evidence are merged.
+
+## Product direction
+
+IronCell should become a **hardened, API-managed, QEMU-free microVM appliance** rather than a general-purpose Proxmox replacement. Its differentiator is automatic, explainable placement of Podman workloads into Cloud Hypervisor cells on secureblue IoT, with low operational complexity. Retain the Rust control plane, KVM/Cloud Hypervisor, SELinux enforcing, bootc image delivery and API-only CLI/TUI.
+
+Borrow the security and lifecycle ideas of IncusOS and Talos, the microVM boundary discipline of Firecracker and Kata Containers, and the practical VM operations of Proxmox VE, XCP-ng and Harvester. Use upstream libraries and standards where appropriate; do not import their hypervisor stacks, orchestration engines or licenses by default.
+
+## What to borrow (and what not to)
+
+| Reference | Mechanism worth adapting | IronCell implementation | Milestones |
+|---|---|---|---|
+| [IncusOS: system security](https://linuxcontainers.org/incus-os/docs/main/reference/security/), [partitioning](https://linuxcontainers.org/incus-os/docs/main/reference/partitioning-scheme/), [recovery](https://linuxcontainers.org/incus-os/docs/main/reference/recovery/) | Measured boot, TPM-backed disk encryption, independently recoverable appliance, narrowly scoped management API | Keep bootc, prove verified boot and recovery on supported hardware; add physical-console break-glass and encrypted state/volume lifecycle | IC-07, IC-08, IC-11 |
+| [Talos Linux: provisioning](https://docs.siderolabs.com/talos/v1.14/getting-started/getting-started), [upgrade and rollback](https://docs.siderolabs.com/talos/v1.14/configure-your-talos-cluster/lifecycle-management/upgrading-talos) | Declarative machine configuration, API-controlled lifecycle, rollback | Versioned TOML schema, validate/plan/apply, authenticated bootstrap and recovery, bootc-driven updates without exposing shell commands over API | IC-03, IC-07, IC-09 |
+| [Bottlerocket](https://bottlerocket.dev/), [shell-less host](https://bottlerocket.dev/en/os/1.49.x/concepts/shell-less-host/) | Minimal host package set, integrity-checked root, tightly constrained diagnostics | Minimize host tools/services, keep debug opt-in and time-limited, distinguish read-only deployments from cryptographically verified root | IC-02, IC-08, IC-11 |
+| [Fedora CoreOS/Zincati](https://coreos.github.io/zincati/usage/auto-updates/), [bootc filesystem](https://github.com/bootc-dev/bootc/blob/main/docs/src/bootc-filesystem.7.md) | Staged updates, release channels, reboot windows, fleet lock | Signed digest-pinned bootc releases, safe single-node maintenance and later coordinated reboot; do not add a competing OS update engine | IC-07, IC-16 |
+| [Proxmox VE administration guide](https://pve.proxmox.com/pve-docs/pve-admin-guide.pdf) | Resource pools, permissions, backup/restore, per-guest policy, task history | IronCell projects, roles, volume backups, job API and explicit per-cell firewall; implement in Rust/nftables, not via QEMU or libvirt | IC-03, IC-05, IC-10, IC-12 |
+| [XCP-ng/Xen Orchestra: backup](https://docs.xcp-ng.org/management/backup/) | Recoverable VM data plus management metadata, retention and disaster recovery | Portable encrypted backups containing declarative metadata and persistent volumes; restore on a clean independent IronCell node | IC-10, IC-15 |
+| [Harvester: scheduling](https://docs.harvesterhci.io/v1.8/vm/index/), [maintenance](https://docs.harvesterhci.io/v1.8/host/), [backup/restore](https://docs.harvesterhci.io/v1.7/vm/backup-restore/) | Affinity, reserved host capacity, maintenance/drain, off-host backups | Capacity-aware placement, project policies, graceful drain, later cold relocation and eventually measured live migration; no Kubernetes/Longhorn dependency | IC-04, IC-10, IC-15, IC-16 |
+| [Firecracker: production host setup](https://github.com/firecracker-microvm/firecracker/blob/main/docs/prod-host-setup.md), [isolation and rate limiting](https://github.com/firecracker-microvm/firecracker/blob/main/docs/design.md) | Per-VMM jail, cgroups, seccomp, controlled device access and resource limits | Adapt the containment pattern to Cloud Hypervisor; test its own seccomp/capability compatibility, not Firecracker's binary or filter | IC-02, IC-04, IC-05 |
+| [Kata Containers: virtualization](https://github.com/kata-containers/kata-containers/blob/main/docs/design/virtualization.md), [guest assets](https://github.com/kata-containers/kata-containers/blob/main/docs/design/architecture/guest-assets.md) | Host/guest control via virtio-vsock, policy enforcement in minimal guest | Authenticated per-cell vsock transport, guest-side policy and versioned guest images; retain Podman and existing REST API rather than adding CRI/Kubernetes as a requirement | IC-05, IC-06, IC-07 |
+| [Podman Quadlet](https://docs.podman.io/en/latest/markdown/podman-quadlet.1.html), [auto-update](https://docs.podman.io/en/stable/markdown/podman-auto-update.1.html) | Declarative container units, health and restart management | Translate IronCell desired workload state to supported guest runtime primitives; evaluate Quadlet only with a deliberate systemd-based guest design | IC-01, IC-06, IC-09 |
+| [Cloud Hypervisor: snapshot/restore](https://github.com/cloud-hypervisor/cloud-hypervisor/blob/main/docs/snapshot_restore.md) | Native snapshot and restore interfaces | Feature-probe the pinned VMM release; initially use offline backups, later support explicitly compatible snapshots and migration | IC-10, IC-15, IC-17 |
+
+External projects are design references, not claims that IronCell already has equivalent controls. The upstream Cloud Hypervisor `main` documentation is a capability reference; confirm each option against IronCell's pinned v55.0 before implementation. Review licenses and document provenance before copying code or configuration (IronCell is AGPL-3.0-only).
+
+## Phase 0 — establish a trustworthy alpha (P0)
+
+These are release blockers. Prioritize a correct single node over multi-node or GUI functionality.
+
+### IC-00 — Reproducible installation and hardware-backed integration tests
+
+- [ ] Record and automate a clean installer/ISO acceptance path: amd64 real or nested KVM, install, reboot, setup, API/TUI authentication, start a Cloud Hypervisor cell, run a digest-pinned Podman workload, publish a harmless test service, stop and delete. Verify reassembled ISO checksums and verify QEMU-free host **and** guest.
+- [ ] Separate unprivileged Rust tests/lint from privileged image builds and a dedicated KVM test runner. Pin CI actions and toolchain; classify build-only vs shipped dependencies. Capture sanitized journal, boot logs and machine-readable test results.
+- **Starting point:** `.github/workflows/build.yml`, `Containerfile`, `scripts/build-guest.sh`, `docs/INSTALL.md`. The current pipeline builds binaries, OCI and ISO; building media alone does not demonstrate runtime correctness.
+- **Exit gate:** Three consecutive clean installs and end-to-end KVM runs on supported configuration(s); negative test for forbidden QEMU artifacts; repeat after upgrade or rollback when IC-07 lands. Document nested-KVM and bare-metal coverage separately.
+
+### IC-01 — Durable desired state and reliable supervisor (Talos / Podman)
+
+- [ ] Replace best-effort JSON persistence with a transactional, schema-versioned store (evaluate SQLite), explicit desired vs observed states and operation IDs, propagated write errors, safe migration and dependency-aware recovery.
+- [ ] Introduce one reconciler with reservations/locks for cell names, IPs, ports and capacity; idempotent create, start, stop, deploy and batch operations; boot/restart re-discovery of real VMMs, guest workloads and network rules. Use owned systemd unit or pidfd identity rather than relying solely on recorded numeric PID.
+- **Starting point:** `crates/ironcelld/src/api.rs` (`save_state`, `load_state`, `deploy_one`), `vmm.rs` and `main.rs`. Add state phases and recoverable operations rather than silent queued success. Install/start flows must clean up resources on error.
+- **Exit gate:** Fault-inject daemon death, failed Podman pull, failed disk write and reboot during each operation. Repeat the same request and race concurrent deploys; after reconciliation there is one intended workload, no stale port/IP reservations or orphaned processes, and errors are reported without recreating a blank state.
+
+### IC-02 — Per-cell VMM privilege separation (Firecracker / Bottlerocket)
+
+- [ ] Separate the authenticated API process from narrowly scoped host networking and VMM launch operations. Run each VMM in its own systemd service/scope, UID or appropriately isolated identity, SELinux domain/label, cgroup and private runtime directory. Define access to only its KVM device, TAP, disk and socket; drop unneeded capabilities. Test built-in Cloud Hypervisor seccomp and complement with proven service controls.
+- [ ] Minimize host packages and device exposure; deny arbitrary host device passthrough/host path mounts by default. Preserve enforcing SELinux; provide audited narrowly scoped compatibility profiles, not blanket permissive exceptions.
+- **Starting point:** `systemd/ironcelld.service` currently confines a privileged daemon and `vmm.rs` directly spawns VMMs; no distinct per-cell service boundary is defined in that path.
+- **Exit gate:** Two cells in distinct service/security contexts, resource ownership checks, a stopped cell cannot affect another's process or files; policy tests under enforcing SELinux; representative workloads still launch without broad privileged fallback.
+
+### IC-03 — Identity, authz and safe management defaults (Proxmox / Talos / IncusOS)
+
+- [ ] Bind management locally by default until explicit commissioning; separate local Unix credentials/peer identity from HTTP access. Add one-time authenticated enrollment, certificate trust and rotation, per-user/service identities, TLS client certificates, revocable scoped tokens and roles (viewer, operator, project admin, system admin). Keep old admin token migration limited and time-bound.
+- [ ] Centralize resource/action authorization for every route, including logs, audit, destructive operations, port rules, credentials and future jobs. Bound connection/request concurrency, request lifetime and auth state; redact tokens and environment secrets. Version API schema and publish machine-readable contract.
+- **Starting point:** `docs/SECURITY.md`, `config/config.toml`, `ironcelld/src/api.rs`, `main.rs`, `ironcell-client/src/lib.rs`. Alpha has global admin token, server TLS with pinning and no RBAC/mTLS.
+- **Exit gate:** Role/endpoint matrix integration tests; read-only account cannot mutate; project member cannot read another project's workloads; revoked/expired credentials rejected; no unauthenticated remote admin in a fresh install; rotation retains a safe authenticated recovery path. No internet-facing deployment claim until passed.
+
+### IC-04 — Policy-first scheduling and hard resource budgets (Harvester / Firecracker)
+
+- [ ] Introduce project/trust-domain and cell profiles with explicit tenancy boundaries. Treat hard isolation requirements as admission policy rather than score alone. Deny unsafe or unsupported requests; allow deliberate administrative overrides only where compatible with policy and record the reason. Keep the existing explainable risk score for optimization within allowed placements.
+- [ ] Reserve vCPU, memory, disk/volume, IP/port and I/O capacity before launching; include host headroom, per-project quotas and per-cell cgroup v2 limits. Implement inspectable placement plans, required affinity/anti-affinity, deterministic decisions and conservative CPU overcommit only after measurements.
+- **Starting point:** `ironcell-core/src/placement.rs` and `types.rs`, `ironcelld/src/api.rs`. The current scheduler supports shared/stack/isolated choices; explicit modes precede automatic scoring. Defaults and image-name heuristics are not policy proofs.
+- **Exit gate:** Property and parallel admission tests prove incompatible trust domains never share, privileged workloads cannot bypass required isolation, capacity does not go negative and failed launches release reservations. A load test shows one saturated cell cannot exhaust management CPU, memory or storage under configured limits.
+
+### IC-05 — Network isolation and authenticated guest control (Kata / Firecracker / Proxmox)
+
+- [ ] Move agent control from HTTP on the workload bridge to per-cell virtio-vsock with authenticated sessions, explicit protocol version, bounded request/message limits, credential rotation and host/guest identity binding. Keep transport behind an abstraction and verify Cloud Hypervisor v55.0 capabilities; remove the legacy bridge listener in hardened mode.
+- [ ] Separate management and workload planes. Default-deny cross-cell traffic and host management access; implement project/zone policies, egress/DNS rules, explicit published-port exposure (address and protocol), anti-spoofing and an atomic nftables reconciler. Design IPv6 explicitly or disable it within managed zones until covered.
+- **Starting point:** `ironcelld/src/network.rs`, `vmm.rs`, `api.rs`, `ironcell-guestd/src/main.rs`, `scripts/build-guest.sh`. A shared bridge with an accepting forwarding chain and plain HTTP guest API is the current starting point, not the target isolation model.
+- **Exit gate:** Real two-cell tests for prohibited cross-cell/host access and authorized service traffic; reject mismatched agent identity; stop/failed deploy/reboot leave no unintended port forwards; rule application is all-or-nothing and doesn't overwrite unrelated administrator firewall policy.
+
+### IC-06 — Enforce the workload contract inside the guest (Kata / Podman)
+
+- [ ] Make requested security-sensitive fields real or explicitly reject unsupported combinations: volume claims, device permissions, host networking, CPU/memory, capabilities, user, seccomp profile, read-only root, restart and health policy. Use typed fields and approved mount sources rather than passing untrusted runtime switches.
+- [ ] Guest-side validation and strict Podman argument generation; rootless containers where supported and measured, explicit exception profile otherwise. Require digest-pinned images or enforce configured trust policy, verify OCI signatures where supported, avoid secrets in command line, logs or persisted manifests. Assess minimal init vs systemd/Quadlet; do not promise Quadlet with the current shell-init guest.
+- **Starting point:** `DeployContainerRequest` has volumes, devices, host networking and vCPU fields; `GuestRunRequest`/current run path carries a smaller subset. `ironcell-guestd` currently invokes Podman with ad hoc args and supports explicitly privileged requests.
+- **Exit gate:** Every exposed API field has positive and negative end-to-end tests showing its enforcement (including no-op rejection); a denied privilege is never silently accepted; restart policies and health checks survive guest reboot; secrets are absent from retained command/output metadata.
+
+**Alpha exit:** IC-00–06 accepted on a clean host. Document exact supported hardware, risk model and remaining limitations. The existing alpha may remain available as experimental; do not describe it as production-safe.
+
+## Phase 1 — hardened single-node beta (P1; depends on Phase 0)
+
+### IC-07 — Verified supply chain and safe OS/guest updates (Fedora CoreOS / IncusOS / Talos)
+
+- [ ] Pin secureblue base, guest container base and third-party assets by immutable digest; keep a controlled update automation. Create SBOM, build provenance, vulnerability policy, signing and verification for OCI host, guest kernel/rootfs and ISO (including combined ISO digest). Separate guest release channel and supported host/guest API version matrix.
+- [ ] Provide testing/stable channels, staged updates, maintenance windows and known-good rollback using bootc. Supersede unsupported guest distro streams in a recorded migration; split guest immutable root from writable data, version and verify assets on spawn. Set health checks before promotion and protect state-schema rollback compatibility.
+- **Starting point:** `Containerfile` uses secureblue `:latest`, `scripts/build-guest.sh` uses a Fedora 42 tag and bundled guest assets; checksums already cover selected upstream binaries. CI currently produces image and ISO.
+- **Exit gate:** Unsigned/tampered release or guest image denied under hardened policy; good release upgrades without losing workloads/config; deliberately bad release rolls back to known good on a disposable installed node. Test bootc behavior for mutable `/etc` and `/var` explicitly. Establish security patch intake, e.g. critical triage within 24h and target validated fix within 72h when available, with exceptions documented.
+
+### IC-08 — Verified/measured boot and encrypted state (IncusOS / Bottlerocket)
+
+- [ ] Measure current secureblue/bootc boot chain on UEFI + TPM2; design signed UKIs/appropriate verified boot chain, composefs/dm-verity integrity where compatible, measured boot and LUKS2 for state/guest volumes with recovery keys. A read-only filesystem is not automatically cryptographically verified.
+- [ ] Make TPM enrollment and key rotation explicit, document physical recovery and firmware-update behavior; keep a clearly labeled lab profile for systems without hardware TPM. Do not silently downgrade verification, or claim remote attestation before implementing and testing it.
+- **Starting point:** `disk_config/iso.toml`, `Containerfile`, installer/bootc and guest volume paths. Preserve secureblue hardening rather than replacing it with an unreviewed boot design.
+- **Exit gate:** Supported machine boots a signed release; modified protected artifacts fail verification under enforced mode; known-good update, key rotation and rollback remain recoverable with an offline recovery key; encrypted workload data is unreadable from an offline disk without authorized key material.
+
+### IC-09 — Declarative stacks and node configuration (Talos / CoreOS / Podman)
+
+- [ ] Extend existing TOML setup and stack import into versioned node and workload declarations; add validate, diff/plan, apply, export redacted, drift status and dry-run, dependencies and stable resource identity. Keep secrets in separate references and apply only through the authenticated API.
+- [ ] Add rollout health gates and rollback for image/config replacement; preserve existing CLI/TUI API parity. Evaluate GitOps pull mode with signed source and explicit approval policy; do not require external orchestrator.
+- **Starting point:** `config/ironcell.example.toml`, `config/stack.example.toml`, setup wizard, `deploy_batch`, `ironcell-ctl` and `ironcell-tui`.
+- **Exit gate:** Applying the same manifest twice changes nothing; invalid configuration has no side effects; interrupted/failed rollout leaves prior healthy workloads or an explicit recoverable state; exported config restores on a clean appliance without leaking secrets.
+
+### IC-10 — Persistent volumes, snapshots and tested backup/restore (Proxmox / XCP-ng / Harvester)
+
+- [ ] Separate cell OS disk from named workload volumes; begin with supported copy-on-write storage backend (evaluate current Btrfs/reflink and raw files), quotas, explicit allocation/growth and safe deletion. Add offline/guest-quiesced snapshot semantics; distinguish crash-consistent vs application-consistent.
+- [ ] Add scheduled, encrypted, integrity-checked backup of workload volumes **and** desired-state metadata to off-node storage (start with local dedicated target, then S3/NFS or external backup tooling). Support retention, backup status, dry-run restore, export/import and tested recovery of encryption keys. Restore clone identity safely; avoid copying live credentials blindly.
+- **Starting point:** `vmm.rs` clones ext4 rootfs; configured disk size needs real provisioning/limits; API has no dedicated volume/snapshot/backup routes.
+- **Exit gate:** Back up real stateful sample workload, destroy disposable node, restore on clean node, verify exact data checksums/application queries and metadata. Test corrupted/missing backup, quota exhaustion and interrupted write. Record measured RPO/RTO; initial target daily backups (RPO ≤24h), restore of a defined 5 GiB reference workload within 30 min on documented hardware. A snapshot on the source disk alone is not disaster recovery.
+
+### IC-11 — Supportable appliance, maintenance and break-glass (IncusOS / Bottlerocket)
+
+- [ ] Introduce maintenance mode with admission freeze, graceful workload stop/drain, controlled reboot and recovery status. Make ordinary shell/SSH access unnecessary in hardened profile; keep local physical recovery and optionally time-bound diagnostic access, with revocation, audit and explicit operator warning. No unauthenticated maintenance API.
+- [ ] Add preflight diagnostics, storage/network/KVM/SELinux health and tightly scoped redacted support bundles. Document install, lost credentials, failed update, firewall lockout, disk replacement and recovery procedures.
+- **Exit gate:** Normal deployment, inspection, upgrades and recovery can be performed through API/TUI or documented physical-console path. Demonstrate expiring break-glass access and verify that diagnostic exports omit credentials/sensitive environment.
+
+### IC-12 — Operational API, task history, metrics and TUI (Proxmox / XCP-ng)
+
+- [ ] Long-running operation API with progress, cancel where safe, reasoned failure and job history. Add project-scoped views for cells, workloads, volumes, firewall and backup; keep TUI/CLI on the same contract; JSON output for automation. No web frontend until contract stable.
+- [ ] Export authenticated metrics or local collector endpoint: workload/host state, VMM boot/stop latency, API error rates, CPU/memory/disk/I/O, quota use, reconcile backlog, backup age. Bounded durable audit log, export to remote protected sink and retention/rotation; avoid calling a local writable JSONL file tamper-proof.
+- **Exit gate:** TUI can identify failed job and next action without shell; test authorization of logs and metrics; documented alert examples for degraded node, stale backup and capacity exhaustion; produce baseline p50/p95/p99 boot/deploy latency and idle overhead for reproducible hardware.
+
+**Beta exit:** IC-07–12 accepted in addition to Phase 0; a signed release, clean upgrade/rollback, encrypted state and clean-node restore are demonstrated. Establish a maintenance policy and document single-node downtime boundaries.
+
+## Phase 2 — advanced single-node / fleet pilot (P2)
+
+### IC-13 — Native VM and workload extensions, tightly bounded
+
+- [ ] Add versioned cell templates for explicitly supported guest OS/kernel combinations, per-cell firmware/direct boot choices, independent data disks, safe cloud-init-like provisioning where needed, and supported OCI registry credentials. Prefer existing Cloud Hypervisor mechanisms; do not add QEMU guest agent or general host-mounted devices.
+- **Exit gate:** Two different supported templates and workloads can be created, updated and restored without changing underlying host policy; invalid template/device configurations are denied. Publish supported matrix and limitations.
+
+### IC-14 — Performance and capacity profiles
+
+- [ ] Benchmark realistic shared/isolated/stack workloads: cold/warm boot, memory idle per cell, pod startup, network/disk throughput, p95/p99 API latency and power/CPU overhead. Introduce optional CPU pinning, I/O limits, resource class profiles, trusted-image warm cache; evaluate memory ballooning/hugepages only with isolation and rollback tests.
+- **Exit gate:** Machine-readable before/after runs on fixed hardware, published capacity envelope and hard limits; no policy bypass, host starvation or unacceptable p99 regressions; tune defaults from results, not vendor benchmarks.
+
+### IC-15 — Multi-node inventory and cold relocation (XCP-ng / Harvester)
+
+- [ ] Start with central TUI/CLI managing independent nodes over authenticated API: inventory, labels, capabilities and health; add portable encrypted backup-based cold move and explicit ownership transfer. Enroll node identity via separate PKI, with scoped authority.
+- **Exit gate:** Two or more independent nodes; relocate stopped stateful workload and verify data; source remains fenced/stopped after destination claims ownership; loss of controller does not stop local workloads; recovery works without shared storage.
+
+### IC-16 — Coordinated maintenance, scheduling and safe HA foundations (Harvester / CoreOS)
+
+- [ ] Only after IC-01, IC-04, IC-07, IC-10 and IC-15: define cluster control-plane threat model, durable consensus/quorum, ownership lifetime and fencing. Add placement across nodes, maintenance/drain, coordinated rolling updates; evaluate established consensus/storage systems instead of writing new distributed protocols.
+- **Exit gate:** Three-node test cluster with network partition, node loss, insufficient capacity and failed upgrade; no double-start of single-writer workload. Publish behavior with lost quorum, RPO/RTO and whether downtime is expected. No HA marketing without repeatable failure tests.
+
+### IC-17 — Native snapshot/live migration and optional advanced hardware
+
+- [ ] Capability-probe pinned Cloud Hypervisor and CPU/firmware/storage compatibility; implement encrypted authenticated snapshot transfer and identity-safe restore first. Evaluate live migration only after storage consistency, fencing and compatibility are proven. Evaluate IOMMU/VFIO or confidential-computing features separately, behind explicit profiles and hardware gates.
+- **Exit gate:** Snapshot compatibility manifest checked before restore; cross-host readiness validated; migration interruption safely retains one running owner and verified data; disclose downtime and unsupported hardware. If a capability is unavailable in pinned VMM, defer rather than substitute QEMU or weaken isolation.
+
+## Release order and dependencies
+
+| Target | Required work | Why |
+|---|---|---|
+| 0.1.x alpha | IC-00 → IC-01/02 → IC-03/04/05 → IC-06 | Prove basic reliability and actual workload boundary. |
+| 0.2.x beta | IC-07, IC-08, IC-09, IC-10, IC-11, IC-12 | Verify update/recovery and make a single node operationally safe. |
+| 0.3.x fleet pilot | IC-13, IC-14, IC-15, then IC-16 | Extend value without prematurely committing to a cluster-first architecture. |
+| Later stable candidate | All applicable earlier gates; IC-17 only where commercially/operationally justified | Production support follows demonstrated failure recovery, not number of features. |
+
+Milestone numbers are planning labels, not promised release dates. IC-00 and IC-01 can be developed concurrently with IC-02 design; IC-03/05 should not wait for beta. Backup/restore must precede automatic unattended upgrades on valuable data. Each milestone should be split into code, unit/integration tests and documentation issues before implementation.
+
+## Deliberate exclusions
+
+- No QEMU/libvirt-QEMU, Xen, Proxmox LXC or generic host container execution as core workload backend; the QEMU-free build/installed-host invariant stays mandatory. External test infrastructure is not part of the shipped image.
+- No Kubernetes, Ceph, Longhorn or heavy web stack as mandatory base dependencies; consider optional integrations only after the standalone API is stable.
+- No multi-tenant production or compliance claim based solely on SELinux, signed images, a NIST control mapping or a risk score. Security controls need threat-specific enforcement and tests.
+- No unbounded automatic privileged placement, arbitrary host command endpoints, or silent security downgrade for convenience.
+- No live migration, GPU passthrough, confidential computing, HA or broad OS support until fundamental lifecycle, recovery and policy gates pass.
+
+## Definition of done for every milestone
+
+1. A small architecture decision record describes scope, trust boundary, rollback and upstream provenance.
+2. Implementation uses the existing Rust API model and preserves compatibility or documents an explicit versioned migration.
+3. Unit and integration tests include failure/denial paths; KVM-dependent tests are run on appropriate infrastructure and their real results are retained. Mocked tests do not count as hardware evidence.
+4. Security assumptions, resource impact and installation/upgrade consequences are documented. New privileges are reviewed and enforcing SELinux is retained.
+5. CLI/TUI/API docs match behavior; a user can reproduce the acceptance test. Leave checkboxes open if physical hardware, firmware, compatible backend or other evidence is missing.

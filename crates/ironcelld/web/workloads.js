@@ -14,7 +14,7 @@
 
     function identifier(value, label) {
         if (!slugPattern.test(value)) {
-            throw new Error(label + " must contain 1–48 lowercase letters, digits or hyphens, beginning with a letter or digit.");
+            throw new Error(label + ": от 1 до 48 строчных латинских букв, цифр или дефисов, первый символ — буква или цифра.");
         }
         return value;
     }
@@ -22,7 +22,7 @@
     function integer(input, label, min, max = Number.MAX_SAFE_INTEGER) {
         const value = input.valueAsNumber;
         if (!Number.isSafeInteger(value) || value < min || value > max) {
-            throw new Error(label + " must be a whole number between " + min + " and " + max + ".");
+            throw new Error(label + ": целое число от " + min + " до " + max + ".");
         }
         return value;
     }
@@ -35,9 +35,9 @@
 
     function formatBytes(value) {
         if (!Number.isFinite(value) || value < 0) return "—";
-        if (value >= 1024 ** 3) return (value / 1024 ** 3).toFixed(2) + " GiB";
-        if (value >= 1024 ** 2) return (value / 1024 ** 2).toFixed(1) + " MiB";
-        return value.toLocaleString() + " B";
+        if (value >= 1024 ** 3) return (value / 1024 ** 3).toFixed(2) + " ГиБ";
+        if (value >= 1024 ** 2) return (value / 1024 ** 2).toFixed(1) + " МиБ";
+        return value.toLocaleString() + " Б";
     }
 
     function card(title, description, ...contents) {
@@ -52,17 +52,19 @@
     }
 
     function errorText(error) {
-        const message = error && error.message ? error.message : "The request failed.";
-        if (error && error.status === 403) return "Permission denied. " + message;
-        if (error && error.status === 401) return "Authentication required. " + message;
+        const message = error && error.message ? error.message : "Не удалось выполнить запрос.";
+        if (error && error.status === 403) return "Недостаточно прав. " + message;
+        if (error && error.status === 401) return "Требуется авторизация. " + message;
         return message;
     }
 
-    const stateLabels = Object.freeze({ running: "Running", stopped: "Stopped", starting: "Starting",
-        degraded: "Degraded", configured: "Configured", exited: "Exited", created: "Created",
-        shared: "Shared", isolated: "Isolated", stack: "Stack", active: "Active", inactive: "Inactive",
-        create: "Create", match: "Match", conflict: "Conflict", unknown: "Unknown" });
-    function stateLabel(value) { return Object.hasOwn(stateLabels, value) ? stateLabels[value] : "Unknown"; }
+    const stateLabels = Object.freeze({ running: "Работает", stopped: "Остановлено", starting: "Запускается",
+        degraded: "Сбой", configured: "Настроено", exited: "Завершено", created: "Создано",
+        shared: "Общая", isolated: "Изолированная", stack: "Стек", active: "Активно", inactive: "Неактивно",
+        create: "Создать", match: "Совпадает", conflict: "Конфликт", unknown: "Неизвестно" });
+    function stateLabel(value) { return Object.hasOwn(stateLabels, value) ? stateLabels[value] : "Неизвестно"; }
+    const placementLabels = Object.freeze({ explicit_isolated: "Явная изоляция", explicit_shared: "Явный общий пул", explicit_named: "Явно заданная микроВМ", high_risk_isolated: "Изоляция по риску", high_memory_isolated: "Изоляция по памяти", stack_grouped: "Группировка по стеку", shared_packed: "Размещение в общем пуле", new_shared_pool: "Новый общий пул" });
+    function placementLabel(value) { return Object.hasOwn(placementLabels, value) ? placementLabels[value] : "Неизвестно"; }
     function badge(value) {
         return el("span", { className: "badge", "data-state": String(value ?? "unknown") }, stateLabel(value));
     }
@@ -73,8 +75,8 @@
             state: !known ? "unknown" : !status.persistence_healthy ? "unhealthy" : status.enabled ? "frozen" : "open" };
     }
     function admissionPanel(p) {
-        const text = { open: "Admission open. Server policy and role still apply.", frozen: "Maintenance: create, deploy and start are frozen. Explicit stop and recovery remain available.",
-            unhealthy: "Persistent state unhealthy: mutations are blocked.", unknown: "Admission status unknown: mutation controls are disabled." };
+        const text = { open: "Приём новых нагрузок открыт. Политики и права доступа по-прежнему действуют.", frozen: "Обслуживание: создание, развёртывание и запуск приостановлены. Явная остановка и восстановление доступны.",
+            unhealthy: "Ошибка постоянного хранилища состояния: изменения заблокированы.", unknown: "Состояние приёма неизвестно: изменение данных отключено." };
         return el("p", { id: "workload-admission", "data-state": p.state, className: p.admission ? "muted" : "error" }, text[p.state]);
     }
     async function readPolicy() {
@@ -83,13 +85,13 @@
     }
     function reportedState(name, expected, result, label) {
         if (result?.name !== name || result?.state !== expected || (expected === "running" && result.last_error)) {
-            throw new Error("Operation not confirmed by node. Inspect refreshed inventory before retrying.");
+            throw new Error("Узел не подтвердил операцию. Проверьте обновлённый реестр перед повтором.");
         }
         return label;
     }
     function deleted(name, result, label, pending = false) {
         if (result?.name !== name || result?.status !== "deleted" || (pending && result.pending !== true)) {
-            throw new Error("Deletion not confirmed by node. Inspect refreshed inventory before retrying.");
+            throw new Error("Узел не подтвердил удаление. Проверьте обновлённый реестр перед повтором.");
         }
         return label;
     }
@@ -164,7 +166,7 @@
 
     let mutationInFlight = false;
     async function mutate(path, method, body, success) {
-        if (mutationInFlight) throw new Error("Another operation is in progress.");
+        if (mutationInFlight) throw new Error("Уже выполняется другая операция.");
         const host = document.querySelector("#view-content .view-render");
         const mounted = () => !host || host.isConnected;
         mutationInFlight = true;
@@ -181,7 +183,7 @@
             // persisted operation. Never retry automatically or trust stale UI.
             if (mounted() && error?.name !== "AbortError" &&
                 (!error?.status || error.status >= 500 || (error.status >= 200 && error.status < 300))) {
-                IC.notify("Operation outcome uncertain. Inspect refreshed inventory before retrying.", "error");
+                IC.notify("Результат операции неизвестен. Проверьте обновлённый реестр перед повтором.", "error");
                 try { await IC.refresh(); } catch (_) { /* preserve original error */ }
             }
             throw error;
@@ -217,28 +219,28 @@
     function cellCreateForm(p) {
         const name = slugInput("name", "example-cell");
         const kind = select("kind", [
-            ["isolated", "Isolated"], ["shared", "Shared"], ["stack", "Stack"],
+            ["isolated", "Изолированная"], ["shared", "Общая"], ["stack", "Стек"],
         ]);
         const cpu = numberInput("vcpus", 2, 1, 4294967295);
         // Browser-safe upper bounds; the server enforces actual node budgets.
         const memory = numberInput("memory_mib", 1024, 256);
         const disk = numberInput("disk_gib", 8, 2);
-        const submit = el("button", { type: "submit", className: "btn" }, "Create and start cell");
+        const submit = el("button", { type: "submit", className: "btn" }, "Создать и запустить микроВМ");
         const form = el("form", { className: "stack", id: "cell-create-form" },
             el("div", { className: "form-grid" },
-                field("Cell name", name), field("Cell kind", kind),
-                field("vCPU", cpu), field("Memory (MiB)", memory), field("Disk (GiB)", disk)),
+                field("Имя микроВМ", name), field("Тип микроВМ", kind),
+                field("vCPU", cpu), field("Память (МиБ)", memory), field("Диск (ГиБ)", disk)),
             el("div", { className: "toolbar" }, submit));
         if (!p.admission) for (const control of form.elements) control.disabled = true;
         bindSubmit(form, async () => {
             if (!p.admission) return;
             const body = {
-                name: identifier(name.value, "Cell name"), kind: kind.value,
+                name: identifier(name.value, "Имя микроВМ"), kind: kind.value,
                 vcpus: integer(cpu, "vCPU", 1, 4294967295),
-                memory_mib: integer(memory, "Memory", 256),
-                disk_gib: integer(disk, "Disk", 2),
+                memory_mib: integer(memory, "Память", 256),
+                disk_gib: integer(disk, "Диск", 2),
             };
-            await mutate("/v1/cells", "POST", body, result => reportedState(body.name, "running", result, "Cell " + body.name + " running (reported by node)."));
+            await mutate("/v1/cells", "POST", body, result => reportedState(body.name, "running", result, "МикроВМ " + body.name + " работает (по данным узла)."));
         });
         return form;
     }
@@ -251,22 +253,22 @@
 
     function pendingPanel(cells, p) {
         const rows = cells.flatMap(cell => pendingNames(cell).map(name => [
-            cell.name, name, el("span", { className: "badge", "data-state": "pending" }, "Recovery required"),
-            button("Delete pending workload", () => mutate(containerPath(name), "DELETE", undefined,
-                result => deleted(name, result, "Pending workload " + name + " reconciled.", true)), {
+            cell.name, name, el("span", { className: "badge", "data-state": "pending" }, "Требуется восстановление"),
+            button("Удалить незавершённую нагрузку", () => mutate(containerPath(name), "DELETE", undefined,
+                result => deleted(name, result, "Незавершённая нагрузка " + name + " согласована.", true)), {
                 danger: true, action: "delete-pending",
                 disabled: !p.mutable || cell.state !== "running" || !cell.ip_address,
-                title: "Requires administrator permission. The server verifies workload absence.",
-                confirm: "Delete the pending guest workload " + name + " in " + cell.name +
-                    "? Any existing writable container data may be lost. This does not delete the whole cell.",
+                title: "Требуются права администратора. Сервер проверяет отсутствие нагрузки.",
+                confirm: "Удалить незавершённую гостевую нагрузку " + name + " в " + cell.name +
+                    "? Данные контейнера могут быть потеряны. МикроВМ целиком не удаляется.",
             })
         ]));
-        const contents = table(["Cell", "Pending name", "Admission", "Action"], rows,
-            "No pending deployments reported.");
+        const contents = table(["МикроВМ", "Имя нагрузки", "Приём нагрузок", "Действие"], rows,
+            "Незавершённых развёртываний нет.");
         return el("section", { className: "card", id: "pending-deployments" },
-            el("h2", {}, "Deployment recovery"),
+            el("h2", {}, "Восстановление развёртываний"),
             el("p", { className: "muted" },
-                "An ambiguous guest operation blocks new admission into its cell. An administrator may explicitly delete the pending workload; if the original VM is stopped, first start it under open admission, then reconcile. Start/stop may disrupt other workloads. Do not restart a valuable workload without preparing for downtime."),
+                "Неподтверждённая гостевая операция блокирует размещение новых нагрузок в микроВМ. Администратор может явно удалить незавершённую нагрузку. Если исходная микроВМ остановлена, сначала запустите её при открытом приёме, затем выполните согласование. Перезапуск может прервать работу других нагрузок."),
             contents);
     }
 
@@ -275,43 +277,43 @@
         const stopped = cell.state === "stopped" && cell.pid == null && cell.process_identity == null;
         const bootable = ["stopped", "degraded"].includes(cell.state) && cell.pid == null && cell.process_identity == null;
         return el("div", { className: "toolbar", "data-cell-name": name },
-            button("Start", () => mutate(cellPath(name) + "/start", "POST", undefined,
-                result => reportedState(name, "running", result, "Cell " + name + " running (reported by node).")), {
-                disabled: !p.admission || !bootable, title: "Requires operator permission", action: "start",
+            button("Запустить", () => mutate(cellPath(name) + "/start", "POST", undefined,
+                result => reportedState(name, "running", result, "МикроВМ " + name + " работает (по данным узла).")), {
+                disabled: !p.admission || !bootable, title: "Требуются права оператора", action: "start",
             }),
-            button("Stop", () => mutate(cellPath(name) + "/stop", "POST", undefined,
-                result => reportedState(name, "stopped", result, "Cell " + name + " stopped.")), {
-                disabled: !p.mutable, action: "stop", confirm: "Stop " + name + " and clear its desired-cell restart intent? This also stops its running workloads.",
-                title: "Requires operator permission",
+            button("Остановить", () => mutate(cellPath(name) + "/stop", "POST", undefined,
+                result => reportedState(name, "stopped", result, "МикроВМ " + name + " остановлена.")), {
+                disabled: !p.mutable, action: "stop", confirm: "Остановить " + name + " и отменить автоматический повторный запуск? Работающие нагрузки тоже будут остановлены.",
+                title: "Требуются права оператора",
             }),
-            button("Delete", () => mutate(cellPath(name), "DELETE", undefined,
-                result => deleted(name, result, "Cell " + name + " deleted.")), {
+            button("Удалить", () => mutate(cellPath(name), "DELETE", undefined,
+                result => deleted(name, result, "МикроВМ " + name + " удалено.")), {
                 danger: true, disabled: !p.mutable || !stopped, action: "delete",
-                confirm: "Permanently delete stopped cell " + name + ", its containers and disk? Named snapshot copies are not a full backup.",
-                title: stopped ? "Requires administrator permission" : "Stop this cell before deleting",
+                confirm: "Безвозвратно удалить остановленную микроВМ " + name + ", её контейнеры и диск? Снимки не являются полной резервной копией.",
+                title: stopped ? "Требуются права администратора" : "Остановите микроВМ перед удалением",
             }));
     }
 
-    view("cells", "Cells", "Create, inspect and control Cloud Hypervisor cells.", async container => {
+    view("cells", "МикроВМ", "Создание, просмотр и управление микроВМ Cloud Hypervisor.", async container => {
         const [cells, p] = await Promise.all([api("/v1/cells"), readPolicy()]);
         const rows = cells.map(cell => [
             el("div", {}, el("strong", {}, cell.name),
-                cell.last_error ? el("p", { className: "error" }, "Node reports an error. Consult diagnostics or protected audit.") : null,
+                cell.last_error ? el("p", { className: "error" }, "Узел сообщает об ошибке. Проверьте диагностику или защищённый журнал аудита.") : null,
                 pendingNames(cell).length ? el("p", { className: "error", "data-pending-cell": cell.name },
-                    "Deployment recovery required: " + pendingNames(cell).join(", ")) : null),
+                    "Требуется восстановление развёртывания: " + pendingNames(cell).join(", ")) : null),
             stateLabel(cell.kind), badge(cell.state), cell.ip_address,
             String(cell.vcpus),
-            cell.reserved_memory_mib + " / " + cell.memory_mib + " MiB",
-            cell.disk_gib + " GiB", String(cell.container_count),
+            cell.reserved_memory_mib + " / " + cell.memory_mib + " МиБ",
+            cell.disk_gib + " ГиБ", String(cell.container_count),
             cellActions(cell, p),
         ]);
         container.append(
             admissionPanel(p),
-            card("Cell inventory", "Registered state, not a live process probe. Start/stop require operator access. For safety this panel only offers deletion for fully stopped cells; deletion requires administrator access.",
-                el("div", { id: "cell-list" }, table(["Name", "Kind", "State", "Guest IP", "vCPU", "Reserved / total RAM", "Disk", "Workloads", "Actions"],
-                      rows, "No cells exist yet."))),
+            card("Реестр микроВМ", "Состояние из реестра, а не проверка живого процесса. Запуск и остановка требуют прав оператора. Панель предлагает удаление только полностью остановленной микроВМ; нужны права администратора.",
+                el("div", { id: "cell-list" }, table(["Имя", "Тип", "Состояние", "IP гостя", "vCPU", "Зарезервировано / всего ОЗУ", "Диск", "Нагрузки", "Действия"],
+                      rows, "МикроВМ пока нет."))),
             pendingPanel(cells, p),
-            card("Create cell", "Create and boot a cell. Node limits, KVM and guest storage are checked by the server.",
+            card("Создать микроВМ", "Создание и запуск микроВМ. Сервер проверяет лимиты узла, KVM и гостевые диски.",
                 cellCreateForm(p)));
     });
 
@@ -322,16 +324,16 @@
             const line = raw.trim();
             if (!line) continue;
             const match = /^(\d{1,5}):(\d{1,5})(?:\/(tcp|udp))?$/.exec(line);
-            if (!match) throw new Error("Port mappings must use HOST:CONTAINER or HOST:CONTAINER/tcp|udp, one per line.");
+            if (!match) throw new Error("Пробросы портов задаются как HOST:CONTAINER или HOST:CONTAINER/tcp|udp, по одному на строку.");
             const host = Number(match[1]);
             const guest = Number(match[2]);
             const protocol = match[3] || "tcp";
             if (host < 1 || host > 65535 || guest < 1 || guest > 65535) {
-                throw new Error("Ports must be integers between 1 and 65535.");
+                throw new Error("Порты должны быть целыми числами от 1 до 65535.");
             }
-            if (host === 9443) throw new Error("Host port 9443 is reserved by IronCell.");
+            if (host === 9443) throw new Error("Порт хоста 9443 зарезервирован IronCell.");
             const key = host + "/" + protocol;
-            if (seen.has(key)) throw new Error("Duplicate host port/protocol mapping: " + key + ".");
+            if (seen.has(key)) throw new Error("Повторяющийся порт хоста и протокол: " + key + ".");
             seen.add(key);
             ports.push({ host_port: host, container_port: guest, protocol });
         }
@@ -345,13 +347,13 @@
         for (const line of value.split("\n")) {
             if (line === "") continue;
             const separator = line.indexOf("=");
-            if (separator <= 0) throw new Error("Environment entries must use KEY=VALUE, one per line.");
+            if (separator <= 0) throw new Error("Переменные окружения задаются как KEY=VALUE, по одной на строку.");
             const key = line.slice(0, separator);
             const secret = line.slice(separator + 1);
-            if (!envKeyPattern.test(key)) throw new Error("Environment keys must begin with a letter or underscore and contain only letters, digits and underscores.");
-            if (Object.hasOwn(environment, key)) throw new Error("Duplicate environment variable key: " + key + ".");
+            if (!envKeyPattern.test(key)) throw new Error("Имена переменных должны начинаться с латинской буквы или подчёркивания и содержать только буквы, цифры и подчёркивания.");
+            if (Object.hasOwn(environment, key)) throw new Error("Повторяющаяся переменная окружения: " + key + ".");
             if (/[\u0000\r\n]/.test(secret) || new TextEncoder().encode(line).length > 32 * 1024) {
-                throw new Error("Environment entries must not contain NUL or line breaks and must not exceed 32 KiB.");
+                throw new Error("Записи окружения не должны содержать NUL или переводы строк и превышать 32 КиБ.");
             }
             environment[key] = secret;
         }
@@ -362,10 +364,10 @@
         if (!value.trim()) return [];
         let args;
         try { args = JSON.parse(value); } catch (_) {
-            throw new Error("Container command must be a JSON array of strings.");
+            throw new Error("Команда контейнера должна быть массивом строк JSON.");
         }
         if (!Array.isArray(args) || args.some(arg => typeof arg !== "string" || arg.includes("\u0000"))) {
-            throw new Error("Container command must be a JSON array of strings without NUL characters.");
+            throw new Error("Команда контейнера должна быть массивом строк JSON без NUL.");
         }
         return args;
     }
@@ -375,13 +377,13 @@
         const image = textInput("image", { placeholder: "docker.io/library/nginx:alpine", maxlength: "256" });
         image.required = true;
         const placement = select("placement", [
-            ["auto", "Automatic"], ["shared", "Shared pool"], ["isolated", "Dedicated isolated cell"], ["named", "Existing named cell"],
+            ["auto", "Автоматически"], ["shared", "Общий пул"], ["isolated", "Отдельная изолированная микроВМ"], ["named", "Существующая микроВМ по имени"],
         ]);
-        const named = select("named_cell", [["", "Choose a cell"], ...cells
+        const named = select("named_cell", [["", "Выберите микроВМ"], ...cells
             .filter(cell => ["running", "stopped"].includes(cell.state) && !pendingNames(cell).length)
-            .map(cell => [cell.name, cell.name + " (" + cell.kind + ", " + cell.state +
-                (pendingNames(cell).length ? ", recovery required" : "") + ")"])]);
-        const namedField = field("Named cell", named, "Only eligible existing cells are shown.");
+            .map(cell => [cell.name, cell.name + " (" + stateLabel(cell.kind) + ", " + stateLabel(cell.state) +
+                (pendingNames(cell).length ? ", требуется восстановление" : "") + ")"])]);
+        const namedField = field("МикроВМ по имени", named, "Показаны предварительные кандидаты. Сервер дополнительно проверяет ресурсы, совместимость и политику.");
         namedField.hidden = true;
         named.disabled = true;
         placement.addEventListener("change", () => {
@@ -389,10 +391,10 @@
             namedField.hidden = !useNamed;
             named.disabled = !useNamed || !p.admission;
         });
-        const stack = textInput("stack", { placeholder: "Optional stack slug", maxlength: "48" });
+        const stack = textInput("stack", { placeholder: "Необязательное имя стека", maxlength: "48" });
         const cpu = numberInput("vcpus", 1, 1, 64);
         const memory = numberInput("memory_mib", 128, 16, 1048576);
-        const user = textInput("user", { placeholder: "Optional UID or user" });
+        const user = textInput("user", { placeholder: "Необязательный UID или пользователь" });
         const ports = el("textarea", { name: "ports", rows: "3", placeholder: "8080:80/tcp\n5353:53/udp", autocomplete: "off" });
         ports.spellcheck = false;
         const environment = el("textarea", { name: "env", rows: "3", placeholder: "KEY=value", autocomplete: "off" });
@@ -408,45 +410,45 @@
             el("label", {}, input, cap)));
         const form = el("form", { className: "stack", id: "container-deploy-form", autocomplete: "off" },
             el("div", { className: "form-grid" },
-                field("Container name", name), field("OCI image reference", image),
-                field("Placement", placement), namedField,
-                field("Stack", stack, "Optional logical stack name."),
-                field("vCPU", cpu), field("Memory (MiB)", memory),
-                field("Container user", user, "Optional; passed to the container runtime."),
-                field("Published ports", ports, "One HOST:CONTAINER[/tcp|udp] entry per line; management ports and conflicts are rejected."),
-                field("Environment variables", environment, "Optional, one KEY=VALUE per line. Values are not saved by this panel; workload disks and logs can still contain secrets."),
-                field("Command arguments", command, "Optional JSON array, not a shell command string.")),
-            el("label", {}, sensitive, " Require isolation for sensitive workload"),
+                field("Имя контейнера", name), field("Ссылка на образ OCI", image),
+                field("Размещение", placement), namedField,
+                field("Стек", stack, "Необязательное логическое имя стека."),
+                field("vCPU", cpu), field("Память (МиБ)", memory),
+                field("Пользователь контейнера", user, "Необязательно, передаётся среде выполнения."),
+                field("Опубликованные порты", ports, "По одной записи HOST:CONTAINER[/tcp|udp] на строку. Управляющие порты и конфликты отклоняются."),
+                field("Переменные окружения", environment, "Необязательно: по одной записи KEY=VALUE на строку. Панель не хранит значения, но диски и журналы нагрузок могут содержать секреты."),
+                field("Аргументы команды", command, "Необязательный массив JSON, не строка shell-команды.")),
+            el("label", {}, sensitive, " Требовать изоляцию чувствительной нагрузки"),
             el("fieldset", {},
-                el("legend", {}, "Optional restricted capabilities"),
-                el("p", { className: "muted" }, "Only these explicit capabilities are supported. Privileged, host-network, device and volume-claim modes are not exposed."),
+                el("legend", {}, "Необязательные ограниченные полномочия"),
+                el("p", { className: "muted" }, "Поддерживаются только перечисленные полномочия. Привилегированный режим, сеть хоста, проброс устройств и тома не предоставляются."),
                 capabilityChoices),
-            el("div", { className: "toolbar" }, el("button", { type: "submit", className: "btn" }, "Deploy container")));
+            el("div", { className: "toolbar" }, el("button", { type: "submit", className: "btn" }, "Развернуть контейнер")));
         if (!p.admission) for (const control of form.elements) control.disabled = true;
         bindSubmit(form, async () => {
             if (!p.admission) return;
             const body = {
-                name: identifier(name.value, "Container name"),
+                name: identifier(name.value, "Имя контейнера"),
                 image: image.value,
-                placement: placement.value === "named" ? { named: identifier(named.value, "Named cell") } : placement.value,
+                placement: placement.value === "named" ? { named: identifier(named.value, "МикроВМ по имени") } : placement.value,
                 vcpus: integer(cpu, "vCPU", 1, 64),
-                memory_mib: integer(memory, "Memory", 16, 1048576),
+                memory_mib: integer(memory, "Память", 16, 1048576),
                 ports: parsePorts(ports.value),
                 command: parseCommand(command.value),
                 env: parseEnvironment(environment.value),
                 sensitive: sensitive.checked,
                 cap_add: capabilities.filter(([, input]) => input.checked).map(([cap]) => cap),
             };
-            if (!imagePattern.test(body.image)) throw new Error("Use a valid OCI image reference (up to 256 characters).");
+            if (!imagePattern.test(body.image)) throw new Error("Введите допустимую ссылку на образ OCI (до 256 символов).");
             if (body.sensitive && ["shared", "named"].includes(placement.value)) {
-                throw new Error("Sensitive workloads require automatic or isolated placement.");
+                throw new Error("Чувствительные нагрузки требуют автоматического или изолированного размещения.");
             }
-            if (stack.value) body.stack = identifier(stack.value, "Stack");
+            if (stack.value) body.stack = identifier(stack.value, "Стек");
             if (user.value) {
-                if (user.value.includes("\u0000") || /[\r\n]/.test(user.value)) throw new Error("Invalid container user.");
+                if (user.value.includes("\u0000") || /[\r\n]/.test(user.value)) throw new Error("Недопустимый пользователь контейнера.");
                 body.user = user.value;
             }
-            await mutate("/v1/containers", "POST", body, result => reportedState(body.name, "running", result, "Container " + body.name + " running (reported by node)."));
+            await mutate("/v1/containers", "POST", body, result => reportedState(body.name, "running", result, "Контейнер " + body.name + " работает (по данным узла)."));
             environment.value = "";
         });
         return form;
@@ -468,82 +470,130 @@
 
     function validateStackPlanInput(raw) {
         if (raw.length > PLAN_LIMIT || planEncoder.encode(raw).length > PLAN_LIMIT) {
-            throw new Error("Stack preview input must not exceed 256 KiB.");
+            throw new Error("Манифест для предварительного просмотра не должен превышать 256 КиБ.");
         }
-        if (!raw.trim()) throw new Error("Paste a JSON stack manifest to preview.");
+        if (!raw.trim()) throw new Error("Вставьте JSON-манифест стека для просмотра.");
         let manifest;
         try { manifest = JSON.parse(raw); } catch (_) {
-            throw new Error("Use valid JSON with a containers array. Manifest values are not shown in errors.");
+            throw new Error("Используйте корректный JSON с массивом containers. Значения манифеста в ошибках не выводятся.");
         }
         if (!isRecord(manifest) || Object.keys(manifest).length !== 1 ||
             !Object.hasOwn(manifest, "containers") || !Array.isArray(manifest.containers) ||
             manifest.containers.length < 1 || manifest.containers.length > 128) {
-            throw new Error("Use a JSON object with 1–128 containers and no additional top-level fields.");
+            throw new Error("Используйте объект JSON с 1–128 контейнерами без дополнительных полей верхнего уровня.");
         }
         const names = new Set();
         const ports = new Set();
         for (const [index, item] of manifest.containers.entries()) {
-            const invalid = (message) => { throw new Error("Entry " + (index + 1) + ": " + message); };
+            const invalid = (message) => { throw new Error("Запись " + (index + 1) + ": " + message); };
             if (!isRecord(item) || Object.keys(item).some(key => !planFields.has(key))) {
-                invalid("unknown or invalid workload field.");
+                invalid("неизвестное или недопустимое поле нагрузки.");
             }
             if (!validSlug(item.name) || typeof item.image !== "string" || /[\r\n]/.test(item.image) || !imagePattern.test(item.image)) {
-                invalid("valid workload name and OCI image reference required.");
+                invalid("требуются допустимое имя нагрузки и ссылка на образ OCI.");
             }
-            if (names.has(item.name)) invalid("duplicate workload name.");
+            if (names.has(item.name)) invalid("повторяющееся имя нагрузки.");
             names.add(item.name);
             if (Object.hasOwn(item, "placement")) {
                 const placement = item.placement;
                 if (!["auto", "shared", "isolated"].includes(placement) &&
                     !(isRecord(placement) && Object.keys(placement).length === 1 &&
-                    Object.hasOwn(placement, "named") && validSlug(placement.named))) invalid("invalid placement.");
+                    Object.hasOwn(placement, "named") && validSlug(placement.named))) invalid("недопустимое размещение.");
             }
             for (const key of ["sensitive", "privileged", "host_network"]) {
-                if (Object.hasOwn(item, key) && typeof item[key] !== "boolean") invalid("invalid boolean field.");
+                if (Object.hasOwn(item, key) && typeof item[key] !== "boolean") invalid("недопустимое логическое поле.");
             }
-            if (item.stack !== undefined && item.stack !== null && !validSlug(item.stack)) invalid("invalid stack name.");
+            if (item.stack !== undefined && item.stack !== null && !validSlug(item.stack)) invalid("недопустимое имя стека.");
             if (item.user !== undefined && item.user !== null &&
-                (typeof item.user !== "string" || /[\u0000\r\n]/.test(item.user))) invalid("invalid user field.");
-            if (item.vcpus !== undefined && item.vcpus !== null && !whole(item.vcpus, 1, 64)) invalid("invalid vCPU request.");
+                (typeof item.user !== "string" || /[\u0000\r\n]/.test(item.user))) invalid("недопустимое поле пользователя.");
+            if (item.vcpus !== undefined && item.vcpus !== null && !whole(item.vcpus, 1, 64)) invalid("недопустимое число vCPU.");
             if (item.memory_mib !== undefined && item.memory_mib !== null && !whole(item.memory_mib, 16, 1048576)) {
-                invalid("invalid memory request.");
+                invalid("недопустимый объём памяти.");
             }
             for (const key of ["command", "volumes", "devices", "cap_add"]) {
                 if (Object.hasOwn(item, key) && (!Array.isArray(item[key]) ||
                     item[key].some(value => typeof value !== "string" || value.includes("\u0000")))) {
-                    invalid("invalid array field.");
+                    invalid("недопустимый массив.");
                 }
             }
             if (item.cap_add?.some(value => !["CHOWN", "SETUID", "SETGID", "FOWNER"].includes(value))) {
-                invalid("invalid capability.");
+                invalid("недопустимое полномочие.");
             }
             if (Object.hasOwn(item, "env")) {
-                if (!isRecord(item.env)) invalid("invalid environment object.");
+                if (!isRecord(item.env)) invalid("недопустимый объект окружения.");
                 for (const [key, value] of Object.entries(item.env)) {
                     if (/[\r\n]/.test(key) || !envKeyPattern.test(key) || typeof value !== "string" || /[\u0000\r\n]/.test(value) ||
-                        planEncoder.encode(key + "=" + value).length > 32 * 1024) invalid("invalid environment entry.");
+                        planEncoder.encode(key + "=" + value).length > 32 * 1024) invalid("недопустимая запись окружения.");
                 }
             }
             if (Object.hasOwn(item, "ports")) {
-                if (!Array.isArray(item.ports) || item.ports.length > 128) invalid("invalid port list (maximum 128).");
+                if (!Array.isArray(item.ports) || item.ports.length > 128) invalid("недопустимый список портов (не более 128).");
                 for (const mapping of item.ports) {
                     if (!isRecord(mapping) || Object.keys(mapping).some(key =>
                         !["host_port", "container_port", "protocol"].includes(key)) ||
                         !whole(mapping.host_port, 1, 65535) || !whole(mapping.container_port, 1, 65535) ||
                         (Object.hasOwn(mapping, "protocol") && !["tcp", "udp"].includes(mapping.protocol))) {
-                        invalid("invalid port mapping.");
+                        invalid("недопустимый проброс порта.");
                     }
                     const key = mapping.host_port + "/" + (mapping.protocol ?? "tcp");
-                    if (ports.has(key)) invalid("duplicate published host port/protocol.");
+                    if (ports.has(key)) invalid("повторяющийся опубликованный порт хоста и протокол.");
                     ports.add(key);
                 }
             }
         }
         // Keep the serialized API request within the same browser-side cap.
         if (planEncoder.encode(JSON.stringify(manifest)).length > PLAN_LIMIT) {
-            throw new Error("Stack preview request must not exceed 256 KiB.");
+            throw new Error("Запрос предварительного просмотра не должен превышать 256 КиБ.");
         }
         return manifest;
+    }
+
+    const planReasonLabels = Object.freeze({
+        "invalid identifier": "Недопустимый идентификатор",
+        "invalid image reference": "Недопустимая ссылка на образ",
+        "invalid environment key": "Недопустимое имя переменной окружения",
+        "invalid or reserved port mapping": "Недопустимый или зарезервированный проброс порта",
+        "privileged execution requires a future explicit policy profile": "Привилегированное выполнение не поддерживается",
+        "host networking is not supported": "Сеть хоста не поддерживается",
+        "device passthrough is not supported": "Проброс устройств не поддерживается",
+        "volume claims are not implemented": "Запросы томов пока не реализованы",
+        "required isolation cannot be overridden by shared or named placement": "Политика требует изоляции; общий пул или явная микроВМ недопустимы",
+        "memory_mib must be between 16 and 1048576": "Память должна быть от 16 до 1048576 МиБ",
+        "vcpus must be between 1 and 64": "Число vCPU должно быть от 1 до 64",
+        "environment values cannot contain NUL, CR or LF": "Значения окружения не должны содержать NUL, CR или LF",
+        "environment entry exceeds 32 KiB": "Запись окружения превышает 32 КиБ",
+        "guest agent port is reserved": "Порт гостевого агента зарезервирован",
+        "duplicate port mapping": "Повторяющийся проброс порта",
+        "unfinished deployment reserves this name; explicit reconciliation required": "Имя зарезервировано незавершённым развёртыванием; требуется согласование",
+        "duplicate or reserved guest port": "Повторяющийся или зарезервированный гостевой порт",
+        "could not compare recorded request": "Не удалось сравнить сохранённый запрос",
+        "recorded request digest matches; runtime not checked": "Контрольная сумма сохранённого запроса совпадает; среда выполнения не проверялась",
+        "recorded request matches but its cell is missing": "Запрос совпадает, но микроВМ отсутствует",
+        "recorded request differs; existing data is preserved": "Сохранённый запрос отличается; существующие данные сохраняются",
+        "legacy workload lacks recorded request digest; existing data is preserved": "В старой записи нет контрольной суммы запроса; существующие данные сохраняются",
+        "too many port publication intents": "Слишком много запрошенных публикаций портов",
+        "invalid selected cell identifier": "Недопустимый идентификатор выбранной микроВМ",
+        "selected cell has incompatible type or is not ready": "Выбранная микроВМ имеет несовместимый тип или не готова",
+        "no guest IP available under configured network": "Нет свободного IP в настроенной гостевой сети",
+        "new workload fits projected registered logical capacity; guest and host readiness not checked": "Новая нагрузка помещается в расчётную логическую ёмкость; готовность гостя и хоста не проверялась",
+        "invalid recorded workload reservation": "Недопустимое сохранённое резервирование нагрузки",
+        "workload reservation counter overflow": "Переполнение счётчика резервирования",
+        "cell reservation counters do not match recorded workloads; reconcile before new admission": "Счётчики микроВМ не совпадают с реестром нагрузок; требуется согласование",
+        "cell includes legacy workloads with unknown CPU reservations; cannot admit another workload": "У старых нагрузок неизвестно резервирование CPU; новая нагрузка недопустима",
+        "cell reached its configured workload count limit": "Достигнут лимит количества нагрузок микроВМ",
+        "cell lacks unreserved workload memory": "Недостаточно незарезервированной памяти микроВМ",
+        "cell lacks unreserved workload vCPUs": "Недостаточно незарезервированных vCPU микроВМ",
+    });
+    function planReason(reason) {
+        if (Object.hasOwn(planReasonLabels, reason)) return planReasonLabels[reason];
+        const port = /^host port ([0-9]{1,5}\/(?:tcp|udp)) (held by unfinished deployment|already reserved)$/.exec(reason);
+        if (port) return "Порт хоста " + port[1] + (port[2] === "already reserved" ? " уже зарезервирован" : " занят незавершённым развёртыванием");
+        if (reason.startsWith("node capacity exceeded for ")) return "Превышен логический лимит узла";
+        if (reason.startsWith("invalid node allocation inventory: ")) return "Недопустимый реестр резервирований узла";
+        if (reason.startsWith("invalid cell allocation: ")) return "Недопустимый размер зарезервированных ресурсов микроВМ";
+        if (reason.startsWith("node allocation counter overflow: ")) return "Переполнение счётчика резервирования узла";
+        if (/^cell has unfinished deployment '[a-z0-9-]{1,48}'; explicitly reconcile before new admission$/.test(reason)) return "МикроВМ имеет незавершённое развёртывание; требуется согласование";
+        return "Неизвестная причина от версии узла; проверьте через CLI.";
     }
 
     function projectStackPlan(result, manifest) {
@@ -551,26 +601,26 @@
             typeof result.maintenance_enabled !== "boolean" || typeof result.persistence_healthy !== "boolean" ||
             result.live_guest_checked !== false || !Array.isArray(result.entries) ||
             result.entries.length !== manifest.containers.length) {
-            throw new Error("invalid plan response");
+            throw new Error("недопустимый ответ на запрос плана");
         }
-        const cell = value => value === null ? null : validSlug(value) ? value : "Unknown";
+        const cell = value => value === null ? null : validSlug(value) ? value : "Неизвестно";
         return result.entries.map((entry, index) => {
             if (!isRecord(entry) || entry.entry !== index + 1 ||
                 entry.name !== manifest.containers[index].name || !planActions.has(entry.action) ||
                 typeof entry.reason !== "string" || !entry.reason || entry.reason.length > 512 ||
                 /[\u0000-\u001f\u007f]/.test(entry.reason) ||
                 !(entry.creates_cell === null || typeof entry.creates_cell === "boolean")) {
-                throw new Error("invalid plan entry");
+                throw new Error("недопустимая запись плана");
             }
             return [
                 String(entry.entry) + ". " + entry.name,
                 badge(entry.action),
-                entry.reason,
+                planReason(entry.reason),
                 cell(entry.registered_cell),
-                entry.registered_state === null ? null : planStates.has(entry.registered_state) ? entry.registered_state : "Unknown",
+                entry.registered_state === null ? null : planStates.has(entry.registered_state) ? stateLabel(entry.registered_state) : "Неизвестно",
                 cell(entry.pending_cell),
                 cell(entry.proposed_cell),
-                entry.creates_cell === true ? "New cell" : entry.creates_cell === false ? "Reuse cell" : null,
+                entry.creates_cell === true ? "Новая микроВМ" : entry.creates_cell === false ? "Существующая микроВМ" : null,
             ];
         });
     }
@@ -585,15 +635,15 @@
         input.spellcheck = false;
         const submit = el("button", {
             type: "submit", className: "btn", "data-action": "preview-stack-plan", disabled: true,
-        }, "Preview stack (read-only)");
-        const clear = el("button", { type: "button", className: "btn", "data-action": "clear-stack-plan" }, "Clear");
+        }, "Предпросмотр стека (без изменений)");
+        const clear = el("button", { type: "button", className: "btn", "data-action": "clear-stack-plan" }, "Очистить");
         const status = el("p", { id: "stack-plan-status", className: "muted", role: "status", "aria-live": "polite", "data-status": "idle" },
-            "Paste a JSON stack manifest to preview.");
+            "Вставьте JSON-манифест стека для просмотра.");
         const output = el("div", { id: "stack-plan-result", className: "stack", "aria-live": "polite" });
         const form = el("form", { id: "stack-plan-form", className: "stack", autocomplete: "off" },
             el("p", { id: "stack-plan-warning", className: "muted" },
-                "Operator or administrator access is required. Preview sends the entire typed manifest, including environment and command values, over this authenticated HTTPS connection. Use the CLI offline --check instead if you do not want those values sent to the node. Inputs are not saved by this console."),
-            field("Typed JSON stack manifest", input, "1–128 workloads, maximum 256 KiB. No TOML conversion, deployment or reservation is performed."),
+                "Требуются права оператора или администратора. Предпросмотр отправляет весь манифест, включая окружение и команды, по авторизованному HTTPS. Если не хотите передавать эти значения узлу, используйте локальную CLI-проверку --check. Ввод не сохраняется."),
+            field("Манифест стека в JSON", input, "1–128 нагрузок, не более 256 КиБ. Преобразование TOML, развёртывание и резервирование не выполняются."),
             el("div", { className: "toolbar" }, submit, clear),
             status, output);
         let busy = false;
@@ -601,7 +651,7 @@
         let generation = 0;
         function validateCurrent() {
             if (denied) {
-                status.textContent = "Operator or administrator permission is required for stack preview. Refresh after changing credentials.";
+                status.textContent = "Для предпросмотра требуются права оператора или администратора. После смены учётных данных обновите страницу.";
                 submit.disabled = true;
                 return;
             }
@@ -609,11 +659,11 @@
                 validateStackPlanInput(input.value);
                 status.dataset.status = "ready";
                 delete status.dataset.error;
-                status.textContent = "Input is ready. Node policy and registered-state checks run only when you preview.";
+                status.textContent = "Манифест готов. Политики узла и состояние реестра будут проверены только при предпросмотре.";
                 submit.disabled = busy;
             } catch (error) {
                 status.dataset.status = "invalid";
-                status.dataset.error = /duplicate/i.test(error.message) ? "duplicate" : "invalid";
+                status.dataset.error = /duplicate|повторяющ/i.test(error.message) ? "duplicate" : "invalid";
                 status.textContent = error.message;
                 submit.disabled = true;
             }
@@ -644,7 +694,7 @@
             form.setAttribute("aria-busy", "true");
             output.replaceChildren();
             status.dataset.status = "loading";
-            status.textContent = "Reading registered state…";
+            status.textContent = "Чтение состояния реестра…";
             try {
                 const result = await api("/v1/containers/plan", {
                     method: "POST", body: manifest, responseLimit: 1024 * 1024,
@@ -652,30 +702,30 @@
                 if (!form.isConnected || captured !== generation) return;
                 const rows = projectStackPlan(result, manifest);
                 const blockers = [];
-                if (result.maintenance_enabled) blockers.push("Maintenance is enabled; admission is frozen.");
-                if (!result.persistence_healthy) blockers.push("Persistent state is unhealthy; admission is blocked.");
+                if (result.maintenance_enabled) blockers.push("Обслуживание включено; приём нагрузок приостановлен.");
+                if (!result.persistence_healthy) blockers.push("Ошибка постоянного хранилища состояния; приём нагрузок заблокирован.");
                 output.replaceChildren(
                     blockers.length ? el("p", { className: "error", role: "alert" }, blockers.join(" ")) :
-                        el("p", { className: "muted" }, "No global maintenance or persistence blocker reported."),
-                    table(["Entry", "Action", "Reason", "Registered cell", "Recorded state", "Pending cell", "Proposed cell", "Cell allocation"], rows, "No preview entries."),
-                    el("p", { className: "muted" }, "Advisory registered-state preview only. Match compares the saved request, not the live guest. Guest inventory, actual host resources and runtime readiness are not checked. Results can change before apply. No resources were reserved or deployed."));
+                        el("p", { className: "muted" }, "Общих блокировок обслуживания или хранилища не обнаружено."),
+                    table(["Запись", "Действие", "Причина", "МикроВМ в реестре", "Состояние в реестре", "МикроВМ с незавершённой операцией", "Предлагаемая микроВМ", "Размещение"], rows, "Нет записей предпросмотра."),
+                    el("p", { className: "muted" }, "Предварительная оценка по реестру. Совпадение означает совпадение сохранённого запроса, а не состояния гостя. Гостевой реестр, фактические ресурсы и готовность среды не проверяются. Результат может измениться перед применением; ресурсы не резервировались."));
                 status.dataset.status = "complete";
-                status.textContent = "Preview complete.";
+                status.textContent = "Предпросмотр завершён.";
             } catch (error) {
                 if (!form.isConnected || captured !== generation || error?.name === "AbortError") return;
                 output.replaceChildren();
                 status.dataset.status = error?.status === 403 ? "denied" : "error";
                 if (error?.status === 403) {
                     denied = true;
-                    status.textContent = "Permission denied. Operator or administrator access is required for stack preview.";
+                    status.textContent = "Недостаточно прав. Для предпросмотра требуются права оператора или администратора.";
                 } else if (error?.status === 401) {
-                    status.textContent = "Authentication required. Reconnect with an authorized credential.";
+                    status.textContent = "Требуется авторизация. Подключитесь с подходящими учётными данными.";
                 } else if (error?.status === 400 || error?.status === 413 || error?.status === 422) {
-                    status.textContent = "The node rejected the stack preview input or its size. Check the manifest and try again.";
+                    status.textContent = "Узел отклонил манифест или его размер. Проверьте манифест и повторите попытку.";
                 } else if (error?.status === 404 || error?.status === 405) {
-                    status.textContent = "This daemon does not support live stack preview.";
+                    status.textContent = "Эта версия демона не поддерживает предпросмотр стека по реестру.";
                 } else {
-                    status.textContent = "The stack preview is unavailable. Check node connectivity and try again.";
+                    status.textContent = "Предпросмотр недоступен. Проверьте подключение к узлу.";
                 }
             } finally {
                 // No retained parsed manifest or response outside this view.
@@ -690,7 +740,7 @@
                 }
             }
         });
-        return card("Read-only stack preview", "Compare a proposed batch to registered workloads and logical admission limits without applying it.", form);
+        return card("Предпросмотр стека", "Сравнение предлагаемого пакета с реестром и логическими лимитами размещения без применения.", form);
     }
 
     function containerActions(workload, logPanel, cell, p) {
@@ -698,74 +748,74 @@
         const reachable = cell?.state === "running" && Boolean(cell.ip_address);
         const offlineHold = p.frozen && cell?.state === "stopped" && cell.pid == null && cell.process_identity == null;
         return el("div", { className: "toolbar", "data-container-name": name },
-            button("Logs / status", async () => {
+            button("Журнал / состояние", async () => {
                 const result = await api(containerPath(name) + "/logs", { responseLimit: 1024 * 1024 });
                 if (!logPanel.isConnected) return;
-                if (result?.name !== name || typeof result.logs !== "string") throw new Error("Invalid log response.");
+                if (result?.name !== name || typeof result.logs !== "string") throw new Error("Недопустимый ответ журнала.");
                 const logs = result.logs;
                 const visible = logs.length > 200000 ? logs.slice(0, 200000) + "\n[Display truncated]" : logs;
                 logPanel.replaceChildren(
                     el("div", { className: "toolbar" },
-                        el("h2", {}, "Logs: " + name),
-                        button("Close logs", () => { logPanel.hidden = true; logPanel.replaceChildren(); })),
-                    el("p", { className: "muted" }, "Workload logs may contain sensitive application data; unavailable guest logs are returned as status by the API."),
-                    el("pre", {}, visible || "No log output."));
+                        el("h2", {}, "Журнал: " + name),
+                        button("Закрыть журнал", () => { logPanel.hidden = true; logPanel.replaceChildren(); })),
+                    el("p", { className: "muted" }, "Журналы нагрузок могут содержать конфиденциальные данные. Если журнал гостя недоступен, API возвращает сведения о состоянии."),
+                    el("pre", {}, visible || "Журнал пуст."));
                 logPanel.hidden = false;
                 logPanel.scrollIntoView({ block: "nearest" });
-            }, { title: "Requires operator permission", action: "logs" }),
-            button("Stop", () => mutate(containerPath(name) + "/stop", "POST", undefined,
-                result => reportedState(name, "stopped", result, "Container " + name + " stopped.")), {
+            }, { title: "Требуются права оператора", action: "logs" }),
+            button("Остановить", () => mutate(containerPath(name) + "/stop", "POST", undefined,
+                result => reportedState(name, "stopped", result, "Контейнер " + name + " остановлена.")), {
                 disabled: !p.mutable || !(reachable || offlineHold), action: "stop",
-                confirm: "Stop container " + name + " and clear its desired restart intent? Its published services may become unavailable.",
-                title: "Requires operator permission",
+                confirm: "Остановить контейнер " + name + " и отменить автоматический повторный запуск? Опубликованные сервисы могут стать недоступными.",
+                title: "Требуются права оператора",
             }),
-            button("Delete", () => mutate(containerPath(name), "DELETE", undefined,
-                result => deleted(name, result, "Container " + name + " deleted.")), {
+            button("Удалить", () => mutate(containerPath(name), "DELETE", undefined,
+                result => deleted(name, result, "Контейнер " + name + " удалено.")), {
                 danger: true, disabled: !p.mutable || !reachable, action: "delete",
-                confirm: "Permanently delete container " + name + " and its writable container data?",
-                title: "Requires administrator permission",
+                confirm: "Безвозвратно удалить контейнер " + name + " и его изменяемые данные?",
+                title: "Требуются права администратора",
             }));
     }
 
-    view("containers", "Containers", "Deploy managed Podman workloads in automatically placed cells.", async container => {
+    view("containers", "Контейнеры", "Развёртывание управляемых нагрузок Podman с автоматическим размещением в микроВМ.", async container => {
         const [workloads, cells, p] = await Promise.all([api("/v1/containers"), api("/v1/cells"), readPolicy()]);
         const logPanel = el("section", { className: "card stack" });
         logPanel.hidden = true;
         const rows = workloads.map(workload => [
             el("div", {}, el("strong", {}, workload.name),
-                workload.last_error ? el("p", { className: "error" }, "Node reports an error. Consult diagnostics or protected audit.") : null),
+                workload.last_error ? el("p", { className: "error" }, "Узел сообщает об ошибке. Проверьте диагностику или защищённый журнал аудита.") : null),
             workload.image, workload.cell_name, badge(workload.state),
-            Number.isSafeInteger(workload.vcpus) && workload.vcpus > 0 ? String(workload.vcpus) : "Unknown (legacy)",
-            workload.memory_mib + " MiB",
+            Number.isSafeInteger(workload.vcpus) && workload.vcpus > 0 ? String(workload.vcpus) : "Неизвестно (старая запись)",
+            workload.memory_mib + " МиБ",
             (workload.ports || []).map(mapping =>
                 mapping.host_port + ":" + mapping.container_port + "/" + mapping.protocol).join(", ") || "—",
             workload.stack || "—",
-            workload.placement && workload.placement.reason ? workload.placement.reason.replaceAll("_", " ") : "—",
+            workload.placement?.reason ? placementLabel(workload.placement.reason) : "—",
             containerActions(workload, logPanel, cells.find(cell => cell.name === workload.cell_name), p),
         ]);
         container.append(
             admissionPanel(p),
-            card("Container inventory", "Registered workload state, not a live Podman probe. Logs and stop require operator permission; deletion requires administrator permission and a reachable guest.",
-                table(["Name", "Image", "Cell", "State", "Reserved vCPU", "Memory", "Port mappings", "Stack", "Placement reason", "Actions"],
-                    rows, "No workloads have been deployed.")),
+            card("Реестр контейнеров", "Состояние нагрузки из реестра, а не живая проверка Podman. Журнал и остановка требуют прав оператора; удаление требует прав администратора и доступного гостя.",
+                table(["Имя", "Образ", "МикроВМ", "Состояние", "Зарезервированные vCPU", "Память", "Пробросы портов", "Стек", "Причина размещения", "Действия"],
+                    rows, "Нагрузки пока не развёрнуты.")),
             pendingPanel(cells, p),
             logPanel,
             stackPlanPanel(),
-            card("Deploy workload", "Existing names can be replayed only with matching deployment specifications. The API enforces admission, capacity and isolation.",
+            card("Развернуть нагрузку", "Повторное развёртывание существующего имени возможно только при полном совпадении спецификации. API проверяет приём, ёмкость и изоляцию.",
                 containerDeployForm(cells, p)));
     });
 
-    view("ports", "Published ports", "Inspect host-to-cell published port rules.", async container => {
+    view("ports", "Опубликованные порты", "Просмотр опубликованных правил портов хоста в микроВМ.", async container => {
         const rules = await api("/v1/ports");
         const rows = rules.map(rule => [
             String(rule.host_port), String(rule.container_port), rule.protocol,
             rule.container_name, rule.cell_name, rule.target_ip,
             badge(rule.active === true ? "active" : rule.active === false ? "inactive" : "unknown"),
         ]);
-        container.append(card("Port forwarding rules",
-            "This is the daemon's publication inventory, not a standalone firewall editor. Mappings are requested when deploying workloads; inactive rules may represent stopped workloads.",
-            table(["Host port", "Container port", "Protocol", "Workload", "Cell", "Guest IP", "Rule state"],
-                rows, "No published port rules.")));
+        container.append(card("Правила перенаправления портов",
+            "Это реестр публикаций демона, а не редактор брандмауэра. Пробросы запрашиваются при развёртывании. Неактивные правила могут относиться к остановленным нагрузкам.",
+            table(["Порт хоста", "Порт контейнера", "Протокол", "Нагрузка", "МикроВМ", "IP гостя", "Состояние правила"],
+                rows, "Опубликованных правил нет.")));
     });
 
     function snapshotAllowed(cell, workloads, rules, p) {
@@ -778,13 +828,13 @@
 
     let selectedSnapshotCell = null;
     document.addEventListener("ironcell:session-ended", () => { selectedSnapshotCell = null; });
-    view("snapshots", "Snapshots", "Create and restore verified offline copies of a stopped cell's disk.", async container => {
+    view("snapshots", "Снимки", "Создание и восстановление проверенных автономных копий дисков остановленных микроВМ.", async container => {
         const [cells, workloads, rules, p] = await Promise.all([
             api("/v1/cells"), api("/v1/containers"), api("/v1/ports"), readPolicy(),
         ]);
         const manual = "__known_name__";
         const selector = select("cell", [...cells.map(cell => [cell.name, cell.name + " (" + stateLabel(cell.state) + ")"]),
-            [manual, "Find snapshots by known cell name"]]);
+            [manual, "Найти снимки по известному имени микроВМ"]]);
         selector.id = "snapshot-cell-select";
         const chosen = cells.find(cell => cell.name === selectedSnapshotCell)
             || cells.find(cell => snapshotAllowed(cell, workloads, rules, p)) || cells[0];
@@ -792,13 +842,13 @@
         const lookup = slugInput("known_cell", "previous-cell");
         lookup.id = "snapshot-known-cell";
         if (selector.value === manual && selectedSnapshotCell) lookup.value = selectedSnapshotCell;
-        const find = button("Find", async () => renderCellSnapshots());
-        const lookupPanel = el("div", { className: "toolbar" }, field("Known cell name", lookup, "Snapshots for deleted cells remain accessible by exact name. The API does not enumerate orphan names."), find);
+        const find = button("Найти", async () => renderCellSnapshots());
+        const lookupPanel = el("div", { className: "toolbar" }, field("Известное имя микроВМ", lookup, "Снимки удалённых микроВМ доступны по точному имени. API не перечисляет имена удалённых микроВМ."), find);
         lookupPanel.hidden = selector.value !== manual;
         const contents = el("div", { className: "stack" });
-        const panel = card("Offline cell snapshots",
-            "Administrator access only. Local disk copies may contain credentials or workload data. They are not encrypted, off-node, live or full-appliance backups.",
-            field("Cell", selector), lookupPanel, contents);
+        const panel = card("Автономные снимки микроВМ",
+            "Только для администратора. Локальные копии дисков могут содержать учётные данные или данные нагрузок. Они не зашифрованы, не вынесены с узла, не создаются на ходу и не являются полной резервной копией узла.",
+            field("МикроВМ", selector), lookupPanel, contents);
         container.append(admissionPanel(p), panel);
         let sequence = 0;
         async function renderCellSnapshots() {
@@ -806,7 +856,7 @@
             lookupPanel.hidden = selector.value !== manual;
             const requested = selector.value === manual ? lookup.value : selector.value;
             if (!validSlug(requested)) {
-                contents.replaceChildren(empty("Enter the known cell name to inspect its snapshots."));
+                contents.replaceChildren(empty("Вставьте известное имя микроВМ для просмотра снимков."));
                 return;
             }
             const registered = cells.find(item => item.name === requested);
@@ -815,32 +865,32 @@
             selector.disabled = true;
             lookup.disabled = true;
             find.disabled = true;
-            contents.replaceChildren(empty("Loading snapshots…"));
+            contents.replaceChildren(empty("Загрузка снимков…"));
             try {
                 const snapshots = await api(cellPath(cell.name) + "/snapshots");
                 if (generation !== sequence || !panel.isConnected) return;
                 if (!Array.isArray(snapshots) || snapshots.some(snapshot => snapshot?.cell_name !== cell.name ||
                     !validSlug(snapshot.snapshot_id) || typeof snapshot.sha256 !== "string" ||
                     !/^[0-9a-f]{64}$/.test(snapshot.sha256) || !Array.isArray(snapshot.workloads))) {
-                    throw new Error("Invalid snapshot inventory response.");
+                    throw new Error("Недопустимый ответ реестра снимков.");
                 }
                 const allowable = snapshotAllowed(registered, workloads, rules, p);
                 const name = slugInput("snapshot", "before-update");
                 name.disabled = !allowable;
-                const submit = el("button", { type: "submit", className: "btn" }, "Create snapshot");
+                const submit = el("button", { type: "submit", className: "btn" }, "Создать снимок");
                 submit.disabled = !allowable;
                 const form = el("form", { className: "stack", id: "snapshot-create-form" },
-                    field("New snapshot ID", name, "Existing snapshot names are never overwritten."),
+                    field("Идентификатор нового снимка", name, "Существующие снимки не перезаписываются."),
                     el("div", { className: "toolbar" }, submit));
                 bindSubmit(form, async () => {
                     if (!allowable) return;
-                    const id = identifier(name.value, "Snapshot ID");
-                    if (snapshots.some(snapshot => snapshot.snapshot_id === id)) throw new Error("Snapshot ID already exists.");
-                    if (!(await IC.confirm("Create an offline copy of the stopped cell " + cell.name + " as " + id + "? It may take minutes and consume disk space."))) return;
+                    const id = identifier(name.value, "Идентификатор снимка");
+                    if (snapshots.some(snapshot => snapshot.snapshot_id === id)) throw new Error("Снимок с таким идентификатором уже существует.");
+                    if (!(await IC.confirm("Создать автономную копию остановленной микроВМ " + cell.name + " под именем " + id + "? Операция может занять несколько минут и потребовать места на диске."))) return;
                     await mutate(snapshotPath(cell.name, id), "POST", undefined, result => {
                         if (result?.cell_name !== cell.name || result?.snapshot_id !== id ||
-                            !/^[0-9a-f]{64}$/.test(result.sha256 || "")) throw new Error("Snapshot creation not confirmed.");
-                        return "Snapshot " + id + " created and verified.";
+                            !/^[0-9a-f]{64}$/.test(result.sha256 || "")) throw new Error("Создание снимка не подтверждено.");
+                        return "Снимок " + id + " создан и проверен.";
                     });
                 });
                 const rows = snapshots.map(snapshot => {
@@ -850,36 +900,36 @@
                         el("code", {}, snapshot.sha256),
                         String((snapshot.workloads || []).length),
                         el("div", { className: "toolbar", "data-cell-name": cell.name, "data-snapshot-id": snapshot.snapshot_id },
-                            button("Restore", () => mutate(snapshotPath(cell.name, snapshot.snapshot_id) + "/restore", "POST", undefined,
+                            button("Восстановить", () => mutate(snapshotPath(cell.name, snapshot.snapshot_id) + "/restore", "POST", undefined,
                                 result => {
                                     if (result?.cell_name !== cell.name || result?.snapshot_id !== snapshot.snapshot_id ||
                                         result?.restored_sha256 !== snapshot.sha256 || typeof result.recovery_id !== "string") {
-                                        throw new Error("Snapshot restoration not confirmed.");
+                                        throw new Error("Восстановление снимка не подтверждено.");
                                     }
-                                    return "Restored " + snapshot.snapshot_id + ". Previous disk retained under recovery ID " + result.recovery_id + ".";
+                                    return "Восстановлен снимок " + snapshot.snapshot_id + ". Предыдущий диск сохранён под идентификатором восстановления " + result.recovery_id + ".";
                                 }), {
                                 danger: true, disabled: !allowable || !sameIncarnation, action: "restore-snapshot",
-                                confirm: "Restore snapshot " + snapshot.snapshot_id + " to stopped cell " + cell.name + "? The cell's current disk will be replaced; data written after the snapshot is rolled back. A prior-disk recovery copy is retained.",
-                                title: !sameIncarnation ? "Snapshot belongs to another cell incarnation" :
-                                    !allowable ? "Stop the cell fully before restoring" : "Requires administrator access",
+                                confirm: "Восстановить снимок " + snapshot.snapshot_id + " в остановленную микроВМ " + cell.name + "? Текущий диск будет заменён, данные после снимка будут отменены. Копия предыдущего диска сохранится.",
+                                title: !sameIncarnation ? "Снимок относится к другому экземпляру микроВМ" :
+                                    !allowable ? "Полностью остановите микроВМ перед восстановлением" : "Требуются права администратора",
                             }),
-                            button("Delete snapshot", () => mutate(snapshotPath(cell.name, snapshot.snapshot_id), "DELETE", undefined,
-                                "Snapshot " + snapshot.snapshot_id + " deleted."), {
+                            button("Удалить снимок", () => mutate(snapshotPath(cell.name, snapshot.snapshot_id), "DELETE", undefined,
+                                "Снимок " + snapshot.snapshot_id + " удалено."), {
                                 danger: true, disabled: !p.mutable,
                                 action: "delete-snapshot",
-                                confirm: "Permanently delete offline snapshot " + snapshot.snapshot_id + " from cell " + cell.name +
-                                    "? Its stored disk copy will be removed and can no longer be restored. This does not delete the cell's active disk, workloads, or any separate prior-disk recovery copy.",
-                                title: "Requires administrator access. Deletes only this offline snapshot.",
+                                confirm: "Безвозвратно удалить автономный снимок " + snapshot.snapshot_id + " микроВМ " + cell.name +
+                                    "? Сохранённая копия диска будет удалена и больше не подлежит восстановлению. Активный диск микроВМ, нагрузки и отдельная копия предыдущего диска не удаляются.",
+                                title: "Требуются права администратора. Удаляется только автономный снимок.",
                             })),
                     ];
                 });
                 contents.replaceChildren(
-                    !registered ? el("p", { className: "muted" }, "No registered cell with this name. Only snapshot inspection and deletion are available.") :
-                        allowable ? el("p", { className: "muted" }, "The cell reports stopped. The daemon must still verify offline safety and integrity.") :
-                        el("p", { className: "muted" }, "Creation and restore require healthy persistence, a fully stopped cell, stopped workloads, no pending deployments and no active publications."),
-                    table(["Snapshot", "Created", "Logical disk size", "SHA-256", "Workloads", "Actions"],
-                        rows, "No snapshots are recorded for this cell."),
-                    el("h3", {}, "Create snapshot"), form);
+                    !registered ? el("p", { className: "muted" }, "МикроВМ с этим именем отсутствует в реестре. Доступны только просмотр и удаление снимков.") :
+                        allowable ? el("p", { className: "muted" }, "МикроВМ сообщает об остановке. Демон всё равно должен проверить безопасность автономной операции и целостность.") :
+                        el("p", { className: "muted" }, "Создание и восстановление требуют исправного хранилища состояния, полностью остановленной микроВМ и нагрузок, отсутствия незавершённых развёртываний и активных публикаций."),
+                    table(["Снимок", "Создано", "Логический размер диска", "SHA-256", "Нагрузки", "Действия"],
+                        rows, "Снимки для этой микроВМ не зарегистрированы."),
+                    el("h3", {}, "Создать снимок"), form);
             } catch (error) {
                 if (generation !== sequence) return;
                 contents.replaceChildren(el("p", { className: "error", role: "alert" }, errorText(error)));

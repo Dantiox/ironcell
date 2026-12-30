@@ -1654,6 +1654,12 @@ mod persistence_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    // Distinct test AppState values share the process-wide production plan
+    // epoch. Hold this fixture-only lock over preview/apply sequences, not
+    // individual requests, so another test cannot invalidate the preview.
+    // All checked-plan router tests must hold it; production is unchanged.
+    static CHECKED_PLAN_FIXTURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     struct TestDir(std::path::PathBuf);
     impl TestDir {
         fn new() -> Self {
@@ -2075,6 +2081,7 @@ mod persistence_tests {
 
     #[tokio::test]
     async fn public_catalog_ticket_domain_and_fresh_create_guards() {
+        let _fixture_epoch = CHECKED_PLAN_FIXTURE.lock().await;
         use ironcell_core::{catalog::PublicCatalogRequest, stack_plan::{PlanAction, StackPlan}};
         let dir = TestDir::new();
         let mut state = fixture_state(&dir);
@@ -2174,6 +2181,7 @@ mod persistence_tests {
 
     #[tokio::test]
     async fn public_catalog_exact_apply_attempt_is_typed_and_consumed_without_guest_assets() {
+        let _fixture_epoch = CHECKED_PLAN_FIXTURE.lock().await;
         use ironcell_core::stack_plan::{ApplyAction, CheckedStackApply, StackPlan};
         let dir = TestDir::new();
         let mut state = fixture_state(&dir);
@@ -2226,6 +2234,7 @@ mod persistence_tests {
 
     #[tokio::test]
     async fn kuma_catalog_actor_domain_fresh_and_orphan_guards() {
+        let _fixture_epoch = CHECKED_PLAN_FIXTURE.lock().await;
         use ironcell_core::{catalog::KumaCatalogRequest, stack_plan::{PlanAction, StackPlan}};
         let dir = TestDir::new();
         let mut state = fixture_state(&dir);
@@ -2302,6 +2311,7 @@ mod persistence_tests {
 
     #[tokio::test]
     async fn checked_stack_apply_is_actor_bound_stale_safe_noop_and_stops_after_failure() {
+        let _fixture_epoch = CHECKED_PLAN_FIXTURE.lock().await;
         use ironcell_core::stack_plan::{ApplyAction, CheckedStackApply, StackPlan};
         let dir = TestDir::new();
         let mut state = fixture_state(&dir);
@@ -2406,6 +2416,7 @@ mod persistence_tests {
 
     #[tokio::test]
     async fn stack_plan_auth_capacity_freeze_and_no_mutation() {
+        let _fixture_epoch = CHECKED_PLAN_FIXTURE.lock().await;
         let dir = TestDir::new();
         let mut state = fixture_state(&dir);
         Arc::make_mut(&mut state.cfg).capacity.max_cells = 1;
@@ -2448,6 +2459,7 @@ mod persistence_tests {
 
     #[tokio::test]
     async fn stack_plan_registered_exact_digest_legacy_pending_ports_and_workload_projection() {
+        let _fixture_epoch = CHECKED_PLAN_FIXTURE.lock().await;
         let dir = TestDir::new();
         let mut state = fixture_state(&dir);
         Arc::make_mut(&mut state.cfg).placement.shared_vcpus = 2;

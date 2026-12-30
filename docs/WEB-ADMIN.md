@@ -4,7 +4,9 @@ IronCell provides an opt-in administrative interface served by the daemon
 on its HTTPS management origin. The web interface uses the same REST API
 and authorization rules as ironcellctl and the TUI; it does not create a
 separate management endpoint or grant privileges that the supplied bearer
-credential does not already have.
+credential does not already have. The interface is localized in Russian by
+default; wire-level fields, image references, request IDs and operational
+values remain unchanged.
 
 In the existing `[api]` section of `/etc/ironcell/config.toml`, enable the
 remote listener and web UI:
@@ -68,9 +70,29 @@ The node's bounded local audit log is not independently tamper-proof.
 - **Snapshots:** list and create offline snapshots of stopped cells, and restore an existing snapshot to the same cell after explicit confirmation, or explicitly delete a named snapshot without touching the live disk/recovery copy. See [snapshot limitations](SNAPSHOTS.md).
 - **Maintenance, Credentials, Audit:** the management operations described above.
 
+### Homelab catalog (Магазин приложений)
+
+The bundled local catalog contains a curated set of single-workload OCI
+templates for quick homelab deployment. It lists settings supported by the
+real deployment API, not an external app store or an image registry. Select
+a template, choose a unique instance name, vCPU/memory and optionally
+publish its declared port, then review the authenticated read-only live
+stack plan. A separate affirmative confirmation is required to deploy.
+Existing names, admission blockers and an uncertain plan never authorize
+an implicit deployment. The API makes the actual placement, policy and
+resource decision; the plan is not a reservation or guarantee.
+
+Images are third-party references, not verified or endorsed by IronCell;
+a tag can change. Inspect the image reference and service exposure before
+deployment. No automatic external catalog downloads, host mounts, devices,
+registry credentials, persistent named volumes or secret injection are
+offered here. Applications that require durable state are not presented as
+safe persistent installations. The catalog does not claim that apps have
+started merely because their API request was accepted.
+
 ### Read-only live stack preview
 
-In **Containers**, paste a typed JSON batch (not TOML), for example
+In **Контейнеры** (Containers), paste a typed JSON batch (not TOML), for example
 `{"containers":[{"name":"web","image":"alpine"}]}`, then select
 **Preview stack (read-only)**. This requires Operator or Admin authorization;
 Viewer credentials cannot use the preview endpoint. It accepts 1–128

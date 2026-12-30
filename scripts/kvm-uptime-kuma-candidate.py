@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+"""HOLD: opt-in Uptime Kuma acceptance on an EMPTY disposable KVM CI node.
+
+Run inside the existing kvm-test.sh client net namespace. Never run on
+an installed node. No test credentials or raw response/errors are logged.
+"""
+import hashlib
+import http.client
+import json
+import os
+import re
+import secrets
+import socket
+import subprocess
+import threading
+import time
+import tomllib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+NAME = "uptime-kuma"
+CELL = "iso-uptime-kuma"
+CELL_PATH = f"/v1/cells/{CELL}"
+SNAPSHOT = f"{CELL_PATH}/snapshots/kuma-before"
+APP = "http://192.0.2.1:23001"
+PEER = "192.0.2.2"
+PEER_PORT = 38081
+SOCKET = "/run/ironcell/api.sock"
+STAGE = "preflight"
+
+
+def require(condition):
+    if not condition:
+        raise RuntimeError("fixture condition failed")
+
+
+def guarded():
+    require(os.environ.get("GITHUB_ACTIONS") == "true")
+    require(os.environ.get("IRONCELL_KVM_STATEFUL_ACCEPTANCE") == NAME)
+    require(os.geteuid() == 0)
+    require(os.readlink("/proc/self/ns/net") != os.readlink("/proc/1/ns/net"))
+    result = subprocess.run(["ip", "netns", "identify"], capture_output=True,
+                            timeout=5, check=True, text=True)
+    require(result.stdout.strip() == "client")
+    for key in ("DEBUG", "PWDEBUG", "PLAYWRIGHT_DEBUG", "NODE_DEBUG"):
+        require(not os.environ.get(key))
+    require(os.uname().machine == "x86_64")
+
+
+class UnixConnection(http.client.HTTPConnection):
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(SOCKET)
+
+
+def api(method, path, body=None, statuses=(200,)):
+    conn = UnixConnection("localhost", timeout=600)
+    try:
+        conn.request(method, path, body=None if body is None else json.dumps(body),
+                     headers={"Content-Type": "application/json"})
+        response = conn.getresponse()
+        data = response.read(1024 * 1024 + 1)
+        require(len(data) <= 1024 * 1024)
+        require(response.status in statuses)
+        return json.loads(data) if data else None
+    finally:
+        conn.close()
+
+
+def request():
+    manifest = tomllib.loads((ROOT / "config/catalog-candidates/uptime-kuma.toml").read_text())
+    require(len(manifest["containers"]) == 1)
+    item = manifest["containers"][0]
+    require(item["name"] == NAME and item["placement"] == "isolated")
+    require(item["user"] == "1000:1000" and item["volumes"] == ["data:/app/data"])
+    require("ports" not in item and "env" not in item and "command" not in item)
+    return {**item, "ports": [{"host_port": 23001, "container_port": 3001, "protocol": "tcp"}]}
+
+
+def checked_create(item, creates_cell, call=api):
+    body = {"containers": [item]}
+    plan = call("POST", "/v1/containers/plan", body)
+    require(plan["mode"] == "live_registered_preview")
+    require(plan["persistence_healthy"] and not plan["maintenance_enabled"])
+    digest = plan["plan_digest"]
+    require(isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest))
+    require(len(plan["entries"]) == 1)
+    entry = plan["entries"][0]
+    require(entry["name"] == NAME and entry["action"] == "create")
+    require(entry["registered_cell"] is None and entry["pending_cell"] is None)
+    require(entry["proposed_cell"] == CELL and entry["creates_cell"] is creates_cell)
+    result = call("POST", "/v1/containers/apply", {**body, "plan_digest": digest})
+    require(result["complete"] and len(result["entries"]) == 1)
+    entry = result["entries"][0]
+    require(entry["name"] == NAME and entry["action"] == "created")
+    require(entry["registered_cell"] == CELL)
+
+
+def inventory(item, workload=True):
+    cells = api("GET", "/v1/cells")
+    require(len(cells) == 1 and cells[0]["name"] == CELL)
+    require(cells[0]["volume_owner"] == NAME)
+    require(cells[0]["container_count"] == int(workload))
+    containers = api("GET", "/v1/containers")
+    require(len(containers) == int(workload))
+    if workload:
+        require(containers[0]["name"] == NAME and containers[0]["cell_name"] == CELL)
+        require(containers[0]["image"] == item["image"])
+        require(containers[0]["volumes"] == item["volumes"])
+
+
+def ownership_matches(output):
+    return bool(re.search(r"Type:\s+regular\b", output)
+                and re.search(r"User:\s+1000\s+Group:\s+1000\b", output)
+                and re.search(r"Size:\s+[1-9][0-9]*\b", output))
+
+
+def check_snapshot_ownership():
+    # Offline read-only stat on the private snapshot, not the live guest disk.
+    disk = Path("/var/lib/ironcell/snapshots") / CELL / "kuma-before/rootfs.ext4"
+    require(disk.is_file() and not disk.is_symlink())
+    physical = hashlib.sha256(b"ironcell-workload-volume-v1\0uptime-kuma\0data").hexdigest()
+    filename = f"/var/lib/containers/storage/volumes/ironcell-vol-{physical}/_data/kuma.db"
+    run = subprocess.run(["debugfs", "-R", f"stat {filename}", str(disk)],
+                         capture_output=True, timeout=30, check=True, text=True)
+    require(ownership_matches(run.stdout))
+
+
+class Peer:
+    def __init__(self, markers):
+        self.counts = {marker: 0 for marker in markers}
+        self.lock = threading.Lock()
+        owner = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                with owner.lock:
+                    marker = self.path.removeprefix("/")
+                    found = marker in owner.counts
+                    if found:
+                        owner.counts[marker] += 1
+                self.send_response(200 if found else 404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        self.server = ThreadingHTTPServer((PEER, PEER_PORT), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+    def count(self, marker):
+        with self.lock:
+            return self.counts[marker]
+
+    def wait(self, marker, after=0):
+        deadline = time.monotonic() + 150
+        while self.count(marker) <= after and time.monotonic() < deadline:
+            time.sleep(1)
+        require(self.count(marker) > after)
+
+
+def new_context(browser):
+    context = browser.new_context(locale="en-US", service_workers="block")
+    context.route("**/*", lambda route: route.continue_()
+                  if route.request.url.startswith(APP + "/") else route.abort())
+    return context
+
+
+def open_app(page):
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        try:
+            page.goto(APP + "/", timeout=5000)
+            return
+        except Exception:
+            time.sleep(2)
+    require(False)
+
+
+def setup(page, username, password):
+    open_app(page)
+    page.locator('label[for="btnradio1"]').click(timeout=60000)
+    page.get_by_role("button", name="Next", exact=True).click()
+    page.locator('[data-cy="username-input"]').fill(username)
+    page.locator('[data-cy="password-input"]').fill(password)
+    page.locator('[data-cy="password-repeat-input"]').fill(password)
+    page.locator('[data-cy="submit-setup-form"]').click()
+    page.goto(APP + "/settings/about")
+    page.get_by_text("2.5.13", exact=False).first.wait_for(timeout=60000)
+
+
+def login(page, username, password):
+    open_app(page)
+    form = page.locator('form[aria-label="Login Form"]')
+    form.locator("#floatingInput").fill(username, timeout=60000)
+    form.locator("#floatingPassword").fill(password)
+    form.locator('button[type="submit"]').click()
+    form.wait_for(state="hidden", timeout=60000)
+
+
+def add_monitor(page, marker):
+    page.goto(APP + "/add")
+    page.locator('[data-testid="monitor-type-select"]').select_option("http")
+    page.locator('[data-testid="friendly-name-input"]').fill(marker)
+    page.locator('[data-testid="url-input"]').fill(f"http://{PEER}:{PEER_PORT}/{marker}")
+    page.get_by_role("button", name="Save", exact=True).click()
+    page.get_by_text(marker, exact=True).first.wait_for(timeout=60000)
+
+
+def check_monitor(page, first, absent=None):
+    page.goto(APP + "/dashboard")
+    page.get_by_text(first, exact=True).first.wait_for(timeout=60000)
+    if absent:
+        require(page.get_by_text(absent, exact=True).count() == 0)
+
+
+def run():
+    global STAGE
+    guarded()
+    for path in ("/v1/cells", "/v1/containers", "/v1/ports"):
+        require(api("GET", path) == [])
+    item = request()
+    username = secrets.token_hex(12)
+    password = secrets.token_urlsafe(24)
+    first, second = "kuma-" + secrets.token_hex(8), "kuma-" + secrets.token_hex(8)
+    from playwright.sync_api import sync_playwright
+    with Peer((first, second)) as peer, sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        try:
+            STAGE = "checked initial deployment"
+            checked_create(item, True)
+            inventory(item)
+            STAGE = "private first-admin setup and monitor"
+            with new_context(browser) as context:
+                page = context.new_page()
+                setup(page, username, password)
+                add_monitor(page, first)
+                peer.wait(first)
+            STAGE = "stopped snapshot and nonroot disk ownership"
+            api("POST", CELL_PATH + "/stop", statuses=(200, 204))
+            api("POST", SNAPSHOT, statuses=(200, 201))
+            check_snapshot_ownership()
+            api("POST", CELL_PATH + "/start", statuses=(200, 204))
+            STAGE = "fresh-context login and stop/start persistence"
+            count = peer.count(first)
+            with new_context(browser) as context:
+                page = context.new_page()
+                login(page, username, password)
+                check_monitor(page, first)
+                peer.wait(first, count)
+                add_monitor(page, second)
+                peer.wait(second)
+            STAGE = "same-cell snapshot restore"
+            api("POST", CELL_PATH + "/stop", statuses=(200, 204))
+            api("POST", SNAPSHOT + "/restore", statuses=(200, 204))
+            api("POST", CELL_PATH + "/start", statuses=(200, 204))
+            count = peer.count(first)
+            with new_context(browser) as context:
+                page = context.new_page()
+                login(page, username, password)
+                check_monitor(page, first, second)
+                peer.wait(first, count)
+            api("DELETE", SNAPSHOT, statuses=(204,))
+            STAGE = "delete/recreate owner pin and volume persistence"
+            api("DELETE", "/v1/containers/" + NAME, statuses=(200, 204))
+            inventory(item, workload=False)
+            # Do not mutate using the other owner. Preview proves registry denial.
+            other = {**item, "name": "unrelated-kuma", "placement": {"named": CELL}, "volumes": [], "ports": []}
+            plan = api("POST", "/v1/containers/plan", {"containers": [other]})
+            require(len(plan["entries"]) == 1 and plan["entries"][0]["action"] == "conflict")
+            checked_create(item, False)
+            inventory(item)
+            count = peer.count(first)
+            with new_context(browser) as context:
+                page = context.new_page()
+                login(page, username, password)
+                check_monitor(page, first, second)
+                peer.wait(first, count)
+            STAGE = "disposable teardown"
+            api("POST", CELL_PATH + "/stop", statuses=(200, 204))
+            api("DELETE", CELL_PATH, statuses=(200, 204))
+            for path in ("/v1/cells", "/v1/containers", "/v1/ports"):
+                require(api("GET", path) == [])
+        finally:
+            browser.close()
+
+
+if __name__ == "__main__":
+    try:
+        run()
+    except Exception:
+        # Playwright exceptions may echo filled credentials. Never print them.
+        print(f"HOLD: Uptime Kuma acceptance failed at {STAGE}", flush=True)
+        raise SystemExit(1) from None
+    print("Uptime Kuma dedicated KVM acceptance completed")

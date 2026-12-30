@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# HOLD: acceptance input only. Not a released store template.
+# Exact upstream Linux/amd64 image manifest (2.5.13-slim-rootless).
+# No host publication, preset credentials, capabilities or arbitrary mounts.
+[[containers]]
+name = "uptime-kuma"
+image = "docker.io/louislam/uptime-kuma:2.5.13-slim-rootless@sha256:095cd15bbd8cb5dee65bdfa52456eabbe0e6b8985341250d6632769b08ba30b2"
+placement = "isolated"
+vcpus = 1
+memory_mib = 1024
+user = "1000:1000"
+sensitive = true
+volumes = ["data:/app/data"]

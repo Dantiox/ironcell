@@ -1,0 +1,200 @@
+# Stateful catalog candidate acceptance (HOLD)
+
+This is **not a released or deployable catalog entry**. It records
+upstream evidence and a deterministic input for a future disposable KVM
+acceptance fixture. No candidate image was pulled, started, or tested
+against the application. General named-volume acceptance alone is not
+sufficient to enable a stateful application template.
+
+## First candidate: Uptime Kuma (slim, non-root)
+
+A useful home-lab status monitor can run without host sockets, browser
+automation, external databases or guest-root privileges. Limit this
+candidate to ordinary HTTP/TCP monitoring of explicitly approved
+laboratory targets and the app's local SQLite storage; never point it
+at the IronCell management interface, guest agent, host credentials or
+other private administrative services.
+
+| Candidate field | Reviewed value |
+|---|---|
+| Upstream stable release at review | 2.5.13 (2026-12-01) |
+| Published tag | 2.5.13-slim-rootless |
+| Linux/amd64 manifest digest | `sha256:095cd15bbd8cb5dee65bdfa52456eabbe0e6b8985341250d6632769b08ba30b2` |
+| Multi-platform index digest, informational | `sha256:fcd08ebd043fbd3ab05a5d58d908d64fe72d05afab67aa0616aa7e623c4bd227` |
+| Process identity | Image declares `USER node`; upstream documents UID/GID 1000:1000 |
+| Application protocol | HTTP/TCP 3001 (not the management API) |
+| App data directory | `/app/data` (local SQLite/storage) |
+| Dedicated workload request | 1 vCPU / 1024 MiB memory, explicit isolated placement |
+| Guest mount | `data:/app/data` |
+| Host publication | None by default; manual, separate approved test port only |
+| Credentials | None supplied; operator creates its own first app admin account |
+| Capabilities | No added capabilities, no privileged mode or host sockets |
+
+Image digest evidence is the upstream publisher's registry metadata, not
+an IronCell container attestation, vulnerability assessment or signature
+verification. The package size reported by the registry is approximately
+177 MB compressed. The version and digest must be reviewed again if the
+candidate is revised. We select the architecture-specific manifest
+rather than a moving tag or an architecture selected by the registry.
+
+Sources reviewed 2026-12-30:
+
+* [Official stable release list](https://github.com/louislam/uptime-kuma/releases/)
+  identifies v2.5.13 as the latest stable release, separate from v3 beta.
+* [Publisher's exact amd64 image metadata](https://hub.docker.com/layers/louislam/uptime-kuma/2.5.13-slim-rootless/images/sha256-095cd15bbd8cb5dee65bdfa52456eabbe0e6b8985341250d6632769b08ba30b2)
+  distinguishes the manifest/index digests and reports non-root image
+  user, service port and image entrypoint.
+* [Tagged Dockerfile](https://github.com/louislam/uptime-kuma/blob/2.5.13/docker/dockerfile)
+  is the corresponding release build definition.
+* [Official container tags / non-root notes](https://github.com/louislam/uptime-kuma/wiki/Docker-Tags)
+  document UID/GID 1000 and the omitted embedded MariaDB/Chromium in
+  slim variants, as well as rootless limitations.
+* [Official installation guide](https://github.com/louislam/uptime-kuma/wiki/%F0%9F%94%A7-How-to-Install)
+  documents the application port and local data folder.
+* [Podman named volume behavior](https://docs.podman.io/en/v5.6.2/markdown/podman-run.1.html)
+  describes initial mount ownership handling for unused, empty local
+  named volumes. This evidence does **not** prove first-write behavior
+  under IronCell's exact guest image, confinement and `nocopy` policy.
+
+The proposed TOML under
+[`config/catalog-candidates/uptime-kuma.toml`](../config/catalog-candidates/uptime-kuma.toml)
+is an offline acceptance input, **not an instruction to deploy
+on a production node**. The requested explicit non-root UID/GID is
+consistent with the publisher's documented user and image configuration.
+The memory request is a conservative test starting point, not a measured
+minimum or a capacity recommendation. It does not change runtime
+permissions or grant ownership privileges.
+
+### Why it is held
+
+The current guest launches Podman with `--security-opt=no-new-privileges`,
+`--cap-drop=ALL` plus only its fixed baseline and expressly requested
+allowlisted capabilities, and a guest-local named volume with `nocopy`.
+An unused empty Podman local volume may be assigned the process UID/GID
+as documented, but until the actual non-root app makes successful writes
+on the new compiled guest disk, its suitability is unknown. A process
+that starts and displays a setup screen can still fail database writes
+or write to an unexpected nonpersistent layer.
+
+Also, the existing stateless catalog's advisory plan and separate direct
+deployment request are not a sufficiently strict create-only admission
+path for a held sensitive, retained-data template. A future entry must
+send the server-bound checked plan digest using the reviewed
+`POST /v1/containers/apply` route, require a **new** registered workload
+with no pending/registered match, and never fall back to direct deployment.
+The backend guest capability, isolated-volume ownership pin and final
+admission checks remain authoritative.
+
+### Dedicated KVM gate (not performed)
+
+Use an independently provisioned disposable KVM daemon and isolated test
+network, not an installed/user node or an open Internet port.
+
+1. Prove the candidate exact amd64 digest resolves under the guest image
+   trust policy, without disabling any signature policy, SELinux,
+   capability restriction or no-new-privileges setting. Check that the
+   actual guest app runs with non-root identity 1000:1000 and the fixed
+   named local volume mounts at the intended path. Do not mount the
+   outer host or guest Podman socket.
+2. Run a read-only checked plan of the candidate. Verify create-only
+   placement, healthy persistence, no maintenance gate and no existing
+   logical owner/workload conflict. For the disposable fixture only,
+   add one explicit approved test TCP publication to container port
+   3001 within the isolated test network, rerun the plan, and apply the
+   exact reviewed digest. The real catalog must default publication off
+   and provide a separate warning about first-admin setup and plain
+   HTTP; test port values are not release defaults.
+3. Through an isolated browser or app-specific supported setup client,
+   choose local SQLite and initialize a unique test-only app admin
+   account. Generate credentials at test runtime and do not log them,
+   embed them in the template or send them to unrelated services.
+   Assert normal app setup/login succeeds without adding capabilities,
+   forcing root, granting a Docker socket or manually changing guest
+   data directory mode/owner. If the image or app fails at any step,
+   keep the candidate held; do not broaden privilege or use a mutable
+   replacement image to pass the test.
+4. Create a test monitor against an already-approved disposable HTTP
+   fixture with a unique marker. Observe the app version and successful
+   database write through the app UI/API, not only an HTTP 200 or
+   container registration. Never use a host-management endpoint.
+5. Stop the cell, start it, and verify login and marker survive. Stop
+   safely and test the existing same-cell snapshot/restore path with a
+   changed marker; read the restored app state after restart.
+6. Admin-delete only the container with its cell surviving. Verify the
+   cell remains owner-pinned and unrelated named placement is refused.
+   Re-deploy the same logical owner and the same exact pinned app/claim
+   in that same cell. The account and unique marker must still be
+   present. This specifically distinguishes persistent volume bytes
+   from the previous container's writable layer. Tear down the fixture
+   cell and test-owned data only after evidence has been recorded.
+7. Record the precise daemon/guest digest, app manifest digest, safe
+   setup/login result, stop/start and deletion/recreation persistence,
+   and snapshot result. No production data, token or account secret
+   goes into CI logs. Approval of this exact image and contract is
+   needed before enabling a catalog card or shipping app defaults.
+
+The held [acceptance source](../scripts/kvm-uptime-kuma-candidate.py)
+implements the above sequence using the pinned application's versioned
+setup/login and monitor controls. The exact upstream controls were
+reviewed in [SetupDatabase.vue](https://github.com/louislam/uptime-kuma/blob/2.5.13/src/pages/SetupDatabase.vue),
+[Setup.vue](https://github.com/louislam/uptime-kuma/blob/2.5.13/src/pages/Setup.vue),
+[Login.vue](https://github.com/louislam/uptime-kuma/blob/2.5.13/src/components/Login.vue)
+and [EditMonitor.vue](https://github.com/louislam/uptime-kuma/blob/2.5.13/src/pages/EditMonitor.vue).
+The script requires root on an empty, disposable x86-64 GitHub KVM
+runner, explicit opt-in, the existing isolated `client` namespace and
+standard state directory/socket; it does not provision these or change
+the guest's trust/network policy. The runner must provision Python
+Playwright/Chromium and e2fsprogs, and the private peer route must work.
+It uses one fixed test-only publication, generated in-memory credentials,
+fresh browser contexts, and a private in-namespace HTTP peer. It
+requires the actual database inode in an offline stopped-cell snapshot
+to be a nonempty regular file owned by UID/GID 1000, as observed by
+read-only debugfs. It does not mount or read database contents. The
+different-owner check is a read-only checked plan, not an attempted
+foreign deployment.
+
+The script has only been checked with synthetic/mock tests and actual
+offline CLI manifest validation. **No KVM run of this script, image
+pull, browser setup, private peer reachability, actual file ownership
+or app persistence has been performed.** The versioned selectors and
+networking must be confirmed by the dedicated acceptance run; failure
+means the candidate remains held, not that privileges may be widened.
+No workflow or shipping store card invokes this fixture. On a
+disposable failure, leave the state for runner teardown and record only
+the fixed failed stage, never raw browser errors or credentials.
+
+For a real manual installation, the first app admin setup must occur
+on a private trusted network (or via an independently configured HTTPS
+reverse proxy). The app's HTTP port is not a request for access to
+IronCell's host administration. If no host publication is chosen, the
+catalog must not imply that the operator can reach that app through a
+published host port. Use independent app-data backups and be aware
+that deleting the dedicated microVM destroys its volume store.
+
+## Second candidate considered, not prepared for deployment: Memos
+
+Memos is attractive for lightweight personal notes. Its
+[official Docker documentation](https://usememos.com/docs/deploy/docker)
+specifies port 5230, SQLite default, data under `/var/opt/memos`, and
+UID/GID 10001:10001. The [26.11.3 release](https://github.com/usememos/memos/releases/tag/26.11.3)
+and [versioned entrypoint source](https://github.com/usememos/memos/blob/26.11.3/scripts/entrypoint.sh)
+show that the standard root entrypoint performs a recursive ownership
+operation and switches to the app user; its non-root path avoids that
+branch. Under IronCell, any candidate must explicitly select the
+documented non-root identity and prove initialization/first write with
+a fresh local named volume, not rely on root/chown allowances.
+
+An exact Linux/amd64 manifest tied to this versioned official tag could
+not be independently established in the registry evidence available
+during this review; the moving stable tag was not substituted. No
+Memos manifest or executable catalog entry is provided. If the
+publisher's exact pinned manifest and non-root initialization can be
+verified, repeat the same dedicated KVM gate with app-specific
+first-account creation, private-note write/read, and deletion/recreate
+retention. Its [first-account setup guide](https://usememos.com/docs/getting-started)
+also makes private setup particularly important.
+
+Linkding's [official Compose configuration](https://github.com/sissbruecker/linkding/blob/master/docker-compose.yml)
+mounts data under `/etc/linkding/data`, which is deliberately outside
+the allowed named-volume targets. Do not relax system namespace
+validation to add this template.

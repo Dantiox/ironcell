@@ -153,7 +153,20 @@ class ProviderCandidate(unittest.TestCase):
                         shell.index("scripts/kvm-provider-catalog-candidate.py"))
         # Candidate-only output must be allowlisted; collection/upload disabled.
         self.assertIn("raw diagnostics withheld",shell)
-        self.assertEqual(workflow.count("always() && !(github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate))"),2)
+        self.assertEqual(workflow.count(
+            "always() && !(github.event_name == 'workflow_dispatch' && "
+            "(inputs.stateful_candidate || inputs.public_catalog_candidate || "
+            "inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate))"), 2)
+        # The independent readonly fixture must also suppress raw diagnostics
+        # and cannot select a second candidate or replace ordinary guest evidence.
+        self.assertIn('test -z "$IRONCELL_KVM_READONLY_ACCEPTANCE" || { '
+                      'test -z "$IRONCELL_KVM_PROVIDER_ACCEPTANCE" && '
+                      'test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE" && '
+                      'test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE"; }', workflow)
+        self.assertLess(workflow.index("Upload complete KVM timing evidence"),
+                        workflow.index("Build separate opt-in readonly guest instrumentation"))
+        self.assertLess(workflow.index("Build separate opt-in readonly guest instrumentation"),
+                        workflow.index("Run dedicated readonly candidate with kernel observation"))
 
 
 if __name__=="__main__":

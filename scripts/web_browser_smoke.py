@@ -368,6 +368,29 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
             cdp.wait(exists('#stack-batch-status[data-state="planned-ready"]'), "stack apply cancelled")
             assert writes_since(start) == [], "cancelled stack apply issued a request"
             assert store_inventory() == baseline
+            # The earlier API smoke deliberately retained exactly the first
+            # failed checked-apply cell, then retried that same named cell.
+            # It is degraded with no guest disk/workload. Stop it through
+            # the real authenticated API while this reviewed plan is open.
+            # This changes the real registry, making the digest stale; the
+            # browser must send precisely one checked apply and no batch.
+            assert len(baseline["cells"]) == 1 and baseline["cells"][0][:2] == ["stack-frontend", "degraded"], baseline
+            assert baseline["containers"] == [] and baseline["ports"] == []
+            start = mark()
+            assert cdp.evaluate("IC.api('/v1/cells/stack-frontend/stop', {method:'POST'}).then(c=>c.name==='stack-frontend' && c.state==='stopped')")
+            wait_http(start, "POST", "/v1/cells/stack-frontend/stop", 200)
+            stopped = store_inventory()
+            assert stopped == {**baseline, "cells": [["stack-frontend", "stopped", *baseline["cells"][0][2:]]]}, stopped
+            start = mark()
+            click("#stack-batch-apply")
+            accept()
+            wait_http(start, "POST", "/v1/containers/apply", 409)
+            cdp.wait(exists('#stack-batch-status[data-state="plan-drift"]'), "stale checked stack rejected")
+            localized("#stack-batch-status", "localized stale stack outcome")
+            assert writes_since(start) == [{"method":"POST", "path":"/v1/containers/apply", "status":409}], writes_since(start)
+            assert cdp.evaluate("document.querySelector('#stack-batch-apply').disabled && "
+                                "!document.querySelector('#stack-batch-preview').disabled")
+            assert store_inventory() == stopped, "stale checked apply changed inventory"
 
     def exercise_host_update(viewer):
         start = mark()
@@ -549,17 +572,23 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     navigate("ports", "#view-content")
     navigate("snapshots", "#snapshot-cell-select")
     navigate("cells", "#cell-create-form")
-    # Earlier daemon smoke stopped shared-1 after a failed VMM startup.
-    # This disposable cell has no actual guest disk or workloads.
-    delete = '#cell-list [data-cell-name="shared-1"] button[data-action=delete]'
+    # The earlier guarded-stack smoke retained only its first failed
+    # cell; exercise_stacks stopped that exact disposable cell above to
+    # invalidate a reviewed plan. No actual guest disk/workload exists.
+    delete = '#cell-list [data-cell-name="stack-frontend"] button[data-action=delete]'
+    assert cdp.evaluate("IC.api('/v1/cells').then(cells=>cells.length===1 && cells[0].name==='stack-frontend' && cells[0].state==='stopped')")
+    cdp.wait("!document.querySelector(" + json.dumps(delete) + ")?.disabled", "retained stopped cell delete available")
     click(delete)
     cdp.wait("document.querySelector('#confirm-dialog')?.open === true", "cell deletion confirmation")
     click("#confirm-cancel")
     cdp.wait(exists(delete), "cancel preserves cell")
     cdp.wait("!document.querySelector(" + json.dumps(delete) + ")?.disabled", "cell delete available")
+    start = mark()
     click(delete)
     accept()
+    wait_http(start, "DELETE", "/v1/cells/stack-frontend", 200)
     cdp.wait("!document.querySelector(" + json.dumps(delete) + ")", "cell deleted")
+    assert cdp.evaluate("IC.api('/v1/cells').then(cells=>cells.length===0)")
 
     navigate("credentials", "#credential-issue-form")
     cdp.evaluate("document.querySelector('#credential-label').value='browser-test';"

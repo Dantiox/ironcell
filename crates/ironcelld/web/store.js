@@ -1153,6 +1153,198 @@
         sync(); return form;
     }
 
+
+    // Provider-bound permits stay only in this form closure. The selected
+    // index, child manifest and config hashes must all match the receipt.
+    function providerInstaller(provider, live, selection, onBusy) {
+        const id = suffix => provider.id + "-install-" + suffix;
+        const inspect = el("button", {id:id("inspect"), type:"button", className:"btn primary", disabled:true}, "Проверить OCI config");
+        const inspectStatus = el("p", {id:id("inspect-status"), role:"status", className:"muted", "data-state":"idle"}, "Сначала проверьте тег.");
+        const name = el("input", {id:id("name"), type:"text", maxlength:"48", autocomplete:"off", spellcheck:"false", disabled:true, placeholder:"my-app"});
+        const mode = el("select", {id:id("user-mode"), disabled:true},
+            el("option", {value:"non_root_default"}, "1000:1000 (по умолчанию, без root)"),
+            el("option", {value:"image_user_acknowledged"}, "USER образа (может быть UID 0)"));
+        mode.value = "non_root_default";
+        const userAck = el("input", {id:id("user-ack"), type:"checkbox", disabled:true});
+        const publish = el("input", {id:id("publish"), type:"checkbox", disabled:true});
+        const host = el("input", {id:id("host-port"), type:"number", min:"1", max:"65535", step:"1", disabled:true});
+        const target = el("input", {id:id("container-port"), type:"number", min:"1", max:"65535", step:"1", disabled:true});
+        const portAck = el("input", {id:id("publish-ack"), type:"checkbox", disabled:true});
+        const review = el("button", {id:id("review"), type:"submit", className:"btn primary", disabled:true}, "Проверить план установки");
+        const apply = el("button", {id:id("apply"), type:"button", className:"btn", disabled:true}, "Подтвердить установку");
+        const status = el("p", {id:id("status"), role:"status", className:"muted", "data-state":"idle"}, "Установка недоступна до успешной проверки OCI config.");
+        const output = el("div", {id:id("output"), className:"store-review stack", "aria-live":"polite"});
+        const form = el("form", {id:id("form"), className:"stack", autocomplete:"off"},
+            el("h3", {}, "Отдельная установка непроверенного публичного образа " + provider.name),
+            el("p", {className:"muted"}, "Узел отдельно проверяет digest точного manifest и OCI config. Если OCI VOLUME объявлен или проверка не удалась, установка заблокирована. Это не проверка издателя, подписи, слоёв или безопасности."),
+            inspect, inspectStatus,
+            el("p", {className:"error"}, "Только новая изолированная microVM: 1 vCPU, 512 МиБ, чувствительная нагрузка. Без дополнительных capabilities, управляемых томов, env, секретов и произвольных команд. Не гарантируется сохранность данных. Запуск с 1000:1000 может не поддерживаться образом; автоматического повышения прав нет."),
+            el("div", {className:"form-grid"}, field("Имя нового экземпляра",name),field("Пользователь OCI",mode),
+                field("Порт узла TCP",host),field("Порт контейнера TCP",target)),
+            field("Подтверждаю USER образа, который может оказаться UID 0",userAck),
+            field("Опубликовать один TCP-порт (по умолчанию выключено)",publish),
+            field("Подтверждаю безопасный доступ к порту",portAck,"IronCell не настраивает TLS или аутентификацию приложения."),
+            el("div",{className:"toolbar"},review,apply), status, output);
+        let busy = false, generation = 0, inspected = null, reviewed = null, consumed = null;
+        const route = "/v1/catalog/" + provider.id;
+        const digest = value => typeof value === "string" && value.length === 71 && /^sha256:[0-9a-f]{64}$/.test(value);
+        function state(element,value,message) {element.setAttribute("data-state",value);element.textContent=message;}
+        function validSelection() {const s=selection();return s && s.ticket && s !== consumed ? s : null;}
+        function permit() {const s=validSelection();return s && inspected?.snapshot===s ? inspected : null;}
+        function read() {
+            const p=permit();
+            if (!p || !slug(name.value)) throw Error("name or permit");
+            if (!["non_root_default","image_user_acknowledged"].includes(mode.value) ||
+                (mode.value==="image_user_acknowledged" && !userAck.checked)) throw Error("user");
+            let port=null;
+            if (publish.checked) {
+                if (!portAck.checked || !whole(host.valueAsNumber,1,65535) || !whole(target.valueAsNumber,1,65535) ||
+                    [9443,9444].includes(host.valueAsNumber)) throw Error("port");
+                port={host_port:host.valueAsNumber,container_port:target.valueAsNumber,protocol:"tcp"};
+            }
+            return {repository:p.snapshot.repo,tag:p.snapshot.tag,manifest_digest:p.snapshot.manifestDigest,
+                resolution_ticket:p.ticket,name:name.value,user_mode:mode.value,port,publish_acknowledged:port!==null};
+        }
+        function valid() {try {read();return true;} catch (_) {return false;}}
+        function sync() {
+            if (!live()) return;
+            inspect.disabled=busy || !validSelection() || Boolean(permit());
+            const disabled=busy || !permit();
+            name.disabled=mode.disabled=publish.disabled=disabled;
+            userAck.disabled=disabled || mode.value!=="image_user_acknowledged";
+            host.disabled=target.disabled=portAck.disabled=disabled || !publish.checked;
+            review.disabled=disabled || !valid();
+            apply.disabled=disabled || !valid() || !reviewed;
+        }
+        function reset() {
+            generation++; inspected=reviewed=consumed=null;
+            name.value="";mode.value="non_root_default";userAck.checked=publish.checked=portAck.checked=false;
+            host.value=target.value="";output.replaceChildren();
+            const s=selection();
+            state(inspectStatus,s && !s.ticket?"unsupported":"idle",s && !s.ticket ?
+                "Узел предоставил только digest: доступно копирование ссылки, установка недоступна." :
+                s ? "Отдельно проверьте OCI config." : "Сначала проверьте тег.");
+            state(status,"idle","Установка недоступна до успешной проверки OCI config.");sync();
+        }
+        function changed() {
+            generation++;reviewed=null;output.replaceChildren();
+            if(mode.value!=="image_user_acknowledged")userAck.checked=false;
+            if(!publish.checked)portAck.checked=false;
+            if(permit())state(status,"idle","Параметры изменены. Получите новый план перед установкой.");
+            sync();
+        }
+        for(const control of [name,mode,userAck,publish,host,target,portAck]){
+            control.addEventListener("input",changed);control.addEventListener("change",changed);
+        }
+        function setBusy(value) {busy=value;sync();onBusy();}
+        function current(snapshot,captured) {return live() && selection()===snapshot && generation===captured;}
+        function discard(snapshot) {
+            consumed=snapshot;inspected=reviewed=null;generation++;
+            state(inspectStatus,"stale","Для новой попытки снова явно проверьте тег и OCI config.");
+        }
+        function textSummary(body,snapshot) {
+            return el("div",{className:"stack"},el("code",{},snapshot.image),
+                el("p",{},"Имя: "+body.name+" · новая изолированная microVM · 1 vCPU / 512 МиБ"),
+                el("p",{},body.user_mode==="non_root_default"?"Пользователь 1000:1000":"USER образа может иметь UID 0"),
+                el("p",{},body.port?"Порт TCP "+body.port.host_port+":"+body.port.container_port:"Порт не опубликован"),
+                el("p",{className:"muted"},"OCI VOLUME не декларируется; без дополнительных capabilities, управляемых томов, env и секретов."));
+        }
+        inspect.addEventListener("click",async()=>{
+            const snapshot=validSelection();
+            if(!live()||busy||!snapshot||permit())return;
+            const captured=++generation;reviewed=inspected=null;setBusy(true);
+            state(inspectStatus,"loading","Проверяем digest OCI config…");
+            try {
+                const r=await api(route+"/inspect",{method:"POST",responseLimit:8192,body:{repository:snapshot.repo,
+                    tag:snapshot.tag,manifest_digest:snapshot.manifestDigest,resolution_ticket:snapshot.ticket}});
+                if(!current(snapshot,captured))return;
+                const ticket = value => typeof value==="string" && !/[\r\n]/.test(value) &&
+                    /^v2\.[1-9][0-9]{0,18}\.[0-9a-f]{64}\.[0-9a-f]{64}\.[0-9a-f]{64}$/.test(value) &&
+                    value.split(".")[2]===snapshot.indexDigest.slice(7) && value.split(".")[3]===r.config_digest.slice(7) &&
+                    BigInt(value.split(".")[1])<=BigInt(snapshot.ticket.split(".")[1]);
+                if(!exactKeys(r,["registry","repository","tag","platform","index_digest","manifest_digest","config_digest","verification","volumes","install_ticket"]) ||
+                    r.registry!==provider.registry || r.repository!==snapshot.repo || r.tag!==snapshot.tag || r.platform!=="linux/amd64" ||
+                    r.index_digest!==snapshot.indexDigest || r.manifest_digest!==snapshot.manifestDigest || !digest(r.config_digest) ||
+                    r.verification!=="metadata_digest_verified" || !["none_declared","declared"].includes(r.volumes) ||
+                    (r.volumes==="none_declared" ? !ticket(r.install_ticket) : r.install_ticket!==null)){
+                    state(inspectStatus,"invalid-response","Формат проверки не подтверждён; установка недоступна.");return;
+                }
+                if(r.volumes==="declared"){
+                    discard(snapshot);state(inspectStatus,"blocked","OCI config декларирует VOLUME. Установка заблокирована; ссылка доступна для копирования.");return;
+                }
+                inspected={snapshot,ticket:r.install_ticket};
+                state(inspectStatus,"ready","Digest manifest и OCI config проверен; VOLUME не декларируется. Издатель не проверен.");
+                state(status,"idle","Укажите имя и параметры новой нагрузки.");
+            } catch(error) {
+                if(!current(snapshot,captured)||error?.name==="AbortError")return;
+                if(error?.status===409){discard(snapshot);state(inspectStatus,"stale","Разрешение устарело. Явно проверьте тег повторно.");}
+                else if([404,405,501].includes(error?.status))state(inspectStatus,"unsupported","Узел не поддерживает проверку OCI config.");
+                else if([401,403].includes(error?.status))state(inspectStatus,"denied","Недостаточно прав для проверки.");
+                else if(error?.status===429)state(inspectStatus,"rate-limited","Слишком много запросов. Повторите вручную позже.");
+                else state(inspectStatus,"unavailable","OCI config не подтверждён. Установка недоступна.");
+            } finally {setBusy(false);}
+        });
+        form.addEventListener("submit",async event=>{
+            event.preventDefault();
+            if(!live()||busy||review.disabled)return;
+            let body;try{body=read();}catch(_){changed();return;}
+            const snapshot=selection(),captured=++generation;reviewed=null;setBusy(true);
+            output.replaceChildren(textSummary(body,snapshot));state(status,"checking","Проверяем новую изолированную нагрузку…");
+            try{
+                const expected=await expectedCell(body.name);
+                if(!current(snapshot,captured))return;
+                const result=await api(route+"/plan",{method:"POST",body,responseLimit:256*1024});
+                if(!current(snapshot,captured))return;
+                const plan=readPlan(result,body,expected);
+                if(!plan)throw Error("invalid plan");
+                output.append(el("p",{},badge(actionLabels[plan.entry.action])),el("p",{className:"muted"},planReason(plan.entry)),
+                    el("p",{className:"muted"},"План не резервирует ресурсы и не подтверждает запуск образа."));
+                if(!plan.allowed){state(status,"blocked","План не допускает новую изолированную microVM. Переиспользования нет.");return;}
+                reviewed={body,digest:plan.digest,cell:expected,snapshot,captured};
+                state(status,"ready","Проверьте параметры и отдельно подтвердите установку.");
+            }catch(error){
+                if(!current(snapshot,captured)||error?.name==="AbortError")return;
+                if(error?.status===409){discard(snapshot);state(status,"stale","План или разрешение устарело. Повторите проверку тега вручную.");}
+                else state(status,error?.status===403?"denied":"failed","План не получен. Проверьте права и состояние узла.");
+            }finally{setBusy(false);}
+        });
+        apply.addEventListener("click",async()=>{
+            const r=reviewed;
+            if(!live()||busy||apply.disabled||!r)return;
+            const {snapshot,captured,body}=r;
+            try{if(!current(snapshot,captured)||JSON.stringify(read())!==JSON.stringify(body)){changed();return;}}catch(_){changed();return;}
+            let attempted=false;setBusy(true);state(status,"confirming","Ожидаем явного подтверждения.");
+            try{
+                const accepted=await IC.confirm("Установить непроверенный образ "+body.name+"?\n"+snapshot.image+
+                    "\nНовая изолированная microVM, 1 vCPU / 512 МиБ. "+(body.user_mode==="non_root_default"?"Пользователь 1000:1000.":"USER образа может иметь UID 0.")+
+                    "\nПорт: "+(body.port?body.port.host_port+":"+body.port.container_port+"/tcp; доступ ограничиваете вы.":"не опубликован.")+
+                    "\nOCI VOLUME не декларируется; без дополнительных capabilities, управляемых томов, env и секретов. Безопасность и совместимость не подтверждены. Нет автоматического повторения или повышения прав.");
+                if(!current(snapshot,captured))return;
+                if(!accepted){state(status,"ready","Установка отменена. Ничего не отправлено.");return;}
+                if(reviewed!==r||JSON.stringify(read())!==JSON.stringify(body)){changed();return;}
+                reviewed=null;attempted=true;state(status,"deploying","Применяем точный план. Уход из раздела не отменяет отправленную операцию.");
+                const result=await api(route+"/apply",{method:"POST",body:{...body,plan_digest:r.digest},responseLimit:256*1024});
+                if(!current(snapshot,captured))return;
+                const receipt=checkedReceipt(result,body,r.cell);
+                if(!receipt)throw Error("invalid receipt");
+                discard(snapshot);
+                state(status,receipt.complete?"complete":"partial",receipt.complete?
+                    "Узел подтвердил новый контейнер. Готовность и безопасность приложения не проверены.":
+                    "Создание подтверждено не полностью. Проверьте инвентарь и незавершённые операции; автоматического повтора или отката нет.");
+                output.replaceChildren(textSummary(body,snapshot),receipt.cell?el("p",{},"Ячейка: "+receipt.cell):null,
+                    receipt.pending?el("p",{className:"error"},"Незавершённая операция: "+receipt.pending):null);
+            }catch(error){
+                if(!current(snapshot,captured)||error?.name==="AbortError")return;
+                reviewed=null;if(attempted)discard(snapshot);
+                if(!attempted)state(status,"failed","Установка не отправлена. Получите новый план.");
+                else if(error?.status===409)state(status,"stale","План или разрешение устарело. Ни одна запись не выполнялась.");
+                else if([400,401,403,404,405,413,422,429].includes(error?.status))state(status,"failed","Запрос отклонён. Для новой попытки снова проверьте тег.");
+                else state(status,"uncertain","Результат не подтверждён. Изменения могли произойти; проверьте инвентарь, не повторяйте автоматически.");
+            }finally{setBusy(false);}
+        });
+        return {form,reset,sync,busy:()=>busy};
+    }
+
     function copyOnlyPanel(provider) {
         const scopeCurrent = IC.captureScope();
         const repository = el("input", { id: provider.id + "-repository", type: "text", maxlength: "193", placeholder: provider.exampleRepo, autocomplete: "off" });
@@ -1170,19 +1362,23 @@
         const panel = el("section", { id: provider.id + "-panel", className: "card stack" },
             el("h2", {}, "Публичные образы " + provider.name),
             el("p", { className: "muted" }, "Только известные публичные репозиторий и тег. Узел проверяет SHA-256 полученных байтов manifest для единственного linux/amd64. Не вводите учётные или приватные данные."),
-            el("p", { className: "error" }, "Издатель и подпись не проверены, безопасность, слои и совместимость образа не подтверждены. Установки из этого раздела нет: только проверка digest и копирование ссылки, без загрузки или запуска образа."), form);
+            el("p", { className: "error" }, "Издатель и подпись не проверены, безопасность, слои и совместимость образа не подтверждены. Проверка digest и копирование ссылки ничего не загружают и не запускают. Установка требует отдельной проверки OCI config, плана и явного подтверждения."), form);
         let busy = false, generation = 0, pinned = null;
         const live = () => scopeCurrent() && panel.isConnected;
         const valid = () => publicRepository(repository.value) && publicTag(tag.value);
         const same = snapshot => snapshot && snapshot.repo === repository.value && snapshot.tag === tag.value;
+        const installer = providerInstaller(provider, live, () => !busy && same(pinned) ? pinned : null, () => sync());
+        panel.append(installer.form);
         function state(value, message) { status.setAttribute("data-state", value); status.textContent = message; }
         function sync() {
             if (!live()) return;
-            resolve.disabled = busy || !valid();
+            resolve.disabled = busy || installer.busy() || !valid();
+            repository.disabled = tag.disabled = installer.busy();
             cancel.disabled = !busy;
-            copy.disabled = reference.disabled = busy || !same(pinned);
+            copy.disabled = reference.disabled = busy || installer.busy() || !same(pinned);
+            installer.sync();
         }
-        function clear() { pinned = null; reference.value = ""; copyStatus.textContent = ""; }
+        function clear() { pinned = null; reference.value = ""; copyStatus.textContent = ""; installer.reset(); }
         function changed() {
             generation++; clear();
             state("idle", "Укажите известные репозиторий и тег. Проверка выполняется по запросу.");
@@ -1195,7 +1391,7 @@
         });
         form.addEventListener("submit", async event => {
             event.preventDefault();
-            if (!live() || busy || !valid()) return;
+            if (!live() || busy || installer.busy() || !valid()) return;
             const requested = {repo: repository.value, tag: tag.value};
             const captured = ++generation;
             busy = true; clear(); state("loading", "Проверяем байты manifest " + provider.name + "…"); sync();
@@ -1204,8 +1400,15 @@
                     "&tag=" + encodeURIComponent(requested.tag), {method: "GET", responseLimit: 8192});
                 if (!live() || generation !== captured || !same(requested)) return;
                 const digest = value => typeof value === "string" && value.length === 71 && /^sha256:[0-9a-f]{64}$/.test(value);
-                if (!exactKeys(payload, ["registry", "source", "repository", "tag", "platform", "index_digest",
-                    "manifest_digest", "manifest_bytes", "manifest_media_type", "image_reference", "verification", "observed_at"]) ||
+                const keys = ["registry", "source", "repository", "tag", "platform", "index_digest",
+                    "manifest_digest", "manifest_bytes", "manifest_media_type", "image_reference", "verification", "observed_at"];
+                if (record(payload) && Object.hasOwn(payload,"resolution_ticket")) keys.push("resolution_ticket");
+                const ticket = payload?.resolution_ticket;
+                const validTicket = !record(payload) || !Object.hasOwn(payload,"resolution_ticket") ||
+                    (typeof ticket==="string" && !/[\r\n]/.test(ticket) &&
+                        /^v1\.[1-9][0-9]{0,18}\.[0-9a-f]{64}\.[0-9a-f]{64}$/.test(ticket) &&
+                        digest(payload.index_digest) && ticket.split(".")[2]===payload.index_digest.slice(7));
+                if (!exactKeys(payload, keys) || !validTicket ||
                     payload.registry !== provider.registry || payload.source !== provider.source ||
                     payload.repository !== requested.repo || payload.tag !== requested.tag || payload.platform !== "linux/amd64" ||
                     payload.verification !== "manifest_bytes_verified_publisher_unverified" || !timestamp(payload.observed_at) ||
@@ -1214,7 +1417,7 @@
                     payload.image_reference !== provider.registry + "/" + requested.repo + "@" + payload.manifest_digest) {
                     state("invalid-response", "Не удалось подтвердить формат ответа " + provider.name + " или точную ссылку."); return;
                 }
-                pinned = {...requested, image: payload.image_reference};
+                pinned = {...requested, image: payload.image_reference, indexDigest:payload.index_digest, manifestDigest:payload.manifest_digest, ticket:ticket ?? null};
                 reference.value = pinned.image;
                 state("ready", "Узел проверил целостность байтов manifest linux/amd64 на " + payload.observed_at + ". Издатель не проверен.");
             } catch (error) {
@@ -1224,11 +1427,11 @@
                 else if (error?.status === 429) state("rate-limited", "Слишком много запросов. Повторите позже вручную.");
                 else if ([400,413,422].includes(error?.status)) state("invalid", "Узел отклонил параметры. Проверьте репозиторий и тег.");
                 else state("unavailable", provider.name + " недоступен либо не подтверждён единственный образ linux/amd64. Повторите вручную.");
-            } finally { busy = false; sync(); }
+            } finally { busy = false; if (pinned) installer.reset(); sync(); }
         });
         copy.addEventListener("click", async () => {
             const snapshot = pinned, captured = generation;
-            if (!live() || busy || !same(snapshot)) return;
+            if (!live() || busy || installer.busy() || !same(snapshot)) return;
             try {
                 if (typeof navigator.clipboard?.writeText !== "function") throw new Error("clipboard unavailable");
                 await navigator.clipboard.writeText(snapshot.image);
@@ -1240,7 +1443,7 @@
         });
         if (provider.id === "quay") {
             panel.insertBefore(quaySearchPanel(live, repo => {
-                if (!live() || !publicRepository(repo)) return;
+                if (!live() || installer.busy() || !publicRepository(repo)) return;
                 repository.value = repo;
                 tag.value = "";
                 changed();

@@ -529,6 +529,102 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
     assert.equal(f.byId("ghcr-reference").value,"");
     f.change("ghcr-tag",ghcrTag);ghcrPending=ghcrRun(f);f.invalidateScope();finishGhcr(ghcrReceipt());await ghcrPending;
     assert.equal(f.byId("ghcr-reference").value,"");assert.ok(f.byId("ghcr-copy").disabled);
+
+    const providerIndex="b".repeat(64), providerConfig="c".repeat(64), providerMac="d".repeat(64);
+    const providerV1="v1."+ticket.split(".")[1]+"."+providerIndex+"."+providerMac;
+    const providerV2="v2."+ticket.split(".")[1]+"."+providerIndex+"."+providerConfig+"."+providerMac;
+    for(const [provider,repoName,tagName,receipt,imageRef] of [
+        ["quay",quayRepo,quayTag,quayReceipt,quayImage],
+        ["ghcr",ghcrRepo,ghcrTag,ghcrReceipt,ghcrImage]]){
+        let responsePatch={}, inspectPatch={}, inspectError=null, installError=null;
+        const registry=provider+".io";
+        const path="/v1/catalog/"+provider;
+        const get=path+"/resolve?repository="+encodeURIComponent(repoName)+"&tag="+tagName;
+        const inspection=()=>({registry,repository:repoName,tag:tagName,platform:"linux/amd64",
+            index_digest:"sha256:"+providerIndex,manifest_digest:"sha256:"+D,config_digest:"sha256:"+providerConfig,
+            verification:"metadata_digest_verified",volumes:"none_declared",install_ticket:providerV2,...inspectPatch});
+        const client=async(request,opts)=>{
+            if(request===get)return {...receipt(),resolution_ticket:providerV1,...responsePatch};
+            if(request===path+"/inspect"){
+                assert.deepEqual(opts.body,{repository:repoName,tag:tagName,manifest_digest:"sha256:"+D,resolution_ticket:providerV1});
+                if(inspectError)throw inspectError;return inspection();
+            }
+            if(request===path+"/plan"){
+                assert.equal(opts.body.resolution_ticket,providerV2);
+                if(installError)throw installError;return plan(opts.body);
+            }
+            if(request===path+"/apply"){
+                assert.equal(opts.body.resolution_ticket,providerV2);return success(opts.body);
+            }
+            throw Error("unexpected provider route "+request);
+        };
+        async function selection(){
+            const x=await fixture(plan,success,client);
+            x.change(provider+"-repository",repoName);x.change(provider+"-tag",tagName);
+            await x.byId(provider+"-form").handlers.submit({preventDefault(){}});
+            return x;
+        }
+        const inspectUi=x=>x.byId(provider+"-install-inspect").handlers.click();
+        const planProvider=x=>x.byId(provider+"-install-form").handlers.submit({preventDefault(){}});
+        const applyProvider=x=>x.byId(provider+"-install-apply").handlers.click();
+        f=await selection();assert.equal(f.calls.length,1);
+        assert.ok(f.byId(provider+"-install-review").disabled);
+        assert.ok(!f.byId(provider+"-install-inspect").disabled);
+        f.change(provider+"-install-name","public-demo");await planProvider(f);assert.equal(f.calls.length,1);
+        await inspectUi(f);assert.equal(currentState(f,provider+"-install-inspect-status"),"ready");
+        assert.ok(!f.byId(provider+"-install-review").disabled);
+        await planProvider(f);assert.equal(currentState(f,provider+"-install-status"),"ready");
+        assert.deepEqual(f.calls.at(-1).opts.body,{repository:repoName,tag:tagName,manifest_digest:"sha256:"+D,resolution_ticket:providerV2,
+            name:"public-demo",user_mode:"non_root_default",port:null,publish_acknowledged:false});
+        f.confirms.push(false);await applyProvider(f);assert.equal(f.calls.length,3);
+        assert.ok(!f.confirmationText.at(-1).includes(providerV2));
+        await applyProvider(f);assert.equal(f.calls.length,4);assert.equal(currentState(f,provider+"-install-status"),"complete");
+        assert.ok(f.byId(provider+"-install-review").disabled);
+        await f.byId(provider+"-copy").handlers.click();assert.deepEqual(f.clipboardWrites,[imageRef]);
+        assert.ok(!visible(f.host).includes(providerV1)&&!visible(f.host).includes(providerV2));
+        f=await selection();await inspectUi(f);f.change(provider+"-install-name","public-demo");
+        f.change(provider+"-install-user-mode","image_user_acknowledged");assert.ok(f.byId(provider+"-install-review").disabled);
+        const ack=f.byId(provider+"-install-user-ack");ack.checked=true;ack.handlers.change();
+        const pub=f.byId(provider+"-install-publish");pub.checked=true;pub.handlers.change();
+        f.change(provider+"-install-host-port","8081");f.change(provider+"-install-container-port","80");
+        assert.ok(f.byId(provider+"-install-review").disabled);
+        const portAck=f.byId(provider+"-install-publish-ack");portAck.checked=true;portAck.handlers.change();
+        await planProvider(f);assert.deepEqual(f.calls.at(-1).opts.body.port,{host_port:8081,container_port:80,protocol:"tcp"});
+        assert.equal(f.calls.at(-1).opts.body.user_mode,"image_user_acknowledged");
+        for(const patch of [{registry:"docker.io"},{index_digest:"sha256:"+"e".repeat(64)},
+            {manifest_digest:"sha256:"+"e".repeat(64)},{config_digest:"sha256:"+"e".repeat(64)},
+            {install_ticket:providerV1},{install_ticket:providerV2.replace(providerIndex,"e".repeat(64))},{volumes:"unknown"}]){
+            inspectPatch=patch;f=await selection();await inspectUi(f);
+            assert.equal(currentState(f,provider+"-install-inspect-status"),"invalid-response");
+            assert.ok(f.byId(provider+"-install-review").disabled&&!f.byId(provider+"-copy").disabled);
+        }
+        inspectPatch={volumes:"declared",install_ticket:null};f=await selection();await inspectUi(f);
+        assert.equal(currentState(f,provider+"-install-inspect-status"),"blocked");
+        assert.ok(f.byId(provider+"-install-review").disabled);
+        inspectPatch={};
+        for(const [code,state] of [[409,"stale"],[404,"unsupported"],[429,"rate-limited"],[502,"unavailable"]]){
+            inspectError=Object.assign(Error("PRIVATE_TICKET"),{status:code});f=await selection();await inspectUi(f);
+            assert.equal(currentState(f,provider+"-install-inspect-status"),state);
+            assert.ok(!visible(f.host).includes("PRIVATE_TICKET"));
+        }
+        inspectError=null;
+        responsePatch={resolution_ticket:"v1."+ticket.split(".")[1]+"."+providerMac};
+        f=await selection();assert.equal(currentState(f,provider+"-status"),"invalid-response");
+        assert.ok(f.byId(provider+"-install-inspect").disabled);
+        responsePatch={};
+        installError=Object.assign(Error("PRIVATE_TICKET"),{status:409});
+        f=await selection();await inspectUi(f);f.change(provider+"-install-name","public-demo");await planProvider(f);
+        assert.equal(currentState(f,provider+"-install-status"),"stale");assert.ok(f.byId(provider+"-install-review").disabled);
+        installError=null;
+        // A late inspection after token/scope invalidation cannot enable installation.
+        let resolveInspect;
+        f=await fixture(plan,success,(request,opts)=>request===get?client(request,opts):new Promise(resolve=>{resolveInspect=resolve;}));
+        f.change(provider+"-repository",repoName);f.change(provider+"-tag",tagName);
+        await f.byId(provider+"-form").handlers.submit({preventDefault(){}});
+        const pending=inspectUi(f);f.invalidateScope();resolveInspect(inspection());await pending;
+        assert.ok(f.byId(provider+"-install-review").disabled);
+    }
+
     // Separate guarded installer: exact ticket/body only in request memory,
     // default UID 1000, no implicit port/privilege and no generic fallback.
     const publicPlan="/v1/catalog/public/plan", publicApply="/v1/catalog/public/apply";

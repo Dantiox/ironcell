@@ -34,6 +34,11 @@ def exercise_public_oci(cdp, navigate, click, mark, writes_since, wait_http):
     start = mark()
     assert cdp.evaluate("IC.api('/v1/catalog/quay/search?q=x&page=1',{responseLimit:4096}).then(()=>false,e=>e.status===400)")
     wait_http(start, "GET", "/v1/catalog/quay/search", 400)
+    for provider in ("quay","ghcr"):
+        start = mark()
+        endpoint = "/v1/catalog/"+provider+"/inspect"
+        assert cdp.evaluate("IC.api("+json.dumps(endpoint)+",{method:'POST',body:{},responseLimit:4096}).then(()=>false,e=>e.status===400)")
+        wait_http(start, "POST", endpoint, 400)
     assert cdp.evaluate("document.querySelector('#public-oci-search').disabled")
     cdp.evaluate("""(() => {
         const original=window.fetch;
@@ -73,7 +78,7 @@ def exercise_public_oci(cdp, navigate, click, mark, writes_since, wait_http):
                     tag:"v3.5.0",platform:"linux/amd64",index_digest:"sha256:"+"b".repeat(64),manifest_digest:digest,
                     manifest_bytes:123,manifest_media_type:"application/vnd.oci.image.manifest.v1+json",
                     image_reference:"quay.io/prometheus/prometheus@"+digest,verification:"manifest_bytes_verified_publisher_unverified",
-                    observed_at:observed};
+                    observed_at:observed,resolution_ticket:"v1.1798632300."+"b".repeat(64)+"."+"a".repeat(64)};
                 if(fixture.mode==="invalid") r.image_reference="https://evil.invalid";
                 return response(r);
             }
@@ -89,9 +94,35 @@ def exercise_public_oci(cdp, navigate, click, mark, writes_since, wait_http):
                     tag:"stable",platform:"linux/amd64",index_digest:"sha256:"+"b".repeat(64),manifest_digest:digest,
                     manifest_bytes:123,manifest_media_type:"application/vnd.oci.image.manifest.v1+json",
                     image_reference:"ghcr.io/home-assistant/home-assistant@"+digest,verification:"manifest_bytes_verified_publisher_unverified",
-                    observed_at:observed};
+                    observed_at:observed,resolution_ticket:"v1.1798632300."+"b".repeat(64)+"."+"e".repeat(64)};
                 if(fixture.mode==="invalid") r.registry="quay.io";
                 return response(r);
+            }
+
+            const providerAction=url.pathname.match(/^\/v1\/catalog\/(quay|ghcr)\/(inspect|plan|apply)$/);
+            if(providerAction) {
+                const [,provider,action]=providerAction;
+                if(options.method!=="POST"||options.cache!=="no-store"||action==="apply")throw new Error("unexpected provider request");
+                const body=JSON.parse(options.body), repo=provider==="quay"?"prometheus/prometheus":"home-assistant/home-assistant",
+                    tag=provider==="quay"?"v3.5.0":"stable", mac=(provider==="quay"?"a":"e").repeat(64),
+                    v1="v1.1798632300."+"b".repeat(64)+"."+mac,
+                    v2="v2.1798632300."+"b".repeat(64)+"."+"c".repeat(64)+"."+mac;
+                if(body.repository!==repo||body.tag!==tag||body.manifest_digest!==digest)throw new Error("provider descriptor mismatch");
+                fixture.requests.push({path:url.pathname,method:"POST"});
+                if(action==="inspect"){
+                    if(Object.keys(body).sort().join(",")!=="manifest_digest,repository,resolution_ticket,tag"||body.resolution_ticket!==v1)
+                        throw new Error("provider inspect descriptor");
+                    return response({registry:provider+".io",repository:repo,tag,platform:"linux/amd64",index_digest:"sha256:"+"b".repeat(64),
+                        manifest_digest:digest,config_digest:configDigest,verification:"metadata_digest_verified",
+                        volumes:fixture.mode==="declared"?"declared":"none_declared",install_ticket:fixture.mode==="declared"?null:v2});
+                }
+                if(Object.keys(body).sort().join(",")!=="manifest_digest,name,port,publish_acknowledged,repository,resolution_ticket,tag,user_mode"||
+                    body.resolution_ticket!==v2||body.name!==provider+"-web-install"||body.user_mode!=="non_root_default"||
+                    body.port!==null||body.publish_acknowledged!==false)throw new Error("provider plan descriptor");
+                return response({mode:"live_registered_preview",live_guest_checked:false,maintenance_enabled:false,
+                    persistence_healthy:true,plan_digest:"c".repeat(64),entries:[{entry:1,name:body.name,action:"create",
+                    reason:"new workload fits projected registered logical capacity",registered_cell:null,registered_state:null,
+                    pending_cell:null,proposed_cell:"iso-"+body.name,creates_cell:true}]});
             }
             if(!url.pathname.startsWith("/v1/catalog/public/")) return original(input,options);
 
@@ -341,6 +372,32 @@ def exercise_public_oci(cdp, navigate, click, mark, writes_since, wait_http):
         cdp.evaluate("window.__publicOciFixture.release()")
         cdp.wait("!document.querySelector('#ghcr-resolve').disabled", "GHCR request drained")
         assert cdp.evaluate("document.querySelector('#ghcr-reference').value==='' && document.querySelector('#quay-reference').value!==''")
+
+        for provider in ("quay","ghcr"):
+            cdp.evaluate("window.__publicOciFixture.mode='ready'")
+            click("#"+provider+"-resolve")
+            state("#"+provider+"-status", "ready", "provider-bound manifest resolution")
+            assert cdp.evaluate("document.querySelector('#"+provider+"-install-name').disabled && !document.querySelector('#"+provider+"-install-inspect').disabled")
+            cdp.evaluate("window.__publicOciFixture.mode='declared'")
+            click("#"+provider+"-install-inspect")
+            state("#"+provider+"-install-inspect-status", "blocked", "provider OCI VOLUME blocked")
+            assert cdp.evaluate("document.querySelector('#"+provider+"-install-name').disabled && !document.querySelector('#"+provider+"-copy').disabled")
+            cdp.evaluate("window.__publicOciFixture.mode='ready'")
+            click("#"+provider+"-resolve")
+            state("#"+provider+"-status", "ready", "explicit provider re-resolution")
+            click("#"+provider+"-install-inspect")
+            state("#"+provider+"-install-inspect-status", "ready", "provider OCI digest check")
+            change("#"+provider+"-install-name", provider+"-web-install")
+            click("#"+provider+"-install-review")
+            state("#"+provider+"-install-status", "ready", "provider-bound plan result")
+            assert cdp.evaluate("document.querySelector('#"+provider+"-install-output').innerText.includes('1000:1000') && "
+                                "!document.querySelector('#"+provider+"-panel').innerText.includes('v2.1798632300.')")
+            before_cancel = cdp.evaluate("window.__publicOciFixture.requests.length")
+            click("#"+provider+"-install-apply")
+            cdp.wait("document.querySelector('#confirm-dialog')?.open===true", "provider explicit confirmation")
+            click("#confirm-cancel")
+            state("#"+provider+"-install-status", "ready", "provider installation cancelled")
+            assert cdp.evaluate(f"window.__publicOciFixture.requests.length==={before_cancel}")
         assert writes_since(start) == [], "browser fixture sent a real write"
         assert cdp.evaluate("!window.__publicOciFixture.requests.some(r=>r.path==='/v1/catalog/public/apply')")
     finally:

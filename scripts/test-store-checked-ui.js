@@ -369,6 +369,105 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
     f.change("public-oci-tag",tag);
     const late=resolveUi(f);f.invalidateScope();finish(resolveReply());await late;
     assert.equal(f.byId("public-oci-reference").value,"");assert.ok(f.byId("public-oci-copy").disabled);
+
+    // Separate guarded installer: exact ticket/body only in request memory,
+    // default UID 1000, no implicit port/privilege and no generic fallback.
+    const publicPlan="/v1/catalog/public/plan", publicApply="/v1/catalog/public/apply";
+    let installationPlan=plan, installationApply=success, installationResolve=resolveReply;
+    const installerApi=async(path,opts)=>{
+        if(path.startsWith(searchPath+"?"))return searchReply();
+        if(path.startsWith(resolvePath+"?"))return installationResolve();
+        if(path===publicPlan)return installationPlan(opts.body);
+        if(path===publicApply)return installationApply(opts.body);
+        throw Error("unexpected installer request");
+    };
+    async function selectedInstall(){
+        const x=await fixture(plan,success,installerApi);
+        x.change("public-oci-query","nginx alpine");await searchUi(x);choose(x);
+        x.change("public-oci-tag",tag);await resolveUi(x);
+        return x;
+    }
+    const planUi=async f=>f.byId("public-install-form").handlers.submit({preventDefault(){}});
+    const applyUi=async f=>f.byId("public-install-apply").handlers.click();
+    f=await selectedInstall();
+    assert.equal(f.calls.length,2);
+    assert.ok(f.byId("public-install-review").disabled);
+    assert.equal(f.byId("public-install-user-mode").value,"non_root_default");
+    assert.ok(!f.byId("public-install-publish").checked);
+    assert.ok(f.byId("public-install-host-port").disabled && f.byId("public-install-image-user-ack").disabled);
+    f.change("public-install-name","public-demo");
+    await planUi(f);
+    const exact={repository:repo,tag,manifest_digest:"sha256:"+D,resolution_ticket:ticket,name:"public-demo",
+        user_mode:"non_root_default",port:null,publish_acknowledged:false};
+    assert.equal(f.calls.at(-1).path,publicPlan);
+    assert.deepEqual(f.calls.at(-1).opts.body,exact);
+    assert.equal(currentState(f,"public-install-status"),"ready");
+    assert.ok(!visible(f.host).includes(ticket));
+    f.confirms.push(false);await applyUi(f);
+    assert.equal(f.calls.length,3);assert.equal(currentState(f,"public-install-status"),"ready");
+    assert.ok(!f.confirmationText.at(-1).includes(ticket) && f.confirmationText.at(-1).includes("1000:1000"));
+    await applyUi(f);
+    assert.equal(f.calls.at(-1).path,publicApply);
+    assert.deepEqual(f.calls.at(-1).opts.body,{...exact,plan_digest:D});
+    assert.equal(currentState(f,"public-install-status"),"complete");
+    assert.ok(f.byId("public-install-review").disabled && f.byId("public-install-apply").disabled);
+    await planUi(f);await applyUi(f);assert.equal(f.calls.length,4);
+    await f.byId("public-oci-copy").handlers.click();assert.deepEqual(f.clipboardWrites,[image]);
+    assert.ok(!visible(f.host).includes(ticket));
+
+    f=await selectedInstall();f.change("public-install-name","public-demo");
+    f.change("public-install-user-mode","image_user_acknowledged");
+    assert.ok(f.byId("public-install-review").disabled);
+    const userAck=f.byId("public-install-image-user-ack");
+    userAck.checked=true;userAck.handlers.change();
+    const publish=f.byId("public-install-publish"), publishAck=f.byId("public-install-publish-ack");
+    publish.checked=true;publish.handlers.change();
+    f.change("public-install-host-port","8081");f.change("public-install-container-port","80");
+    assert.ok(f.byId("public-install-review").disabled);
+    publishAck.checked=true;publishAck.handlers.change();await planUi(f);
+    assert.deepEqual(f.calls.at(-1).opts.body,{...exact,user_mode:"image_user_acknowledged",
+        port:{host_port:8081,container_port:80,protocol:"tcp"},publish_acknowledged:true});
+    f.confirms.push(false);await applyUi(f);
+    assert.ok(f.confirmationText.at(-1).includes("UID 0"));
+    f.byId("public-install-host-port").value="8082";await applyUi(f);
+    assert.equal(f.calls.length,3);assert.ok(f.byId("public-install-apply").disabled);
+
+    installationResolve=()=>{const {resolution_ticket,...legacy}=resolveReply();return legacy;};
+    f=await selectedInstall();f.change("public-install-name","public-demo");await planUi(f);
+    assert.equal(f.calls.length,2);assert.ok(f.byId("public-install-review").disabled);
+    assert.ok(!f.byId("public-oci-copy").disabled);
+    assert.equal(currentState(f,"public-install-status"),"unsupported");
+    installationResolve=resolveReply;
+    for(const alter of [p=>{delete p.plan_digest},p=>{p.entries[0].creates_cell=false},p=>{p.entries[0].action="match"},
+        p=>{p.entries[0].pending_cell="pending"},p=>{p.maintenance_enabled=true}]){
+        installationPlan=async body=>{const p=await plan(body);alter(p);return p;};
+        f=await selectedInstall();f.change("public-install-name","public-demo");await planUi(f);
+        assert.equal(currentState(f,"public-install-status"),"blocked");
+        await applyUi(f);assert.equal(f.calls.length,3);
+    }
+    installationPlan=async()=>{throw Object.assign(Error("PRIVATE_TICKET"),{status:409})};
+    f=await selectedInstall();f.change("public-install-name","public-demo");await planUi(f);
+    assert.equal(currentState(f,"public-install-status"),"stale");
+    assert.ok(f.byId("public-install-review").disabled);await planUi(f);assert.equal(f.calls.length,3);
+    await resolveUi(f);assert.equal(f.calls.length,4); // explicit resolution only
+    installationPlan=plan;
+    installationApply=async()=>{throw Object.assign(Error("PRIVATE_TICKET"),{status:409})};
+    f=await selectedInstall();f.change("public-install-name","public-demo");await planUi(f);await applyUi(f);
+    assert.equal(currentState(f,"public-install-status"),"stale");
+    assert.ok(f.byId("public-install-review").disabled);await applyUi(f);assert.equal(f.calls.length,4);
+    assert.ok(!visible(f.host).includes("PRIVATE_TICKET"));
+    installationApply=async()=>{throw Object.assign(Error("PRIVATE_TICKET"),{status:0})};
+    f=await selectedInstall();f.change("public-install-name","public-demo");await planUi(f);await applyUi(f);
+    assert.equal(currentState(f,"public-install-status"),"uncertain");
+    assert.ok(f.byId("public-install-review").disabled);assert.equal(f.calls.length,4);
+    installationApply=success;
+    let finishPlan;
+    installationPlan=body=>new Promise(resolve=>{finishPlan=async()=>resolve(await plan(body));});
+    f=await selectedInstall();f.change("public-install-name","public-demo");
+    const planPending=planUi(f);await Promise.resolve();await Promise.resolve();
+    f.invalidateScope();await finishPlan();await planPending;
+    assert.ok(f.byId("public-install-apply").disabled);
+    assert.equal(f.calls.length,3);
 }
 
 // NODE_CLI

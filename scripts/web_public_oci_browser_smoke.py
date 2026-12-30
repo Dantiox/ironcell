@@ -17,6 +17,11 @@ def exercise_public_oci(cdp, navigate, click, mark, writes_since, wait_http):
     assert cdp.evaluate("IC.api('/v1/catalog/public/search?q=x&page=1',"
                         "{responseLimit:4096}).then(()=>false,e=>e.status===400)")
     wait_http(start, "GET", "/v1/catalog/public/search", 400)
+    # The real guarded plan route rejects malformed descriptor before
+    # consuming a ticket or allocating resources.
+    start = mark()
+    assert cdp.evaluate("IC.api('/v1/catalog/public/plan',{method:'POST',body:{},responseLimit:4096}).then(()=>false,e=>e.status===400)")
+    wait_http(start, "POST", "/v1/catalog/public/plan", 400)
     assert cdp.evaluate("document.querySelector('#public-oci-search').disabled")
     cdp.evaluate("""(() => {
         const original=window.fetch;
@@ -24,11 +29,27 @@ def exercise_public_oci(cdp, navigate, click, mark, writes_since, wait_http):
         window.__publicOciFixture=fixture;
         const digest="sha256:"+"a".repeat(64), repo="library/nginx";
         const observed="2026-12-30T12:00:00Z";
+        const ticket="v1.1798632300."+"b".repeat(64);
         const response=(data,status=200)=>new Response(JSON.stringify(data),{
             status,headers:{"Content-Type":"application/json","Cache-Control":"no-store"}});
         window.fetch=async (input,options) => {
             const url=new URL(typeof input==="string"?input:input.url,location.origin);
             if(!url.pathname.startsWith("/v1/catalog/public/")) return original(input,options);
+            if(url.pathname.endsWith("/plan")) {
+                if(options.method!=="POST" || options.cache!=="no-store") throw new Error("unexpected plan request");
+                const body=JSON.parse(options.body);
+                const keys=["manifest_digest","name","port","publish_acknowledged","repository","resolution_ticket","tag","user_mode"];
+                if(Object.keys(body).sort().join(",")!==keys.join(",") || body.repository!==repo ||
+                    body.tag!=="Stable-Alpine" || body.manifest_digest!==digest || body.resolution_ticket!==ticket ||
+                    body.name!=="web-public-install" || body.user_mode!=="non_root_default" ||
+                    body.port!==null || body.publish_acknowledged!==false) throw new Error("unexpected plan descriptor");
+                // Do not store or log the ticket or request body.
+                fixture.requests.push({path:url.pathname,method:"POST"});
+                return response({mode:"live_registered_preview",live_guest_checked:false,maintenance_enabled:false,
+                    persistence_healthy:true,plan_digest:"c".repeat(64),entries:[{entry:1,name:body.name,action:"create",
+                    reason:"new workload fits projected registered logical capacity",registered_cell:null,
+                    registered_state:null,pending_cell:null,proposed_cell:"iso-"+body.name,creates_cell:true}]});
+            }
             if(options.method!=="GET" || options.body!==undefined || options.cache!=="no-store")
                 throw new Error("unexpected discovery request");
             // Only synthetic path/parameters, never bearer or response headers.
@@ -48,7 +69,7 @@ def exercise_public_oci(cdp, navigate, click, mark, writes_since, wait_http):
             const result={registry:"docker.io",source:"docker_hub_tag_metadata",repository:repo,
                 tag:url.searchParams.get("tag"),platform:"linux/amd64",manifest_digest:digest,
                 image_reference:"docker.io/"+repo+"@"+digest,verification:"registry_reported_unverified",
-                observed_at:observed,resolution_ticket:"v1.1798632300."+"b".repeat(64)};
+                observed_at:observed,resolution_ticket:ticket};
             if(fixture.mode==="invalid") result.image_reference="https://evil.invalid";
             return response(result);
         };
@@ -91,6 +112,32 @@ def exercise_public_oci(cdp, navigate, click, mark, writes_since, wait_http):
                             "!document.querySelector('#public-oci-copy').disabled")
         assert cdp.evaluate("!document.querySelector('#public-oci-panel').innerText.includes('v1.1798632300.')")
         # No OS clipboard interaction is needed for this browser fixture.
+        assert cdp.evaluate("document.querySelector('#public-install-review').disabled && "
+                            "document.querySelector('#public-install-user-mode').value==='non_root_default' && "
+                            "!document.querySelector('#public-install-publish').checked")
+        change("#public-install-name", "web-public-install")
+        click("#public-install-review")
+        state("#public-install-status", "ready", "dedicated exact public plan")
+        assert cdp.evaluate("window.__publicOciFixture.requests.at(-1).path==='/v1/catalog/public/plan' && "
+                            "document.querySelector('#public-install-review-output').innerText.includes('1000:1000') && "
+                            "!document.querySelector('#public-install-review-output').innerText.includes('v1.1798632300.')")
+        before_cancel = cdp.evaluate("window.__publicOciFixture.requests.length")
+        click("#public-install-apply")
+        cdp.wait("document.querySelector('#confirm-dialog')?.open===true", "explicit public install confirmation")
+        assert cdp.evaluate("document.querySelector('#confirm-message').innerText.includes('1000:1000') && "
+                            "!document.querySelector('#confirm-message').innerText.includes('v1.1798632300.')")
+        click("#confirm-cancel")
+        state("#public-install-status", "ready", "public install cancelled")
+        assert cdp.evaluate(f"window.__publicOciFixture.requests.length==={before_cancel}")
+        change("#public-install-user-mode", "image_user_acknowledged")
+        assert cdp.evaluate("document.querySelector('#public-install-review').disabled && "
+                            "!document.querySelector('#public-install-image-user-ack').disabled")
+        change("#public-install-user-mode", "non_root_default")
+        click("#public-install-publish")
+        assert cdp.evaluate("document.querySelector('#public-install-review').disabled && "
+                            "!document.querySelector('#public-install-publish-ack').disabled")
+        click("#public-install-publish")
+        assert cdp.evaluate("document.querySelector('#public-install-apply').disabled")
         for mode, expected in (("invalid","invalid-response"),("missing","unsupported"),("throttle","rate-limited")):
             cdp.evaluate("window.__publicOciFixture.mode=" + json.dumps(mode))
             click("#public-oci-resolve")
@@ -117,7 +164,8 @@ def exercise_public_oci(cdp, navigate, click, mark, writes_since, wait_http):
         state("#public-oci-search-status", "idle", "new public view remains idle")
         assert cdp.evaluate("document.querySelector('#public-oci-reference').value==='' && "
                             "!document.querySelector('[data-public-repository]')")
-        assert writes_since(start) == [], "metadata UI sent a real write"
+        assert writes_since(start) == [], "browser fixture sent a real write"
+        assert cdp.evaluate("!window.__publicOciFixture.requests.some(r=>r.path==='/v1/catalog/public/apply')")
     finally:
         cdp.evaluate("""(() => {
             const fixture=window.__publicOciFixture;

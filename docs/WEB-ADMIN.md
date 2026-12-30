@@ -193,7 +193,7 @@ initial user ownership, or a portable import. The held Uptime Kuma
 candidate remains outside the shipping store until its own dedicated KVM
 gate; see [candidate acceptance](STATEFUL-CATALOG-CANDIDATES.md).
 
-### Public Docker Hub discovery
+### Public Docker Hub discovery and checked installation
 
 The store's separate **Публичные образы Docker Hub** section is a
 read-only, manually initiated search of public repositories on **docker.io**
@@ -211,14 +211,40 @@ The tag and digest are reported by Docker Hub; IronCell does not verify
 OCI manifest bytes, signatures, vulnerabilities, runtime privileges or
 compatibility through this feature. A Docker Official Image marker and
 pull counts are upstream metadata, not an endorsement. Neither searching,
-selecting, resolving nor copying pulls or starts an image; no container
-deployment or generic apply action is available from the explorer.
+selecting, resolving nor copying pulls or starts an image. Metadata alone never authorizes
+installation. There is a separate, explicit checked installation form
+for a successfully resolved image that has a fresh actor-bound permit.
 
 Invalid inputs, older daemons, unavailable/ambiguous results and request
 throttling are reported without raw provider errors. Editing the input,
 changing selection/view/session or cancelling the wait discards any
 stale result; cancellation does not guarantee that the server's outbound
 metadata request was interrupted. New requests are not sent automatically.
+The separate **Установка непроверенного публичного образа** form
+requires a recent actor-bound resolver ticket (five-minute lifetime) and
+unique instance name. The node builds the fixed sensitive isolated
+workload (1 vCPU / 512 MiB) with no added capabilities, volumes, env,
+secrets or commands. UID/GID 1000:1000 is the default, with no automatic
+root or privilege fallback if the image cannot start. Preserving the
+OCI image's USER requires deliberately selecting and acknowledging that
+mode; it may be UID 0 inside the container. A single TCP publication is
+optional and off by default; both port numbers and explicit private
+access acknowledgement are required. This is not a network security
+configuration or a claim that the application is safe.
+
+The form sends only the resolved repository/tag/digest, ephemeral
+resolution ticket and these bounded options to the dedicated public
+plan/apply endpoints. The server verifies the actor-bound ticket and
+uses a create-only checked plan against the exact pinned digest; there
+is no generic deployment fallback or reuse. A separate affirmative
+confirmation is required. Editing the form discards the plan. A stale
+or expired ticket/plan requires a fresh explicit tag resolution; no
+automatic retry, re-resolution, capability escalation or rollback
+occurs. An uncertain result requires inspecting inventory. Ticket and
+plan digest remain in current page memory, never displayed, copied,
+stored or inserted into an image reference. A metadata-only older
+resolver can copy its digest reference but cannot install.
+
 The curated catalog below remains a separate checked installation flow.
 
 ### Homelab catalog (Магазин приложений)

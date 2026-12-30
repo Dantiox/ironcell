@@ -519,9 +519,9 @@
     function checkedResolution(payload, repository, tag) {
         const keys = ["registry", "source", "repository", "tag", "platform", "manifest_digest",
             "image_reference", "verification", "observed_at"];
-        // Metadata-only older resolvers remain copyable. A new resolver may
-        // supply an opaque installation ticket; discovery does not retain
-        // or display it, and only the exact digest reference can be copied.
+        // Metadata-only older resolvers remain copyable, not installable.
+        // A new resolver supplies an opaque actor-bound permit. Keep it
+        // only in the current selection, never in the displayed reference.
         if (record(payload) && Object.hasOwn(payload, "resolution_ticket")) {
             keys.push("resolution_ticket");
             if (typeof payload.resolution_ticket !== "string" ||
@@ -534,7 +534,8 @@
             payload.verification !== "registry_reported_unverified" || !timestamp(payload.observed_at) ||
             typeof payload.manifest_digest !== "string" || payload.manifest_digest.length !== 71 || !/^sha256:[0-9a-f]{64}$/.test(payload.manifest_digest)) return null;
         const expected = "docker.io/" + repository + "@" + payload.manifest_digest;
-        return payload.image_reference === expected ? expected : null;
+        return payload.image_reference === expected ? { image: expected, manifestDigest: payload.manifest_digest,
+            ticket: payload.resolution_ticket ?? null } : null;
     }
     function discoveryError(error, resolving) {
         if (error?.status === 401) return ["denied", "Требуется заново авторизоваться."];
@@ -581,21 +582,113 @@
             el("div", { className: "toolbar" }, resolve), resolveStatus,
             field("Точная ссылка OCI по digest", reference, "Ссылка не является разрешением на запуск; сначала отдельно проверьте образ и требования к изоляции и полномочиям."),
             el("div", { className: "toolbar" }, copy), copyStatus);
+        const installName = el("input", { id: "public-install-name", type: "text", maxlength: "48",
+            autocomplete: "off", spellcheck: "false", placeholder: "my-app", disabled: true });
+        const userMode = el("select", { id: "public-install-user-mode", disabled: true },
+            el("option", { value: "non_root_default" }, "1000:1000 (по умолчанию, без root)"),
+            el("option", { value: "image_user_acknowledged" }, "USER из образа (может быть UID 0)"));
+        userMode.value = "non_root_default";
+        const imageUserAck = el("input", { id: "public-install-image-user-ack", type: "checkbox", disabled: true });
+        const installPublish = el("input", { id: "public-install-publish", type: "checkbox", disabled: true });
+        const installHostPort = el("input", { id: "public-install-host-port", type: "number", min: "1", max: "65535",
+            step: "1", placeholder: "8080", disabled: true });
+        const installContainerPort = el("input", { id: "public-install-container-port", type: "number", min: "1", max: "65535",
+            step: "1", placeholder: "8080", disabled: true });
+        const installPublishAck = el("input", { id: "public-install-publish-ack", type: "checkbox", disabled: true });
+        const installReview = el("button", { id: "public-install-review", className: "btn primary", type: "submit", disabled: true },
+            "Проверить план установки");
+        const installApply = el("button", { id: "public-install-apply", className: "btn", type: "button", disabled: true },
+            "Подтвердить установку");
+        const installStatus = el("p", { id: "public-install-status", role: "status", "aria-live": "polite",
+            "data-state": "idle", className: "muted" }, "Сначала явно разрешите тег в точный digest.");
+        const installOutput = el("div", { id: "public-install-review-output", className: "store-review stack", "aria-live": "polite" });
+        const installForm = el("form", { id: "public-install-form", className: "stack", autocomplete: "off" },
+            el("h3", {}, "Отдельная установка непроверенного публичного образа"),
+            el("p", { className: "error" }, "Только новая изолированная microVM: 1 vCPU, 512 МиБ, чувствительная нагрузка. Без дополнительных capabilities, томов, секретов, env и произвольных команд. Запуск с 1000:1000 может не поддерживаться образом; автоматического повышения прав нет. Установка доступна оператору или администратору после проверки точного плана."),
+            el("div", { className: "form-grid" },
+                field("Имя нового экземпляра", installName, "1–48 строчных латинских букв, цифр или дефисов."),
+                field("Пользователь OCI", userMode),
+                field("Порт узла (TCP)", installHostPort),
+                field("Порт контейнера (TCP)", installContainerPort)),
+            field("Подтверждаю USER образа, который может оказаться root (UID 0 внутри контейнера)", imageUserAck,
+                "Только если вы осознанно выбрали этот режим. Это не добавляет capabilities и не гарантирует безопасность."),
+            field("Опубликовать один TCP-порт", installPublish, "По умолчанию выключено."),
+            field("Подтверждаю безопасный доступ к публикуемому порту", installPublishAck,
+                "IronCell не настраивает TLS или аутентификацию приложения. Убедитесь в ограничении доступа до открытия порта."),
+            el("div", { className: "toolbar" }, installReview, installApply), installStatus, installOutput);
         const panel = el("section", { id: "public-oci-panel", className: "card stack" },
             el("h2", {}, "Публичные образы Docker Hub"),
             el("p", { className: "muted" }, "Отдельный поиск публичных репозиториев Docker Hub (docker.io), не всех OCI-реестров. По явному запросу узел обращается к Docker Hub за метаданными. Не вводите приватные данные."),
-            el("p", { className: "error" }, "Непроверенные публичные образы. Метка Docker Official Image, число скачиваний и digest из метаданных не доказывают безопасность, подпись, уязвимости, совместимость или непривилегированный запуск. Здесь нет загрузки образа, установки приложения или изменения контейнеров."),
-            searchForm, resolveForm);
+            el("p", { className: "error" }, "Непроверенные публичные образы. Метка Docker Official Image, число скачиваний и digest из метаданных не доказывают безопасность, подпись, уязвимости, совместимость или непривилегированный запуск. Поиск, выбор и разрешение тега ничего не загружают и не запускают. Установка — отдельная операция после проверенного плана и явного подтверждения."),
+            searchForm, resolveForm, installForm);
         let generation = 0, busy = null, selected = null, pageInfo = null, pinned = null, resultButtons = [];
+        let installGeneration = 0, installCandidate = null;
         const live = () => scopeCurrent() && panel.isConnected;
         function setStatus(element, state, message) {
             element.setAttribute("data-state", state);
             element.textContent = message;
         }
+        function resetInstaller() {
+            installGeneration++;
+            installCandidate = null;
+            installName.value = "";
+            userMode.value = "non_root_default";
+            imageUserAck.checked = false;
+            installPublish.checked = false;
+            installHostPort.value = "";
+            installContainerPort.value = "";
+            installPublishAck.checked = false;
+            installOutput.replaceChildren();
+            setStatus(installStatus, "idle", "Сначала явно разрешите тег в точный digest.");
+        }
         function clearReference() {
             pinned = null;
             reference.value = "";
             copyStatus.textContent = "";
+            resetInstaller();
+        }
+        function hasTicket() {
+            return pinned !== null && pinned.ticket !== null && pageInfo !== null &&
+                pageInfo.query === canonicalQuery(query.value) && pinned.repo === selected && pinned.tag === tag.value;
+        }
+        function readInstall() {
+            if (!hasTicket() || !slug(installName.value)) throw new Error("Укажите допустимое имя нового экземпляра.");
+            const mode = userMode.value;
+            if (!["non_root_default", "image_user_acknowledged"].includes(mode) ||
+                (mode === "image_user_acknowledged" && !imageUserAck.checked))
+                throw new Error("Подтвердите выбранный режим пользователя образа.");
+            let port = null;
+            if (installPublish.checked) {
+                if (!installPublishAck.checked) throw new Error("Подтвердите безопасный доступ к порту.");
+                const host = installHostPort.valueAsNumber, target = installContainerPort.valueAsNumber;
+                if (!whole(host, 1, 65535) || !whole(target, 1, 65535) || host === 9443 || host === 9444)
+                    throw new Error("Укажите допустимые TCP-порты; порты управления зарезервированы.");
+                port = { host_port: host, container_port: target, protocol: "tcp" };
+            }
+            return { repository: pinned.repo, tag: pinned.tag, manifest_digest: pinned.manifestDigest,
+                resolution_ticket: pinned.ticket, name: installName.value, user_mode: mode,
+                port, publish_acknowledged: port !== null };
+        }
+        function installValid() {
+            try { readInstall(); return true; } catch (_) { return false; }
+        }
+        function installSummary(body, image) {
+            return el("dl", { className: "store-template-meta" },
+                el("div", {}, el("dt", {}, "Имя"), el("dd", {}, body.name)),
+                el("div", {}, el("dt", {}, "Непроверенный публичный образ"), el("dd", {}, el("code", {}, image))),
+                el("div", {}, el("dt", {}, "Размещение"), el("dd", {}, "Новая изолированная microVM, 1 vCPU / 512 МиБ")),
+                el("div", {}, el("dt", {}, "Пользователь"), el("dd", {}, body.user_mode === "non_root_default" ?
+                    "1000:1000 (без root)" : "USER образа, может быть UID 0")),
+                el("div", {}, el("dt", {}, "Публикация порта"), el("dd", {}, body.port ?
+                    body.port.host_port + ":" + body.port.container_port + "/tcp" : "Нет (не опубликован)")),
+                el("div", {}, el("dt", {}, "Полномочия и данные"), el("dd", {}, "Без дополнительных capabilities, томов, env и секретов")));
+        }
+        function discardInstallPermit() {
+            // Copyable digest metadata remains, but another installation
+            // attempt must explicitly resolve the tag again.
+            if (pinned) pinned = { ...pinned, ticket: null };
+            installCandidate = null;
+            installGeneration++;
         }
         function resetSelection() {
             selected = null;
@@ -609,12 +702,22 @@
             search.disabled = Boolean(busy) || !validQuery;
             previous.disabled = Boolean(busy) || !pageInfo || pageInfo.page <= 1;
             next.disabled = Boolean(busy) || !pageInfo || pageInfo.page >= 5 || !pageInfo.hasMore;
-            cancel.disabled = !busy;
+            const installBusy = Boolean(busy?.startsWith("install"));
+            cancel.disabled = !busy || installBusy;
+            query.disabled = installBusy;
             for (const button of resultButtons) button.disabled = Boolean(busy);
-            tag.disabled = !selected;
+            tag.disabled = !selected || installBusy;
             resolve.disabled = Boolean(busy) || !selected || !publicTag(tag.value);
             reference.disabled = pinned === null;
             copy.disabled = Boolean(busy) || pinned === null;
+            const installDisabled = Boolean(busy) || !hasTicket();
+            for (const control of [installName, userMode, installPublish]) control.disabled = installDisabled;
+            imageUserAck.disabled = installDisabled || userMode.value !== "image_user_acknowledged";
+            installHostPort.disabled = installDisabled || !installPublish.checked;
+            installContainerPort.disabled = installDisabled || !installPublish.checked;
+            installPublishAck.disabled = installDisabled || !installPublish.checked;
+            installReview.disabled = installDisabled || !installValid();
+            installApply.disabled = installDisabled || installCandidate === null || !installValid();
             panel.setAttribute("aria-busy", String(Boolean(busy)));
         }
         function queryChanged() {
@@ -713,10 +816,13 @@
                     setStatus(resolveStatus, "invalid-response", "Не удалось подтвердить формат ответа или точную ссылку образа.");
                     return;
                 }
-                pinned = { repo, tag: requestedTag, image: checked };
-                reference.value = checked;
+                pinned = { repo, tag: requestedTag, ...checked };
+                reference.value = checked.image;
                 setStatus(resolveStatus, "ready", "Docker Hub сообщил digest для linux/amd64 (" + requestedTag + ") на " +
                     payload.observed_at + ". Это непроверенный публичный образ; подписи, OCI-байты и права запуска не проверялись.");
+                setStatus(installStatus, checked.ticket ? "idle" : "unsupported", checked.ticket ?
+                    "Укажите имя и параметры новой нагрузки. Разрешение на подготовку действует ограниченное время (5 минут)." :
+                    "Эта версия узла предоставила только метаданные: доступно копирование ссылки, установка недоступна.");
             } catch (error) {
                 if (live() && captured === generation && error?.name !== "AbortError")
                     setStatus(resolveStatus, ...discoveryError(error, true));
@@ -725,6 +831,129 @@
                 if (live()) syncControls();
             }
         }
+        function changedInstall() {
+            installGeneration++;
+            installCandidate = null;
+            installOutput.replaceChildren();
+            if (userMode.value !== "image_user_acknowledged") imageUserAck.checked = false;
+            if (!installPublish.checked) installPublishAck.checked = false;
+            if (hasTicket()) setStatus(installStatus, "idle", "Параметры изменены. Получите новый план перед установкой.");
+            syncControls();
+        }
+        for (const control of [installName, userMode, imageUserAck, installPublish, installHostPort, installContainerPort, installPublishAck]) {
+            control.addEventListener("input", changedInstall);
+            control.addEventListener("change", changedInstall);
+        }
+        function sameInstall(captured, local, snapshot) {
+            return live() && captured === generation && local === installGeneration && pinned === snapshot;
+        }
+        async function runInstallPlan() {
+            if (!live() || busy || installReview.disabled || !hasTicket()) return;
+            let body;
+            try { body = readInstall(); } catch (_) { changedInstall(); return; }
+            const captured = generation, local = ++installGeneration, snapshot = pinned;
+            installCandidate = null;
+            busy = "install-plan";
+            installOutput.replaceChildren(installSummary(body, snapshot.image));
+            setStatus(installStatus, "checking", "Проверяем новый изолированный экземпляр по зарегистрированному состоянию…");
+            syncControls();
+            try {
+                const expected = await expectedCell(body.name);
+                if (!sameInstall(captured, local, snapshot)) return;
+                const result = await api(poolPath + "/plan", { method: "POST", body, responseLimit: 256 * 1024 });
+                if (!sameInstall(captured, local, snapshot)) return;
+                const plan = readPlan(result, body, expected);
+                if (!plan) throw new Error("invalid public install plan");
+                installOutput.append(el("p", {}, badge(actionLabels[plan.entry.action])),
+                    el("p", { className: "muted" }, planReason(plan.entry)),
+                    el("p", { className: "muted" }, "План не резервирует ресурсы и не подтверждает доступность образа, реальный запуск или состояние приложения."));
+                if (!plan.allowed) {
+                    const blockers = [];
+                    if (plan.maintenance) blockers.push("Включён режим обслуживания.");
+                    if (!plan.persistence) blockers.push("Хранилище состояния недоступно.");
+                    if (plan.digest === null) blockers.push("Узел не предоставил защищённый идентификатор плана.");
+                    setStatus(installStatus, "blocked", "План не допускает создание новой изолированной microVM. Существующие экземпляры и ячейки не переиспользуются. " + blockers.join(" "));
+                    return;
+                }
+                installCandidate = { body, digest: plan.digest, cell: expected, captured, local, snapshot };
+                setStatus(installStatus, "ready", "План допускает создание нового экземпляра. Проверьте параметры и отдельно подтвердите установку.");
+            } catch (error) {
+                if (!sameInstall(captured, local, snapshot) || error?.name === "AbortError") return;
+                if (error?.status === 409) {
+                    discardInstallPermit();
+                    setStatus(installStatus, "stale", "Разрешение устарело или неприменимо. Явно проверьте тег повторно; автоматического повтора нет.");
+                } else {
+                    setStatus(installStatus, error?.status === 403 ? "denied" : "failed", errorMessage(error));
+                }
+            } finally {
+                busy = null;
+                if (live()) syncControls();
+            }
+        }
+        async function runInstallApply() {
+            const reviewed = installCandidate;
+            if (!live() || busy || installApply.disabled || !reviewed) return;
+            const { body, digest: reviewedDigest, cell, captured, local, snapshot } = reviewed;
+            try {
+                if (!sameInstall(captured, local, snapshot) || JSON.stringify(readInstall()) !== JSON.stringify(body)) {
+                    changedInstall(); return;
+                }
+            } catch (_) { changedInstall(); return; }
+            let attempted = false;
+            busy = "install-confirm";
+            setStatus(installStatus, "confirming", "Ожидаем явного подтверждения.");
+            syncControls();
+            try {
+                const accepted = await IC.confirm("Установить непроверенный публичный образ как " + body.name + "?\n" +
+                    snapshot.image + "\nНовая изолированная microVM, 1 vCPU / 512 МиБ. " +
+                    (body.user_mode === "non_root_default" ? "Пользователь 1000:1000; запуск может быть несовместим." :
+                    "Выбран USER образа: он может иметь UID 0 внутри контейнера.") +
+                    "\nПубликация: " + (body.port ? body.port.host_port + ":" + body.port.container_port + "/tcp; доступ ограничиваете вы." : "нет.") +
+                    "\nБез дополнительных capabilities, томов, env, секретов и произвольных команд. Подпись, безопасность и готовность приложения не проверены. Установка будет только по точному проверенному плану; автоматического повтора или повышения прав нет.");
+                if (!sameInstall(captured, local, snapshot)) return;
+                if (!accepted) {
+                    setStatus(installStatus, "ready", "Установка отменена. Ничего не отправлено.");
+                    return;
+                }
+                if (installCandidate !== reviewed || JSON.stringify(readInstall()) !== JSON.stringify(body)) {
+                    changedInstall(); return;
+                }
+                installCandidate = null;
+                attempted = true;
+                busy = "install-apply";
+                setStatus(installStatus, "deploying", "Применяем точный проверенный план. Запрос мог начать загрузку и запуск; уход из раздела не отменяет операцию.");
+                syncControls();
+                const result = await api(poolPath + "/apply", { method: "POST", body: { ...body, plan_digest: reviewedDigest }, responseLimit: 256 * 1024 });
+                if (!sameInstall(captured, local, snapshot)) return;
+                const receipt = checkedReceipt(result, body, cell);
+                if (!receipt) throw new Error("invalid public install receipt");
+                discardInstallPermit();
+                if (receipt.complete) {
+                    setStatus(installStatus, "complete", "Узел подтвердил новый запущенный контейнер. Доступность и безопасность приложения не проверены.");
+                    installOutput.replaceChildren(installSummary(body, snapshot.image), el("p", {}, "Ячейка: " + receipt.cell));
+                } else {
+                    setStatus(installStatus, "partial", "Создание не подтверждено полностью. Проверьте инвентарь и незавершённые операции; автоматического повтора или отката нет.");
+                    installOutput.replaceChildren(installSummary(body, snapshot.image),
+                        receipt.cell ? el("p", {}, "Ячейка в реестре: " + receipt.cell) : null,
+                        receipt.pending ? el("p", { className: "error" }, "Незавершённая операция: " + receipt.pending) : null);
+                }
+            } catch (error) {
+                if (!sameInstall(captured, local, snapshot) || error?.name === "AbortError") return;
+                installCandidate = null;
+                if (attempted) discardInstallPermit();
+                if (!attempted) setStatus(installStatus, "failed", "Установка не отправлена. Получите новый план.");
+                else if (error?.status === 409) setStatus(installStatus, "stale",
+                    "План или разрешение устарело. Ни одна запись не выполнялась. Явно проверьте тег повторно; автоматического повтора нет.");
+                else if ([400, 401, 403, 404, 405, 413, 422, 429].includes(error?.status))
+                    setStatus(installStatus, error?.status === 403 ? "denied" : "failed", errorMessage(error) + " Для новой попытки явно проверьте тег.");
+                else setStatus(installStatus, "uncertain", "Результат установки не подтверждён. Изменения могли произойти. Проверьте инвентарь; не повторяйте автоматически.");
+            } finally {
+                busy = null;
+                if (live()) syncControls();
+            }
+        }
+        installForm.addEventListener("submit", async event => { event.preventDefault(); await runInstallPlan(); });
+        installApply.addEventListener("click", runInstallApply);
         searchForm.addEventListener("submit", async event => { event.preventDefault(); await runSearch(1); });
         resolveForm.addEventListener("submit", async event => { event.preventDefault(); await runResolve(); });
         previous.addEventListener("click", async () => {
@@ -734,7 +963,7 @@
             if (pageInfo && pageInfo.query === canonicalQuery(query.value) && pageInfo.page < 5 && pageInfo.hasMore) await runSearch(pageInfo.page + 1);
         });
         cancel.addEventListener("click", () => {
-            if (!live() || !busy) return;
+            if (!live() || !busy || busy.startsWith("install")) return;
             generation++;
             clearReference();
             setStatus(busy === "search" ? searchStatus : resolveStatus, "cancelled",

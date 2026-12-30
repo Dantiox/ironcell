@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#101720">
+  <title>IronCell · Management console</title>
+  <link rel="stylesheet" href="/admin/style.css">
+  <script src="/admin/app.js" defer></script>
+  <script src="/admin/workloads.js" defer></script>
+  <script src="/admin/settings.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to content</a>
+  <noscript><p class="noscript">JavaScript is required for this local management console.</p></noscript>
+
+  <section id="login-screen" class="login-layout" aria-labelledby="login-title">
+    <div class="login-intro">
+      <div class="brand brand-large">
+        <span class="brand-mark" aria-hidden="true"><span></span></span>
+        <div><strong>IRONCELL</strong><small>CONTROL PLANE</small></div>
+      </div>
+      <div class="login-intro-content">
+        <p class="eyebrow"><span class="small-dot"></span> Single-node management</p>
+        <h1>One node.<br>Complete control.</h1>
+        <p class="lead">Operate isolated microVMs, deploy workloads, and inspect node health from a lightweight management console.</p>
+        <div class="feature-list">
+          <div><span class="feature-icon" aria-hidden="true">▦</span><div><strong>Cell isolation</strong><p>Cloud Hypervisor microVM inventory and lifecycle.</p></div></div>
+          <div><span class="feature-icon" aria-hidden="true">◆</span><div><strong>Scoped access</strong><p>Server-enforced management credentials and permissions.</p></div></div>
+          <div><span class="feature-icon" aria-hidden="true">↗</span><div><strong>Operational visibility</strong><p>Node readiness, workloads, and management state.</p></div></div>
+        </div>
+      </div>
+      <p class="login-footnote">Self-hosted · No external assets · Local session only</p>
+    </div>
+
+    <div class="login-panel">
+      <div class="login-card">
+        <p class="eyebrow">Management console</p>
+        <h2 id="login-title">Connect to node</h2>
+        <p class="muted">Enter a valid IronCell bearer credential. All management permissions are enforced by the node.</p>
+        <form id="login-form" class="stack" autocomplete="off">
+          <div class="input-group">
+            <label for="login-token">Bearer credential</label>
+            <input id="login-token" type="password" placeholder="Enter your credential" required autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="1024">
+          </div>
+          <button id="login-submit" class="btn primary login-submit" type="submit">Connect <span aria-hidden="true">→</span></button>
+          <p id="login-error" class="error" role="alert" hidden></p>
+        </form>
+        <div class="login-note">
+          <span class="feature-icon" aria-hidden="true">◇</span>
+          <div><strong>Memory-only session</strong><p>Your credential is not saved by this console. Reloading or signing out requires reconnecting.</p></div>
+        </div>
+        <dl class="connection-detail">
+          <div><dt>Endpoint</dt><dd id="login-endpoint">Same origin</dd></div>
+          <div><dt>Access</dt><dd>Bearer authenticated</dd></div>
+        </dl>
+      </div>
+    </div>
+  </section>
+
+  <div id="console-shell" class="console-shell" hidden>
+    <aside class="sidebar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"><span></span></span>
+        <div><strong>IRONCELL</strong><small>CONTROL PLANE</small></div>
+      </div>
+      <div class="node-summary">
+        <span class="node-icon" aria-hidden="true">IC</span>
+        <div class="node-summary-text"><strong id="sidebar-node">IronCell node</strong><small id="sidebar-version">Authenticated</small></div>
+        <span class="small-dot" aria-hidden="true"></span>
+      </div>
+      <nav id="view-navigation" aria-label="Management views"></nav>
+      <div class="sidebar-footer">
+        <div class="sidebar-caption"><span class="small-dot"></span> Authenticated session</div>
+        <button id="logout" type="button" class="btn logout-button">Sign out <span aria-hidden="true">↗</span></button>
+      </div>
+    </aside>
+
+    <div class="workspace">
+      <header class="topbar">
+        <div class="breadcrumbs"><span>Management</span><span class="muted" aria-hidden="true">/</span><strong id="breadcrumb-current">Overview</strong></div>
+        <div class="topbar-actions">
+          <span id="connection-status" class="connection-badge"><span class="small-dot"></span> Connected</span>
+          <button id="refresh-view" type="button" class="btn subtle" aria-label="Refresh current view"><span aria-hidden="true">↻</span> Refresh</button>
+        </div>
+      </header>
+      <main id="main-content" class="main-content">
+        <header class="page-header">
+          <div>
+            <p class="eyebrow">IronCell console</p>
+            <h1 id="page-title" tabindex="-1">Overview</h1>
+            <p id="page-description" class="muted">Inspect your node and runtime state.</p>
+          </div>
+          <span id="last-refresh" class="last-refresh" aria-live="polite"></span>
+        </header>
+        <div id="view-content" class="view-content" aria-live="off"></div>
+      </main>
+    </div>
+  </div>
+
+  <div id="notifications" class="notifications" role="status" aria-live="polite" aria-atomic="false"></div>
+  <dialog id="confirm-dialog" class="confirm-dialog" aria-labelledby="confirm-title">
+    <div class="dialog-body">
+      <p class="eyebrow">Confirm action</p>
+      <h2 id="confirm-title">Proceed?</h2>
+      <p id="confirm-message" class="muted"></p>
+      <div class="toolbar dialog-actions">
+        <button id="confirm-cancel" class="btn" type="button" autofocus>Cancel</button>
+        <button id="confirm-accept" class="btn danger" type="button">Confirm</button>
+      </div>
+    </div>
+  </dialog>
+</body>
+</html>

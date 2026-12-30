@@ -37,6 +37,7 @@ jobs:
       - name: Run tests
         run: |
           python3 scripts/test-guest-assets.py
+          python3 scripts/test-release-assets.py
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo test --workspace --locked
 
@@ -66,6 +67,8 @@ jobs:
     name: Build secureblue OCI Image & Anaconda ISO
     needs: rust-build
     runs-on: ubuntu-24.04
+    outputs:
+      iso_manifest_sha256: ${{ steps.package-iso.outputs.manifest_sha256 }}
     permissions:
       contents: read
       packages: write
@@ -177,16 +180,22 @@ jobs:
           ls -lhR output
 
       - name: Package ISO and SHA256SUMS
+        id: package-iso
         run: |
           mkdir -p release
-          ISO_SRC="$(find output -name '*.iso' | head -n 1)"
-          if [[ -z "$ISO_SRC" ]]; then
-            echo "ERROR: No .iso produced by bootc-image-builder!" >&2
+          find output -type f -name '*.iso' -print0 >"$RUNNER_TEMP/ironcell-iso-paths"
+          mapfile -d '' -t ISO_CANDIDATES <"$RUNNER_TEMP/ironcell-iso-paths"
+          if [[ ${#ISO_CANDIDATES[@]} -ne 1 ]]; then
+            echo "ERROR: Expected exactly one regular ISO from bootc-image-builder!" >&2
             exit 1
           fi
-          mv "$ISO_SRC" "release/${{ env.ISO_NAME }}"
+          mv -- "${ISO_CANDIDATES[0]}" "release/${{ env.ISO_NAME }}"
           (cd release && sha256sum "${{ env.ISO_NAME }}" > SHA256SUMS.txt)
-          cat release/SHA256SUMS.txt
+          # Strict verification before artifact upload (integrity, not a signature).
+          python3 scripts/verify-release-assets.py release
+          # Pin the manifest via job output, independently of the artifact archive.
+          manifest_sha256="$(sha256sum release/SHA256SUMS.txt | cut -d ' ' -f 1)"
+          echo "manifest_sha256=$manifest_sha256" >>"$GITHUB_OUTPUT"
           ls -lh release/
 
       - name: Upload ISO Artifact
@@ -194,6 +203,7 @@ jobs:
         with:
           name: ironcell-iso-x86_64
           path: release/*
+          if-no-files-found: error
           retention-days: 14
 
   publish-release:
@@ -204,16 +214,21 @@ jobs:
     permissions:
       contents: write
     steps:
+      # Same reviewed source version as the build. Do not retain GitHub credentials.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
       - name: Download ISO artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: ironcell-iso-x86_64
           path: release/
 
-      - name: Verify reassembled ISO checksum before publication
-        run: |
-          cd release
-          sha256sum -c SHA256SUMS.txt
+      - name: Verify downloaded installer bundle before packaging
+        env:
+          EXPECTED_MANIFEST_SHA256: ${{ needs.build-image-and-iso.outputs.iso_manifest_sha256 }}
+        run: python3 scripts/verify-release-assets.py release --manifest-sha256 "$EXPECTED_MANIFEST_SHA256"
 
       - name: Prepare Release Assets (handle GitHub 2 GiB per-file limit)
         if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
@@ -230,7 +245,8 @@ jobs:
             cp "$ISO_PATH" "release_assets/${{ env.ISO_NAME }}"
           fi
           ls -lh release_assets/
-          cat release_assets/SHA256SUMS.txt
+          # Read every final asset and the combined split stream before publication.
+          python3 scripts/verify-release-assets.py release_assets
 
       - name: Publish GitHub Release (beta prerelease)
         if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
@@ -247,10 +263,8 @@ jobs:
             - **API port:** `9443/tcp` (TLS + Bearer token)
             - **Install guide:** see `docs/INSTALL.md` in this repository.
 
-            If the ISO exceeds GitHub's 2 GiB single-asset limit, it is uploaded as `.part.00`, `.part.01`, etc. Reassemble with:
-            ```bash
-            cat ironcell-beta-x86_64.iso.part.* > ironcell-beta-x86_64.iso
-            sha256sum -c SHA256SUMS.txt
-            ```
+            If the ISO exceeds the single-asset limit, download every `.part.00`, `.part.01`, etc. plus `SHA256SUMS.txt` into an empty directory.
+            From a trusted source checkout, run `python3 scripts/verify-release-assets.py /path/to/bundle` first. The verifier checks each part and the combined stream without reassembling it. See `docs/RELEASE-INTEGRITY.md` for whole ISO downloads, independent manifest pins and safe reassembly.
+            Checksums establish consistency with the manifest, not an installer signature or verified boot.
           files: |
             release_assets/*

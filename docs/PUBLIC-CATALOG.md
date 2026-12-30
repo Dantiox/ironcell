@@ -60,17 +60,16 @@ that setup is complete, or that its image is trusted. The safer fixed
 default uses UID:GID 1000:1000, one vCPU, 512 MiB RAM, a new dedicated
 isolated sensitive cell, and no added Linux capabilities, default host
 publication, managed named-volume claims, environment overrides, command
-overrides, secrets, host sockets or devices. This is not a guarantee of
-a volume-free or stateless container: Docker Hub tag metadata does not
-inspect the OCI image's `Config.Volumes`. The current Podman default can
-create anonymous volumes for image-declared `VOLUME` paths. Those are not
-registered as IronCell managed named volumes; this catalog does not
-guarantee their data retention, ownership model, or backup/recovery.
+overrides, secrets, host sockets or devices. The public install gate separately verifies exact OCI image metadata and refuses
+image-declared `Config.Volumes` and uninspectable configurations. This is not a
+guarantee of a mount-free or stateless container, runtime compatibility,
+data retention, ownership model, or backup/recovery.
 Treat application data as unprotected until separately reviewed and
 independently backed up.
 
 An Operator or Admin may explicitly preview a fresh install using the
-five-minute ticket returned by their own resolved tag. For example, the
+v2 install ticket returned by successful immutable metadata inspection of
+their own resolved tag. For example, the
 request to POST /v1/catalog/public/plan has this shape (placeholder
 digest/ticket cannot authorize an actual request):
 
@@ -79,7 +78,7 @@ digest/ticket cannot authorize an actual request):
   "repository": "library/busybox",
   "tag": "1.36.1",
   "manifest_digest": "sha256:<exact-64-lowercase-hex>",
-  "resolution_ticket": "<opaque-resolution-ticket>",
+  "resolution_ticket": "<opaque-v2-install-ticket>",
   "name": "my-busybox",
   "user_mode": "non_root_default",
   "port": null,
@@ -104,7 +103,7 @@ named volumes or capabilities must use a separate explicitly reviewed manual flo
 Review the returned single-entry registered-state plan and confirm the
 deployment separately. POST /v1/catalog/public/apply accepts the
 same exact descriptor plus the returned plan_digest. Both endpoints
-verify the original actor-bound ticket locally; neither performs a second
+verify the actor-bound v2 install ticket locally; neither performs a second
 tag resolution, substitutes a moving tag, or sends a ticket to Docker
 Hub or the guest. The only image reference constructed for deployment
 is docker.io/NAMESPACE/REPOSITORY@sha256:.... The guest may need to
@@ -116,7 +115,7 @@ or curated catalog digest is not a public-install authorization. Only
 a new isolated cell and workload are allowed; existing, pending,
 retained, or uninspectable target disk/snapshot/socket paths are refused.
 An expired or mismatched ticket, stale plan, or conflict is rejected
-before any entry executes. Resolve explicitly again and review a new
+before any entry executes. Resolve and inspect explicitly again and review a new
 plan; no automatic retry, privilege escalation, rollback, or legacy
 deployment fallback occurs. A partial/uncertain result requires
 inventory inspection before attempting further work. The registered
@@ -168,11 +167,15 @@ public resolver; Docker Hub itself is accessed anonymously by the normal
 daemon. It requires the returned exact reviewed digest and registry-
 reported-unverified evidence, and fails closed if metadata is absent,
 different, ambiguous, or the provider is unavailable. It never substitutes
-a synthetic ticket, alternate image/tag, pre-pull or weakened policy.
+a synthetic ticket, alternate image/tag, pre-pull or weakened policy. It then
+performs the actual metadata inspection, requiring exact config digest
+`sha256:04fa556e62bddac2a783622a3cccc35d6d5c599199eecf75b6b4f2bc76c8c825`,
+verified manifest/config bytes and no declared image volumes. It refuses v1
+lookup-only, foreign-actor and altered config-bound tickets before effects.
 
 The fixture previews no publication, then a different explicitly approved
 private test TCP mapping on 23002:5678. It verifies foreign actor,
-different descriptor and consumed plan rejection without registry changes,
+different descriptor and consumed plan rejection without persisted state changes,
 applies the exact one checked creation, observes registered isolated state
 and real HTTP/health through the isolated peer, and removes only its own
 test workload/cell/port/temporary operator credential. The fixed default

@@ -16,6 +16,7 @@ from pathlib import Path
 REPOSITORY = "hashicorp/http-echo"
 TAG = "1.0.0"
 DIGEST = "sha256:2c213d6c05a0f68adfe9c7fe1a78a314e5c4fee783e2ee8592d49f10d0c4513f"
+CONFIG_DIGEST = "sha256:04fa556e62bddac2a783622a3cccc35d6d5c599199eecf75b6b4f2bc76c8c825"
 IMAGE = f"docker.io/{REPOSITORY}@{DIGEST}"
 NAME = "public-http-echo"
 CELL = "iso-public-http-echo"
@@ -25,6 +26,7 @@ CONTAINER_PORT = 5678
 SOCKET = "/run/ironcell/api.sock"
 TOKEN_FILE = Path("/etc/ironcell/auth/bootstrap-token")
 RESOLVE = "/v1/catalog/public/resolve?repository=hashicorp%2Fhttp-echo&tag=1.0.0"
+INSPECT = "/v1/catalog/public/inspect"
 PLAN, APPLY = "/v1/catalog/public/plan", "/v1/catalog/public/apply"
 STAGE = "preflight"
 MAX_BODY = 128 * 1024
@@ -117,6 +119,28 @@ def resolved_ticket(receipt):
     return ticket
 
 
+def inspect_descriptor(ticket):
+    return {"repository": REPOSITORY, "tag": TAG, "manifest_digest": DIGEST,
+            "resolution_ticket": ticket}
+
+
+def inspected_ticket(receipt, resolution):
+    require(set(receipt) == {"registry", "repository", "tag", "platform",
+                             "manifest_digest", "config_digest", "verification",
+                             "volumes", "install_ticket"})
+    require(receipt["registry"] == "docker.io" and receipt["repository"] == REPOSITORY
+            and receipt["tag"] == TAG and receipt["platform"] == "linux/amd64"
+            and receipt["manifest_digest"] == DIGEST and receipt["config_digest"] == CONFIG_DIGEST
+            and receipt["verification"] == "metadata_digest_verified"
+            and receipt["volumes"] == "none_declared")
+    ticket = receipt["install_ticket"]
+    require(isinstance(ticket, str) and re.fullmatch(r"v2\.[0-9]{1,12}\.[a-f0-9]{64}\.[a-f0-9]{64}", ticket) is not None)
+    _, expiry, config_hex, _ = ticket.split(".")
+    require(config_hex == CONFIG_DIGEST.removeprefix("sha256:")
+            and 0 < int(expiry) <= int(resolution.split(".")[1]))
+    return ticket
+
+
 def descriptor(ticket, publish=False):
     return {"repository": REPOSITORY, "tag": TAG, "manifest_digest": DIGEST,
             "resolution_ticket": ticket, "name": NAME, "user_mode": "non_root_default",
@@ -150,7 +174,17 @@ def checked_created(result):
 
 def checked_install(admin, operator, call=api, fingerprint=state_fingerprint):
     before = fingerprint()
-    ticket = resolved_ticket(call(operator, "GET", RESOLVE))
+    resolution = resolved_ticket(call(operator, "GET", RESOLVE))
+    require(fingerprint() == before)
+    # A tag-report receipt is not a digest-verified config receipt. The
+    # foreign actor cannot inspect or install using another operator's proof.
+    call(operator, "POST", PLAN, descriptor(resolution), statuses=(409,))
+    call(admin, "POST", INSPECT, inspect_descriptor(resolution), statuses=(409,))
+    ticket = inspected_ticket(call(operator, "POST", INSPECT, inspect_descriptor(resolution)), resolution)
+    call(admin, "POST", PLAN, descriptor(ticket), statuses=(409,))
+    parts = ticket.split(".")
+    parts[2] = "0" * 64
+    call(operator, "POST", PLAN, descriptor(".".join(parts)), statuses=(409,))
     require(fingerprint() == before)
     unpublished = descriptor(ticket)
     published = descriptor(ticket, True)
@@ -233,7 +267,7 @@ def main():
     require(not Path(f"/var/lib/ironcell/vms/{CELL}").exists())
     require(not Path(f"/run/ironcell/vms/{CELL}.sock").exists())
     unreachable()
-    STAGE = "authenticated resolution and checked install"
+    STAGE = "authenticated resolution, immutable inspection and checked install"
     issued = api(admin, "POST", "/v1/auth/credentials", {
         "label": "public-catalog-fixture", "role": "operator", "ttl_seconds": 900}, statuses=(201,))
     operator, credential_id = issued["token"], issued["credential"]["id"]

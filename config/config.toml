@@ -7,6 +7,8 @@ state_dir = "/var/lib/ironcell"
 [api]
 unix_socket = "/run/ironcell/api.sock"
 listen_tcp = false
+# Serve the bundled admin UI on HTTPS only; requires listen_tcp = true.
+web_ui_enabled = false
 tcp_addr = "127.0.0.1:9443"
 tls_cert = "/etc/ironcell/tls/cert.pem"
 tls_key = "/etc/ironcell/tls/key.pem"

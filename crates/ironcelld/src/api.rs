@@ -34,6 +34,7 @@ use tower_http::limit::RequestBodyLimitLayer;
 use tracing::{info, warn};
 
 mod credentials;
+mod web;
 pub use credentials::CredentialStore;
 use credentials::{authenticate_bearer, required_role, Identity, Role};
 mod maintenance;
@@ -179,16 +180,26 @@ pub fn build_router(state: AppState, is_unix: bool) -> Router {
         .route("/v1/auth/rotate", post(rotate_token))
         .route("/v1/auth/credentials", get(credentials::list).post(credentials::issue))
         .route("/v1/auth/credentials/{id}", delete(credentials::revoke))
-        .layer(middleware::from_fn_with_state(
+        // Authenticate matched API routes, not the router's 404 fallback.
+        // Uninstalled admin paths stay absent instead of being mistaken
+        // for protected endpoints.
+        .route_layer(middleware::from_fn_with_state(
             (state.clone(), is_unix),
             auth_and_ratelimit,
         ));
 
-    Router::new()
+    let router = Router::new()
         .route("/v1/health", get(health))
-        .merge(protected)
-        .layer(RequestBodyLimitLayer::new(max_body))
-        .with_state(state)
+        .merge(protected);
+    // The TCP router is mounted only behind the existing rustls listener.
+    // The static browser shell has no node data; every protected API request
+    // remains authenticated by the unmodified middleware above.
+    let router = if !is_unix && state.cfg.api.listen_tcp && state.cfg.api.web_ui_enabled {
+        router.merge(web::routes())
+    } else {
+        router
+    };
+    router.layer(RequestBodyLimitLayer::new(max_body)).with_state(state)
 }
 
 #[derive(Clone)]

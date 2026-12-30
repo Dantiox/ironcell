@@ -55,6 +55,9 @@ pub struct ApiConfig {
     pub unix_socket: PathBuf,
     /// Enable TLS-protected TCP listener for remote management/TUI testing.
     pub listen_tcp: bool,
+    /// Opt in to the static admin UI on the existing HTTPS listener.
+    /// Never installs any web routes on the Unix socket.
+    pub web_ui_enabled: bool,
     /// Bind address for TCP HTTPS listener (non-standard port 9443 by default).
     pub tcp_addr: String,
     /// Path to PEM certificate (auto-generated on first boot if missing).
@@ -79,6 +82,7 @@ impl Default for ApiConfig {
         Self {
             unix_socket: PathBuf::from("/run/ironcell/api.sock"),
             listen_tcp: false,
+            web_ui_enabled: false,
             tcp_addr: format!("127.0.0.1:{DEFAULT_API_PORT}"),
             tls_cert: PathBuf::from("/etc/ironcell/tls/cert.pem"),
             tls_key: PathBuf::from("/etc/ironcell/tls/key.pem"),
@@ -273,11 +277,20 @@ mod tests {
     fn management_is_local_until_enabled() {
         let cfg = Config::default();
         assert!(!cfg.api.listen_tcp);
+        assert!(!cfg.api.web_ui_enabled);
         assert!(cfg.api.tcp_addr.starts_with("127.0.0.1:"));
         assert!(!cfg.auth.trust_unix_socket);
         assert_eq!(cfg.api.max_tcp_connections, 128);
         let shipped: Config = toml::from_str(include_str!("../../../config/config.toml")).unwrap();
         assert!(!shipped.api.listen_tcp);
+        assert!(!shipped.api.web_ui_enabled);
+        let example: Config = toml::from_str(include_str!("../../../config/ironcell.example.toml")).unwrap();
+        assert!(!example.api.web_ui_enabled);
+        let explicit: Config = toml::from_str("[api]\nweb_ui_enabled = true").unwrap();
+        assert!(explicit.api.web_ui_enabled);
+        assert!(!explicit.api.listen_tcp); // Opting in never opens a listener.
+        let legacy: Config = toml::from_str("[api]\nlisten_tcp = true").unwrap();
+        assert!(!legacy.api.web_ui_enabled);
         assert!(!shipped.auth.trust_unix_socket);
         assert!(cfg.api.client_ca_cert.is_none());
         assert!(shipped.api.client_ca_cert.is_none());

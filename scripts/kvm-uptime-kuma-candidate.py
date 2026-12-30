@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""HOLD: opt-in Uptime Kuma acceptance on an EMPTY disposable KVM CI node.
+"""Opt-in reviewed-catalog Uptime Kuma acceptance on an EMPTY disposable KVM CI node.
 
 Run inside the existing kvm-test.sh client net namespace. Never run on
 an installed node. No test credentials or raw response/errors are logged.
@@ -24,6 +24,9 @@ ROOT = Path(__file__).resolve().parents[1]
 NAME = "uptime-kuma"
 CELL = "iso-uptime-kuma"
 CELL_PATH = f"/v1/cells/{CELL}"
+CATALOG_PLAN = "/v1/catalog/uptime-kuma/plan"
+CATALOG_APPLY = "/v1/catalog/uptime-kuma/apply"
+CATALOG_FRESH_CONFLICT = "catalog requires a fresh isolated cell; retained data recovery is manual"
 SNAPSHOT = f"{CELL_PATH}/snapshots/kuma-before"
 APP = "http://192.0.2.1:23001"
 PEER = "192.0.2.2"
@@ -102,11 +105,10 @@ def request():
     return {**item, "ports": [{"host_port": 23001, "container_port": 3001, "protocol": "tcp"}]}
 
 
-def checked_create(item, creates_cell, call=api):
-    body = {"containers": [item]}
-    plan = call("POST", "/v1/containers/plan", body)
+def checked_plan_digest(plan, creates_cell):
     require(plan["mode"] == "live_registered_preview")
     require(plan["persistence_healthy"] and not plan["maintenance_enabled"])
+    require(plan["live_guest_checked"] is False)
     digest = plan["plan_digest"]
     require(isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest))
     require(len(plan["entries"]) == 1)
@@ -114,11 +116,91 @@ def checked_create(item, creates_cell, call=api):
     require(entry["name"] == NAME and entry["action"] == "create")
     require(entry["registered_cell"] is None and entry["pending_cell"] is None)
     require(entry["proposed_cell"] == CELL and entry["creates_cell"] is creates_cell)
-    result = call("POST", "/v1/containers/apply", {**body, "plan_digest": digest})
-    require(result["complete"] and len(result["entries"]) == 1)
+    return digest
+
+
+def checked_created(result):
+    require(result["mode"] == "checked_registered_apply" and result["live_guest_checked"] is False)
+    require(result["complete"] is True and len(result["entries"]) == 1)
     entry = result["entries"][0]
     require(entry["name"] == NAME and entry["action"] == "created")
-    require(entry["registered_cell"] == CELL)
+    require(entry["registered_cell"] == CELL and entry["registered_state"] == "running")
+
+
+def empty_inventory(call=api):
+    for path in ("/v1/cells", "/v1/containers", "/v1/ports"):
+        require(call("GET", path) == [])
+
+
+def state_fingerprint():
+    # Compare exact durable registry bytes locally; never emit the digest
+    # or state contents. The disposable fixture has only a tiny inventory.
+    fd = os.open("/var/lib/ironcell/state.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as stream:
+        metadata = os.fstat(stream.fileno())
+        require(stat.S_ISREG(metadata.st_mode) and metadata.st_size <= 1024 * 1024)
+        raw = stream.read(1024 * 1024 + 1)
+    require(len(raw) <= 1024 * 1024)
+    return hashlib.sha256(raw).digest()
+
+
+def catalog_checked_create(item, call=api, fingerprint=state_fingerprint):
+    # The catalog server selects the reviewed preset. The client can set
+    # only identity and an optional port, not image, UID, volume or command.
+    unpublished = {"name": NAME, "host_port": None}
+    published = {"name": NAME, "host_port": item["ports"][0]["host_port"]}
+    require(published["host_port"] == 23001)
+    before = fingerprint()
+    null_digest = checked_plan_digest(call("POST", CATALOG_PLAN, unpublished), True)
+    empty_inventory(call)
+    require(fingerprint() == before)
+    # A default-unpublished review cannot be used to publish the app.
+    call("POST", CATALOG_APPLY, {**published, "plan_digest": null_digest}, statuses=(409,))
+    empty_inventory(call)
+    require(fingerprint() == before)
+
+    # A generic stack digest, even for the exact same workload, must not
+    # authorize the catalog-specific route. No actual deployment fallback.
+    generic = call("POST", "/v1/containers/plan", {"containers": [item]})
+    generic_digest = checked_plan_digest(generic, True)
+    call("POST", CATALOG_APPLY, {**published, "plan_digest": generic_digest}, statuses=(409,))
+    empty_inventory(call)
+    require(fingerprint() == before)
+
+    digest = checked_plan_digest(call("POST", CATALOG_PLAN, published), True)
+    require(digest not in {null_digest, generic_digest} and fingerprint() == before)
+    result = call("POST", CATALOG_APPLY, {**published, "plan_digest": digest})
+    checked_created(result)
+    # A consumed create-only receipt must never be treated as a match or
+    # a restart. The caller subsequently verifies the single inventory.
+    created = fingerprint()
+    call("POST", CATALOG_APPLY, {**published, "plan_digest": digest}, statuses=(409,))
+    require(fingerprint() == created)
+
+
+def catalog_retained_rejected(item, call=api, fingerprint=state_fingerprint):
+    # The identical name and claim may explicitly recover old data through
+    # the generic checked stack path, but never through the fresh catalog.
+    body = {"name": NAME, "host_port": item["ports"][0]["host_port"]}
+    before = fingerprint()
+    result = call("POST", CATALOG_PLAN, body)
+    require(fingerprint() == before)
+    require(result["mode"] == "live_registered_preview" and result.get("plan_digest") is None)
+    require(result["persistence_healthy"] and not result["maintenance_enabled"])
+    require(result["live_guest_checked"] is False)
+    require(len(result["entries"]) == 1)
+    entry = result["entries"][0]
+    require(entry["name"] == NAME and entry["action"] == "conflict"
+            and entry["reason"] == CATALOG_FRESH_CONFLICT)
+
+
+def checked_create(item, creates_cell, call=api):
+    # Explicit manual recovery is the only acceptable generic creation
+    # here, after the catalog has refused reusing the retained data cell.
+    require(creates_cell is False)
+    body = {"containers": [item]}
+    digest = checked_plan_digest(call("POST", "/v1/containers/plan", body), creates_cell)
+    checked_created(call("POST", "/v1/containers/apply", {**body, "plan_digest": digest}))
 
 
 def inventory(item, workload=True):
@@ -132,6 +214,48 @@ def inventory(item, workload=True):
         require(containers[0]["name"] == NAME and containers[0]["cell_name"] == CELL)
         require(containers[0]["image"] == item["image"])
         require(containers[0]["volumes"] == item["volumes"])
+        require(containers[0]["state"] == "running")
+        require(containers[0]["memory_mib"] == item["memory_mib"] and containers[0]["vcpus"] == item["vcpus"])
+        require(containers[0]["placement"]["cell_kind"] == "isolated")
+        require(containers[0]["ports"] == item["ports"])
+    ports = api("GET", "/v1/ports")
+    require(len(ports) == int(workload))
+    if workload:
+        require(ports[0]["container_name"] == NAME and ports[0]["cell_name"] == CELL
+                and ports[0]["active"] is True and ports[0]["host_port"] == 23001
+                and ports[0]["container_port"] == 3001 and ports[0]["protocol"] == "tcp")
+
+
+
+
+def private_rule_matches(output, chain):
+    # The guest uses host_port on its own VM interface; Podman publishes
+    # container_port behind it. The outer rule must select only ic-host.
+    lines = [line for line in output.splitlines() if re.search(r"\btcp dport 23001\b", line)]
+    if len(lines) != 1:
+        return False
+    rule = lines[0]
+    comment = 'comment "ic:iso-uptime-kuma:uptime-kuma:tcp:23001"'
+    if 'iifname "ic-host" ' not in rule or 'iifname !=' in rule or comment not in rule:
+        return False
+    if chain == "prerouting":
+        return "fib daddr type local" in rule and bool(re.search(r"\bdnat ip to 10\.77\.0\.[0-9]+:23001\b", rule))
+    return (chain == "published" and "ct status dnat" in rule
+            and "ct original proto-dst 23001" in rule and " accept " in rule)
+
+
+def assert_private_publication():
+    # Only the disposable runner's outer namespace, and read-only rules
+    # plus a fixed loopback connection probe. No route/interface changes.
+    target = ["nsenter", "--net=/proc/1/ns/net", "--"]
+    for chain in ("prerouting", "published"):
+        result = subprocess.run([*target, "nft", "-n", "list", "chain", "inet", "ironcell", chain],
+                                capture_output=True, timeout=10, check=True, text=True)
+        require(private_rule_matches(result.stdout, chain))
+    outside = subprocess.run([*target, "curl", "--noproxy", "*", "--connect-timeout", "2",
+                              "--max-time", "3", "--silent", "--output", "/dev/null",
+                              "http://127.0.0.1:23001/"], capture_output=True, timeout=5)
+    require(outside.returncode in (7, 28))
 
 
 def ownership_matches(output):
@@ -271,8 +395,7 @@ def run():
     global STAGE, API_TOKEN
     guarded()
     API_TOKEN = load_api_token()
-    for path in ("/v1/cells", "/v1/containers", "/v1/ports"):
-        require(api("GET", path) == [])
+    empty_inventory()
     item = request()
     username = secrets.token_hex(12)
     password = secrets.token_urlsafe(24)
@@ -285,8 +408,9 @@ def run():
         )
         try:
             STAGE = "checked initial deployment"
-            checked_create(item, True)
+            catalog_checked_create(item)
             inventory(item)
+            assert_private_publication()
             STAGE = "private first-admin setup and monitor"
             with new_context(browser) as context:
                 page = context.new_page()
@@ -321,12 +445,15 @@ def run():
             STAGE = "delete/recreate owner pin and volume persistence"
             api("DELETE", "/v1/containers/" + NAME, statuses=(200, 204))
             inventory(item, workload=False)
+            catalog_retained_rejected(item)
+            inventory(item, workload=False)
             # Do not mutate using the other owner. Preview proves registry denial.
             other = {**item, "name": "unrelated-kuma", "placement": {"named": CELL}, "volumes": [], "ports": []}
             plan = api("POST", "/v1/containers/plan", {"containers": [other]})
             require(len(plan["entries"]) == 1 and plan["entries"][0]["action"] == "conflict")
             checked_create(item, False)
             inventory(item)
+            assert_private_publication()
             count = peer.count(first)
             with new_context(browser) as context:
                 page = context.new_page()
@@ -336,8 +463,7 @@ def run():
             STAGE = "disposable teardown"
             api("POST", CELL_PATH + "/stop", statuses=(200, 204))
             api("DELETE", CELL_PATH, statuses=(200, 204))
-            for path in ("/v1/cells", "/v1/containers", "/v1/ports"):
-                require(api("GET", path) == [])
+            empty_inventory()
         finally:
             browser.close()
 

@@ -9,7 +9,7 @@
 - **Base OS:** `ghcr.io/secureblue/iot-main-hardened:latest` (Fedora IoT + `secureblue` hardening preserved: SELinux enforcing, `hardened_malloc`, hardened sysctls).
 - **Cloud Hypervisor only:** CI rejects QEMU system emulators, qemu-kvm, qemu-img and the libvirt QEMU driver. The base may include ancillary qemu-tools.
 - **VMM:** Static `cloud-hypervisor` `v55.0` (SHA-256 verified) + `ch-remote` + `rust-hypervisor-firmware` `0.5.0` + `CLOUDHV.fd` (`ch-97eeb7b09`).
-- **Auto-placed Podman microVMs:** Deploy one container or a batch TOML stack (`ironcellctl stack <file>`) with `placement = "auto"`:
+- **Auto-placed Podman microVMs:** Deploy one container or a reviewed TOML stack (`ironcellctl stack <file> --plan`, then `--apply-plan DIGEST`) with `placement = "auto"`:
   - Low-risk containers are packed into a shared microVM (`shared-1`, rolling over to `shared-2` when capacity is reached).
   - Containers declaring the same `stack` are grouped into a dedicated `stack-<name>` microVM.
   - Sensitive/high-memory/high-risk database workloads are automatically isolated into their own `iso-<name>` microVM.
@@ -57,6 +57,8 @@ run0 ironcellctl token info
 # 4. Open TUI admin panel (uses the REST API)
 run0 ironcell-tui
 
-# 5. Deploy a batch of Podman containers (auto-creates microVMs & port forwards)
-run0 ironcellctl stack /usr/share/doc/ironcell/stack.example.toml
+# 5. Preview a stack and review the returned plan_digest
+run0 ironcellctl stack /usr/share/doc/ironcell/stack.example.toml --plan
+# Apply only after review, replacing DIGEST with the exact returned value
+run0 ironcellctl stack /usr/share/doc/ironcell/stack.example.toml --apply-plan DIGEST
 ```

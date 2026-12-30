@@ -72,7 +72,7 @@ enum Cmd {
         #[command(subcommand)]
         action: ContainerCmd,
     },
-    /// Deploy a batch of containers from a declarative TOML file.
+    /// Check, plan or explicitly apply a declarative TOML stack.
     Stack {
         /// Path to TOML file with `[[containers]]` entries.
         file: PathBuf,
@@ -82,6 +82,9 @@ enum Cmd {
         /// Compare the manifest against registered live node state (no deployment).
         #[arg(long, conflicts_with = "check")]
         plan: bool,
+        /// Apply the exact reviewed live plan digest; no automatic retry or rollback.
+        #[arg(long, conflicts_with_all = ["check", "plan"])]
+        apply_plan: Option<String>,
         /// Read the target node's policy from a local configuration copy (check only).
         #[arg(long, requires = "check")]
         policy_config: Option<PathBuf>,
@@ -408,6 +411,11 @@ async fn main() -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&stack::preflight(&request, &config, policy)?)?);
         return Ok(());
     }
+    if let Cmd::Stack { check: false, plan: false, apply_plan, .. } = &cli.cmd {
+        let digest = apply_plan.as_deref().ok_or_else(|| anyhow::anyhow!(
+            "stack requires --check, --plan, or --apply-plan DIGEST; no deployment sent"))?;
+        anyhow::ensure!(stack::valid_plan_digest(digest), "invalid plan digest; no deployment sent");
+    }
     if cli.api_url.starts_with("http://") {
         anyhow::bail!("remote administration requires HTTPS");
     }
@@ -649,15 +657,20 @@ async fn main() -> Result<()> {
                 anyhow::bail!("stack plan has conflicts, unknowns, or admission is blocked");
             }
         }
-        Cmd::Stack { file, .. } => {
+        Cmd::Stack { file, apply_plan: Some(plan_digest), .. } => {
             let req = stack::read(&file)?;
-            let res = client.deploy_batch(&req).await?;
-            println!("{}", serde_json::to_string_pretty(&res)?);
-            let failed = res.errors.len() + res.deployed.iter().filter(|c| c.last_error.is_some()).count();
-            if failed > 0 {
-                anyhow::bail!("{failed} stack entries failed or have networking errors");
+            anyhow::ensure!((1..=128).contains(&req.containers.len()), "checked apply requires 1 to 128 entries; no deployment sent");
+            let body = ironcell_core::stack_plan::CheckedStackApplyRequest { plan_digest, containers: req.containers };
+            let report = tokio::time::timeout(std::time::Duration::from_secs(30 * 60), client.apply_checked_stack(&body))
+                .await.map_err(|_| anyhow::anyhow!("checked apply timed out; outcome unknown; inspect inventory and obtain a fresh plan before retrying"))?
+                .map_err(stack::checked_apply_error)?;
+            stack::validate_apply_report(&body, &report)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if !report.complete {
+                anyhow::bail!("checked apply incomplete; inspect the reported outcomes and inventory, then obtain a fresh plan");
             }
         }
+        Cmd::Stack { .. } => unreachable!("offline and explicit stack modes handled before API construction"),
         Cmd::Config { .. } => unreachable!("offline configuration handled before API construction"),
         Cmd::Ports => {
             let rules = client.list_ports().await?;

@@ -42,7 +42,8 @@ All management interfaces (`ironcellctl`, `ironcell-tui`, and remote host client
 | `GET` | `/v1/containers` | Viewer | List deployed containers and their placement explanation. |
 | `POST` | `/v1/containers` | Operator | Deploy a single container (triggers auto-placement + VM boot + DNAT). |
 | `POST` | `/v1/containers/plan` | Operator | Read-only registered stack preview, no reservation or guest contact; see [stack preflight](STACK-PREFLIGHT.md). |
-| `POST` | `/v1/containers/batch` | Operator | Deploy a batch of containers (`{"containers": [...]}`). |
+| `POST` | `/v1/containers/apply` | Operator | Apply the exact reviewed `plan_digest` and typed manifest under the mutation lock; no unguarded fallback; see [checked stack apply](STACK-CHECKED-APPLY.md). |
+| `POST` | `/v1/containers/batch` | Operator | Legacy unguarded batch of containers (`{"containers": [...]}`). |
 | `POST` | `/v1/containers/{name}/stop` | Operator | Stop container inside its microVM. |
 | `DELETE` | `/v1/containers/{name}` | Admin | Remove container and tear down its nftables rules. |
 | `GET` | `/v1/containers/{name}/logs` | Operator | Tail last 200 log lines from the guest container. |

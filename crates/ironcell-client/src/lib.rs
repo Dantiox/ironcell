@@ -29,6 +29,20 @@ use tokio_rustls::TlsConnector;
 
 pub mod tls_material;
 
+/// HTTP status is available to callers without printing an untrusted
+/// response body. Existing error formatting remains compatible.
+#[derive(Debug)]
+pub struct ApiHttpError {
+    pub status: u16,
+    body: String,
+}
+impl std::fmt::Display for ApiHttpError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "API returned HTTP {}: {}", self.status, self.body)
+    }
+}
+impl std::error::Error for ApiHttpError {}
+
 #[derive(Debug, Clone)]
 enum Endpoint {
     Unix { path: PathBuf },
@@ -131,6 +145,10 @@ impl ApiClient {
 
     pub async fn plan_stack(&self, req: &BatchDeployRequest) -> Result<ironcell_core::stack_plan::StackPlan> {
         self.request_with_response_limit("POST", "/v1/containers/plan", Some(req), 1024 * 1024).await
+    }
+
+    pub async fn apply_checked_stack(&self, req: &ironcell_core::stack_plan::CheckedStackApplyRequest) -> Result<ironcell_core::stack_plan::CheckedStackApply> {
+        self.request_with_response_limit("POST", "/v1/containers/apply", Some(req), 1024 * 1024).await
     }
 
     pub async fn deploy_batch(&self, req: &BatchDeployRequest) -> Result<BatchDeployResponse> {
@@ -382,8 +400,7 @@ impl ApiClient {
 
         let (status, resp_body) = parse_http_response(&resp_bytes)?;
         if status >= 400 {
-            let msg = String::from_utf8_lossy(&resp_body);
-            bail!("API returned HTTP {status}: {msg}");
+            return Err(ApiHttpError { status, body: String::from_utf8_lossy(&resp_body).into_owned() }.into());
         }
         let body = if status == 204 && resp_body.is_empty() { b"null".as_slice() } else { &resp_body };
         serde_json::from_slice(body)

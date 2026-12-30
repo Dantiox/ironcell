@@ -25,17 +25,10 @@ changes are made, no bootstrap-token file is opened, and no credentials are tran
 node capacity, running processes, existing published ports or actual placement.
 Only the authenticated server can make those decisions.
 
-The existing apply command is unchanged:
-
-```sh
-ironcellctl stack config/stack.example.toml
-```
-
-It also performs strict structural and duplicate validation before sending the
-batch. Server-side admission remains authoritative; a live batch can have
-partial success. Versioned manifests, live guest drift detection and transactional rollout
-are not yet implemented.
-
+**CLI behavior change:** a bare `ironcellctl stack FILE` no longer deploys
+anything. Select `--check`, `--plan`, or `--apply-plan DIGEST` explicitly.
+The older unguarded HTTP batch route remains available for legacy clients,
+but neither CLI nor the Stacks web view falls back to it.
 
 ## Live registered-state plan
 
@@ -47,8 +40,9 @@ This opt-in preview sends the typed manifest (including its environment and
 command values) to the authenticated management endpoint over the existing
 trusted Unix socket or verified HTTPS connection; it requires Operator or
 Admin authorization, unlike offline check. The response and diagnostic
-messages never include environment or command values, their digest, or
-guest credentials. No guest contact or deployment occurs. Use offline
+messages never include environment or command values, a naked digest of
+those values, or guest credentials. A supported daemon returns an opaque
+keyed `plan_digest` for checked apply. No guest contact or deployment occurs. Use offline
 `--check` when you do not want the manifest to leave the machine.
 
 The JSON response lists each manifest entry in order with its name,
@@ -78,9 +72,33 @@ install host firewall rules, reserve any resources, or alter desired state.
 It accepts 1–128 entries and at most 2 MiB (or the configured smaller API
 body cap); duplicate names/ports are rejected. The preview refuses
 inventory over 4096 combined recorded cells, containers, digests, port rules
-and pending records/port intents. CLI network wait is bounded to 30 seconds.
+and pending records/port intents plus desired-state entries. CLI network wait is bounded to 30 seconds.
 
 Results are advisory snapshots and may change before apply. Host physical
 capacity, guest inventory/capabilities, guest workloads, image availability,
 and actual port binds are not checked. No live guest drift detection or
 transactional rollout guarantee is implied.
+
+## Checked apply
+
+After reviewing a successful live plan, apply the **same manifest** using
+its returned opaque `plan_digest` (printed in JSON by `--plan`):
+
+```sh
+ironcellctl stack config/stack.example.toml --plan
+# Replace DIGEST with the exact reviewed plan_digest.
+ironcellctl stack config/stack.example.toml --apply-plan DIGEST
+```
+
+The same management identity must be used. The daemon checks the exact
+manifest and registered state under the global mutation lock; conflicting,
+unknown, stale or already-consumed plans are rejected. A matched saved
+specification is a no-op, including for a stopped workload. The CLI outputs
+the redacted per-entry receipt and exits nonzero when incomplete. It never
+automatically retries or falls back to unguarded batch deployment.
+
+The request waits up to 30 minutes. On timeout, transport failure or
+malformed receipt the outcome is unknown: inspect inventory before obtaining
+a fresh plan. Early successful entries are not rolled back; later entries
+are skipped on failure or drift. This does not prove live runtime equivalence
+or establish a transactional rollout. See [checked apply API](STACK-CHECKED-APPLY.md).

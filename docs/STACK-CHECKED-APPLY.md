@@ -72,3 +72,20 @@ does not alter its semantics. It is not an all-or-nothing transaction,
 a configuration drift controller, or a proof of live runtime equivalence.
 The planner and actual deployment remain subject to server-side admission,
 guest policy and external resource availability.
+
+## CLI and web
+
+`ironcellctl stack FILE --plan` prints the digest in its JSON preview.
+Review it, then use `ironcellctl stack FILE --apply-plan DIGEST`. A bare
+`ironcellctl stack FILE` now fails before constructing an API client.
+A partial receipt is emitted as JSON with a nonzero process exit; unknown
+or rejected outcomes use redacted error diagnostics. Network wait is capped
+at 30 minutes without retry.
+
+The separate **Стэки** web view similarly requires explicit preview and
+apply confirmations and submits the exact reviewed digest directly to the
+guarded apply endpoint. Editing the input invalidates the plan. Match-only
+plans are allowed as registry no-ops; older daemons without a digest cannot
+enable apply. A known stale rejection retains the draft for a fresh plan;
+partial, complete or uncertain attempts discard the sensitive draft and
+retain only a redacted receipt or status. No unguarded batch fallback.

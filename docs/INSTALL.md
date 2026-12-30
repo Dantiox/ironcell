@@ -117,8 +117,10 @@ run0 ironcellctl token info
 # Запустить TUI-админку (работает строго через REST API)
 run0 ironcell-tui
 
-# Закинуть пачку контейнеров — microVM и DNAT-пробросы поднимутся сами
-run0 ironcellctl stack /usr/share/doc/ironcell/stack.example.toml
+# Проверить план группы контейнеров; изучить возвращённый plan_digest
+run0 ironcellctl stack /usr/share/doc/ironcell/stack.example.toml --plan
+# После проверки заменить DIGEST точным значением из плана
+run0 ironcellctl stack /usr/share/doc/ironcell/stack.example.toml --apply-plan DIGEST
 
 # Или одиночный контейнер с автоопределением размещения:
 run0 ironcellctl container deploy \

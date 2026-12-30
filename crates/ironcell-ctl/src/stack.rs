@@ -6,7 +6,7 @@ use ironcell_core::{
     Config, PlacementMode, DEFAULT_API_PORT,
 };
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, path::Path};
+use std::{collections::BTreeSet, io::Read, os::unix::fs::OpenOptionsExt, path::Path};
 
 const CONTAINER_KEYS: &[&str] = &[
     "name", "image", "command", "env", "ports", "volumes", "stack", "placement",
@@ -67,8 +67,68 @@ pub fn parse(content: &str) -> Result<BatchDeployRequest> {
 }
 
 pub fn read(path: &Path) -> Result<BatchDeployRequest> {
-    let content = std::fs::read_to_string(path).context("could not read stack file")?;
+    const LIMIT: u64 = 2 * 1024 * 1024;
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK)
+        .open(path).map_err(|_| anyhow::anyhow!("could not read stack file"))?;
+    let metadata = file.metadata().map_err(|_| anyhow::anyhow!("could not inspect stack file"))?;
+    anyhow::ensure!(metadata.is_file() && metadata.len() <= LIMIT, "stack file must be regular and at most 2 MiB");
+    let mut content = String::new();
+    file.take(LIMIT + 1).read_to_string(&mut content).map_err(|_| anyhow::anyhow!("could not read UTF-8 stack file"))?;
+    anyhow::ensure!(content.len() as u64 <= LIMIT, "stack file exceeds 2 MiB");
     parse(&content)
+}
+
+pub fn valid_plan_digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+/// Never print server-provided error text or manifest values.
+pub fn checked_apply_error(error: anyhow::Error) -> anyhow::Error {
+    let code = error.downcast_ref::<ironcell_client::ApiHttpError>().map(|e| e.status);
+    match code {
+        Some(409) => anyhow::anyhow!("checked plan is stale or not applicable; no entry attempted; obtain a fresh plan"),
+        Some(400 | 413 | 422) => anyhow::anyhow!("checked apply request rejected; no entry attempted"),
+        Some(401 | 403) => anyhow::anyhow!("checked apply not authorized; no entry attempted"),
+        Some(404 | 405) => anyhow::anyhow!("daemon does not support checked apply; no unguarded fallback attempted"),
+        // A 5xx or transport/parse error could follow effects. Do not retry.
+        _ => anyhow::anyhow!("checked apply outcome unknown; inspect inventory and obtain a fresh plan before retrying"),
+    }
+}
+
+pub fn validate_apply_report(
+    request: &ironcell_core::stack_plan::CheckedStackApplyRequest,
+    report: &ironcell_core::stack_plan::CheckedStackApply,
+) -> Result<()> {
+    use ironcell_core::stack_plan::ApplyAction;
+    let invalid = || anyhow::anyhow!("checked apply response invalid; outcome unknown; inspect inventory and obtain a fresh plan");
+    if report.mode != "checked_registered_apply" || report.live_guest_checked || report.entries.len() != request.containers.len() {
+        return Err(invalid());
+    }
+    let valid_slug = |s: &str| ironcell_core::validate_cell_name(s).is_ok();
+    let mut halted = false;
+    for (index, (entry, expected)) in report.entries.iter().zip(&request.containers).enumerate() {
+        if entry.entry != index + 1 || entry.name != expected.name || !valid_slug(&entry.name)
+            || entry.registered_cell.as_deref().is_some_and(|s| !valid_slug(s))
+            || entry.pending_cell.as_deref().is_some_and(|s| !valid_slug(s))
+            || entry.registered_state.as_deref().is_some_and(|s| !matches!(s, "running" | "stopped" | "configured" | "exited" | "created" | "degraded" | "unknown"))
+            || halted != (entry.action == ApplyAction::Skipped)
+        {
+            return Err(invalid());
+        }
+        let valid = match entry.action {
+            ApplyAction::Created => entry.reason == "registered_deployment_created" && entry.registered_cell.is_some()
+                && entry.registered_state.as_deref() == Some("running") && entry.pending_cell.is_none() && entry.failure_status.is_none(),
+            ApplyAction::Matched => entry.reason == "registered_spec_matches_noop" && entry.registered_cell.is_some()
+                && entry.pending_cell.is_none() && entry.failure_status.is_none(),
+            ApplyAction::Failed => entry.reason == "deployment_failed_or_uncertain" && entry.failure_status.is_some_and(|s| (400..=599).contains(&s)),
+            ApplyAction::Drift => matches!(entry.reason.as_str(), "registered_plan_changed" | "deployment_differed_from_plan") && entry.failure_status.is_none(),
+            ApplyAction::Skipped => entry.reason == "earlier_entry_not_completed" && entry.failure_status.is_none(),
+        };
+        if !valid { return Err(invalid()); }
+        if matches!(entry.action, ApplyAction::Failed | ApplyAction::Drift) { halted = true; }
+    }
+    if report.complete == halted { return Err(invalid()); }
+    Ok(())
 }
 
 /// This is a static preview, not a reservation or live placement guarantee.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Bounded, explicitly confirmed sequential batch deployment. No credentials,
+// Bounded, explicitly confirmed checked stack apply. No credentials,
 // raw API errors, command/env values or manifest copies outside this view.
 (() => {
     "use strict";
@@ -13,11 +13,73 @@
         "memory_mib", "vcpus", "privileged", "cap_add", "user", "host_network", "sensitive", "devices"]);
     const actions = Object.freeze({ create: "Создание", match: "Уже зарегистрирован", conflict: "Конфликт", unknown: "Не определено" });
     const states = new Set(["running", "stopped", "configured", "exited", "created", "degraded", "unknown"]);
+    const stateLabels = Object.freeze({ running: "Работает", stopped: "Остановлено", configured: "Настроено",
+        exited: "Завершено", created: "Создано", degraded: "Сбой", unknown: "Неизвестно" });
+    const digestPattern = /^[0-9a-f]{64}$/;
+    const outcomeLabels = Object.freeze({
+        created: "Создано", matched: "Совпадение спецификации, без изменений", failed: "Ошибка или неопределённый результат",
+        drift: "Изменение плана", skipped: "Не выполнялось",
+    });
+    const outcomeReasons = Object.freeze({
+        registered_deployment_created: "Узел зарегистрировал новую запущенную нагрузку.",
+        registered_spec_matches_noop: "Сохранённая спецификация совпадает. Запуск или возобновление не выполнялись.",
+        deployment_failed_or_uncertain: "Операция завершилась ошибкой или её результат неизвестен. Возможны сохранённые изменения.",
+        registered_plan_changed: "Следующее решение о размещении изменилось. Нагрузка не отправлена.",
+        deployment_differed_from_plan: "Фактический результат отличался от плана. Необходимо проверить состояние.",
+        earlier_entry_not_completed: "Предыдущая запись не завершилась; эта не выполнялась.",
+    });
+
+    // JSON.parse silently accepts duplicate object keys (including escaped
+    // equivalent names). Scan the already syntactically valid bounded input
+    // before serializing it for the strict server API.
+    function rejectDuplicateKeys(raw) {
+        let i = 0;
+        const skip = () => { while (/[\t\r\n ]/.test(raw[i] || "") && i < raw.length) i++; };
+        function string() {
+            const start = i++;
+            while (i < raw.length) {
+                if (raw[i] === "\\") { i += 2; continue; }
+                if (raw[i++] === '"') return JSON.parse(raw.slice(start, i));
+            }
+            throw new Error("Недопустимая строка JSON.");
+        }
+        function value(depth) {
+            if (depth > 128) throw new Error("Слишком глубокая вложенность JSON.");
+            skip();
+            const c = raw[i];
+            if (c === "{") {
+                i++; skip();
+                const keys = new Set();
+                if (raw[i] === "}") { i++; return; }
+                for (;;) {
+                    skip();
+                    const key = string();
+                    if (keys.has(key)) throw new Error("Манифест содержит повторяющееся поле JSON.");
+                    keys.add(key);
+                    skip(); i++; // colon, already validated by JSON.parse
+                    value(depth + 1); skip();
+                    if (raw[i++] === "}") return;
+                }
+            }
+            if (c === "[") {
+                i++; skip();
+                if (raw[i] === "]") { i++; return; }
+                for (;;) {
+                    value(depth + 1); skip();
+                    if (raw[i++] === "]") return;
+                }
+            }
+            if (c === '"') { string(); return; }
+            while (i < raw.length && !/[,\]}\s]/.test(raw[i])) i++;
+        }
+        value(0);
+    }
 
     function validate(raw) {
         if (raw.length > LIMIT || encoder.encode(raw).length > LIMIT) throw new Error("Манифест не должен превышать 256 КиБ.");
         let body;
         try { body = JSON.parse(raw); } catch (_) { throw new Error("Требуется корректный JSON-объект с массивом containers."); }
+        rejectDuplicateKeys(raw);
         if (!record(body) || Object.keys(body).length !== 1 || !Object.hasOwn(body, "containers") ||
             !Array.isArray(body.containers) || !whole(body.containers.length, 1, 128)) {
             throw new Error("Требуется только массив containers из 1–128 записей.");
@@ -91,25 +153,48 @@
                 registeredState: entry.registered_state, pending: entry.pending_cell,
                 proposed: entry.proposed_cell, creates: entry.creates_cell };
         });
-        const allowed = !result.maintenance_enabled && result.persistence_healthy && entries.every(entry =>
-            entry.action === "create" && entry.registered === null && entry.registeredState === null &&
-            entry.pending === null && entry.proposed !== null && typeof entry.creates === "boolean");
-        return { allowed, maintenance: result.maintenance_enabled, healthy: result.persistence_healthy, entries };
+        const digest = typeof result.plan_digest === "string" && result.plan_digest.length === 64 && digestPattern.test(result.plan_digest) ? result.plan_digest : null;
+        const applicable = entries.every(entry =>
+            (entry.action === "create" && entry.registered === null && entry.registeredState === null &&
+                entry.pending === null && entry.proposed !== null && typeof entry.creates === "boolean") ||
+            (entry.action === "match" && entry.registered !== null && entry.registeredState !== null &&
+                entry.pending === null && entry.proposed === null && entry.creates === null));
+        const allowed = digest !== null && !result.maintenance_enabled && result.persistence_healthy && applicable;
+        return { allowed, digest, maintenance: result.maintenance_enabled, healthy: result.persistence_healthy, entries };
     }
 
-    function projectBatch(result, body) {
-        if (!record(result) || !Array.isArray(result.deployed) || !Array.isArray(result.errors) ||
-            result.deployed.length + result.errors.length !== body.containers.length) throw new Error("Неоднозначный ответ развёртывания.");
-        const expected = new Set(body.containers.map(item => item.name)), outcomes = new Map();
-        for (const [items, ok] of [[result.deployed, true], [result.errors, false]]) {
-            for (const item of items) {
-                if (!record(item) || !expected.has(item.name) || outcomes.has(item.name)) throw new Error("Неоднозначная запись результата.");
-                // A failed deployment can leave partially changed state or a
-                // pending record. Never display raw server errors or claim rollback.
-                outcomes.set(item.name, ok ? "Сервер подтвердил операцию" : "Ошибка / требуется проверка состояния");
-            }
-        }
-        return body.containers.map(item => [item.name, outcomes.get(item.name)]);
+    function projectApply(result, body) {
+        if (!record(result) || result.mode !== "checked_registered_apply" || result.live_guest_checked !== false ||
+            typeof result.complete !== "boolean" || !Array.isArray(result.entries) ||
+            result.entries.length !== body.containers.length) throw new Error("Неоднозначный ответ применения плана.");
+        let halted = false;
+        const rows = result.entries.map((entry, index) => {
+            if (!record(entry) || entry.entry !== index + 1 || entry.name !== body.containers[index].name ||
+                !Object.hasOwn(outcomeLabels, entry.action) || !Object.hasOwn(outcomeReasons, entry.reason) ||
+                ![entry.registered_cell, entry.pending_cell].every(value => value === null || slug(value)) ||
+                !(entry.registered_state === null || states.has(entry.registered_state)) ||
+                !(entry.failure_status === null || whole(entry.failure_status, 400, 599)) ||
+                halted !== (entry.action === "skipped")) throw new Error("Неоднозначная запись результата.");
+            const valid = {
+                created: entry.reason === "registered_deployment_created" && entry.registered_cell !== null &&
+                    entry.registered_state === "running" && entry.pending_cell === null && entry.failure_status === null,
+                matched: entry.reason === "registered_spec_matches_noop" && entry.registered_cell !== null &&
+                    entry.pending_cell === null && entry.failure_status === null,
+                failed: entry.reason === "deployment_failed_or_uncertain" && entry.failure_status !== null,
+                drift: ["registered_plan_changed", "deployment_differed_from_plan"].includes(entry.reason) && entry.failure_status === null,
+                skipped: entry.reason === "earlier_entry_not_completed" && entry.failure_status === null,
+            };
+            if (!valid[entry.action]) throw new Error("Неоднозначная запись результата.");
+            if (["failed", "drift"].includes(entry.action)) halted = true;
+            return [
+                entry.name, el("span", { className: "badge", "data-outcome": entry.action }, outcomeLabels[entry.action]),
+                outcomeReasons[entry.reason], entry.registered_cell,
+                entry.registered_state === null ? null : stateLabels[entry.registered_state],
+                entry.pending_cell, entry.failure_status === null ? null : String(entry.failure_status),
+            ];
+        });
+        if (result.complete === halted) throw new Error("Итог применения не соответствует записям.");
+        return { complete: result.complete, rows };
     }
 
     function table(headers, rows) {
@@ -120,14 +205,15 @@
     function planView(plan) {
         return [
             el("p", { className: plan.allowed ? "muted" : "error" },
-                plan.allowed ? "Все записи допускают создание по текущему плану." :
+                plan.allowed ? "План допускает создание новых нагрузок и безопасное совпадение сохранённых спецификаций." :
                     plan.maintenance ? "Приём новых нагрузок заморожен." :
                     !plan.healthy ? "Хранилище метаданных недоступно." :
-                    "Развёртывание заблокировано: требуются только новые записи без конфликтов или незавершённых операций."),
+                    !plan.digest ? "Демон не предоставил защищённый идентификатор плана. Применение недоступно." :
+                    "Применение заблокировано: есть конфликт, неизвестное состояние или незавершённая операция."),
             table(["Нагрузка", "Действие", "Существующая ячейка", "Незавершённая операция", "Предложенная ячейка", "Ресурс"],
                 plan.entries.map(entry => [entry.name, actions[entry.action], entry.registered, entry.pending, entry.proposed,
                     entry.creates === true ? "Новая ячейка" : entry.creates === false ? "Повторное использование" : "—"])),
-            el("p", { className: "muted" }, "Это прогноз по зарегистрированному состоянию, без проверки гостевой среды, физической ёмкости или резервирования. План может устареть."),
+            el("p", { className: "muted" }, "Это прогноз по реестру без проверки гостевой среды, физической ёмкости или резервирования. Совпадение спецификации не запускает остановленную нагрузку. Сервер повторно проверит этот точный план под блокировкой изменений."),
         ];
     }
     function safeError(error, operation) {
@@ -138,19 +224,19 @@
         return operation + " не подтверждена сервером.";
     }
 
-    view("stacks", "Стэки", "Проверка и последовательное развёртывание новых групп нагрузок.", async container => {
+    view("stacks", "Стэки", "Проверка и применение точного плана группы нагрузок.", async container => {
         const input = el("textarea", { id: "stack-batch-manifest", name: "manifest", rows: "10",
             maxlength: String(LIMIT), autocomplete: "off", autocapitalize: "off",
             placeholder: '{"containers":[{"name":"web","image":"docker.io/library/nginx:alpine"}]}' });
         input.spellcheck = false;
         const preview = el("button", { id: "stack-batch-preview", type: "button", className: "btn" }, "Проверить план");
-        const apply = el("button", { id: "stack-batch-apply", type: "button", className: "btn danger" }, "Развернуть");
+        const apply = el("button", { id: "stack-batch-apply", type: "button", className: "btn danger" }, "Применить план");
         const clear = el("button", { id: "stack-batch-clear", type: "button", className: "btn" }, "Очистить");
         const status = el("p", { id: "stack-batch-status", className: "muted", role: "status", "aria-live": "polite", "data-state": "draft" }, "Введите манифест JSON.");
         const output = el("div", { id: "stack-batch-result", className: "stack", "aria-live": "polite" });
         const panel = el("section", { className: "card stack" },
-            el("h2", {}, "Групповое развёртывание"),
-            el("p", { className: "muted" }, "1–128 новых нагрузок. До 256 КиБ JSON. Для плана и развёртывания требуется согласие на отправку всего манифеста, включая env и command, в этот узел по HTTPS. Значения не сохраняются панелью. Для проверки без передачи используйте offline CLI."),
+            el("h2", {}, "Проверяемое развёртывание группы"),
+            el("p", { className: "muted" }, "1–128 нагрузок. До 256 КиБ JSON. Для плана и развёртывания требуется согласие на отправку всего манифеста, включая env и command, в этот узел по HTTPS. Значения не сохраняются панелью. Для проверки без передачи используйте offline CLI."),
             el("label", {}, "Манифест", input),
             el("div", { className: "toolbar" }, preview, apply, clear), status, output);
         container.append(panel);
@@ -224,43 +310,47 @@
             if (reviewed.raw !== raw) { changed(); return; }
             let body;
             try { body = validate(raw); } catch (_) { changed(); return; }
-            const previous = reviewed.plan;
+            const digest = reviewed.plan.digest;
+            const creates = reviewed.plan.entries.filter(entry => entry.action === "create").length;
+            const matches = reviewed.plan.entries.length - creates;
             const captured = ++generation;
             let attempted = false;
             busy = true;
             controls();
             try {
-                setState("apply-confirm", "Подтвердите последовательное развёртывание.");
-                const confirmed = await IC.confirm("Развернуть " + body.containers.length + " новых нагрузок? Будет повторно отправлен весь манифест с env/command. Операции выполняются последовательно; возможен частичный успех, откат не предусмотрен. План может измениться между проверкой и запуском.");
+                setState("apply-confirm", "Подтвердите применение проверенного плана.");
+                const confirmed = await IC.confirm("Применить проверенный план: создание " + creates + ", совпадение спецификации без изменений " + matches + "? Будет повторно отправлен весь манифест с env/command. Сервер отклонит устаревший план до развёртывания. Возможен частичный успех, автоматического повтора или отката нет.");
                 if (!live(captured, raw)) return;
-                if (!confirmed) { setState("planned-ready", "Развёртывание отменено."); return; }
+                if (!confirmed) { setState("planned-ready", "Применение отменено."); return; }
                 reviewed = null; // Every confirmed attempt consumes its preview.
-                setState("rechecking", "Повторная проверка плана перед запуском…");
-                const fresh = projectPlan(await api("/v1/containers/plan", {
-                    method: "POST", body, responseLimit: 1024 * 1024,
-                }), body);
-                if (!live(captured, raw)) return;
-                if (!fresh.allowed || JSON.stringify(fresh) !== JSON.stringify(previous)) {
-                    output.replaceChildren(...planView(fresh));
-                    setState("plan-drift", "План изменился либо заблокирован. Развёртывание не отправлено. Проверьте новый план заново.");
-                    return;
-                }
                 attempted = true;
-                setState("applying", "Развёртывание отправлено. Дождитесь ответа; не повторяйте запрос.");
-                const outcomes = projectBatch(await api("/v1/containers/batch", {
-                    method: "POST", body, responseLimit: 1024 * 1024,
+                setState("applying", "Применение отправлено. Дождитесь ответа; не повторяйте запрос.");
+                const result = projectApply(await api("/v1/containers/apply", {
+                    method: "POST", body: { plan_digest: digest, containers: body.containers }, responseLimit: 1024 * 1024,
                 }), body);
                 if (!live(captured, raw)) return;
-                output.replaceChildren(table(["Нагрузка", "Результат"], outcomes),
-                    el("p", { className: "muted" }, "Отдельные ошибки могут оставить изменения или незавершённые операции. Проверьте инвентарь нагрузок и ячеек; автоматического повтора или отката нет. Подтверждение API не является проверкой приложения."));
-                setState("result", "Сервер вернул результаты последовательной операции.");
+                output.replaceChildren(table(["Нагрузка", "Результат", "Причина", "МикроВМ в реестре", "Состояние", "Незавершённая операция", "HTTP-статус ошибки"], result.rows),
+                    el("p", { className: "muted" }, "Результаты относятся к реестру, а не проверке приложения. Проверьте незавершённые операции и инвентарь. Автоматического повтора, перезапуска или отката нет. Для дальнейших изменений получите новый план."));
+                setState(result.complete ? "result" : "partial", result.complete
+                    ? "Сервер подтвердил создание или совпадение спецификации всех записей."
+                    : "Применение завершилось не полностью. Последующие записи пропущены; проверьте состояние.");
             } catch (error) {
                 if (!panel.isConnected || error?.name === "AbortError") return;
                 if (error?.status === 403) denied = true;
-                setState(attempted ? "uncertain" : denied ? "denied" : "recheck-error", attempted
-                    ? "Результат развёртывания не подтверждён полностью. Изменения могли произойти. Проверьте инвентарь; не повторяйте автоматически."
-                    : safeError(error, "Повторная проверка") + " Развёртывание не отправлено.");
-                if (attempted) output.replaceChildren();
+                if (error?.status === 409) {
+                    // The checked API explicitly guarantees no entries were
+                    // attempted for stale/inapplicable plans.
+                    attempted = false;
+                    setState("plan-drift", "План устарел или неприменим. Ни одна запись не выполнялась. Получите новый план.");
+                    output.replaceChildren();
+                } else if ([400, 401, 403, 404, 405, 413, 422].includes(error?.status)) {
+                    attempted = false;
+                    setState(denied ? "denied" : "apply-rejected", safeError(error, "Применение") + " Ни одна запись не выполнялась; автоматического обхода нет.");
+                    output.replaceChildren();
+                } else {
+                    setState("uncertain", "Результат применения не подтверждён полностью. Изменения могли произойти. Проверьте инвентарь; не повторяйте автоматически.");
+                    output.replaceChildren();
+                }
             } finally {
                 if (attempted && panel.isConnected) {
                     // Discard potentially sensitive request content even if

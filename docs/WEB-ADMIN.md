@@ -161,17 +161,23 @@ started merely because their API request was accepted.
 
 ### Stack deployment (Стэки)
 
-The **Стэки** view exposes the existing sequential batch endpoint with a
-bounded typed JSON manifest. It requires explicit consent to send the full
-manifest over authenticated HTTPS, a valid all-create preview with no
-registered or pending names, healthy persistence and open admission, and
-a separate confirmation for apply. The plan is rerun immediately before
-submission and changes invalidate the review. The API still makes the
-actual admission decision at apply; there is no atomic plan reservation,
-transaction or automatic rollback. Some entries can succeed while others
-fail. The UI displays bounded per-name outcomes, does not expose raw
-daemon errors or secrets, and never retries a potentially committed batch
-automatically. Inspect existing workloads before resubmitting.
+The **Стэки** view previews and applies a typed JSON manifest using the
+authenticated checked stack endpoint. Preview and apply require separate
+explicit confirmations. The browser sends the exact reviewed opaque
+`plan_digest` and manifest to the server, which recomputes under the
+mutation lock; there is no second client-side plan/batch race or fallback.
+Conflicts, unknowns, absent digests, frozen admission and unhealthy
+persistence disable apply. Matching specifications are no-ops even for
+stopped workloads. Older daemons without checked apply cannot deploy from
+this view.
+
+A stale-plan rejection reports that no entry was attempted and permits a
+fresh preview. A partial response identifies created, matched, failed,
+drifted and skipped entries; later entries are not attempted after failure
+or drift, and no automatic restart, retry or rollback occurs. An uncertain
+response requires inspecting current inventory before retrying. Manifest
+values are never saved in browser storage, displayed in error receipts or
+sent to an external service. See [checked apply](STACK-CHECKED-APPLY.md).
 
 ### Read-only live stack preview
 

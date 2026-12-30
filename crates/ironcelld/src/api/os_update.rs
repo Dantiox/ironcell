@@ -461,3 +461,62 @@ pub(super) async fn stage(State(state): State<AppState>, req: Request) -> Respon
 pub(super) async fn rollback(State(state): State<AppState>, req: Request) -> Response {
     run_action(state, req, Action::Rollback).await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{os::unix::fs::PermissionsExt, os::unix::net::UnixListener};
+
+    fn fixture_reply() -> serde_json::Value {
+        serde_json::json!({
+            "state":"ready","reason":"ok",
+            "booted":{"digest":format!("sha256:{}", "a".repeat(64)),"version":"2026.1"},
+            "staged":null,"rollback":null,"update_candidate":null,"boot_order":"default",
+            "can_check":true,"can_stage":true,"can_rollback":false,
+            "reboot_required":false,"operation_performed":false,
+        })
+    }
+
+    #[test]
+    fn root_socket_exchange_is_exact_bounded_and_peer_checked() {
+        let parent =
+            std::env::temp_dir().join(format!("ironcell-update-socket-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&parent).unwrap();
+        let path = parent.join("fixture.sock");
+        let owner = unsafe { libc::geteuid() };
+        let listener = UnixListener::bind(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            socket.read_to_string(&mut request).unwrap();
+            assert_eq!(request, "status\n");
+            writeln!(socket, "{}", fixture_reply()).unwrap();
+        });
+        let (status, performed) = exchange(&path, Action::Status, owner).unwrap();
+        assert_eq!(status.booted.unwrap().version.as_deref(), Some("2026.1"));
+        assert!(status.can_stage);
+        assert!(!performed);
+        server.join().unwrap();
+        assert!(exchange(&path, Action::Status, owner.wrapping_add(1)).is_none());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(exchange(&path, Action::Status, owner).is_none());
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn helper_contract_rejects_untrusted_digest_and_inconsistent_capabilities() {
+        let mut bad = fixture_reply();
+        bad["booted"]["digest"] = serde_json::json!("SECRET_OR_MALFORMED");
+        let reply: HelperReply = serde_json::from_value(bad).unwrap();
+        assert!(reply.checked(Action::Status).is_none());
+        let mut bad = fixture_reply();
+        bad["state"] = serde_json::json!("busy");
+        let reply: HelperReply = serde_json::from_value(bad).unwrap();
+        assert!(reply.checked(Action::Status).is_none());
+        let mut bad = fixture_reply();
+        bad["operation_performed"] = serde_json::json!(true);
+        let reply: HelperReply = serde_json::from_value(bad).unwrap();
+        assert!(reply.checked(Action::Status).is_none());
+    }
+}

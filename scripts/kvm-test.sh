@@ -53,6 +53,17 @@ ctl ports | jq -e 'length == 4 and all(.active)'
 for port in 8080 8081; do
   ip netns exec client curl --retry 5 --retry-connrefused --max-time 10 -fsS "http://192.0.2.1:$port/" | grep -i nginx
 done
+# An actual VM's published port is reachable from the host and via DNAT,
+# but an external peer must not bypass publication by routing to the guest.
+web_ip=$(ctl cell list | jq -er '.[] | select(.name == "stack-frontend") | .ip_address')
+curl --retry 5 --retry-connrefused --max-time 10 -fsS "http://$web_ip:8080/" | grep -i nginx
+ip netns exec client ip route add "$web_ip/32" via 192.0.2.1
+ip netns exec client ip route get "$web_ip"
+if ip netns exec client curl --max-time 3 -fsS "http://$web_ip:8080/"; then
+  echo "External peer bypassed DNAT to reach a guest directly" >&2
+  exit 1
+fi
+echo "External direct guest ingress denied"
 ip netns exec client python3 - <<'PY'
 import socket
 with socket.create_connection(("192.0.2.1", 6379), timeout=5) as conn:

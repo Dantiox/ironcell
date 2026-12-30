@@ -99,7 +99,10 @@ def exercise_public_oci(cdp, navigate, click, mark, writes_since, wait_http):
                 return response(r);
             }
 
-            const providerAction=url.pathname.match(/^\/v1\/catalog\/(quay|ghcr)\/(inspect|plan|apply)$/);
+            const providerParts=url.pathname.split("/");
+            const providerAction=providerParts.length===5 && providerParts[1]==="v1" && providerParts[2]==="catalog" &&
+                ["quay","ghcr"].includes(providerParts[3]) && ["inspect","plan","apply"].includes(providerParts[4]) ?
+                [null,providerParts[3],providerParts[4]] : null;
             if(providerAction) {
                 const [,provider,action]=providerAction;
                 if(options.method!=="POST"||options.cache!=="no-store"||action==="apply")throw new Error("unexpected provider request");

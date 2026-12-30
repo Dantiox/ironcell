@@ -50,7 +50,8 @@ compatibility and have local recovery access before reboot.
 The socket helper accepts only four precise line-delimited fixed verbs,
 uses absolute command paths, fixed environment, bounded output and execution
 time, and no shell. The daemon checks the socket's root ownership, private
-mode and kernel peer UID. The helper requires bootc v1 status with a
+mode and kernel peer UID; the activated helper independently requires the
+accepted stream's kernel peer UID to be root. The helper requires bootc v1 status with a
 registry source of `ghcr.io/dantiox/ironcell:home-beta` or `:latest`, an
 explicit `containerPolicy` signature mode, and an exact effective
 `sigstoreSigned` policy for the approved repository and pinned shipped

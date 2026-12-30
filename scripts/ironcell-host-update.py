@@ -11,6 +11,8 @@ from pathlib import Path
 import re
 import selectors
 import signal
+import socket
+import struct
 import stat
 import subprocess
 import sys
@@ -195,8 +197,11 @@ def parse_status(value):
     staged, rollback = entry(status.get("staged")), entry(status.get("rollback"))
     if staged and status["staged"]["image"]["image"] != spec["image"]:
         raise Refusal("unsupported_source")
-    if order == "rollback" and (rollback is None or staged is not None):
-        raise Refusal("unsupported_status")
+    if order == "rollback":
+        if rollback is None or staged is not None:
+            raise Refusal("unsupported_status")
+        if status["rollback"]["image"]["image"] != spec["image"]:
+            raise Refusal("unsupported_source")
     cached = status["booted"].get("cachedUpdate")
     # Cache is advisory and versions differ in its shape. Report only
     # a well-formed known digest; never infer no-update from a missing cache.
@@ -346,9 +351,23 @@ def invoke(action, *, directory=STATE, bootc=BOOTC, run=run_absolute,
         return base("recovery_required", "recovery_required")
 
 
+def peer_uid(fd):
+    # systemd Accept=yes passes the accepted Unix stream on stdin. Check
+    # its actual kernel-recorded peer as well as the socket's root-only mode.
+    try:
+        with socket.fromfd(fd, socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+            if peer.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_STREAM:
+                return None
+            raw = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+            _, uid, _ = struct.unpack("3i", raw)
+            return uid
+    except (OSError, ValueError, struct.error):
+        return None
+
+
 def main():
     try:
-        if os.geteuid() != 0:
+        if os.geteuid() != 0 or peer_uid(sys.stdin.fileno()) != 0:
             return 1
         # Socket-activated StandardInput=socket. Read one tiny fixed request;
         # never accept additional arguments from a caller.

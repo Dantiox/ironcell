@@ -5,6 +5,7 @@ import fcntl
 import importlib.util
 import json
 import os
+import socket
 from pathlib import Path
 import tempfile
 import unittest
@@ -143,6 +144,26 @@ data.write_text(json.dumps(value))
         self.data.write_text(json.dumps(fixture))
         self.assertEqual(self.invoke("rollback")["reason"], "unsupported_source")
         self.assertNotIn(["rollback"], self.argv())
+
+    def test_cross_channel_rollback_already_queued_is_unavailable(self):
+        fixture = status()
+        fixture["status"]["rollback"]["image"]["image"] = {**REF, "image": helper.REPO + ":latest"}
+        fixture["spec"]["bootOrder"] = "rollback"
+        fixture["status"]["rollbackQueued"] = True
+        self.data.write_text(json.dumps(fixture))
+        result = self.invoke("status")
+        self.assertEqual(result["state"], "unavailable")
+        self.assertEqual(result["reason"], "unsupported_source")
+        self.assertIsNone(result["reboot_required"])
+        self.assertFalse(result["can_rollback"])
+        self.assertFalse(result["can_stage"])
+
+    def test_inbound_kernel_peer_uid_and_non_socket_rejection(self):
+        first, second = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        with first, second:
+            self.assertEqual(helper.peer_uid(first.fileno()), os.geteuid())
+        with self.data.open("rb") as stream:
+            self.assertIsNone(helper.peer_uid(stream.fileno()))
 
     def test_automatic_updates_and_busy_lock_refuse(self):
         self.assertEqual(self.invoke("stage", automatic=False)["reason"], "native_updates_enabled")

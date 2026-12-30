@@ -12,6 +12,7 @@ use ironcell_core::{
 use std::path::PathBuf;
 
 mod backup;
+mod config_check;
 mod stack;
 mod support;
 
@@ -83,6 +84,11 @@ enum Cmd {
         /// Read the target node's policy from a local configuration copy (check only).
         #[arg(long, requires = "check")]
         policy_config: Option<PathBuf>,
+    },
+    /// Validate a local node configuration copy without contacting or changing a daemon.
+    Config {
+        #[command(subcommand)]
+        action: ConfigCmd,
     },
     /// Show active nftables port-forwarding rules.
     Ports,
@@ -171,6 +177,12 @@ enum ContainerCmd {
     Stop { name: String },
     Delete { name: String },
     Logs { name: String },
+}
+
+#[derive(Subcommand, Debug)]
+enum ConfigCmd {
+    /// Check schema and policy, output a redacted JSON summary.
+    Check { file: PathBuf },
 }
 
 #[derive(Subcommand, Debug)]
@@ -370,6 +382,12 @@ async fn main() -> Result<()> {
             }
             _ => {}
         }
+    }
+    if let Cmd::Config { action: ConfigCmd::Check { file } } = &cli.cmd {
+        let config = config_check::read(file)?;
+        let report = config_check::check(&config)?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
     }
     if let Cmd::Stack { file, check: true, policy_config, .. } = &cli.cmd {
         let request = stack::read(file)?;
@@ -628,6 +646,7 @@ async fn main() -> Result<()> {
                 anyhow::bail!("{failed} stack entries failed or have networking errors");
             }
         }
+        Cmd::Config { .. } => unreachable!("offline configuration handled before API construction"),
         Cmd::Ports => {
             let rules = client.list_ports().await?;
             if cli.json {

@@ -4,6 +4,7 @@
 
 pub mod audit;
 pub mod auth;
+pub mod capacity;
 pub mod config;
 pub mod credentials;
 pub mod management;
@@ -13,7 +14,7 @@ pub mod validate;
 
 pub use audit::{AuditEvent, AuditOutcome};
 pub use auth::{generate_token, hash_token, verify_token_hash};
-pub use config::{ApiConfig, AuthConfig, Config, NetworkConfig, PlacementConfig, RuntimeConfig, DEFAULT_API_PORT};
+pub use config::{ApiConfig, AuthConfig, CapacityConfig, Config, NetworkConfig, PlacementConfig, RuntimeConfig, DEFAULT_API_PORT};
 pub use placement::{decide_placement, PlacementDecision, PlacementMode, PlacementReason};
 pub use types::*;
 pub use validate::{validate_cell_name, validate_container_image, validate_container_name, validate_env_key, validate_port_mapping};

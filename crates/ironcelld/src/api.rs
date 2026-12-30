@@ -14,6 +14,7 @@ use axum::{Json, Router};
 use chrono::Utc;
 use ironcell_client::ApiClient;
 use ironcell_core::auth::{generate_token, hash_token};
+use ironcell_core::capacity::{AllocationUsage, CellAllocation};
 use ironcell_core::validate::{
     validate_cell_name, validate_container_name, validate_deploy_request,
 };
@@ -366,6 +367,17 @@ async fn list_cells(State(state): State<AppState>) -> Json<Vec<CellInfo>> {
     Json(store.cells.values().cloned().collect())
 }
 
+/// Account for all durable cell reservations while the caller holds the
+/// store lock. Never infer allocations from observed process state or count
+/// reserved workload memory again. Invalid inventory must fail closed.
+fn checked_node_usage(cfg: &Config, store: &PersistedState) -> Result<AllocationUsage, (StatusCode, String)> {
+    let usage = AllocationUsage::from_cells(store.cells.values())
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, format!("invalid node allocation inventory: {e}")))?;
+    usage.check(&cfg.capacity)
+        .map_err(|e| (StatusCode::CONFLICT, e.to_string()))?;
+    Ok(usage)
+}
+
 async fn create_cell(
     State(state): State<AppState>,
     req: axum::extract::Request,
@@ -384,12 +396,12 @@ async fn create_cell(
 
     let cell = match ensure_cell_exists_and_start(&state, &body.name, body.kind, body.vcpus, body.memory_mib, body.disk_gib).await {
         Ok(c) => c,
-        Err(e) => {
+        Err((code, message)) => {
             state.audit.record(&AuditEvent::new(
                 &meta.request_id, &meta.actor, &meta.source, "cell.create", &body.name,
-                AuditOutcome::Failure, Some(e.clone()),
+                AuditOutcome::Failure, Some(message.clone()),
             )).await;
-            return json_err(if state.persistence_failed.load(Ordering::Acquire) { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::CONFLICT }, &e, &meta.request_id);
+            return json_err(code, &message, &meta.request_id);
         }
     };
 
@@ -407,6 +419,12 @@ async fn create_cell(
 async fn boot_existing(state: &AppState, name: &str) -> Result<CellInfo, (StatusCode, String)> {
     let (mut cell, token) = {
         let mut store = state.store.write().await;
+        if !store.cells.contains_key(name) {
+            return Err((StatusCode::NOT_FOUND, "cell not found".into()));
+        }
+        // Starting an existing reservation does not allocate another cell,
+        // but a lowered cap blocks new boot side effects until reconciled.
+        checked_node_usage(&state.cfg, &store)?;
         let token = store.guest_tokens.get(name).cloned();
         if store.containers.values().any(|c| c.cell_name == name)
             && !crate::vmm::cell_disk_path(&state.cfg, name).is_file()
@@ -697,9 +715,12 @@ async fn deploy_checked(
     validate_deploy_request(&body, &state.cfg.placement, reserved_port, state.cfg.runtime.guest_agent_port)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
 
-    // Check host port conflicts before mutating anything.
+    // Check node allocation and host port conflicts before mutating anything.
+    // Reusing an existing cell is allowed at exact capacity: the cell's full
+    // reservation already includes workload memory and CPU.
     {
         let store = state.store.read().await;
+        checked_node_usage(&state.cfg, &store)?;
         let mut ports = BTreeSet::new();
         for p in &body.ports {
             if !ports.insert((p.host_port, &p.protocol)) ||
@@ -780,8 +801,7 @@ async fn deploy_checked(
             decision.memory_mib,
             state.cfg.placement.default_disk_gib,
         )
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .await?
     } else {
         let store = state.store.read().await;
         store
@@ -1123,27 +1143,36 @@ async fn ensure_cell_exists_and_start(
     vcpus: u32,
     memory_mib: u64,
     disk_gib: u64,
-) -> std::result::Result<CellInfo, String> {
+) -> std::result::Result<CellInfo, (StatusCode, String)> {
     let (mut cell, guest_token) = {
         let mut store = state.store.write().await;
         if let Some(existing) = store.cells.get(name) {
-            return Err(format!("cell '{name}' already exists (state={:?})", existing.state));
+            return Err((StatusCode::CONFLICT, format!("cell '{name}' already exists (state={:?})", existing.state)));
         }
+        // The global mutation lock plus this write guard serializes checking
+        // and recording the reservation. Persist before any VMM side effects.
+        let allocation = CellAllocation::new(vcpus, memory_mib, disk_gib)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        checked_node_usage(&state.cfg, &store)?
+            .with_cell(allocation)
+            .and_then(|usage| usage.check(&state.cfg.capacity))
+            .map_err(|e| (StatusCode::CONFLICT, e.to_string()))?;
         let used_ips: BTreeSet<String> = store
             .cells
             .values()
             .filter_map(|c| c.ip_address.clone())
             .collect();
-        let ip = allocate_guest_ip(&state.cfg.network, &used_ips).map_err(|e| e.to_string())?;
-        let tok = generate_token().map_err(|e| e.to_string())?;
+        let ip = allocate_guest_ip(&state.cfg.network, &used_ips)
+            .map_err(|e| (StatusCode::CONFLICT, e.to_string()))?;
+        let tok = generate_token().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let cell = CellInfo {
             name: name.to_string(),
             kind,
             state: CellState::Starting,
-            vcpus: vcpus.max(1),
-            memory_mib: memory_mib.max(256),
+            vcpus: allocation.vcpus,
+            memory_mib: allocation.memory_mib,
             reserved_memory_mib: 0,
-            disk_gib: disk_gib.max(2),
+            disk_gib: allocation.disk_gib,
             ip_address: Some(ip),
             socket_path: state.cfg.runtime.run_dir.join(format!("{name}.sock")).display().to_string(),
             pid: None,
@@ -1157,7 +1186,7 @@ async fn ensure_cell_exists_and_start(
         (cell, tok)
     };
 
-    state.save_state().await.map_err(|(_, message)| message)?;
+    state.save_state().await?;
     if let Err(e) = start_microvm(&state.cfg, &mut cell, &guest_token).await {
         cell.state = CellState::Degraded;
         cell.last_error = Some(e.to_string());
@@ -1169,7 +1198,7 @@ async fn ensure_cell_exists_and_start(
         }
         store.cells.insert(name.to_string(), cell.clone());
     }
-    state.save_state().await.map_err(|(_, message)| message)?;
+    state.save_state().await?;
     Ok(cell)
 }
 
@@ -1431,6 +1460,98 @@ mod persistence_tests {
         assert_eq!(entries.len(), MAX_RATE_SOURCES);
         assert!(rate_limit_allows(&mut entries, "new", now + RATE_WINDOW, 1));
         assert_eq!(entries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn node_capacity_denies_create_and_auto_placement_before_reservation() {
+        let dir = TestDir::new();
+        let mut state = fixture_state(&dir);
+        Arc::make_mut(&mut state.cfg).capacity.max_cells = 0;
+        let app = build_router(state.clone(), true);
+        let create = call(app.clone(), "POST", "/v1/cells", Some("fixture"),
+            r#"{"name":"cap-denied"}"#).await;
+        assert_eq!(create.status(), StatusCode::CONFLICT);
+        let error = axum::body::to_bytes(create.into_body(), 1024).await.unwrap();
+        assert!(String::from_utf8_lossy(&error).contains("node capacity exceeded for cells"));
+        let deploy = call(app.clone(), "POST", "/v1/containers", Some("fixture"),
+            r#"{"name":"cap-denied","image":"alpine"}"#).await;
+        assert_eq!(deploy.status(), StatusCode::CONFLICT);
+        let error = axum::body::to_bytes(deploy.into_body(), 1024).await.unwrap();
+        assert!(String::from_utf8_lossy(&error).contains("node capacity exceeded for cells"));
+        let invalid = call(app, "POST", "/v1/cells", Some("fixture"),
+            r#"{"name":"bad-size","memory_mib":255}"#).await;
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        let store = state.store.read().await;
+        assert!(store.cells.is_empty() && store.guest_tokens.is_empty());
+        assert!(store.containers.is_empty() && store.port_forwards.is_empty());
+        assert!(!state.cfg.state_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn serialized_capacity_reservation_survives_failed_boot_and_can_be_reused() {
+        let dir = TestDir::new();
+        let mut state = fixture_state(&dir);
+        let cfg = Arc::make_mut(&mut state.cfg);
+        cfg.capacity = ironcell_core::CapacityConfig {
+            max_cells: 1, max_vcpus: 2, max_memory_mib: 1024, max_disk_gib: 8,
+        };
+        // Guarantee that VMM preflight fails before touching runtime files
+        // or host networking even on a host with actual KVM available.
+        cfg.runtime.cloud_hypervisor_bin = dir.0.join("missing-ch");
+        cfg.runtime.guest_kernel = dir.0.join("missing-kernel");
+        cfg.runtime.guest_rootfs = dir.0.join("missing-rootfs");
+        cfg.runtime.run_dir = dir.0.join("run");
+        let app = build_router(state.clone(), true);
+        let (a, b) = tokio::join!(
+            call(app.clone(), "POST", "/v1/cells", Some("fixture"), r#"{"name":"cap-race-a"}"#),
+            call(app.clone(), "POST", "/v1/cells", Some("fixture"), r#"{"name":"cap-race-b"}"#)
+        );
+        let statuses = [a.status(), b.status()];
+        assert!(statuses.contains(&StatusCode::SERVICE_UNAVAILABLE));
+        assert!(statuses.contains(&StatusCode::CONFLICT));
+        let name = {
+            let store = state.store.read().await;
+            assert_eq!(store.cells.len(), 1);
+            assert_eq!(store.guest_tokens.len(), 1);
+            let cell = store.cells.values().next().unwrap();
+            assert_eq!(cell.state, CellState::Degraded);
+            assert!(cell.pid.is_none());
+            assert_eq!((cell.vcpus, cell.memory_mib, cell.disk_gib), (2, 1024, 8));
+            cell.name.clone()
+        };
+        let persisted = AppState::load_state(&state.cfg).unwrap();
+        assert_eq!(persisted.cells.len(), 1);
+        assert!(persisted.cells.contains_key(&name));
+        assert!(!state.cfg.runtime.run_dir.exists());
+
+        // Reboot/reuse at exact capacity proceeds to preflight, not a second reservation.
+        let path = format!("/v1/cells/{name}/start");
+        let retry = call(app.clone(), "POST", &path, Some("fixture"), "").await;
+        assert_eq!(retry.status(), StatusCode::SERVICE_UNAVAILABLE);
+        state.store.write().await.cells.get_mut(&name).unwrap().state = CellState::Stopped;
+        let named = serde_json::json!({"name":"cap-reuse","image":"alpine","placement":{"named":name}}).to_string();
+        let reuse = call(app, "POST", "/v1/containers", Some("fixture"), &named).await;
+        assert_eq!(reuse.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(state.store.read().await.cells.len(), 1);
+        assert_eq!(state.store.read().await.guest_tokens.len(), 1);
+
+        // A cap lowered below existing reservations prevents any new boot or
+        // deployment, without mutating persisted data or killing existing cells.
+        Arc::make_mut(&mut state.cfg).capacity.max_cells = 0;
+        let persisted_path = state.cfg.state_dir.join("state.json");
+        let before = std::fs::read(&persisted_path).unwrap();
+        let app = build_router(state.clone(), true);
+        assert_eq!(call(app.clone(), "POST", &path, Some("fixture"), "").await.status(), StatusCode::CONFLICT);
+        assert_eq!(call(app.clone(), "POST", "/v1/containers", Some("fixture"), &named).await.status(), StatusCode::CONFLICT);
+        assert_eq!(std::fs::read(&persisted_path).unwrap(), before);
+        assert_eq!(state.store.read().await.cells.len(), 1);
+        // Stop/delete remain available for reconciliation; failed reservation
+        // with no pid/sock/TAP owns only temporary metadata in this test.
+        let delete_path = format!("/v1/cells/{name}");
+        let deleted = call(app, "DELETE", &delete_path, Some("fixture"), "").await;
+        assert_eq!(deleted.status(), StatusCode::OK);
+        assert!(state.store.read().await.cells.is_empty());
+        assert!(state.store.read().await.guest_tokens.is_empty());
     }
 
     #[tokio::test]

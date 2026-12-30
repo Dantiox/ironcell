@@ -18,6 +18,7 @@ pub struct Config {
     pub runtime: RuntimeConfig,
     pub network: NetworkConfig,
     pub placement: PlacementConfig,
+    pub capacity: CapacityConfig,
     pub audit_log_path: PathBuf,
     pub state_dir: PathBuf,
 }
@@ -31,6 +32,7 @@ impl Default for Config {
             runtime: RuntimeConfig::default(),
             network: NetworkConfig::default(),
             placement: PlacementConfig::default(),
+            capacity: CapacityConfig::default(),
             audit_log_path: PathBuf::from("/var/log/ironcell/audit.jsonl"),
             state_dir: PathBuf::from("/var/lib/ironcell"),
         }
@@ -207,6 +209,28 @@ impl Default for PlacementConfig {
     }
 }
 
+/// Hard logical allocation caps across all persisted cells. These are not
+/// inferred from physical host resources and do not replace host sizing.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CapacityConfig {
+    pub max_cells: u64,
+    pub max_vcpus: u64,
+    pub max_memory_mib: u64,
+    pub max_disk_gib: u64,
+}
+
+impl Default for CapacityConfig {
+    fn default() -> Self {
+        Self {
+            max_cells: 32,
+            max_vcpus: 64,
+            max_memory_mib: 32768,
+            max_disk_gib: 256,
+        }
+    }
+}
+
 impl Config {
     pub fn load_from_path(path: &std::path::Path) -> Result<Self, String> {
         let content = std::fs::read_to_string(path)
@@ -242,5 +266,17 @@ mod tests {
         let shipped: Config = toml::from_str(include_str!("../../../config/config.toml")).unwrap();
         assert!(!shipped.api.listen_tcp);
         assert!(!shipped.auth.trust_unix_socket);
+    }
+
+    #[test]
+    fn allocation_caps_default_and_explicit_zero() {
+        let old: Config = toml::from_str("node_name = \"old\"").unwrap();
+        assert_eq!(old.capacity, CapacityConfig::default());
+        let shipped: Config = toml::from_str(include_str!("../../../config/config.toml")).unwrap();
+        assert_eq!(shipped.capacity, CapacityConfig::default());
+        let example: Config = toml::from_str(include_str!("../../../config/ironcell.example.toml")).unwrap();
+        assert_eq!(example.capacity, CapacityConfig::default());
+        let custom: Config = toml::from_str("[capacity]\nmax_cells = 0\nmax_vcpus = 10").unwrap();
+        assert_eq!(custom.capacity, CapacityConfig { max_cells: 0, max_vcpus: 10, ..Default::default() });
     }
 }

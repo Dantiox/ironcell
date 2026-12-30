@@ -47,3 +47,11 @@ isolated_memory_mib = 1024
 default_disk_gib = 8
 isolate_risk_threshold = 40
 isolate_memory_threshold_mib = 512
+
+# Logical VM allocation caps (size for the host, including headroom).
+# All recorded cells count, even stopped and degraded; zero is a hard limit.
+[capacity]
+max_cells = 32
+max_vcpus = 64
+max_memory_mib = 32768
+max_disk_gib = 256

@@ -62,7 +62,7 @@ pub(super) fn required_role(method: &Method, matched_path: &str) -> Option<Role>
             &Method::DELETE,
             "/v1/cells/{name}" | "/v1/containers/{name}" | "/v1/auth/credentials/{id}" | "/v1/cells/{name}/snapshots/{snapshot}",
         ) => Some(Admin),
-        (&Method::GET | &Method::HEAD, "/v1/audit" | "/v1/auth/credentials" | "/v1/cells/{name}/snapshots") => Some(Admin),
+        (&Method::GET | &Method::HEAD, "/v1/audit" | "/v1/audit/page" | "/v1/auth/credentials" | "/v1/cells/{name}/snapshots") => Some(Admin),
         (&Method::POST, "/v1/auth/rotate" | "/v1/auth/credentials" | "/v1/maintenance" | "/v1/cells/{name}/snapshots/{snapshot}" | "/v1/cells/{name}/snapshots/{snapshot}/restore") => Some(Admin),
         _ => None,
     }

@@ -84,6 +84,12 @@ enum Cmd {
     Audit {
         #[arg(long, default_value_t = 30)]
         limit: usize,
+        /// Return one bounded JSON history page, suitable for private export.
+        #[arg(long, alias = "export")]
+        page: bool,
+        /// Continue older retained records from the prior page's next_cursor.
+        #[arg(long, requires = "page")]
+        before: Option<String>,
     },
     /// Inspect or change the node's durable maintenance admission freeze.
     Maintenance {
@@ -525,7 +531,12 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        Cmd::Audit { limit } => {
+        Cmd::Audit { limit, page, before } => {
+            if page {
+                let history = client.audit_page(limit, before.as_deref()).await?;
+                println!("{}", serde_json::to_string_pretty(&history)?);
+                return Ok(());
+            }
             let events = client.audit_events(limit).await?;
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&events)?);
@@ -659,4 +670,17 @@ fn parse_placement(s: &str) -> PlacementMode {
 
 fn flag(b: bool) -> &'static str {
     if b { "OK" } else { "MISSING" }
+}
+
+#[cfg(test)]
+mod audit_cli_tests {
+    use super::*;
+    #[test]
+    fn cursor_requires_paged_export_and_alias_is_supported() {
+        assert!(Cli::try_parse_from(["ironcellctl", "audit", "--before", "cursor"]).is_err());
+        let cli = Cli::try_parse_from(["ironcellctl", "audit", "--export", "--before", "cursor", "--limit", "12"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Audit { limit: 12, page: true, before: Some(ref cursor) } if cursor == "cursor"));
+        let cli = Cli::try_parse_from(["ironcellctl", "audit"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Audit { limit: 30, page: false, before: None }));
+    }
 }

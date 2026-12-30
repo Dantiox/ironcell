@@ -39,6 +39,63 @@ trailing records are skipped by the reader. A torn active file is separated
 from the next complete record. An unsafe or unreadable file is not accessed;
 the daemon logs an error without including event payloads.
 
+## Bounded operation-history pages and private export
+
+The Admin-only paged endpoint is separate from the compatible legacy
+`GET /v1/audit?limit=50` array:
+
+- `GET /v1/audit/page?limit=100` starts with the newest appended events.
+- `GET /v1/audit/page?limit=100&before=<next_cursor>` continues strictly
+  older than that anchor.
+- Each response has the shape `{"events":[...],"next_cursor":"..."}`.
+  `next_cursor` is null when no older valid retained record exists. The
+  default HTTP limit is 100; allowed limits are 1 through 200.
+- Append order, not sorting by wall-clock time, defines the sequence across
+  retained rotations. New writes do not shift an existing cursor. Cursors
+  survive ordinary rotation and daemon restart while the anchored record
+  remains retained. Compaction, expiry of the anchor, or a mismatch in its
+  minimized content returns **410 Gone**. Start from the newest page again
+  and do not assume there were no intervening events.
+- Invalid queries, limits, and malformed cursors return **400**. Unsafe or
+  unreadable audit storage, or exhaustion of the fixed 8 MiB reverse-scan
+  budget (for example, a very large corrupt gap), returns **503**, not a
+  misleading successful empty page. The reader skips malformed, oversized
+  and torn records, and bounds per-page storage work and output. A small
+  bounded anchor validation and cached block reads accompany the scan.
+- Authenticated responses have `Cache-Control: no-store`. Viewer and
+  Operator credentials cannot access audit history or export. Cursors are
+  opaque pagination positions, not secrets or access credentials; they
+  never select arbitrary files or reveal raw legacy log details. Do not edit
+  or synthesize them.
+
+For a **private** bounded JSON export, use the existing authenticated CLI. It
+prints one envelope containing a page, not an unbounded copy of the raw
+journal. Keep exported files protected, since minimized event records still
+contain resource names, operation times and source addresses.
+
+```sh
+umask 077
+ironcellctl audit --export --limit 100 > audit-page-1.json
+# Read next_cursor from the downloaded private file; if non-null:
+ironcellctl audit --page --limit 100 --before '<next_cursor>' > audit-page-2.json
+```
+
+The `--page` and `--export` forms are equivalent; they always emit JSON even
+without the global `--json` flag. The CLI's existing default of 30 records
+is unchanged; set `--limit` explicitly when exporting. The normal
+`ironcellctl audit [--limit N]` command and existing audit API remain
+compatible. A cursor can expire between pages because this is live, bounded
+history, not a frozen export snapshot. Do not automatically retry expired
+cursors as though they belonged to one complete export.
+
+Request IDs allow operators to correlate retained operation outcomes. This
+is a durable **audit operation history**, not a new long-running task
+orchestrator: it does not report queued job progress or cancellation, and
+not all API operations currently emit a successful outcome. Failed audit
+writes retain the limitations below. Successful read/export queries do not
+append to the same journal so browsing cannot rotate away records merely
+by reading them. Authentication/authorization denials are audited as before.
+
 ## Administrator view and privacy
 
 `GET /v1/audit?limit=50` remains administrator-only and returns a JSON array

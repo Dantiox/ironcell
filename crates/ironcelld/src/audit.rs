@@ -3,9 +3,10 @@
 //! this is not a tamper-proof or independently verified audit trail.
 
 use ironcell_core::{
-    AuditEvent,
+    AuditEvent, AuditPage,
     config::{DEFAULT_AUDIT_MAX_FILE_BYTES, DEFAULT_AUDIT_ROTATED_FILES},
 };
+use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
     ffi::{CString, OsStr, OsString},
@@ -13,7 +14,10 @@ use std::{
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::{ffi::OsStrExt, fs::MetadataExt},
+        unix::{
+            ffi::OsStrExt,
+            fs::{FileExt, MetadataExt},
+        },
     },
     path::{Component, Path, PathBuf},
     sync::Arc,
@@ -24,6 +28,25 @@ const MAX_ROTATED_FILES: usize = 16;
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 16 * 1024;
 const MAX_TAIL_EVENTS: usize = 500;
+pub const MAX_PAGE_EVENTS: usize = 200;
+const MAX_PAGE_SCAN_BYTES: usize = 8 * 1024 * 1024;
+const REVERSE_BLOCK: usize = 8192;
+
+/// No raw storage errors or cursor components belong in API responses.
+#[derive(Debug)]
+pub enum AuditPageError {
+    InvalidLimit,
+    InvalidCursor,
+    ExpiredCursor,
+    ScanLimit,
+    Read(io::Error),
+}
+
+impl From<io::Error> for AuditPageError {
+    fn from(error: io::Error) -> Self {
+        Self::Read(error)
+    }
+}
 
 pub struct AuditLog {
     path: PathBuf,
@@ -103,6 +126,98 @@ impl AuditLog {
                 Vec::new()
             }
         }
+    }
+
+    pub async fn page(
+        &self,
+        limit: usize,
+        before: Option<&str>,
+    ) -> Result<AuditPage, AuditPageError> {
+        if !(1..=MAX_PAGE_EVENTS).contains(&limit) {
+            return Err(AuditPageError::InvalidLimit);
+        }
+        let cursor = before.map(AuditCursor::parse).transpose()?;
+        // Keep the cancellation-safe audit lock across the bounded storage
+        // read, so an in-process rotation cannot invalidate a live page.
+        self.run_blocking(move |log| Ok(log.read_page(limit, cursor, MAX_PAGE_SCAN_BYTES)))
+            .await?
+    }
+
+    fn read_page(
+        &self,
+        limit: usize,
+        cursor: Option<AuditCursor>,
+        mut budget: usize,
+    ) -> Result<AuditPage, AuditPageError> {
+        let directory = match self.directory(false) {
+            Ok(directory) => directory,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return if cursor.is_some() {
+                    Err(AuditPageError::ExpiredCursor)
+                } else {
+                    Ok(AuditPage {
+                        events: Vec::new(),
+                        next_cursor: None,
+                    })
+                };
+            }
+            Err(error) => return Err(error.into()),
+        };
+        // Open only the configured retained filenames using the same private
+        // no-follow descriptor-relative checks as the legacy audit reader.
+        let mut files = Vec::new();
+        for index in 0..=self.rotated_files {
+            let name = if index == 0 {
+                self.name().to_owned()
+            } else {
+                self.archive(index)
+            };
+            if let Some(file) = open_regular(&directory, &name, libc::O_RDONLY)? {
+                files.push(PageFile::new(file, self.max_file_bytes)?);
+            }
+        }
+        let start = if let Some(cursor) = &cursor {
+            let index = files
+                .iter()
+                .position(|file| file.key == cursor.file_key)
+                .ok_or(AuditPageError::ExpiredCursor)?;
+            files[index].validate_anchor(cursor)?;
+            index
+        } else {
+            0
+        };
+
+        let mut events = Vec::with_capacity(limit);
+        let mut last_cursor = None;
+        for (index, file) in files.into_iter().enumerate().skip(start) {
+            let end = if index == start {
+                cursor.as_ref().map_or(file.len, |cursor| cursor.offset)
+            } else {
+                file.len
+            };
+            let key = file.key.clone();
+            let mut reader = ReverseLines::new(file, end);
+            while let Some((offset, line)) = reader.previous(&mut budget)? {
+                let Ok(event) = serde_json::from_slice::<AuditEvent>(&line) else {
+                    continue;
+                };
+                let event = minimize(event);
+                // One additional valid record proves there is a continuation.
+                // Its record is not consumed by the outgoing cursor.
+                if events.len() == limit {
+                    return Ok(AuditPage {
+                        events,
+                        next_cursor: last_cursor,
+                    });
+                }
+                last_cursor = Some(AuditCursor::for_event(key.clone(), offset, &event)?.encode());
+                events.push(event);
+            }
+        }
+        Ok(AuditPage {
+            events,
+            next_cursor: None,
+        })
     }
 
     /// Move the owned lock into blocking I/O. Cancelling an HTTP request
@@ -271,6 +386,196 @@ impl AuditLog {
             }
         }
         Ok(events.into_iter().rev().collect())
+    }
+}
+
+/// An opaque pagination anchor, not an authorization credential. A cursor
+/// carries no raw request data or file path, and only matches retained files.
+struct AuditCursor {
+    file_key: String,
+    offset: u64,
+    event_key: String,
+}
+
+fn lower_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+impl AuditCursor {
+    fn parse(value: &str) -> Result<Self, AuditPageError> {
+        // Fixed canonical form limits parsing work and prevents query/path
+        // strings from becoming inputs to filesystem operations.
+        if value.len() != 149 {
+            return Err(AuditPageError::InvalidCursor);
+        }
+        let mut parts = value.split('.');
+        let (Some("v1"), Some(file_key), Some(offset), Some(event_key), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            return Err(AuditPageError::InvalidCursor);
+        };
+        if !lower_hex(file_key, 64) || !lower_hex(offset, 16) || !lower_hex(event_key, 64) {
+            return Err(AuditPageError::InvalidCursor);
+        }
+        let offset = u64::from_str_radix(offset, 16).map_err(|_| AuditPageError::InvalidCursor)?;
+        Ok(Self {
+            file_key: file_key.into(),
+            offset,
+            event_key: event_key.into(),
+        })
+    }
+
+    fn for_event(file_key: String, offset: u64, event: &AuditEvent) -> io::Result<Self> {
+        let bytes = serde_json::to_vec(event).map_err(io::Error::other)?;
+        Ok(Self {
+            file_key,
+            offset,
+            event_key: hex::encode(Sha256::digest(bytes)),
+        })
+    }
+
+    fn encode(&self) -> String {
+        format!(
+            "v1.{}.{:016x}.{}",
+            self.file_key, self.offset, self.event_key
+        )
+    }
+}
+
+struct PageFile {
+    file: File,
+    key: String,
+    len: u64,
+    floor: u64,
+}
+
+impl PageFile {
+    fn new(file: File, max_bytes: u64) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        let mut hash = Sha256::new();
+        hash.update(b"ironcell-audit-file-v1");
+        hash.update(metadata.dev().to_le_bytes());
+        hash.update(metadata.ino().to_le_bytes());
+        let len = metadata.len();
+        Ok(Self {
+            file,
+            key: hex::encode(hash.finalize()),
+            len,
+            floor: len.saturating_sub(max_bytes),
+        })
+    }
+
+    fn validate_anchor(&self, cursor: &AuditCursor) -> Result<(), AuditPageError> {
+        let offset = cursor.offset;
+        if offset < self.floor || offset >= self.len {
+            return Err(AuditPageError::ExpiredCursor);
+        }
+        if offset > 0 {
+            let mut previous = [0];
+            self.file.read_exact_at(&mut previous, offset - 1)?;
+            if previous[0] != b'\n' {
+                return Err(AuditPageError::ExpiredCursor);
+            }
+        }
+        let length = (self.len - offset).min(MAX_LINE_BYTES as u64) as usize;
+        let mut line = vec![0; length];
+        self.file.read_exact_at(&mut line, offset)?;
+        let end = line
+            .iter()
+            .position(|b| *b == b'\n')
+            .ok_or(AuditPageError::ExpiredCursor)?;
+        let event: AuditEvent =
+            serde_json::from_slice(&line[..end]).map_err(|_| AuditPageError::ExpiredCursor)?;
+        let expected = AuditCursor::for_event(self.key.clone(), offset, &minimize(event))?;
+        if expected.event_key != cursor.event_key {
+            return Err(AuditPageError::ExpiredCursor);
+        }
+        Ok(())
+    }
+}
+
+/// Reverse JSONL reader with bounded per-page scanned bytes and a fixed-size
+/// pread cache. Stop at retention's scan floor and skip malformed/oversized
+/// records without allocating their entire lines.
+struct ReverseLines {
+    file: PageFile,
+    end: u64,
+    cache_start: u64,
+    cache_len: usize,
+    cache: [u8; REVERSE_BLOCK],
+}
+
+impl ReverseLines {
+    fn new(file: PageFile, end: u64) -> Self {
+        Self {
+            file,
+            end,
+            cache_start: 0,
+            cache_len: 0,
+            cache: [0; REVERSE_BLOCK],
+        }
+    }
+
+    fn byte(&mut self, offset: u64, budget: &mut usize) -> Result<u8, AuditPageError> {
+        if *budget == 0 {
+            return Err(AuditPageError::ScanLimit);
+        }
+        *budget -= 1;
+        if !(self.cache_start..self.cache_start + self.cache_len as u64).contains(&offset) {
+            let start = offset / REVERSE_BLOCK as u64 * REVERSE_BLOCK as u64;
+            let len = (self.file.len - start).min(REVERSE_BLOCK as u64) as usize;
+            self.file
+                .file
+                .read_exact_at(&mut self.cache[..len], start)?;
+            self.cache_start = start;
+            self.cache_len = len;
+        }
+        Ok(self.cache[(offset - self.cache_start) as usize])
+    }
+
+    fn previous(&mut self, budget: &mut usize) -> Result<Option<(u64, Vec<u8>)>, AuditPageError> {
+        loop {
+            // The final unterminated record may have been torn by a crash.
+            while self.end > self.file.floor && self.byte(self.end - 1, budget)? != b'\n' {
+                self.end -= 1;
+            }
+            if self.end <= self.file.floor {
+                return Ok(None);
+            }
+            let mut offset = self.end - 1;
+            let mut line = Vec::new();
+            let mut oversized = false;
+            while offset > self.file.floor {
+                offset -= 1;
+                let byte = self.byte(offset, budget)?;
+                if byte == b'\n' {
+                    offset += 1;
+                    break;
+                }
+                if line.len() < MAX_LINE_BYTES - 1 {
+                    line.push(byte);
+                } else {
+                    oversized = true;
+                }
+            }
+            self.end = offset;
+            // An oversized legacy file's scan floor may bisect any record.
+            if offset == self.file.floor && offset > 0 && self.byte(offset - 1, budget)? != b'\n' {
+                continue;
+            }
+            if oversized {
+                continue;
+            }
+            line.reverse();
+            return Ok(Some((offset, line)));
+        }
     }
 }
 
@@ -548,6 +853,7 @@ fn route_template(path: &str) -> &'static str {
         (Some(""), Some("v1"), Some("maintenance"), None, None, None) => "/v1/maintenance",
         (Some(""), Some("v1"), Some("health"), None, None, None) => "/v1/health",
         (Some(""), Some("v1"), Some("audit"), None, None, None) => "/v1/audit",
+        (Some(""), Some("v1"), Some("audit"), Some("page"), None, None) => "/v1/audit/page",
         (Some(""), Some("v1"), Some("ports"), None, None, None) => "/v1/ports",
         (Some(""), Some("v1"), Some("cells"), None, None, None) => "/v1/cells",
         (Some(""), Some("v1"), Some("cells"), Some(_), None, None) => "/v1/cells/{name}",
@@ -854,5 +1160,174 @@ mod tests {
         fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o777)).unwrap();
         assert!(log.prepare().await.is_err());
         fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    #[tokio::test]
+    async fn page_cursor_survives_new_records_rotation_and_restart_without_duplicates() {
+        let dir = Fixture::new();
+        let log = AuditLog::with_limits(dir.path(), 512, 16).unwrap();
+        for index in 0..14 {
+            log.record_checked(&event(index)).await.unwrap();
+        }
+        let expected = log
+            .tail(500)
+            .await
+            .into_iter()
+            .map(|event| event.target)
+            .collect::<Vec<_>>();
+        let first = log.page(3, None).await.unwrap();
+        assert_eq!(
+            first
+                .events
+                .iter()
+                .map(|event| event.target.as_str())
+                .collect::<Vec<_>>(),
+            expected[..3].iter().map(String::as_str).collect::<Vec<_>>()
+        );
+        let anchor = first.next_cursor.clone().unwrap();
+        assert_eq!(anchor.len(), 149);
+        // More than one file worth of appends rotates the anchored file and
+        // changes its numbered path, but never changes its inode or offset.
+        for index in 14..18 {
+            log.record_checked(&event(index)).await.unwrap();
+        }
+        drop(log);
+        let reopened = AuditLog::with_limits(dir.path(), 512, 16).unwrap();
+        reopened.prepare().await.unwrap();
+        let replay = reopened.page(3, Some(&anchor)).await.unwrap();
+        let replay_again = reopened.page(3, Some(&anchor)).await.unwrap();
+        assert_eq!(
+            replay
+                .events
+                .iter()
+                .map(|event| &event.target)
+                .collect::<Vec<_>>(),
+            replay_again
+                .events
+                .iter()
+                .map(|event| &event.target)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(replay.next_cursor, replay_again.next_cursor);
+
+        let mut observed = first
+            .events
+            .into_iter()
+            .map(|event| event.target)
+            .collect::<Vec<_>>();
+        let mut next = Some(anchor);
+        while let Some(cursor) = next {
+            let page = reopened.page(3, Some(&cursor)).await.unwrap();
+            observed.extend(page.events.into_iter().map(|event| event.target));
+            next = page.next_cursor;
+        }
+        assert_eq!(observed, expected);
+    }
+
+    #[tokio::test]
+    async fn malformed_forged_and_expired_cursor_are_distinguished() {
+        let dir = Fixture::new();
+        let log = AuditLog::with_limits(dir.path(), 512, 1).unwrap();
+        for index in 0..4 {
+            log.record_checked(&event(index)).await.unwrap();
+        }
+        assert!(matches!(
+            log.page(0, None).await,
+            Err(AuditPageError::InvalidLimit)
+        ));
+        assert!(matches!(
+            log.page(201, None).await,
+            Err(AuditPageError::InvalidLimit)
+        ));
+        assert!(matches!(
+            log.page(1, Some("../../secret")).await,
+            Err(AuditPageError::InvalidCursor)
+        ));
+        let anchor = log.page(1, None).await.unwrap().next_cursor.unwrap();
+        let mut forged = anchor.clone();
+        let last = forged.pop().unwrap();
+        forged.push(if last == 'a' { 'b' } else { 'a' });
+        assert!(matches!(
+            log.page(1, Some(&forged)).await,
+            Err(AuditPageError::ExpiredCursor)
+        ));
+        let mut offset = AuditCursor::parse(&anchor).unwrap();
+        offset.offset += 1;
+        assert!(matches!(
+            log.page(1, Some(&offset.encode())).await,
+            Err(AuditPageError::ExpiredCursor)
+        ));
+        for index in 4..20 {
+            log.record_checked(&event(index)).await.unwrap();
+        }
+        assert!(matches!(
+            log.page(1, Some(&anchor)).await,
+            Err(AuditPageError::ExpiredCursor)
+        ));
+    }
+
+    #[tokio::test]
+    async fn reverse_page_skips_malformed_oversized_torn_and_minimizes_old_events() {
+        let dir = Fixture::new();
+        let secret = "PRIVATE_LEGACY_SECRET";
+        let mut legacy = event(2);
+        legacy.detail = Some(secret.into());
+        let mut contents = line(&event(1));
+        contents.extend(b"invalid JSON\n\xff\xfe\n");
+        contents.extend(vec![b'x'; MAX_LINE_BYTES * 3]);
+        contents.push(b'\n');
+        contents.extend(line(&legacy));
+        contents.extend(b"{\"torn\":");
+        write_private(&dir.path(), &contents);
+        let log = AuditLog::with_limits(dir.path(), 64 * 1024, 2).unwrap();
+        let first = log.page(1, None).await.unwrap();
+        assert_eq!(first.events[0].target, "cell-002");
+        assert_eq!(first.events[0].detail.as_deref(), Some("details omitted"));
+        let serialized = serde_json::to_string(&first).unwrap();
+        assert!(!serialized.contains(secret));
+        let next = log.page(1, first.next_cursor.as_deref()).await.unwrap();
+        assert_eq!(next.events[0].target, "cell-001");
+        assert!(next.next_cursor.is_none());
+        assert!(matches!(
+            log.read_page(1, None, 8),
+            Err(AuditPageError::ScanLimit)
+        ));
+    }
+
+    #[tokio::test]
+    async fn page_respects_legacy_scan_floor_and_compaction_invalidates_anchors() {
+        let dir = Fixture::new();
+        let mut contents = Vec::new();
+        for index in 0..12 {
+            contents.extend(line(&event(index)));
+        }
+        write_private(&dir.path(), &contents);
+        let log = AuditLog::with_limits(dir.path(), 512, 1).unwrap();
+        let newest = log.page(1, None).await.unwrap();
+        assert_eq!(newest.events[0].target, "cell-011");
+        let anchor = newest.next_cursor.unwrap();
+        log.prepare().await.unwrap();
+        assert!(matches!(
+            log.page(1, Some(&anchor)).await,
+            Err(AuditPageError::ExpiredCursor)
+        ));
+        let compacted = log.page(200, None).await.unwrap();
+        assert_eq!(compacted.events[0].target, "cell-011");
+        assert!(compacted.events.len() < 12);
+    }
+
+    #[tokio::test]
+    async fn page_reports_unsafe_storage_instead_of_silent_empty() {
+        let dir = Fixture::new();
+        let victim = dir.0.join("victim");
+        write_private(&victim, b"private");
+        let log = AuditLog::new(dir.path());
+        assert!(log.page(200, None).await.unwrap().events.is_empty());
+        write_private(&dir.path(), &line(&event(1)));
+        symlink(&victim, dir.0.join("audit.jsonl.1")).unwrap();
+        assert!(matches!(
+            log.page(200, None).await,
+            Err(AuditPageError::Read(_))
+        ));
+        assert_eq!(fs::read(victim).unwrap(), b"private");
     }
 }

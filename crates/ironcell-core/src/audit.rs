@@ -26,6 +26,14 @@ pub struct AuditEvent {
     pub detail: Option<String>,
 }
 
+/// A bounded, newest-first page of durable local audit history.
+/// The opaque continuation cursor may expire when retention removes its anchor.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditPage {
+    pub events: Vec<AuditEvent>,
+    pub next_cursor: Option<String>,
+}
+
 impl AuditEvent {
     #[must_use]
     pub fn new(

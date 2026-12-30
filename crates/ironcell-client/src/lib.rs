@@ -11,7 +11,7 @@ use ironcell_core::management::{MaintenanceStatus, MaintenanceRequest, SnapshotM
 use ironcell_core::metrics::NodeMetrics;
 use ironcell_core::diagnostics::NodeDiagnostics;
 use ironcell_core::{
-    AuditEvent, BatchDeployRequest, BatchDeployResponse, CellInfo, ContainerInfo,
+    AuditEvent, AuditPage, BatchDeployRequest, BatchDeployResponse, CellInfo, ContainerInfo,
     CreateCellRequest, DeployContainerRequest, GuestContainerSummary, GuestLogsResponse,
     GuestRunRequest, HealthResponse, NodeStatus, PortForwardRule, TokenRotateResponse,
 };
@@ -173,6 +173,21 @@ impl ApiClient {
             Option::<&()>::None,
         )
         .await
+    }
+
+    /// One bounded, structured audit export page. The cursor is an opaque
+    /// value returned by the daemon, never a path or arbitrary query string.
+    pub async fn audit_page(&self, limit: usize, before: Option<&str>) -> Result<AuditPage> {
+        if !(1..=200).contains(&limit) { bail!("audit page limit must be 1..=200"); }
+        let mut path = format!("/v1/audit/page?limit={limit}");
+        if let Some(cursor) = before {
+            if cursor.is_empty() || cursor.len() > 256
+                || !cursor.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            { bail!("invalid audit cursor"); }
+            path.push_str("&before=");
+            path.push_str(cursor);
+        }
+        self.request("GET", &path, Option::<&()>::None).await
     }
 
     pub async fn rotate_token(&self) -> Result<TokenRotateResponse> {

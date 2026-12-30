@@ -47,6 +47,7 @@ All management interfaces (`ironcellctl`, `ironcell-tui`, and remote host client
 | `GET` | `/v1/containers/{name}/logs` | Operator | Tail last 200 log lines from the guest container. |
 | `GET` | `/v1/ports` | Viewer | List active/pending automatic `nftables` DNAT port-forwarding rules. |
 | `GET` | `/v1/audit?limit=50` | Admin | Return recent structured audit events across retained rotations (newest appended first, 1–500); see [audit retention/privacy](AUDIT.md). |
+| `GET` | `/v1/audit/page?limit=100&before=<cursor>` | Admin | Bounded newest-first operation history/export page (`events`, nullable `next_cursor`; omit `before` for first page; 1–200 events). Cursor expiry returns 410, unsafe storage/scan limit 503. |
 | `POST` | `/v1/auth/rotate` | Admin | Generate new 256-bit token, invalidate previous token, delete bootstrap file. |
 | `POST` | `/v1/auth/credentials` | Admin | Issue one finite-lived bearer credential. Returns the plaintext token once (`201`). |
 | `GET` | `/v1/auth/credentials` | Admin | List credential metadata and expiry, never tokens or hashes. |

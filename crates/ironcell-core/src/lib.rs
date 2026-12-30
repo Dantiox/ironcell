@@ -14,7 +14,7 @@ pub mod placement;
 pub mod types;
 pub mod validate;
 
-pub use audit::{AuditEvent, AuditOutcome};
+pub use audit::{AuditEvent, AuditOutcome, AuditPage};
 pub use auth::{generate_token, hash_token, verify_token_hash};
 pub use config::{ApiConfig, AuthConfig, CapacityConfig, Config, NetworkConfig, PlacementConfig, RuntimeConfig, DEFAULT_API_PORT};
 pub use placement::{decide_placement, PlacementDecision, PlacementMode, PlacementReason};

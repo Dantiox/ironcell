@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! REST JSON API router, Bearer auth middleware, rate limiter, and state orchestration.
 
-use crate::audit::AuditLog;
+use crate::audit::{AuditLog, AuditPageError};
 use crate::network::{allocate_guest_ip, apply_port_forward, remove_port_forward};
 use crate::vmm::{delete_cell_storage, probe_host_checks, start_microvm, stop_microvm};
 use axum::body::Body;
@@ -183,6 +183,7 @@ pub fn build_router(state: AppState, is_unix: bool) -> Router {
         .route("/v1/containers/{name}/logs", get(container_logs))
         .route("/v1/ports", get(list_ports))
         .route("/v1/audit", get(get_audit))
+        .route("/v1/audit/page", get(get_audit_page))
         .route("/v1/auth/rotate", post(rotate_token))
         .route("/v1/auth/credentials", get(credentials::list).post(credentials::issue))
         .route("/v1/auth/credentials/{id}", delete(credentials::revoke))
@@ -1158,6 +1159,44 @@ async fn get_audit(
     Json(state.audit.tail(q.limit).await)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuditPageQuery {
+    #[serde(default = "default_audit_page_limit")]
+    limit: usize,
+    before: Option<String>,
+}
+
+fn default_audit_page_limit() -> usize { 100 }
+
+async fn get_audit_page(
+    State(state): State<AppState>,
+    query: Result<Query<AuditPageQuery>, axum::extract::rejection::QueryRejection>,
+    req: axum::extract::Request,
+) -> Response {
+    let meta = meta_of(req.extensions());
+    let response = match query {
+        Err(_) => json_err(StatusCode::BAD_REQUEST, "invalid audit page query", &meta.request_id),
+        Ok(Query(q)) => match state.audit.page(q.limit, q.before.as_deref()).await {
+            Ok(page) => Json(page).into_response(),
+            Err(AuditPageError::InvalidLimit) => json_err(
+                StatusCode::BAD_REQUEST, "audit page limit must be 1..=200", &meta.request_id),
+            Err(AuditPageError::InvalidCursor) => json_err(
+                StatusCode::BAD_REQUEST, "invalid audit cursor", &meta.request_id),
+            Err(AuditPageError::ExpiredCursor) => json_err(
+                StatusCode::GONE, "audit cursor expired; start from newest events", &meta.request_id),
+            Err(AuditPageError::ScanLimit) => json_err(
+                StatusCode::SERVICE_UNAVAILABLE, "audit scan budget exhausted; operator attention required", &meta.request_id),
+            Err(AuditPageError::Read(error)) => {
+                warn!(kind = ?error.kind(), os_error = ?error.raw_os_error(),
+                    "audit page unavailable; operator attention required");
+                json_err(StatusCode::SERVICE_UNAVAILABLE, "audit storage unavailable", &meta.request_id)
+            }
+        },
+    };
+    ([(header::CACHE_CONTROL, "no-store")], response).into_response()
+}
+
 async fn rotate_token(
     State(state): State<AppState>,
     req: axum::extract::Request,
@@ -1359,6 +1398,51 @@ mod persistence_tests {
             &axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap()
         ).unwrap();
         (body["credential"]["id"].as_str().unwrap().to_string(), body["token"].as_str().unwrap().to_string())
+    }
+
+    #[tokio::test]
+    async fn real_router_audit_page_admin_only_bounds_and_cursor_errors() {
+        let dir = TestDir::new();
+        let state = fixture_state(&dir);
+        let app = build_router(state.clone(), true);
+        let (_, viewer) = issue_scoped(app.clone(), "fixture", "viewer", 3600).await;
+        let (_, operator) = issue_scoped(app.clone(), "fixture", "operator", 3600).await;
+        let (_, admin) = issue_scoped(app.clone(), "fixture", "admin", 3600).await;
+        for token in [&viewer, &operator] {
+            assert_eq!(call(app.clone(), "GET", "/v1/audit/page", Some(token), "").await.status(), StatusCode::FORBIDDEN);
+        }
+        assert_eq!(call(app.clone(), "GET", "/v1/audit/page", None, "").await.status(), StatusCode::UNAUTHORIZED);
+
+        state.audit.record(&AuditEvent::new(AuditEvent::fresh_request_id(), "system", "local",
+            "cell.start", "page-marker", AuditOutcome::Failure, Some("PRIVATE_DETAIL".into()))).await;
+        let response = call(app.clone(), "GET", "/v1/audit/page?limit=1", Some(&admin), "").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        assert!(!std::str::from_utf8(&bytes).unwrap().contains("PRIVATE_DETAIL"));
+        let first: ironcell_core::AuditPage = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(first.events.len(), 1);
+        assert_eq!(first.events[0].target, "page-marker");
+        let before = first.next_cursor.unwrap();
+        let response = call(app.clone(), "GET", &format!("/v1/audit/page?limit=1&before={before}"), Some(&admin), "").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let older: ironcell_core::AuditPage = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap()
+        ).unwrap();
+        assert_eq!(older.events.len(), 1);
+        assert_ne!(older.events[0].request_id, first.events[0].request_id);
+
+        for query in ["limit=0", "limit=201", "limit=SECRET_QUERY", "before=bad", "unexpected=SECRET_QUERY"] {
+            let response = call(app.clone(), "GET", &format!("/v1/audit/page?{query}"), Some(&admin), "").await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            let body = axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            assert!(!std::str::from_utf8(&body).unwrap().contains("SECRET_QUERY"));
+        }
+        let missing = format!("v1.{}.{}.{}", "0".repeat(64), "0".repeat(16), "0".repeat(64));
+        assert_eq!(call(app.clone(), "GET", &format!("/v1/audit/page?before={missing}"), Some(&admin), "").await.status(), StatusCode::GONE);
+        std::fs::set_permissions(&state.cfg.audit_log_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(call(app, "GET", "/v1/audit/page", Some(&admin), "").await.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]

@@ -43,6 +43,22 @@ class HeldCandidate(unittest.TestCase):
         with unittest.mock.patch.dict("os.environ", {}, clear=True):
             with self.assertRaises(RuntimeError):
                 fixture.guarded()
+        # No network or daemon: test that the actor's explicit bearer is
+        # attached to the fixed Unix API, not implicit local trust.
+        conn = unittest.mock.Mock()
+        conn.getresponse.return_value.status = 200
+        conn.getresponse.return_value.read.return_value = b"[]"
+        token = "ic_" + "b" * 64
+        with unittest.mock.patch.object(fixture, "UnixConnection", return_value=conn), \
+                unittest.mock.patch.object(fixture, "API_TOKEN", token):
+            self.assertEqual(fixture.api("GET", "/v1/cells"), [])
+        conn.request.assert_called_once_with("GET", "/v1/cells", body=None,
+            headers={"Content-Type": "application/json", "Authorization": "Bearer " + token})
+        with unittest.mock.patch.object(fixture, "API_TOKEN", None), \
+                unittest.mock.patch.object(fixture, "UnixConnection") as no_call:
+            with self.assertRaises(RuntimeError):
+                fixture.api("GET", "/v1/cells")
+            no_call.assert_not_called()
         item = fixture.request()
         self.assertEqual(item["ports"], [{"host_port": 23001, "container_port": 3001, "protocol": "tcp"}])
         self.assertNotIn("env", item)

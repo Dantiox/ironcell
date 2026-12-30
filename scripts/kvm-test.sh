@@ -3,16 +3,29 @@
 set -euo pipefail
 test "${GITHUB_ACTIONS:-}" = true
 test ! -e /var/lib/ironcell
+stateful_candidate="${IRONCELL_KVM_STATEFUL_ACCEPTANCE:-}"
+if [[ -n "$stateful_candidate" ]]; then
+  test "$stateful_candidate" = uptime-kuma
+  test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+  test "${GITHUB_EVENT_NAME:-}" = workflow_dispatch
+  test "${IRONCELL_KVM_CANDIDATE_PYTHON:-}" != ""
+  [[ "$IRONCELL_KVM_CANDIDATE_PYTHON" = /*/ironcell-kuma-venv/bin/python ]]
+  test -x "$IRONCELL_KVM_CANDIDATE_PYTHON"
+  test "${IRONCELL_KVM_CANDIDATE_BROWSER:-}" = /usr/bin/google-chrome
+  test -x "$IRONCELL_KVM_CANDIDATE_BROWSER"
+fi
 # Timing is optional for manual test reproduction, but the workflow always
 # supplies the artifact path and exact CI identity. Publish only after every
 # existing real workload and cleanup assertion has passed.
 benchmark_log=""
 volume_fixture_dir=""
+candidate_home=""
 daemon=""
 cleanup() {
   if [[ -n "$daemon" ]]; then kill "$daemon" 2>/dev/null || true; fi
   if [[ -n "$benchmark_log" ]]; then rm -f -- "$benchmark_log"; fi
   if [[ -n "$volume_fixture_dir" ]]; then rm -rf -- "$volume_fixture_dir"; fi
+  if [[ -n "$candidate_home" ]]; then rm -rf -- "$candidate_home"; fi
 }
 trap cleanup EXIT
 if [[ -n "${IRONCELL_KVM_BENCHMARK_PATH:-}" ]]; then
@@ -434,4 +447,38 @@ if [[ -n "$benchmark_log" ]]; then
     --run-attempt "$IRONCELL_KVM_BENCHMARK_RUN_ATTEMPT" \
     --guest-dir dist/guest --containerfile Containerfile \
     --timings "$benchmark_log" --report "$IRONCELL_KVM_BENCHMARK_PATH"
+fi
+
+# The optional stateful app runs only after the normal KVM timing artifact
+# is complete. Its failure is a required workflow failure, but it does not
+# overwrite or invalidate that independent normal KVM observation.
+if [[ "$stateful_candidate" == uptime-kuma ]]; then
+  ctl status | jq -e '.cells_total == 0 and .containers_total == 0 and .port_forwards_total == 0' >/dev/null
+  grep -qx 'trust_unix_socket = false' /etc/ironcell/config.toml
+  candidate_home=$(mktemp -d /tmp/ironcell-kuma-browser.XXXXXX)
+  # API authenticates with the fixture daemon bootstrap bearer over its
+  # protected Unix socket. Chrome runs only in the isolated peer namespace, with no
+  # inherited proxies/debug settings or browser downloads. No raw browser
+  # exceptions, app logs, response data or generated credentials escape.
+  if ! (
+    ulimit -c 0
+    timeout 900 ip netns exec client env -i \
+      PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME="$candidate_home" TMPDIR="$candidate_home" \
+      LANG=C.UTF-8 LC_ALL=C.UTF-8 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted \
+      GITHUB_EVENT_NAME=workflow_dispatch IRONCELL_KVM_STATEFUL_ACCEPTANCE=uptime-kuma \
+      IRONCELL_KVM_CANDIDATE_BROWSER="$IRONCELL_KVM_CANDIDATE_BROWSER" \
+      PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
+      "$IRONCELL_KVM_CANDIDATE_PYTHON" -B scripts/kvm-uptime-kuma-candidate.py
+  ) 2>/dev/null | grep -Ex 'Uptime Kuma dedicated KVM acceptance completed|HOLD: Uptime Kuma acceptance failed at (preflight|checked initial deployment|private first-admin setup and monitor|stopped snapshot and nonroot disk ownership|fresh-context login and stop/start persistence|same-cell snapshot restore|delete/recreate owner pin and volume persistence|disposable teardown)'; then
+    echo "HOLD: dedicated Uptime Kuma fixture failed (raw diagnostics withheld)" >&2
+    exit 1
+  fi
+  ctl status 2>/dev/null | jq -e '.cells_total == 0 and .containers_total == 0 and .port_forwards_total == 0' >/dev/null 2>&1
+  test ! -e /var/lib/ironcell/vms/iso-uptime-kuma
+  test ! -e /run/ironcell/vms/iso-uptime-kuma.sock
+  test ! -e /var/lib/ironcell/snapshots/iso-uptime-kuma/kuma-before
+  if nft list chain inet ironcell prerouting | grep -q 'dport 23001 '; then
+    echo "HOLD: Uptime Kuma left a stale DNAT rule" >&2
+    exit 1
+  fi
 fi

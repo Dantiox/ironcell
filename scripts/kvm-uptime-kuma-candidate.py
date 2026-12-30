@@ -12,6 +12,7 @@ import os
 import re
 import secrets
 import socket
+import stat
 import subprocess
 import threading
 import time
@@ -28,6 +29,8 @@ APP = "http://192.0.2.1:23001"
 PEER = "192.0.2.2"
 PEER_PORT = 38081
 SOCKET = "/run/ironcell/api.sock"
+TOKEN_FILE = Path("/etc/ironcell/auth/bootstrap-token")
+API_TOKEN = None
 STAGE = "preflight"
 
 
@@ -38,6 +41,10 @@ def require(condition):
 
 def guarded():
     require(os.environ.get("GITHUB_ACTIONS") == "true")
+    require(os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted")
+    require(os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch")
+    browser = os.environ.get("IRONCELL_KVM_CANDIDATE_BROWSER")
+    require(browser == "/usr/bin/google-chrome" and os.access(browser, os.X_OK))
     require(os.environ.get("IRONCELL_KVM_STATEFUL_ACCEPTANCE") == NAME)
     require(os.geteuid() == 0)
     require(os.readlink("/proc/self/ns/net") != os.readlink("/proc/1/ns/net"))
@@ -56,11 +63,26 @@ class UnixConnection(http.client.HTTPConnection):
         self.sock.connect(SOCKET)
 
 
+def load_api_token(path=TOKEN_FILE):
+    # The default CI config denies implicit local Unix admin. Use exactly
+    # the fixture daemon's bootstrap bearer, in process memory only, for
+    # both the actor-bound plan and apply; never pass it to the browser.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        metadata = os.fstat(stream.fileno())
+        require(stat.S_ISREG(metadata.st_mode) and metadata.st_uid == 0
+                and metadata.st_mode & 0o077 == 0 and metadata.st_nlink == 1)
+        token = stream.read(80).strip()
+    require(re.fullmatch(rb"ic_[0-9a-f]{64}", token))
+    return token.decode("ascii")
+
+
 def api(method, path, body=None, statuses=(200,)):
+    require(API_TOKEN is not None)
     conn = UnixConnection("localhost", timeout=600)
     try:
         conn.request(method, path, body=None if body is None else json.dumps(body),
-                     headers={"Content-Type": "application/json"})
+                     headers={"Content-Type": "application/json", "Authorization": "Bearer " + API_TOKEN})
         response = conn.getresponse()
         data = response.read(1024 * 1024 + 1)
         require(len(data) <= 1024 * 1024)
@@ -228,8 +250,9 @@ def check_monitor(page, first, absent=None):
 
 
 def run():
-    global STAGE
+    global STAGE, API_TOKEN
     guarded()
+    API_TOKEN = load_api_token()
     for path in ("/v1/cells", "/v1/containers", "/v1/ports"):
         require(api("GET", path) == [])
     item = request()
@@ -238,7 +261,10 @@ def run():
     first, second = "kuma-" + secrets.token_hex(8), "kuma-" + secrets.token_hex(8)
     from playwright.sync_api import sync_playwright
     with Peer((first, second)) as peer, sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=True)
+        browser = pw.chromium.launch(
+            headless=True, executable_path=os.environ["IRONCELL_KVM_CANDIDATE_BROWSER"],
+            chromium_sandbox=False, args=["--disable-background-networking"],
+        )
         try:
             STAGE = "checked initial deployment"
             checked_create(item, True)

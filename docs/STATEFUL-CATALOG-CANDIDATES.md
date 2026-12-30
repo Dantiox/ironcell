@@ -159,9 +159,28 @@ pull, browser setup, private peer reachability, actual file ownership
 or app persistence has been performed.** The versioned selectors and
 networking must be confirmed by the dedicated acceptance run; failure
 means the candidate remains held, not that privileges may be widened.
-No workflow or shipping store card invokes this fixture. On a
-disposable failure, leave the state for runner teardown and record only
-the fixed failed stage, never raw browser errors or credentials.
+The KVM workflow exposes this held fixture only on a manual
+workflow_dispatch with stateful_candidate=true. Push and ordinary
+manual runs do not invoke it or fetch its image. The opt-in job requires
+the GitHub-hosted Ubuntu amd64 runner. On that runner only, a temporary
+Python venv installs exact Playwright 1.58.0, pyee 13.0.0, greenlet 3.3.0
+and typing-extensions 4.15.0 wheels; no source builds or browser download
+are permitted. Playwright launches the runner's already installed
+/usr/bin/google-chrome without Chromium sandboxing only inside the
+existing disposable isolated client namespace. The native browser
+version is logged before any app setup. The protected local daemon Unix
+socket uses the disposable daemon bootstrap bearer for the same admin
+actor on checked plan and apply; implicit Unix trust stays disabled.
+The bearer is read into Python memory from its owner-only file and not
+passed to the app/browser, process arguments, or environment. Existing
+network and management authentication policies remain unchanged.
+The normal KVM timing JSON is written before the fixture and verified
+independently, even if the opted-in fixture fails. A successful candidate
+summary requires the full fixture and post-cleanup inventory checks.
+No shipping store card invokes this fixture. On a disposable failure,
+leave state for runner teardown; raw logs and browser output are withheld
+for the entire opted-in run. Only fixed stage/result lines are emitted,
+never app credentials or raw response payloads.
 
 For a real manual installation, the first app admin setup must occur
 on a private trusted network (or via an independently configured HTTPS

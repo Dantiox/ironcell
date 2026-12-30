@@ -3,12 +3,20 @@ on:
   push:
     branches: [fix/alpha-first-boot, beta, feat/ironcell-roadmap]
   workflow_dispatch:
+    inputs:
+      stateful_candidate:
+        description: "Opt in to held Uptime Kuma KVM acceptance (disposable runner only)"
+        required: false
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
   integration:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.stateful_candidate && 45 || 25 }}
+    env:
+      IRONCELL_KVM_STATEFUL_ACCEPTANCE: ${{ github.event_name == 'workflow_dispatch' && inputs.stateful_candidate && 'uptime-kuma' || '' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -89,17 +97,48 @@ jobs:
             dist/guest/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 7
+      - name: Verify held stateful candidate input (offline)
+        run: python3 -B scripts/test-stateful-catalog-candidate.py target/debug/ironcellctl
+      - name: Provision opt-in app test browser driver
+        if: github.event_name == 'workflow_dispatch' && inputs.stateful_candidate
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test -x /usr/bin/google-chrome
+          /usr/bin/google-chrome --version
+          test "$(uname -m)" = x86_64
+          # Runner-only isolated dependencies; no browser downloads. Pin all
+          # runtime wheels and fail rather than build packages from source.
+          /usr/bin/python3 -m venv "$RUNNER_TEMP/ironcell-kuma-venv"
+          "$RUNNER_TEMP/ironcell-kuma-venv/bin/python" -m pip --isolated install \
+            --disable-pip-version-check --no-cache-dir --only-binary=:all: --no-deps \
+            --index-url https://pypi.org/simple \
+            playwright==1.58.0 pyee==13.0.0 greenlet==3.3.0 typing-extensions==4.15.0
+          "$RUNNER_TEMP/ironcell-kuma-venv/bin/python" -m pip check
       - name: Boot microVMs and test workloads
+        id: kvm
         run: |
           benchmark_dir="$RUNNER_TEMP/ironcell-kvm-benchmark-$GITHUB_RUN_ATTEMPT"
           mkdir -m 700 "$benchmark_dir"
-          sudo env GITHUB_ACTIONS=true \
+          deadline=900
+          if [[ "$IRONCELL_KVM_STATEFUL_ACCEPTANCE" == uptime-kuma ]]; then
+            test "$RUNNER_ENVIRONMENT" = github-hosted
+            test "$GITHUB_EVENT_NAME" = workflow_dispatch
+            deadline=1800
+          fi
+          sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" \
+            IRONCELL_KVM_STATEFUL_ACCEPTANCE="$IRONCELL_KVM_STATEFUL_ACCEPTANCE" \
+            IRONCELL_KVM_CANDIDATE_PYTHON="$RUNNER_TEMP/ironcell-kuma-venv/bin/python" \
+            IRONCELL_KVM_CANDIDATE_BROWSER=/usr/bin/google-chrome \
             IRONCELL_KVM_BENCHMARK_PATH="$benchmark_dir/report.json" \
             IRONCELL_KVM_BENCHMARK_SOURCE_COMMIT="$GITHUB_SHA" \
             IRONCELL_KVM_BENCHMARK_RUN_ID="$GITHUB_RUN_ID" \
             IRONCELL_KVM_BENCHMARK_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
-            timeout 900 bash scripts/kvm-test.sh
+            timeout "$deadline" bash scripts/kvm-test.sh
       - name: Validate KVM timing evidence independently
+        id: timing_evidence
+        if: ${{ !cancelled() && (steps.kvm.outcome == 'success' || steps.kvm.outcome == 'failure') }}
         run: |
           python3 -B scripts/kvm-benchmark.py verify \
             --source-commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" \
@@ -107,6 +146,7 @@ jobs:
             --containerfile Containerfile \
             --report "$RUNNER_TEMP/ironcell-kvm-benchmark-$GITHUB_RUN_ATTEMPT/report.json"
       - name: Upload complete KVM timing evidence
+        if: ${{ !cancelled() && steps.timing_evidence.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: kvm-benchmark-attempt-${{ github.run_attempt }}
@@ -114,6 +154,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
       - name: Summarize verified behavior
+        if: ${{ !cancelled() && steps.timing_evidence.outcome == 'success' }}
         run: |
           cat >>"$GITHUB_STEP_SUMMARY" <<'EOF'
           ### IronCell on amd64 KVM
@@ -131,8 +172,19 @@ jobs:
           The complete KVM timing artifact records one observation per verified command/probe window;
           cache/network conditions are uncontrolled. It is not a VMM-only benchmark or an SLO.
           EOF
+      - name: Summarize opted-in candidate acceptance
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.stateful_candidate && steps.kvm.outcome == 'success' }}
+        run: |
+          cat >>"$GITHUB_STEP_SUMMARY" <<'EOF'
+          ### Held Uptime Kuma candidate: dedicated acceptance passed
+          - The exact pinned amd64 image completed first-admin setup, non-root database ownership, stop/start and snapshot restore, owner-pinned workload recreation, and disposable teardown.
+          - This is a candidate-specific KVM result, not a released catalog entry or installed ISO test.
+          EOF
+      - name: Report opted-in candidate failure without raw logs
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.stateful_candidate && steps.kvm.outcome != 'success' }}
+        run: echo 'Held Uptime Kuma candidate did not complete; no acceptance claim.' >>"$GITHUB_STEP_SUMMARY"
       - name: Collect diagnostic logs
-        if: always()
+        if: ${{ always() && !(github.event_name == 'workflow_dispatch' && inputs.stateful_candidate) }}
         run: |
           mkdir -p diagnostics
           sudo bash -c '
@@ -147,7 +199,7 @@ jobs:
             tail -30 "$f"
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: always()
+        if: ${{ always() && !(github.event_name == 'workflow_dispatch' && inputs.stateful_candidate) }}
         with:
           name: kvm-diagnostics
           path: diagnostics/

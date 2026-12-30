@@ -453,3 +453,44 @@ separate recovery step can the exact two-file bundle be validated
 using `snapshot verify` and `snapshot plan-import` with independently
 trusted disk and manifest digests. Neither command authorizes portable
 import or replacing a target disk.
+
+
+## Disposable recipient recovery regression
+
+The workspace CLI integration test now executes a real synthetic
+recipient recovery using GnuPG. On a trusted Linux developer/CI system
+with GnuPG 2.4+ supporting the encryption mode and GNU tar:
+
+~~~sh
+cargo build --locked -p ironcell-ctl
+python3 -B scripts/test-encrypted-backup-recovery.py --cli target/debug/ironcellctl
+# Also included in cargo test --workspace --locked.
+~~~
+
+This test takes no existing backup or key. It creates a new disposable
+RSA primary/encryption subkey only in a unique private temporary
+GNUPGHOME, exports its public key, and exercises the actual offline CLI
+encryption and ciphertext-only verification. The corresponding temporary
+recipient must successfully authenticate and decrypt the produced
+AES-256 OCB ciphertext; GnuPG's decryption status must identify the
+expected synthetic key and algorithm. An independent Python tar reader
+then verifies the exact two regular members in memory (including the
+logical bytes of a sparse synthetic disk), exact original manifest bytes,
+disk size and independently computed SHA-256. No archive member is
+extracted to disk, and no restore or target state is accessed.
+
+The regression rejects decryption without the private key, an altered
+ciphertext whose recomputed transport digest still passes framing checks,
+wrong disk contents, traversal/absolute member names, links, duplicate
+and extra members, and appended nonzero archives. Unauthenticated
+plaintext output is never parsed. The test stops only its temporary
+GnuPG agents and removes the private temp fixture. Existing user keyrings
+are never supplied or used.
+
+This is cryptographic interoperability and synthetic recovery evidence
+for the tested GnuPG version, **not verification of your actual recovery
+key, backup, off-node transfer or application-level restore**. The
+production CLI still does not import a private key, decrypt or extract
+an encrypted backup. Keep independent backup digest/key evidence and
+test recovery of your own data separately in the authorized trusted
+recipient environment.

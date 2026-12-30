@@ -322,6 +322,28 @@ fn actual_offline_encryption_uses_public_recipient_and_leaves_no_plaintext_stage
 }
 
 #[test]
+fn encrypted_backup_recovers_actual_disposable_recipient_and_logical_archive() {
+    // Separate recovery-side implementation and synthetic private key.
+    // The production CLI still accepts only public encryption recipients.
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/test-encrypted-backup-recovery.py");
+    let output = Command::new("/usr/bin/python3")
+        .arg("-B")
+        .arg(script)
+        .arg("--cli")
+        .arg(env!("CARGO_BIN_EXE_ironcellctl"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "synthetic encrypted recovery acceptance failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout)
+        .contains("PASS synthetic recipient AES-256 OCB decrypt"));
+}
+
+#[test]
 fn offline_import_plan_checks_claims_without_authorizing_or_mutating_restore() {
     let dir = TestDir::new();
     let bundle = dir.0.join("bundle");

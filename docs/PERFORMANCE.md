@@ -123,8 +123,64 @@ tests the command as a subprocess against temporary Unix/HTTPS fixtures
 OpenSSL is installed). It does not measure product hardware performance.
 
 This is a first measurement tool for IC-12/14, not an accepted capacity
-envelope. Real KVM cold/warm VMM boot, Podman deployment latency, idle
-memory/CPU per cell, sustained throughput, pressure/isolation under load,
-server-side histograms and latency regressions across fixed-hardware runs
-remain separate open work. No RTO/RPO or installed-node performance claim
-follows from running this sampler alone.
+envelope. Server-side [management API telemetry](METRICS.md) is a separate
+source with cumulative histogram buckets and process-lifetime counters.
+Repeated fixed-hardware latency regressions, VMM-only boot timing, idle
+memory/CPU per cell, sustained throughput and pressure/isolation under load
+remain open. No RTO/RPO or installed-node performance claim follows from
+running this sampler alone.
+
+## KVM CI acceptance timings
+
+The dedicated KVM workflow now records the existing real microVM workload
+acceptance, not a synthetic workload substitute. On successful execution
+and teardown, GitHub Actions uploads
+`kvm-benchmark-attempt-<run_attempt>/report.json` (30-day retention).
+The report is independently checked against the exact run ID, attempt,
+source commit, pinned Cloud Hypervisor evidence and actual guest build
+manifest before upload. Maximum report size is 32 KiB. It records
+bounded runner OS/kernel, CPU and memory metadata, fixed workload conditions
+and thirteen monotonic duration windows, without credentials, node addresses,
+raw output or absolute clock values.
+
+| Case | What the measured interval includes |
+| --- | --- |
+| Fresh stack | Four Podman workload requests/three cells from empty inventory, CLI/API return; paired verification through guest inventory, deliberate pause, HTTP/Redis/PostgreSQL and denied unpublished ingress. |
+| Existing stopped disk | PostgreSQL cell start through API return; paired verification through readiness and retained query value. |
+| Offline snapshot restore | Confirmed restore/checksum and disk I/O. |
+| Restored stopped disk | PostgreSQL cell start through API return; paired verification through readiness and restored query value. |
+| Running stack replay | Same manifest CLI/API result; paired verification through existing inventory, publications and retained DB value. |
+| Store plan | Read-only authenticated empty-inventory preview and no-mutation checks. |
+| Fresh store | Isolated NGINX preset deployment through API return; paired verification through actual HTTP over peer DNAT. |
+| Store cleanup | Deletion through empty inventory and removal of the publication rule. |
+
+All windows measure elapsed monotonic time at shell command/probe
+boundaries, including client/sampling overhead, retries, assertions and
+any deliberate waits within the selected window. API return is not external
+readiness; paired windows share a start, so must not be added together.
+Fresh inventory does not imply a cold registry or host page cache; an
+existing disk does not imply a warm cache. Workload image tags are recorded
+as requested, not their resolved digests, and registry/network/cache
+conditions are uncontrolled. The Ubuntu runner is not an IronCell
+installed-ISO appliance.
+
+To validate a downloaded report, independently obtain the run metadata,
+guest evidence, complete guest assets and matching source checkout, then
+use the validator exactly as the workflow does:
+
+~~~sh
+python3 -B scripts/kvm-benchmark.py verify \
+  --source-commit "$REVIEWED_SOURCE_COMMIT" \
+  --run-id "$REVIEWED_RUN_ID" --run-attempt "$REVIEWED_RUN_ATTEMPT" \
+  --guest-dir dist/guest --containerfile Containerfile \
+  --report report.json
+~~~
+
+`python3 -B scripts/test-kvm-benchmark.py` covers the report contract and
+failure paths with bounded synthetic fixtures. A passing fixture is not a
+real KVM run; actual timing artifact evidence remains pending the first
+successful workflow run with this instrumentation. Each case contributes
+one observation, not an empirical distribution, p95/p99, SLO or capacity
+claim. Retain complete reports together with run outcomes, use multiple
+controlled repeated samples on fixed hardware and measure idle and loaded
+resource consumption separately before publishing comparative results.

@@ -33,7 +33,11 @@ jobs:
         run: |
           cargo build --locked --workspace
           cargo test --locked --workspace
-          python3 scripts/smoke-api.py
+          # GitHub's Ubuntu runners can restrict unprivileged user namespaces.
+          # Keep the actual daemon/firewall smoke test in a disposable netns.
+          sudo apt-get update -qq
+          sudo apt-get install -y nftables iproute2
+          sudo unshare -n env IRONCELL_OUTER_NETNS="$(readlink /proc/self/ns/net)" python3 scripts/smoke-api.py
       - name: Prepare Cloud Hypervisor and Fedora guest
         run: |
           sudo apt-get update -qq
@@ -73,7 +77,11 @@ jobs:
               tail -c 100000 "$f" | sed -E "s/(ironcell.token_hash=|ic_)[a-fA-F0-9]{64}/[redacted]/g" > "diagnostics/$(basename "$(dirname "$f")")-$(basename "$f")"
             done'
           sudo nft list table inet ironcell >diagnostics/nft.txt || true
-          for f in diagnostics/*.log; do echo "$f"; tail -30 "$f"; done
+          for f in diagnostics/*.log; do
+            test -f "$f" || continue
+            echo "$f"
+            tail -30 "$f"
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:

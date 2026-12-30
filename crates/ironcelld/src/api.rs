@@ -423,6 +423,8 @@ pub fn build_router(state: AppState, is_unix: bool) -> Router {
         .route("/v1/containers/batch", post(deploy_batch))
         .route("/v1/containers/plan", post(stack_plan::preview))
         .route("/v1/containers/apply", post(stack_plan::apply))
+        .route("/v1/catalog/uptime-kuma/plan", post(stack_plan::catalog_preview))
+        .route("/v1/catalog/uptime-kuma/apply", post(stack_plan::catalog_apply))
         .route("/v1/containers/{name}/stop", post(stop_container))
         .route("/v1/containers/{name}", delete(delete_container))
         .route("/v1/containers/{name}/logs", get(container_logs))
@@ -549,7 +551,7 @@ async fn auth_and_ratelimit(
     // sensitive, so it is never put into the URL. It does not enter the
     // mutation lock or maintenance gate.
     let preview = *req.method() == axum::http::Method::POST &&
-        req.extensions().get::<MatchedPath>().is_some_and(|p| p.as_str() == "/v1/containers/plan");
+        req.extensions().get::<MatchedPath>().is_some_and(|p| matches!(p.as_str(), "/v1/containers/plan" | "/v1/catalog/uptime-kuma/plan"));
     let mutation = !preview && !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD);
     let required = req.extensions().get::<MatchedPath>()
         .and_then(|path| required_role(req.method(), path.as_str()));
@@ -1872,6 +1874,82 @@ mod persistence_tests {
         assert_eq!(call(app.clone(), "POST", "/v1/maintenance", Some("fixture"), r#"{"enabled":false}"#).await.status(), StatusCode::CONFLICT);
         assert!(state.maintenance.read().await.enabled());
         assert_eq!(call(app, "POST", "/v1/os-update/check", Some("fixture"), "{}").await.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn kuma_catalog_actor_domain_fresh_and_orphan_guards() {
+        use ironcell_core::{catalog::KumaCatalogRequest, stack_plan::{PlanAction, StackPlan}};
+        let dir = TestDir::new();
+        let mut state = fixture_state(&dir);
+        Arc::make_mut(&mut state.cfg).runtime.run_dir = dir.0.join("fixture-run");
+        let app = build_router(state.clone(), false);
+        let (_, viewer) = issue_scoped(app.clone(), "fixture", "viewer", 3600).await;
+        let (_, operator) = issue_scoped(app.clone(), "fixture", "operator", 3600).await;
+        let body = r#"{"name":"uptime-kuma","host_port":null}"#;
+        let preview_path = "/v1/catalog/uptime-kuma/plan";
+        let apply_path = "/v1/catalog/uptime-kuma/apply";
+        async fn plan(app: Router, path: &str, body: &str) -> StackPlan {
+            let response = call(app, "POST", path, Some("fixture"), body).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 65536).await.unwrap()).unwrap()
+        }
+        let initial = serde_json::to_vec(&*state.store.read().await).unwrap();
+        assert_eq!(call(app.clone(), "POST", preview_path, None, body).await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(call(app.clone(), "POST", preview_path, Some(&viewer), body).await.status(), StatusCode::FORBIDDEN);
+        for bad in [r#"{"name":"x","image":"alpine"}"#, r#"{"name":"x","volumes":[]}"#, r#"{"name":"x","user":"0"}"#, r#"{"name":"x","host_port":3001,"host_port":null}"#] {
+            assert_eq!(call(app.clone(), "POST", preview_path, Some("fixture"), bad).await.status(), StatusCode::BAD_REQUEST);
+        }
+        let fresh = plan(app.clone(), preview_path, body).await;
+        assert_eq!(fresh.entries[0].action, PlanAction::Create);
+        assert_eq!(fresh.entries[0].creates_cell, Some(true));
+        let digest = fresh.plan_digest.unwrap();
+        let apply_body = serde_json::json!({"name":"uptime-kuma","host_port":null,"plan_digest":digest}).to_string();
+        assert_eq!(call(app.clone(), "POST", apply_path, Some(&viewer), &apply_body).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(call(app.clone(), "POST", apply_path, Some(&operator), &apply_body).await.status(), StatusCode::CONFLICT);
+        let changed = serde_json::json!({"name":"uptime-kuma","host_port":23001,"plan_digest":digest}).to_string();
+        assert_eq!(call(app.clone(), "POST", apply_path, Some("fixture"), &changed).await.status(), StatusCode::CONFLICT);
+        let workload = KumaCatalogRequest { name: "uptime-kuma".into(), host_port: None }.workload().unwrap();
+        let generic = serde_json::json!({"containers":[workload.clone()]}).to_string();
+        let generic_plan = plan(app.clone(), "/v1/containers/plan", &generic).await;
+        let generic_digest = generic_plan.plan_digest.unwrap();
+        assert_ne!(generic_digest, digest);
+        let foreign = serde_json::json!({"name":"uptime-kuma","host_port":null,"plan_digest":generic_digest}).to_string();
+        assert_eq!(call(app.clone(), "POST", apply_path, Some("fixture"), &foreign).await.status(), StatusCode::CONFLICT);
+        let foreign = serde_json::json!({"containers":[workload.clone()],"plan_digest":digest}).to_string();
+        assert_eq!(call(app.clone(), "POST", "/v1/containers/apply", Some("fixture"), &foreign).await.status(), StatusCode::CONFLICT);
+        let orphan = state.cfg.state_dir.join("vms/iso-uptime-kuma");
+        std::fs::create_dir_all(&orphan).unwrap();
+        std::fs::write(orphan.join("rootfs.ext4"), b"retained").unwrap();
+        assert_eq!(call(app.clone(), "POST", apply_path, Some("fixture"), &apply_body).await.status(), StatusCode::CONFLICT);
+        let blocked = plan(app.clone(), preview_path, body).await;
+        assert_eq!(blocked.entries[0].action, PlanAction::Conflict);
+        assert!(blocked.plan_digest.is_none());
+        assert_eq!(std::fs::read(orphan.join("rootfs.ext4")).unwrap(), b"retained");
+        assert_eq!(serde_json::to_vec(&*state.store.read().await).unwrap(), initial);
+        assert!(!state.cfg.runtime.run_dir.exists());
+        // Retained registered cell: same-owner manual stack plan may reuse
+        // the pinned data; dedicated catalog refuses even an eligible reuse.
+        {
+            let mut store = state.store.write().await;
+            store.schema_version = VOLUME_STATE_SCHEMA_VERSION;
+            store.cells.insert("iso-uptime-kuma".into(), CellInfo {
+                name: "iso-uptime-kuma".into(), kind: ironcell_core::CellKind::Isolated, state: CellState::Stopped,
+                vcpus: 2, memory_mib: 2048, reserved_memory_mib: 0, disk_gib: 8,
+                ip_address: Some("10.77.0.10".into()), socket_path: "unused".into(), pid: None, process_identity: None,
+                container_count: 0, pending_deployments: vec![], volume_owner: Some("uptime-kuma".into()), created_at: Utc::now(), last_error: None,
+            });
+        }
+        let manual = plan(app.clone(), "/v1/containers/plan", &generic).await;
+        assert_eq!(manual.entries[0].action, PlanAction::Create);
+        assert_eq!(manual.entries[0].creates_cell, Some(false));
+        let retained = plan(app.clone(), preview_path, body).await;
+        assert_eq!(retained.entries[0].action, PlanAction::Conflict);
+        assert_eq!(retained.entries[0].reason, "catalog requires a fresh isolated cell; retained data recovery is manual");
+        assert!(retained.plan_digest.is_none());
+        let forged = serde_json::json!({"name":"uptime-kuma","host_port":null,"plan_digest":manual.plan_digest}).to_string();
+        assert_eq!(call(app, "POST", apply_path, Some("fixture"), &forged).await.status(), StatusCode::CONFLICT);
+        assert_eq!(std::fs::read(orphan.join("rootfs.ext4")).unwrap(), b"retained");
     }
 
     #[tokio::test]

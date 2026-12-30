@@ -5,6 +5,7 @@
 pub mod audit;
 pub mod auth;
 pub mod capacity;
+pub mod catalog;
 pub mod config;
 pub mod credentials;
 pub mod diagnostics;

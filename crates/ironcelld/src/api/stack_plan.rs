@@ -15,6 +15,7 @@ use ironcell_core::{
     AuditEvent, AuditOutcome, BatchDeployRequest, CellInfo, CellState, Config, ContainerInfo,
     DeployContainerRequest, PortForwardRule,
     capacity::CellAllocation,
+    catalog::{KumaCatalogApply, KumaCatalogRequest},
     placement::decide_placement_with_reuse_filter,
     stack_plan::{
         ApplyAction, ApplyEntry, CheckedStackApply, CheckedStackApplyRequest, PlanAction,
@@ -98,6 +99,7 @@ fn fingerprint(
     cfg: &Config,
     store: &PersistedState,
     conditions: (bool, bool, u64),
+    catalog: bool,
 ) -> Option<String> {
     let mut mac = BoundedMac {
         ctx: ring::hmac::Context::with_key(key),
@@ -109,7 +111,7 @@ fn fingerprint(
     serde_json::to_writer(
         &mut mac,
         &(
-            "ironcell.checked-stack.v1",
+            if catalog { "ironcell.catalog.uptime-kuma.v1" } else { "ironcell.checked-stack.v1" },
             actor,
             body,
             cfg,
@@ -264,6 +266,7 @@ async fn current_plan(
     state: &AppState,
     actor: &str,
     items: &[DeployContainerRequest],
+    catalog: bool,
 ) -> Option<StackPlan> {
     let maintenance_enabled = state.maintenance.read().await.enabled();
     let persistence_healthy = !state.persistence_failed.load(Ordering::Acquire);
@@ -283,6 +286,7 @@ async fn current_plan(
                 persistence_healthy,
                 APPLY_EPOCH.load(Ordering::Acquire),
             ),
+            catalog,
         )
     });
     let entries = projected_entries(&state.cfg, &mut projected, items);
@@ -329,13 +333,73 @@ pub(super) async fn preview(State(state): State<AppState>, req: Request) -> Resp
             &meta.request_id,
         );
     }
-    let Some(plan) = current_plan(&state, &meta.actor, &body.containers).await else {
+    let Some(plan) = current_plan(&state, &meta.actor, &body.containers, false).await else {
         return json_err(
             StatusCode::SERVICE_UNAVAILABLE,
             "registered inventory exceeds bounded stack preview",
             &meta.request_id,
         );
     };
+    private_json(plan)
+}
+
+fn catalog_fresh(state: &AppState, plan: &StackPlan, name: &str) -> bool {
+    if plan.entries.len() != 1 {
+        return false;
+    }
+    let entry = &plan.entries[0];
+    if entry.action != PlanAction::Create || entry.name.as_deref() != Some(name)
+        || entry.registered_cell.is_some() || entry.registered_state.is_some()
+        || entry.pending_cell.is_some() || entry.creates_cell != Some(true) {
+        return false;
+    }
+    let Some(cell) = entry.proposed_cell.as_deref().filter(|n| validate_cell_name(n).is_ok()) else { return false; };
+    // A missing registry entry alone cannot prove that physical data is
+    // absent. A catalog create never claims a retained or uninspectable path.
+    [
+        state.cfg.state_dir.join("vms").join(cell),
+        state.cfg.state_dir.join("snapshots").join(cell),
+        state.cfg.runtime.run_dir.join(format!("{cell}.sock")),
+    ].iter().all(|path| {
+        let Some(parent) = path.parent() else { return false; };
+        match std::fs::symlink_metadata(parent) {
+            Ok(meta) if !meta.is_dir() => return false,
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return false,
+            _ => {}
+        }
+        matches!(std::fs::symlink_metadata(path), Err(ref error) if error.kind() == io::ErrorKind::NotFound)
+    })
+}
+
+async fn read_catalog_body(state: &AppState, req: Request) -> Option<axum::body::Bytes> {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        axum::body::to_bytes(req.into_body(), state.cfg.api.max_body_bytes.min(4096)),
+    ).await.ok()?.ok()
+}
+
+pub(super) async fn catalog_preview(State(state): State<AppState>, req: Request) -> Response {
+    let meta = meta_of(req.extensions());
+    let Some(body) = read_catalog_body(&state, req).await
+        .and_then(|b| parse_strict::<KumaCatalogRequest>(&b)) else {
+        return json_err(StatusCode::BAD_REQUEST, "invalid catalog request; values omitted", &meta.request_id);
+    };
+    let Ok(workload) = body.workload() else {
+        return json_err(StatusCode::BAD_REQUEST, "invalid catalog name or host port", &meta.request_id);
+    };
+    let Some(mut plan) = current_plan(&state, &meta.actor, &[workload], true).await else {
+        return json_err(StatusCode::SERVICE_UNAVAILABLE, "registered inventory exceeds bounded catalog preview", &meta.request_id);
+    };
+    if !catalog_fresh(&state, &plan, &body.name) {
+        plan.plan_digest = None;
+        if let Some(entry) = plan.entries.first_mut().filter(|e| matches!(e.action, PlanAction::Create | PlanAction::Match)) {
+            entry.action = PlanAction::Conflict;
+            entry.reason = "catalog requires a fresh isolated cell; retained data recovery is manual".into();
+        }
+    }
+    if plan.maintenance_enabled || !plan.persistence_healthy {
+        plan.plan_digest = None;
+    }
     private_json(plan)
 }
 
@@ -505,6 +569,24 @@ pub(super) async fn apply(State(state): State<AppState>, req: Request) -> Respon
             &meta.request_id,
         );
     };
+    apply_checked_request(&state, &meta, body, false).await
+}
+
+pub(super) async fn catalog_apply(State(state): State<AppState>, req: Request) -> Response {
+    let meta = meta_of(req.extensions());
+    let Some(body) = read_catalog_body(&state, req).await
+        .and_then(|b| parse_strict::<KumaCatalogApply>(&b)) else {
+        return json_err(StatusCode::BAD_REQUEST, "invalid catalog apply request; values omitted", &meta.request_id);
+    };
+    let Ok(workload) = (KumaCatalogRequest { name: body.name, host_port: body.host_port }).workload() else {
+        return json_err(StatusCode::BAD_REQUEST, "invalid catalog name or host port", &meta.request_id);
+    };
+    apply_checked_request(&state, &meta, CheckedStackApplyRequest {
+        plan_digest: body.plan_digest, containers: vec![workload],
+    }, true).await
+}
+
+async fn apply_checked_request(state: &AppState, meta: &RequestMeta, body: CheckedStackApplyRequest, catalog: bool) -> Response {
     if !valid_digest(&body.plan_digest) || !valid_manifest(&body.containers) {
         return json_err(
             StatusCode::BAD_REQUEST,
@@ -512,7 +594,7 @@ pub(super) async fn apply(State(state): State<AppState>, req: Request) -> Respon
             &meta.request_id,
         );
     }
-    let Some(plan) = current_plan(&state, &meta.actor, &body.containers).await else {
+    let Some(plan) = current_plan(state, &meta.actor, &body.containers, catalog).await else {
         return json_err(
             StatusCode::SERVICE_UNAVAILABLE,
             "registered inventory exceeds bounded checked apply",
@@ -529,6 +611,7 @@ pub(super) async fn apply(State(state): State<AppState>, req: Request) -> Respon
     if !equal_digest(digest, &body.plan_digest)
         || plan.maintenance_enabled
         || !plan.persistence_healthy
+        || catalog && !catalog_fresh(state, &plan, &body.containers[0].name)
         || plan
             .entries
             .iter()
@@ -559,7 +642,7 @@ pub(super) async fn apply(State(state): State<AppState>, req: Request) -> Respon
             &meta.request_id,
         );
     };
-    private_json(execute_checked(&state, body, plan, &meta).await)
+    private_json(execute_checked(state, body, plan, meta).await)
 }
 
 /// Copy only planner-relevant records and desired intent, never guest tokens.
@@ -892,6 +975,7 @@ mod checked_tests {
             &cfg,
             &store,
             conditions,
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -902,7 +986,8 @@ mod checked_tests {
                 &body.containers,
                 &cfg,
                 &store,
-                conditions
+                conditions,
+                false,
             )
             .unwrap()
         );
@@ -914,7 +999,8 @@ mod checked_tests {
                 &body.containers,
                 &cfg,
                 &store,
-                conditions
+                conditions,
+                false,
             )
             .unwrap()
         );
@@ -926,7 +1012,8 @@ mod checked_tests {
                 &body.containers,
                 &cfg,
                 &store,
-                conditions
+                conditions,
+                false,
             )
             .unwrap()
         );
@@ -938,7 +1025,8 @@ mod checked_tests {
                 &body.containers,
                 &cfg,
                 &store,
-                (false, true, 1)
+                (false, true, 1),
+                false,
             )
             .unwrap()
         );
@@ -954,7 +1042,8 @@ mod checked_tests {
                 &changed.containers,
                 &cfg,
                 &store,
-                conditions
+                conditions,
+                false,
             )
             .unwrap()
         );

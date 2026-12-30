@@ -121,7 +121,10 @@ options, labels or actual mount metadata. The offline
 static executable bytes and a temporary isolated Podman root/runroot.
 It checks actual Podman volume inspection and retained data bytes across
 container deletion/replacement without pulling any image or using
-network services. It is not a substitute for a real KVM data/recovery
-acceptance test with the new guest image. The web catalog deliberately
-does not offer stateful templates or claim application-level durability
-on the strength of this fixture alone.
+network services. Dedicated real KVM [run 52816722550](https://github.com/Dantiox/ironcell/actions/runs/52816722550)
+on commit `89179df` additionally verified retained named-volume bytes
+after workload recreation and microVM restart and cross-owner placement
+denial. This verifies the generic named-volume contract, not per-app
+initialization, database consistency, or volume-specific snapshot recovery.
+The web catalog deliberately does not offer stateful templates or claim
+application-level durability without the exact app's own acceptance gate.

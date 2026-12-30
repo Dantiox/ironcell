@@ -123,6 +123,8 @@ test("manual deployment requires isolated placement and retention confirmation; 
     assert.equal(post.opts.body.placement,"isolated");
     assert.ok(f.notices.some(item=>item.kind==="success"));
     assert.match(f.modalText.at(-1), /Удаление микроВМ уничтожает/);
+    assert.match(visible(byId(host,"container-volume-warning")), /схему v2/);
+    assert.match(f.modalText.at(-1), /откатом ОС через API блокируется/);
     const cellHost = await f.render("cells");
     assert.ok(nodes(cellHost).some(item=>item.attrs["data-volume-owner"]==="owner"));
     assert.ok(!visible(cellHost).includes("UNSAFE_OWNER"));
@@ -148,5 +150,7 @@ test("checked stack accepts exact validated volume manifest, blocks invalid clai
     assert.deepEqual(f.calls.map(c=>c.path),["/v1/containers/plan","/v1/containers/apply"]);
     assert.deepEqual(f.calls[1].opts.body,{plan_digest:"a".repeat(64),containers:[entry]});
     assert.match(f.modalText.at(-1),/Удаление микроВМ уничтожает/);
+    assert.match(visible(byId(host,"stack-volume-warning")),/схему v2/);
+    assert.match(f.modalText.at(-1),/откатом ОС через API блокируется/);
     assert.equal(byId(host,"stack-batch-status").attrs["data-state"],"result");
 });

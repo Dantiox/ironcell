@@ -139,6 +139,44 @@ with the real bootc command path, but fixture/browser verification is not
 a signed release, a real installed-node upgrade or an A→B→A reboot/rollback
 acceptance result. Those gates remain open.
 
+### Named-volume workloads
+
+In **Контейнеры** (Containers), optional guest-local writable named
+volumes may be declared one per line as `data:/app/data` (maximum eight),
+with explicit isolated placement. The **Стэки** checked manifest similarly
+accepts a `volumes` array with the same strict claims and
+`"placement":"isolated"`. The backend enforces the supported guest
+capability, namespace and admission policy; these are not arbitrary host
+paths or mount options. Both write flows warn about retention and schema
+compatibility before submission. The inventory shows declared claims and
+the cell's durable logical owner, not a live check of mounted data,
+volume sizes, ownership inside the guest or application health.
+
+Workload stop/delete and cell stop/start leave the retained guest disk and
+owner pin intact. The same logical workload and claim deployed into its
+same surviving dedicated cell may reuse that data; replacing/deleting the
+cell destroys its named volumes, not a portable backup, and the retained
+ownership prevents unrelated workloads from entering that cell. There
+is no separate list/delete/prune/migration or volume sharing operation.
+Deletion of an entire cell is explicitly destructive; application-
+consistent backups are the operator's responsibility.
+
+First durable reservation advances inventory to schema v2 even if guest
+creation later fails; the schema fence remains after all cells are deleted.
+Managed OS stage/rollback are currently refused until exact target image
+schema compatibility has been independently verified. The fence does not
+cancel an already queued deployment or govern external boot selection;
+do not reboot into unverified target images. See [named volumes](VOLUMES.md)
+and [OS update compatibility](HOST-OS-UPDATE.md#named-volume-state-compatibility-fence).
+
+Dedicated real KVM [acceptance run 52816722550](https://github.com/Dantiox/ironcell/actions/runs/52816722550)
+on commit `89179df` verified retained named-volume bytes after workload
+recreation and microVM restart, and rejection of cross-owner placement.
+It did not verify application-specific database recovery, every image's
+initial user ownership, or a portable import. The held Uptime Kuma
+candidate remains outside the shipping store until its own dedicated KVM
+gate; see [candidate acceptance](STATEFUL-CATALOG-CANDIDATES.md).
+
 ### Homelab catalog (Магазин приложений)
 
 The bundled local catalog contains a curated set of single-workload OCI

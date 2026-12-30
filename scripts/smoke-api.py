@@ -183,15 +183,30 @@ with tempfile.TemporaryDirectory() as tmp:
             assert "SMOKE_PREVIEW_" not in raw
             plan = json.loads(raw)
             assert plan["mode"] == "live_registered_preview" and not plan["live_guest_checked"]
+            assert len(plan["plan_digest"]) == 64 and all(c in "0123456789abcdef" for c in plan["plan_digest"])
             assert plan["persistence_healthy"] and not plan["maintenance_enabled"]
             assert plan["entries"][0]["action"] == "create" and plan["entries"][0]["name"] == "planned-app"
             assert "operator credentials" in cli(url, "stack", stack, "--plan", secret=viewer, success=False)
             assert json.loads(cli(url, "cell", "list", secret=viewer)) == []
         preview = {"containers": [{"name": "planned-app", "image": "docker.io/library/alpine:latest"}]}
-        code, plan_headers, _ = https_request("POST", "/v1/containers/plan", operator, body=preview)
+        code, plan_headers, plan_bytes = https_request("POST", "/v1/containers/plan", operator, body=preview)
         assert code == 200 and "no-store" in plan_headers["cache-control"]
         assert https_request("POST", "/v1/containers/plan", viewer, body=preview)[0] == 403
         credential_request("POST", "/v1/containers/plan", preview, viewer, 403)
+        # Exact guarded API: every negative check must precede any guest
+        # operation, and the operator's reviewed digest cannot be reused
+        # by a different actor or altered manifest.
+        checked = {**preview, "plan_digest": json.loads(plan_bytes)["plan_digest"]}
+        changed = {**checked, "containers": [{"name": "planned-app", "image": "docker.io/library/busybox:latest"}]}
+        for request in (unix_request, https_request):
+            assert request("POST", "/v1/containers/apply", body=checked)[0] == 401
+            assert request("POST", "/v1/containers/apply", viewer, body=checked)[0] == 403
+            assert request("POST", "/v1/containers/apply", token, body=checked)[0] == 409
+            assert request("POST", "/v1/containers/apply", operator, body=changed)[0] == 409
+        assert "no deployment sent" in cli(local, "stack", stack, success=False)
+        assert not json.loads(cli(local, "cell", "list"))
+        assert not json.loads(cli(local, "container", "list"))
+        print("Checked stack actor, role, changed manifest and bare CLI rejected without side effects")
         audit_page = json.loads(cli(remote, "audit", "--export", "--limit", "1"))
         assert set(audit_page) == {"events", "next_cursor"} and len(audit_page["events"]) == 1
         assert isinstance(audit_page["next_cursor"], str)
@@ -252,6 +267,8 @@ with tempfile.TemporaryDirectory() as tmp:
         assert json.loads(cli(local, "maintenance", "status", secret=viewer))["enabled"]
         code, _, raw = https_request("POST", "/v1/containers/plan", operator, body=preview)
         assert code == 200 and json.loads(raw)["maintenance_enabled"]
+        frozen_apply = {**preview, "plan_digest": json.loads(raw)["plan_digest"]}
+        assert https_request("POST", "/v1/containers/apply", operator, body=frozen_apply)[0] == 503
 
         assert json.loads(cli(local, "metrics", secret=viewer))["maintenance_enabled"]
         assert json.loads(cli(local, "diagnostics", secret=viewer))["ready_for_workloads"] is False
@@ -275,12 +292,41 @@ with tempfile.TemporaryDirectory() as tmp:
         assert json.loads(cli(local, "token", "revoke", cli_id))["revoked"]
         assert "401" in cli(remote, "status", secret=cli_viewer, success=False)
         print("Scoped credential API and real CLI role checks passed")
-        result = cli(local, "stack", root / "config/stack.example.toml", success=False)
-        assert "4 stack entries failed" in result
-        assert "503" in cli(local, "cell", "start", "shared-1", success=False)
-        cli(local, "cell", "stop", "shared-1")
+        # The configured guest asset paths are under this disposable
+        # temporary directory and deliberately absent. Checked apply should
+        # reserve only the first failed cell, then skip the remaining entries.
+        example = root / "config/stack.example.toml"
+        example_plan = json.loads(cli(local, "stack", example, "--plan"))
+        assert all(entry["action"] == "create" for entry in example_plan["entries"])
+        assert len(example_plan["entries"]) == 4
+        first_cell = example_plan["entries"][0]["proposed_cell"]
+        assert first_cell and example_plan["entries"][0]["creates_cell"] is True
+        digest = example_plan["plan_digest"]
+        assert len(digest) == 64
+        result = subprocess.run(
+            [bins / "ironcellctl", "--json", "--api-url", local,
+             "stack", example, "--apply-plan", digest],
+            env={"IRONCELL_TOKEN": token, "IRONCELL_TLS_PIN": pin},
+            capture_output=True, text=True, timeout=10)
+        assert result.returncode != 0 and "checked apply incomplete" in result.stderr
+        receipt = json.loads(result.stdout)
+        assert receipt["mode"] == "checked_registered_apply" and receipt["complete"] is False
+        assert receipt["live_guest_checked"] is False
+        assert [entry["action"] for entry in receipt["entries"]] == ["failed", "skipped", "skipped", "skipped"]
+        assert receipt["entries"][0]["reason"] == "deployment_failed_or_uncertain"
+        assert receipt["entries"][0]["failure_status"] == 503
+        assert [entry["name"] for entry in receipt["entries"]] == [entry["name"] for entry in example_plan["entries"]]
+        assert tmp not in result.stdout and token not in result.stdout
+        cells = json.loads(cli(local, "cell", "list"))
+        assert len(cells) == 1 and cells[0]["name"] == first_cell and cells[0]["state"] == "degraded"
+        assert "no entry attempted" in cli(local, "stack", example, "--apply-plan", digest, success=False)
+        assert len(json.loads(cli(local, "cell", "list"))) == 1
+        assert "503" in cli(local, "cell", "start", first_cell, success=False)
+        cli(local, "cell", "stop", first_cell)
+        # Reuse the same stopped fixture cell, not a second reservation.
         assert "503" in cli(local, "container", "deploy", "--name", "retry",
-                            "--image", "nginx", success=False)
+                            "--image", "nginx", "--placement", f"named:{first_cell}", success=False)
+        assert len(json.loads(cli(local, "cell", "list"))) == 1
         assert not json.loads(cli(local, "container", "list"))
         metrics = json.loads(cli(local, "metrics"))
         assert metrics["allocation"]["cells"]["used"] == len(json.loads(cli(local, "cell", "list")))

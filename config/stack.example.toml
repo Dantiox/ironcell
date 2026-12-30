@@ -1,5 +1,7 @@
-# Example batch stack deployed via:
-#   ironcellctl stack /usr/share/doc/ironcell/stack.example.toml
+# Example checked stack: preview, review plan_digest, then explicitly apply.
+#   ironcellctl stack /usr/share/doc/ironcell/stack.example.toml --plan
+#   ironcellctl stack /usr/share/doc/ironcell/stack.example.toml --apply-plan DIGEST
+# Replace DIGEST with the exact returned plan_digest; a bare stack command does not deploy.
 #
 # Auto-placement behavior:
 # - `web-a` and `web-b` share stack="frontend" -> auto-grouped into microVM `stack-frontend`.

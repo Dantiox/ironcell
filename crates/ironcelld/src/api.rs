@@ -1594,12 +1594,12 @@ mod persistence_tests {
                 name: "fixture-cell".into(), kind: decision.cell_kind, state: CellState::Stopped,
                 vcpus: 2, memory_mib: 1024, reserved_memory_mib: 128, disk_gib: 8,
                 ip_address: Some("10.77.0.10".into()), socket_path: "unused".into(), pid: None, process_identity: None,
-                container_count: 1, pending_deployments: Vec::new(), created_at: Utc::now(), last_error: None,
+                container_count: 1, pending_deployments: Vec::new(), volume_owner: None, created_at: Utc::now(), last_error: None,
             });
             store.containers.insert(req.name.clone(), ContainerInfo {
                 name: req.name.clone(), image: req.image.clone(), cell_name: "fixture-cell".into(),
                 state:"stopped".into(), ports:Vec::new(), stack:None, memory_mib:128, vcpus:Some(1),
-                placement:decision, created_at:Utc::now(), last_error:None,
+                placement:decision, volumes: vec![], created_at:Utc::now(), last_error:None,
             });
             store.spec_hashes.insert(req.name.clone(), recovery::spec_hash(&req).unwrap());
         }

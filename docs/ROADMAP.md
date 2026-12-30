@@ -146,6 +146,13 @@ These are release blockers. Prioritize a correct single node over multi-node or 
 - IC-11: Viewer-authorized CLI and web support exports explicitly project only bounded aggregate metrics and known preflight statuses; no raw diagnostic messages, workload identity, audit logs, credentials or uploads. See [support bundles](SUPPORT-BUNDLE.md).
 - IC-12: Aggregate protected management API request counters, cumulative completed-response latency buckets and status counts are available via JSON, Prometheus and web admin, with no dynamic resource labels. Counters reset on daemon restart, and panel percentile displays a bucket bound, not an exact observed percentile. VM startup/deployment latency and hardware saturation baselines remain open.
 
+### Operational hardening follow-up (acceptance gates remain open)
+
+- IC-07: A separate CI inventory records the exact Cargo.lock hash, source commit, registry checksums and local packages, with deterministic canonical verification. This complements RPM/payload evidence; it is not an authenticated SBOM, source scan, vulnerability report or signed provenance.
+- IC-09: `ironcellctl config check FILE` validates known fields, syntax, capacity, network and management policy offline, reporting only redacted typed fields; it neither accesses referenced files nor proves startup compatibility or applies changes. See [config check](CONFIG-CHECK.md). The web Containers view now performs the same read-only authenticated live stack preview as the CLI, including explicit disclosure that the typed manifest is sent to the node, and invalidates results on edits.
+- IC-10: `snapshot verify-encrypted` checks the entire ciphertext digest against an independently supplied value and validates complete supported OpenPGP packet framing without private-key access or plaintext staging. This is a transport integrity preflight, not AEAD authentication, recipient recovery, decryption or verified restoration.
+- IC-12: TUI now exposes API request metrics and explicit permission errors without polling admin-only audit from unrelated views. The demo deployment shortcut requires a separate confirmation; port targets show the actual container port. Optional Prometheus alerts account for traffic volume, sustained errors/slow completed responses, counter resets and missing samples, and are not an end-to-end availability SLO.
+
 **Alpha exit:** IC-00–06 accepted on a clean host. Document exact supported hardware, risk model and remaining limitations. The existing alpha may remain available as experimental; do not describe it as production-safe.
 
 ## Phase 1 — hardened single-node beta (P1; depends on Phase 0)

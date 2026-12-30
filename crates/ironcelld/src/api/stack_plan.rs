@@ -313,6 +313,7 @@ fn classify_checked(
     entry.proposed_cell = Some(decision.cell_name.clone());
     entry.creates_cell = Some(decision.create_new_cell);
     let usage = if let Some(cell) = store.cells.get(&decision.cell_name) {
+        workload_admission::check_volume_owner(cell, &req.name).map_err(|(_, reason)| conflict(reason))?;
         if cell.kind != decision.cell_kind
             || !matches!(cell.state, CellState::Running | CellState::Stopped)
         {
@@ -371,6 +372,7 @@ fn classify_checked(
                 process_identity: None,
                 container_count: 0,
                 pending_deployments: Vec::new(),
+                volume_owner: None,
                 created_at: Utc::now(),
                 last_error: None,
             },
@@ -383,6 +385,7 @@ fn classify_checked(
         .expect("projection selected existing or inserted cell");
     cell.reserved_memory_mib = usage.memory_mib;
     cell.container_count = usage.count;
+    if !req.volumes.is_empty() { cell.volume_owner = Some(req.name.clone()); }
     // Projection assumes admission/boot succeeded and never writes it.
     cell.state = CellState::Running;
     if cfg.network.auto_port_forward {
@@ -406,6 +409,7 @@ fn classify_checked(
             cell_name: decision.cell_name.clone(),
             state: "running".into(),
             ports: Vec::new(),
+            volumes: req.volumes.clone(),
             stack: None,
             memory_mib: memory,
             vcpus: Some(vcpus),

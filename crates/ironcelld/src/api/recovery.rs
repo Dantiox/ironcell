@@ -229,6 +229,7 @@ pub(super) async fn reapply(
             .get(&info.cell_name)
             .cloned()
             .ok_or_else(|| (StatusCode::NOT_FOUND, "missing cell".into()))?;
+        workload_admission::check_volume_owner(&cell, &info.name)?;
         let token = store
             .guest_tokens
             .get(&info.cell_name)
@@ -375,6 +376,7 @@ mod tests {
             process_identity: None,
             container_count: 1,
             pending_deployments: Vec::new(),
+            volume_owner: None,
             created_at: Utc::now(),
             last_error: None,
         };
@@ -384,6 +386,7 @@ mod tests {
             cell_name: cell.name.clone(),
             state: "running".into(),
             ports: vec![],
+            volumes: vec![],
             stack: None,
             memory_mib: 128,
             vcpus: Some(1),

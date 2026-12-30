@@ -125,6 +125,24 @@ fn read_state(path: &std::path::Path) -> anyhow::Result<PersistedState> {
         .context("invalid persisted IronCell state; refusing to initialize empty state")?;
     anyhow::ensure!(state.schema_version == STATE_SCHEMA_VERSION,
         "unsupported persisted state schema {}", state.schema_version);
+    for cell in state.cells.values() {
+        if let Some(owner) = &cell.volume_owner {
+            anyhow::ensure!(
+                workload_admission::check_volume_owner(cell, owner).is_ok()
+                    && state.containers.values().filter(|item| item.cell_name == cell.name).all(|item| &item.name == owner)
+                    && state.pending_deployments.iter().filter(|(_, pending)| pending.cell_name == cell.name).all(|(name, _)| name == owner),
+                "invalid retained volume ownership; operator reconciliation required"
+            );
+        }
+    }
+    for item in state.containers.values().filter(|item| !item.volumes.is_empty()) {
+        anyhow::ensure!(
+            ironcell_core::volumes::parse_volume_claims(&item.volumes).is_ok()
+                && state.cells.get(&item.cell_name).is_some_and(|cell| cell.volume_owner.as_ref() == Some(&item.name)
+                    && workload_admission::check_volume_owner(cell, &item.name).is_ok()),
+            "named volume workload lacks verified cell ownership; operator reconciliation required"
+        );
+    }
     let mut reserved_ports = state.port_forwards.iter()
         .map(|rule| (rule.host_port, rule.protocol.as_str())).collect::<BTreeSet<_>>();
     for (name, pending) in &state.pending_deployments {
@@ -137,6 +155,11 @@ fn read_state(path: &std::path::Path) -> anyhow::Result<PersistedState> {
             "invalid pending deployment reservation; operator reconciliation required"
         );
         let cell = &state.cells[&pending.cell_name];
+        anyhow::ensure!(
+            !pending.named_volumes || (cell.volume_owner.as_ref() == Some(name)
+                && workload_admission::check_volume_owner(cell, name).is_ok()),
+            "pending named volume workload lacks verified cell ownership; operator reconciliation required"
+        );
         for rule in &pending.port_intents {
             anyhow::ensure!(
                 rule.cell_name == pending.cell_name && &rule.container_name == name
@@ -886,6 +909,7 @@ async fn deploy_checked(
     {
         let store = state.store.read().await;
         if let Some(cell) = store.cells.get(&decision.cell_name) {
+            workload_admission::check_volume_owner(cell, &body.name)?;
             if cell.kind != decision.cell_kind || !matches!(cell.state, CellState::Running | CellState::Stopped) {
                 return Err((StatusCode::CONFLICT, "selected cell has incompatible type or is not ready".to_string()));
             }
@@ -963,9 +987,11 @@ async fn deploy_checked(
             container_name: body.name.clone(),
             active: false,
         }).collect();
+    if !body.volumes.is_empty() {
+        workload_admission::require_named_volumes(&client).await?;
+    }
     let projected = workload_admission::reserve(
-        state, &cell, &client, &body.name, body.memory_mib.unwrap_or(128), body.vcpus.unwrap_or(1),
-        &new_rules,
+        state, &cell, &client, &body, &new_rules,
     ).await?;
     let guest_req = GuestRunRequest {
         name: body.name.clone(),
@@ -973,6 +999,7 @@ async fn deploy_checked(
         command: body.command,
         env: body.env,
         ports: body.ports.clone(),
+        volumes: body.volumes.clone(),
         memory_mib: Some(body.memory_mib.unwrap_or(128)),
         vcpus: Some(body.vcpus.unwrap_or(1)),
         user: body.user,
@@ -1005,6 +1032,7 @@ async fn deploy_checked(
         cell_name: cell.name.clone(),
         state: "running".to_string(),
         ports: body.ports,
+        volumes: body.volumes,
         stack: body.stack,
         memory_mib: req_mem,
         vcpus: Some(body.vcpus.unwrap_or(1)),
@@ -1369,6 +1397,7 @@ async fn ensure_cell_exists_and_start(
             process_identity: None,
             container_count: 0,
             pending_deployments: Vec::new(),
+            volume_owner: None,
             created_at: Utc::now(),
             last_error: None,
         };
@@ -1598,16 +1627,17 @@ mod persistence_tests {
             name: "fixture-cell".into(), kind: decision.cell_kind, state: CellState::Running,
             vcpus: 2, memory_mib: 1024, reserved_memory_mib: 128, disk_gib: 8,
             ip_address: Some("10.77.0.10".into()), socket_path: "unused".into(), pid: None, process_identity: None,
-            container_count: 1, pending_deployments: Vec::new(), created_at: Utc::now(), last_error: None,
+            container_count: 1, pending_deployments: Vec::new(), volume_owner: None, created_at: Utc::now(), last_error: None,
         });
         store.containers.insert(req.name.clone(), ContainerInfo {
             name: req.name.clone(), image: req.image.clone(), cell_name: "fixture-cell".into(),
-            state: "running".into(), ports: Vec::new(), stack: None, memory_mib: 128, vcpus: Some(1),
+            state: "running".into(), ports: Vec::new(), volumes: vec![], stack: None, memory_mib: 128, vcpus: Some(1),
             placement: decision, created_at: Utc::now(), last_error: None,
         });
         store.spec_hashes.insert(req.name.clone(), recovery::spec_hash(&req).unwrap());
         store.pending_deployments.insert("pending".into(), workload_admission::PendingDeployment {
             cell_name: "other-cell".into(), vmm_identity: None,
+            named_volumes: false,
             port_intents: vec![PortForwardRule { host_port: 18080, container_port: 8080, protocol: "tcp".into(),
                 cell_name: "other-cell".into(), target_ip: "10.77.0.11".into(), container_name: "pending".into(), active: false }],
         });

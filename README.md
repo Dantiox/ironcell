@@ -13,7 +13,7 @@
   - Low-risk containers are packed into a shared microVM (`shared-1`, rolling over to `shared-2` when capacity is reached).
   - Containers declaring the same `stack` are grouped into a dedicated `stack-<name>` microVM.
   - Sensitive/high-memory/high-risk database workloads are automatically isolated into their own `iso-<name>` microVM.
-  - Privileged mode, host networking, devices and volume claims are rejected until explicit policy/enforcement is available.
+  - Privileged mode, host networking and devices remain rejected. Dedicated isolated workloads can request bounded guest-local named volumes; no host mounts or cross-cell storage. See [named volume scope](docs/VOLUMES.md).
   - Every successfully published port is automatically mapped via `nftables` DNAT (`table inet ironcell`).
 - **API-first management:**
   - Local Unix socket: `unix:///run/ironcell/api.sock` (`0660`).

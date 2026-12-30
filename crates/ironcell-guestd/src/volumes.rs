@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Guest-local named volumes. Only fixed local-driver volume creation and
+//! OCI mount argv are permitted. Caller never supplies a storage source,
+//! mount flags, labels, drivers, host path or Podman option.
+use anyhow::{ensure, Context, Result};
+use ironcell_core::volumes::VolumeMount;
+use serde::{Deserialize, Deserializer};
+use std::{collections::BTreeMap, process::Stdio, time::Duration};
+use tokio::{io::AsyncReadExt, process::Command};
+
+const OWNER: &str = "io.ironcell.volume.owner";
+const CLAIM: &str = "io.ironcell.volume.claim";
+const SCHEMA: &str = "io.ironcell.volume.schema";
+const OUTPUT_LIMIT: usize = 64 * 1024;
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn required_options<'de, D>(deserializer: D) -> Result<Option<BTreeMap<String, String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::deserialize(deserializer)
+}
+
+#[derive(Debug)]
+pub(super) struct ManagedMount {
+    storage: String,
+    target: String,
+    labels: BTreeMap<String, String>,
+}
+
+impl ManagedMount {
+    fn new(workload: &str, mount: &VolumeMount) -> Result<Self> {
+        Ok(Self {
+            storage: mount.storage_name(workload)?,
+            target: mount.target().into(),
+            labels: BTreeMap::from([
+                (OWNER.into(), workload.into()),
+                (CLAIM.into(), mount.claim().into()),
+                (SCHEMA.into(), "1".into()),
+            ]),
+        })
+    }
+
+    pub(super) fn arg(&self) -> String {
+        // Podman accepts the named-volume NAME:TARGET:nocopy form.
+        // Neither the generated NAME nor validated TARGET can contain
+        // colon/comma/options or a caller-controlled source path.
+        format!("{}:{}:nocopy", self.storage, self.target)
+    }
+
+    fn create_args(&self) -> Vec<String> {
+        let mut args = vec![
+            "volume".into(),
+            "create".into(),
+            "--ignore".into(),
+            "--driver".into(),
+            "local".into(),
+        ];
+        for (key, value) in &self.labels {
+            args.push("--label".into());
+            args.push(format!("{key}={value}"));
+        }
+        args.push(self.storage.clone());
+        args
+    }
+
+    fn verify_volume(&self, bytes: &[u8]) -> Result<()> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct VolumeInfo {
+            name: String,
+            driver: String,
+            scope: String,
+            labels: BTreeMap<String, String>,
+            #[serde(deserialize_with = "required_options")]
+            options: Option<BTreeMap<String, String>>,
+        }
+        let info: Vec<VolumeInfo> = serde_json::from_slice(bytes)
+            .map_err(|_| anyhow::anyhow!("invalid volume inspection"))?;
+        ensure!(info.len() == 1, "ambiguous volume inspection");
+        let info = &info[0];
+        ensure!(
+            info.name == self.storage
+                && info.driver == "local"
+                && info.scope == "local"
+                && info.labels == self.labels
+                && info.options.as_ref().is_none_or(BTreeMap::is_empty),
+            "existing volume is not an IronCell-owned local named volume"
+        );
+        Ok(())
+    }
+}
+
+async fn inspect(args: &[&str]) -> Result<Vec<u8>> {
+    tokio::time::timeout(COMMAND_TIMEOUT, async {
+        let mut child = Command::new("podman")
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let stdout = child
+            .stdout
+            .take()
+            .context("missing Podman inspection output")?;
+        let mut bytes = Vec::new();
+        stdout
+            .take((OUTPUT_LIMIT + 1) as u64)
+            .read_to_end(&mut bytes)
+            .await?;
+        ensure!(
+            bytes.len() <= OUTPUT_LIMIT,
+            "Podman inspection exceeds bound"
+        );
+        ensure!(child.wait().await?.success(), "Podman inspection failed");
+        Ok(bytes)
+    })
+    .await
+    .context("Podman volume inspection timed out")?
+}
+
+pub(super) async fn prepare(workload: &str, mounts: &[VolumeMount]) -> Result<Vec<ManagedMount>> {
+    let mut managed = Vec::with_capacity(mounts.len());
+    for volume in mounts {
+        let mount = ManagedMount::new(workload, volume)?;
+        // Existing volume names are never replaced. Validate the returned
+        // driver, options and labels before allowing the mount.
+        let status = tokio::time::timeout(
+            COMMAND_TIMEOUT,
+            Command::new("podman")
+                .args(mount.create_args())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .status(),
+        )
+        .await
+        .context("Podman volume creation timed out")??;
+        ensure!(status.success(), "Podman volume creation failed");
+        mount.verify_volume(&inspect(&["volume", "inspect", &mount.storage]).await?)?;
+        managed.push(mount);
+    }
+    Ok(managed)
+}
+
+fn verify_mounts(bytes: &[u8], expected: &[ManagedMount]) -> Result<()> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct ActualMount {
+        #[serde(rename = "Type")]
+        kind: String,
+        #[serde(default)]
+        name: String,
+        destination: String,
+        #[serde(rename = "RW")]
+        writable: bool,
+    }
+    let records: Vec<ActualMount> = serde_json::from_slice(bytes)
+        .map_err(|_| anyhow::anyhow!("invalid container mount inspection"))?;
+    for mount in expected {
+        let mut at_target = records
+            .iter()
+            .filter(|actual| actual.destination == mount.target);
+        let actual = at_target
+            .next()
+            .context("requested named volume mount missing")?;
+        ensure!(
+            at_target.next().is_none()
+                && actual.kind == "volume"
+                && actual.name == mount.storage
+                && actual.writable,
+            "requested named volume mount does not match inspected container"
+        );
+    }
+    Ok(())
+}
+
+pub(super) async fn verify_container(workload: &str, mounts: &[ManagedMount]) -> Result<()> {
+    if mounts.is_empty() {
+        return Ok(());
+    }
+    // Ask only for mount metadata: the ordinary inspect JSON includes
+    // process environment and application secrets.
+    let bytes = inspect(&[
+        "container",
+        "inspect",
+        "--format",
+        "{{json .Mounts}}",
+        workload,
+    ])
+    .await?;
+    verify_mounts(&bytes, mounts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ironcell_core::volumes::parse_volume_claims;
+    use serde_json::json;
+
+    fn fixture() -> ManagedMount {
+        ManagedMount::new(
+            "owner",
+            &parse_volume_claims(&["claim:/data".into()]).unwrap()[0],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn managed_volume_options_labels_and_driver_fail_closed() {
+        let mount = fixture();
+        let data = json!([{"Name": mount.storage, "Driver":"local", "Scope":"local", "Labels":mount.labels,"Options":{}}]);
+        assert!(mount.verify_volume(data.to_string().as_bytes()).is_ok());
+        let mut wrong = data.clone();
+        wrong[0]["Driver"] = json!("nfs");
+        assert!(mount.verify_volume(wrong.to_string().as_bytes()).is_err());
+        let mut wrong = data.clone();
+        wrong[0]["Scope"] = json!("global");
+        assert!(mount.verify_volume(wrong.to_string().as_bytes()).is_err());
+        let mut wrong = data.clone();
+        wrong[0].as_object_mut().unwrap().remove("Options");
+        assert!(mount.verify_volume(wrong.to_string().as_bytes()).is_err());
+        let mut wrong = data.clone();
+        wrong[0]["Options"] = json!({"device":"/etc","o":"bind"});
+        assert!(mount.verify_volume(wrong.to_string().as_bytes()).is_err());
+        let mut wrong = data.clone();
+        wrong[0]["Labels"] = json!({});
+        assert!(mount.verify_volume(wrong.to_string().as_bytes()).is_err());
+        let mut wrong = data.clone();
+        wrong[0]["Labels"][OWNER] = json!("another-owner");
+        assert!(mount.verify_volume(wrong.to_string().as_bytes()).is_err());
+        assert_eq!(mount.arg(), format!("{}:/data:nocopy", mount.storage));
+        assert!(mount
+            .create_args()
+            .windows(2)
+            .any(|w| w == ["--driver", "local"]));
+        assert!(!mount.create_args().iter().any(|a| a == "--opt"));
+    }
+
+    #[test]
+    fn verify_oci_mount_is_exact_local_named_and_writable() {
+        let mount = fixture();
+        let data = json!([{"Type":"volume","Name":mount.storage,"Destination":"/data","RW":true}]);
+        assert!(verify_mounts(data.to_string().as_bytes(), std::slice::from_ref(&mount)).is_ok());
+        for (field, invalid) in [
+            ("Name", json!("wrong")),
+            ("Type", json!("bind")),
+            ("Destination", json!("/other")),
+            ("RW", json!(false)),
+        ] {
+            let mut wrong = data.clone();
+            wrong[0][field] = invalid;
+            assert!(
+                verify_mounts(wrong.to_string().as_bytes(), std::slice::from_ref(&mount)).is_err()
+            );
+        }
+        assert!(verify_mounts(b"[]", &[mount]).is_err());
+    }
+}

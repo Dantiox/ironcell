@@ -164,6 +164,9 @@ enum ContainerCmd {
         /// Port forward `HOST:CONTAINER[/proto]`, repeatable.
         #[arg(long = "port")]
         ports: Vec<String>,
+        /// Guest-only named volume NAME:/container/data (repeatable; requires explicit isolated placement).
+        #[arg(long = "volume")]
+        volumes: Vec<String>,
         /// Memory request in MiB.
         #[arg(long)]
         memory_mib: Option<u64>,
@@ -583,6 +586,7 @@ async fn main() -> Result<()> {
                 stack,
                 placement,
                 ports,
+                volumes,
                 memory_mib,
                 sensitive,
                 user,
@@ -594,13 +598,15 @@ async fn main() -> Result<()> {
                     .map(|p| parse_port(p))
                     .collect::<Result<Vec<_>>>()?;
                 let mode = parse_placement(&placement);
+                ironcell_core::volumes::parse_volume_claims(&volumes)?;
+                anyhow::ensure!(volumes.is_empty() || mode == PlacementMode::Isolated, "named volumes require --placement isolated");
                 let req = DeployContainerRequest {
                     name,
                     image,
                     command: vec![],
                     env: Default::default(),
                     ports: parsed_ports,
-                    volumes: vec![],
+                    volumes,
                     stack,
                     placement: mode,
                     memory_mib,
@@ -820,5 +826,19 @@ mod audit_cli_tests {
         assert!(matches!(cli.cmd, Cmd::Audit { limit: 12, page: true, before: Some(ref cursor) } if cursor == "cursor"));
         let cli = Cli::try_parse_from(["ironcellctl", "audit"]).unwrap();
         assert!(matches!(cli.cmd, Cmd::Audit { limit: 30, page: false, before: None }));
+    }
+}
+
+#[cfg(test)]
+mod volume_cli_tests {
+    use super::*;
+    #[test]
+    fn repeatable_volume_claims_are_parsed_as_container_arguments() {
+        let cli = Cli::try_parse_from([
+            "ironcellctl", "container", "deploy", "--name", "example", "--image", "alpine",
+            "--placement", "isolated", "--volume", "one:/data", "--volume", "two:/app",
+        ]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Container { action: ContainerCmd::Deploy { placement, volumes, .. } }
+            if placement == "isolated" && volumes == ["one:/data", "two:/app"]));
     }
 }

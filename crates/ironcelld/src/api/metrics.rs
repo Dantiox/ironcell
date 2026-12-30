@@ -542,6 +542,7 @@ mod tests {
             process_identity: None,
             container_count: 1,
             pending_deployments: Vec::new(),
+            volume_owner: None,
             created_at: Utc::now(),
             last_error: Some("private-cell-error".into()),
         }
@@ -554,6 +555,7 @@ mod tests {
             cell_name: "private-cell-0".into(),
             state: state.into(),
             ports: Vec::new(),
+            volumes: vec![],
             stack: None,
             memory_mib: 128,
             vcpus: Some(1),

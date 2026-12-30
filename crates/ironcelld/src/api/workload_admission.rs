@@ -10,7 +10,7 @@ use axum::{
 use ironcell_client::ApiClient;
 use ironcell_core::{
     validate_container_name, workload_capacity::WorkloadUsage, AuditEvent, AuditOutcome, CellInfo,
-    CellState, GuestContainerSummary, GuestRunRequest, PortForwardRule, ProcessIdentity,
+    CellState, DeployContainerRequest, GuestContainerSummary, GuestRunRequest, PortForwardRule, ProcessIdentity,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -29,6 +29,20 @@ pub(super) struct PendingDeployment {
     /// firewall baseline before admitting requests from that legacy state.
     #[serde(default)]
     pub(super) port_intents: Vec<PortForwardRule>,
+    /// Volume intent must have a matching durable cell owner pin.
+    #[serde(default)]
+    pub(super) named_volumes: bool,
+}
+
+/// A surviving volume-bearing VM is data-bearing even with zero registered
+/// workloads. Never admit another logical workload to its guest boundary.
+pub(super) fn check_volume_owner(cell: &CellInfo, name: &str) -> Result<(), (StatusCode, String)> {
+    if let Some(owner) = &cell.volume_owner {
+        if owner != name || validate_container_name(owner).is_err() || cell.kind != ironcell_core::CellKind::Isolated {
+            return Err((StatusCode::CONFLICT, "selected cell retains named-volume data for a different or uncertain workload owner".into()));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn check_existing(
@@ -53,6 +67,21 @@ pub(super) fn check_existing(
     )
     .and_then(|usage| usage.admit_existing(cell, memory_mib, vcpus, max_shared))
     .map_err(|e| (StatusCode::CONFLICT, e.to_string()))
+}
+
+/// Old guest serde ignores unknown request fields. Never send a volume
+/// claim until the guest explicitly advertises this exact capability.
+pub(super) async fn require_named_volumes(client: &ApiClient) -> Result<(), (StatusCode, String)> {
+    let health = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.request_with_response_limit::<(), serde_json::Value>("GET", "/guest/v1/health", None, 64 * 1024),
+    ).await.ok().and_then(Result::ok).ok_or((
+        StatusCode::BAD_GATEWAY, "guest named-volume capability unavailable".into(),
+    ))?;
+    if health["named_volume_mounts"] != ironcell_core::volumes::NAMED_VOLUME_CAPABILITY {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "guest does not support verified named volumes; use an upgraded guest before deploying".into()));
+    }
+    Ok(())
 }
 
 async fn inventory(client: &ApiClient) -> Result<Vec<GuestContainerSummary>, (StatusCode, String)> {
@@ -181,20 +210,27 @@ pub(super) async fn reserve(
     state: &AppState,
     cell: &CellInfo,
     client: &ApiClient,
-    name: &str,
-    memory_mib: u64,
-    vcpus: u32,
+    request: &DeployContainerRequest,
     port_intents: &[PortForwardRule],
 ) -> Result<WorkloadUsage, (StatusCode, String)> {
+    let name = request.name.as_str();
+    let memory_mib = request.memory_mib.unwrap_or(128);
+    let vcpus = request.vcpus.unwrap_or(1);
+    let named_volumes = !request.volumes.is_empty();
     if port_intents.len() > MAX_PENDING_PORT_INTENTS {
         return Err((StatusCode::BAD_REQUEST, "too many port publication intents".into()));
     }
     let records = inventory(client).await?;
     let projected = {
         let mut store = state.store.write().await;
+        let current_cell = store.cells.get(&cell.name).ok_or((StatusCode::CONFLICT, "selected cell no longer exists".into()))?;
+        check_volume_owner(current_cell, name)?;
+        if named_volumes && current_cell.kind != ironcell_core::CellKind::Isolated {
+            return Err((StatusCode::CONFLICT, "named volumes require an isolated cell".into()));
+        }
         let projected = check_existing(
             &store,
-            cell,
+            current_cell,
             memory_mib,
             vcpus,
             state.cfg.placement.shared_max_containers,
@@ -214,12 +250,18 @@ pub(super) async fn reserve(
                 "workload name already reserved".into(),
             ));
         }
+        // Persist ownership before any guest volume creation, even when
+        // the subsequent HTTP operation fails or is ambiguous.
+        if named_volumes {
+            store.cells.get_mut(&cell.name).expect("checked above").volume_owner = Some(name.into());
+        }
         store.pending_deployments.insert(
             name.into(),
             PendingDeployment {
                 cell_name: cell.name.clone(),
                 vmm_identity: cell.process_identity.clone(),
                 port_intents: port_intents.to_vec(),
+                named_volumes,
             },
         );
         projected
@@ -397,9 +439,13 @@ mod tests {
         mode: Arc<AtomicU8>,
         runs: Arc<AtomicUsize>,
         fail_final_save: Arc<Mutex<Option<PathBuf>>>,
+        named_volume_capability: Arc<AtomicU8>,
+        volume_requests: Arc<Mutex<Vec<Vec<String>>>>,
     }
-    async fn guest_health() -> Json<serde_json::Value> {
-        Json(serde_json::json!({"status":"ok","admission_inventory":1}))
+    async fn guest_health(State(mock): State<MockGuest>) -> Json<serde_json::Value> {
+        let version = mock.named_volume_capability.load(Ordering::SeqCst);
+        if version == 0 { Json(serde_json::json!({"status":"ok","admission_inventory":1})) }
+        else { Json(serde_json::json!({"status":"ok","admission_inventory":1,"named_volume_mounts": version})) }
     }
     async fn guest_list(State(mock): State<MockGuest>) -> Json<Vec<GuestContainerSummary>> {
         Json(mock.records.lock().await.clone())
@@ -409,6 +455,7 @@ mod tests {
         Json(req): Json<GuestRunRequest>,
     ) -> Response {
         mock.runs.fetch_add(1, Ordering::SeqCst);
+        mock.volume_requests.lock().await.push(req.volumes.clone());
         let mode = mock.mode.load(Ordering::SeqCst);
         if mode == 1 {
             return (
@@ -495,6 +542,7 @@ mod tests {
             }),
             container_count: 0,
             pending_deployments: Vec::new(),
+            volume_owner: None,
             created_at: Utc::now(),
             last_error: None,
         };
@@ -532,6 +580,87 @@ mod tests {
         .await
         .unwrap()
     }
+    #[tokio::test]
+    async fn named_volumes_require_exact_guest_capability_before_post_and_persist_inventory() {
+        let dir = TestDir::new();
+        let (state, mock, task) = fixture(&dir).await;
+        {
+            let mut store = state.store.write().await;
+            let mut cell = store.cells.remove("test-cell").unwrap();
+            let token = store.guest_tokens.remove("test-cell").unwrap();
+            cell.name = "iso-volume-test".into();
+            cell.kind = CellKind::Isolated;
+            store.cells.insert(cell.name.clone(), cell);
+            store.guest_tokens.insert("iso-volume-test".into(), token);
+        }
+        let app = build_router(state.clone(), true);
+        let body = r#"{"name":"volume-test","image":"alpine","placement":"isolated","volumes":["claim:/data"]}"#;
+        for version in [0, 2] {
+            mock.named_volume_capability.store(version, Ordering::SeqCst);
+            let result = request(app.clone(), "POST", "/v1/containers", body).await;
+            assert_eq!(result.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(mock.runs.load(Ordering::SeqCst), 0);
+            assert!(state.store.read().await.pending_deployments.is_empty());
+        }
+        mock.named_volume_capability.store(1, Ordering::SeqCst);
+        let result = request(app.clone(), "POST", "/v1/containers", body).await;
+        assert_eq!(result.status(), StatusCode::CREATED);
+        assert_eq!(mock.runs.load(Ordering::SeqCst), 1);
+        assert_eq!(*mock.volume_requests.lock().await, vec![vec!["claim:/data".to_string()]]);
+        let store = state.store.read().await;
+        assert_eq!(store.containers["volume-test"].volumes, ["claim:/data"]);
+        assert_eq!(store.cells["iso-volume-test"].volume_owner.as_deref(), Some("volume-test"));
+        assert!(store.pending_deployments.is_empty());
+        drop(store);
+        let bytes = to_bytes(result.into_body(), 64 * 1024).await.unwrap();
+        let info: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(info["volumes"], serde_json::json!(["claim:/data"]));
+        let durable = AppState::load_state(&state.cfg).unwrap();
+        assert_eq!(durable.cells["iso-volume-test"].volume_owner.as_deref(), Some("volume-test"));
+        let mut malformed = serde_json::to_value(&durable).unwrap();
+        malformed["cells"]["iso-volume-test"].as_object_mut().unwrap().remove("volume_owner");
+        let bad = dir.0.join("missing-volume-pin.json");
+        std::fs::write(&bad, serde_json::to_vec(&malformed).unwrap()).unwrap();
+        assert!(super::super::read_state(&bad).is_err());
+        let removed = request(app.clone(), "DELETE", "/v1/containers/volume-test", "").await;
+        assert_eq!(removed.status(), StatusCode::OK);
+        let store = state.store.read().await;
+        assert!(!store.containers.contains_key("volume-test"));
+        assert_eq!(store.cells["iso-volume-test"].container_count, 0);
+        // Workload deletion never destroys the dedicated cell rootfs.
+        assert!(store.cells.contains_key("iso-volume-test"));
+        assert_eq!(store.cells["iso-volume-test"].volume_owner.as_deref(), Some("volume-test"));
+        drop(store);
+        let other = r#"{"name":"other","image":"alpine","placement":{"named":"iso-volume-test"}}"#;
+        let plan_body = serde_json::json!({"containers":[serde_json::from_str::<serde_json::Value>(other).unwrap()]}).to_string();
+        let plan = request(app.clone(), "POST", "/v1/containers/plan", &plan_body).await;
+        assert_eq!(plan.status(), StatusCode::OK);
+        let plan: serde_json::Value = serde_json::from_slice(&to_bytes(plan.into_body(), 64 * 1024).await.unwrap()).unwrap();
+        assert_eq!(plan["entries"][0]["action"], "conflict");
+        assert_eq!(request(app.clone(), "POST", "/v1/containers", other).await.status(), StatusCode::CONFLICT);
+        assert_eq!(mock.runs.load(Ordering::SeqCst), 1);
+
+        // A failed new guest attempt still leaves a persistent owner pin
+        // and pending volume reservation, even if no container exists.
+        mock.mode.store(1, Ordering::SeqCst);
+        assert_eq!(request(app.clone(), "POST", "/v1/containers", body).await.status(), StatusCode::BAD_GATEWAY);
+        let durable = AppState::load_state(&state.cfg).unwrap();
+        assert!(durable.pending_deployments["volume-test"].named_volumes);
+        assert_eq!(durable.cells["iso-volume-test"].volume_owner.as_deref(), Some("volume-test"));
+        // Simulate verified restart before explicit pending cleanup; this
+        // must never clear the retained cell ownership.
+        state.store.write().await.cells.get_mut("iso-volume-test").unwrap().process_identity = Some(ProcessIdentity {
+            boot_id: "fixture".into(), start_ticks: 2,
+        });
+        assert_eq!(request(app.clone(), "DELETE", "/v1/containers/volume-test", "").await.status(), StatusCode::OK);
+        assert_eq!(AppState::load_state(&state.cfg).unwrap().cells["iso-volume-test"].volume_owner.as_deref(), Some("volume-test"));
+        assert_eq!(request(app.clone(), "POST", "/v1/containers", other).await.status(), StatusCode::CONFLICT);
+        mock.mode.store(0, Ordering::SeqCst);
+        assert_eq!(request(app, "POST", "/v1/containers", body).await.status(), StatusCode::CREATED);
+        assert_eq!(mock.runs.load(Ordering::SeqCst), 3);
+        task.abort();
+    }
+
     async fn deploy(app: Router, name: &str) -> Response {
         request(
             app,

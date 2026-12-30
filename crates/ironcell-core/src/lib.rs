@@ -14,6 +14,7 @@ pub mod placement;
 pub mod stack_plan;
 pub mod types;
 pub mod validate;
+pub mod volumes;
 pub mod workload_capacity;
 
 pub use audit::{AuditEvent, AuditOutcome, AuditPage};

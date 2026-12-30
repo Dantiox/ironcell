@@ -497,6 +497,7 @@ mod tests {
             process_identity: None,
             container_count: 1,
             pending_deployments: Vec::new(),
+            volume_owner: None,
             created_at: Utc::now(),
             last_error: None,
         };
@@ -506,6 +507,7 @@ mod tests {
             cell_name: cell_name.clone(),
             state: "running".into(),
             ports: vec![],
+            volumes: vec![],
             stack: None,
             memory_mib: 128,
             vcpus: Some(1),

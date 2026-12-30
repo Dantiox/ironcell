@@ -118,7 +118,10 @@ pub fn validate_deploy_request(
     if req.privileged { return Err(ValidationError::InvalidWorkload("privileged execution requires a future explicit policy profile")); }
     if req.host_network { return Err(ValidationError::InvalidWorkload("host networking is not supported")); }
     if !req.devices.is_empty() { return Err(ValidationError::InvalidWorkload("device passthrough is not supported")); }
-    if !req.volumes.is_empty() { return Err(ValidationError::InvalidWorkload("volume claims are not implemented")); }
+    crate::volumes::parse_volume_claims(&req.volumes)?;
+    if !req.volumes.is_empty() && req.placement != PlacementMode::Isolated {
+        return Err(ValidationError::InvalidWorkload("named volumes currently require explicit dedicated isolated placement"));
+    }
     let risk = compute_risk_score(req).0;
     let memory = req.memory_mib.unwrap_or(128);
     if (req.sensitive || risk >= cfg.isolate_risk_threshold || memory >= cfg.isolate_memory_threshold_mib)
@@ -134,6 +137,7 @@ pub fn validate_guest_request(req: &GuestRunRequest, guest_port: u16) -> Result<
     validate_container_name(&req.name)?;
     validate_container_image(&req.image)?;
     if req.privileged { return Err(ValidationError::InvalidWorkload("privileged execution is not supported")); }
+    crate::volumes::parse_volume_claims(&req.volumes)?;
     validate_guest_fields(req.memory_mib, req.vcpus, &req.env, &req.ports, DEFAULT_API_PORT, guest_port)
 }
 
@@ -206,6 +210,24 @@ image = "docker.io/library/alpine:latest""#).unwrap()
         req.memory_mib = Some(128);
         req.vcpus = Some(0);
         assert!(validate_deploy_request(&req, &cfg, 9443, 9444).is_err());
+    }
+
+    #[test]
+    fn named_volumes_require_explicit_isolated_placement_and_guest_revalidates() {
+        let cfg = PlacementConfig::default();
+        let mut req = workload();
+        req.volumes = vec!["data:/var/lib/postgresql/data".into()];
+        for placement in [PlacementMode::Auto, PlacementMode::Shared, PlacementMode::Named("other".into())] {
+            req.placement = placement;
+            assert!(validate_deploy_request(&req, &cfg, 9443, 9444).is_err());
+        }
+        req.placement = PlacementMode::Isolated;
+        assert!(validate_deploy_request(&req, &cfg, 9443, 9444).is_ok());
+        let mut guest: GuestRunRequest = toml::from_str("name = \"example\"\nimage = \"alpine\"").unwrap();
+        guest.volumes = req.volumes.clone();
+        assert!(validate_guest_request(&guest, 9444).is_ok());
+        guest.volumes = vec!["/tmp:/data".into()];
+        assert!(validate_guest_request(&guest, 9444).is_err());
     }
 
     #[test]

@@ -49,6 +49,9 @@ pub struct CellInfo {
     /// from the daemon's durable markers for inspection responses.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_deployments: Vec<String>,
+    /// Durable logical owner of retained guest-local volume data, even after workload deletion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_owner: Option<String>,
     pub created_at: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
@@ -154,6 +157,9 @@ pub struct ContainerInfo {
     pub cell_name: String,
     pub state: String,
     pub ports: Vec<PortMapping>,
+    /// Validated workload-local guest volume mounts; retained in durable inventory.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<String>,
     #[serde(default)]
     pub stack: Option<String>,
     pub memory_mib: u64,
@@ -249,6 +255,8 @@ pub struct GuestRunRequest {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub ports: Vec<PortMapping>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<String>,
     #[serde(default)]
     pub memory_mib: Option<u64>,
     #[serde(default)]

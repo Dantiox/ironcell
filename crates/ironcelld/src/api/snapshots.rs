@@ -458,6 +458,14 @@ async fn stopped_identity(
             "stop and quiesce the cell completely before snapshot/restore".into(),
         ));
     }
+    if let Some(owner) = &cell.volume_owner {
+        super::workload_admission::check_volume_owner(cell, owner)?;
+    }
+    if store.containers.values().filter(|item| item.cell_name == name).any(|item|
+        cell.volume_owner.as_ref().is_some_and(|owner| owner != &item.name)
+            || (!item.volumes.is_empty() && cell.volume_owner.as_ref() != Some(&item.name))) {
+        return Err((StatusCode::CONFLICT, "snapshot named-volume ownership is uncertain".into()));
+    }
     let socket = crate::vmm::cell_socket_path(&state.cfg, name);
     if Path::new(&cell.socket_path) != socket {
         return Err((
@@ -480,7 +488,7 @@ async fn stopped_identity(
         .collect();
     // Only public, immutable cell allocation fields; never hash or copy
     // credentials, guest tokens or environment/spec values into this record.
-    let config_bytes = serde_json::to_vec(&(
+    let legacy_allocation = (
         cell.kind,
         cell.vcpus,
         cell.memory_mib,
@@ -488,7 +496,14 @@ async fn stopped_identity(
         &cell.ip_address,
         cell.reserved_memory_mib,
         cell.container_count,
-    ))
+    );
+    // Preserve the exact old digest for unpinned legacy cells. Once a cell
+    // has retained volume ownership, snapshots from before that pin (or
+    // another owner) must never be restored into its data-bearing disk.
+    let config_bytes = match &cell.volume_owner {
+        Some(owner) => serde_json::to_vec(&(legacy_allocation, "named-volume-owner-v1", owner)),
+        None => serde_json::to_vec(&legacy_allocation),
+    }
     .map_err(|_| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1384,6 +1399,27 @@ mod tests {
         assert_eq!(fs::read(f.disk()).unwrap(), initial);
     }
 
+    #[tokio::test]
+    async fn snapshot_identity_cannot_cross_retained_volume_owner_boundary() {
+        let f = Fixture::new();
+        f.write_initial();
+        let state = app_state(&f);
+        let unpinned = stopped_identity(&state, "alpha").await.unwrap();
+        create_snapshot(&f.cfg, &unpinned, "before-pin").unwrap();
+        state.store.write().await.cells.get_mut("alpha").unwrap().volume_owner = Some("owner-a".into());
+        let pinned = stopped_identity(&state, "alpha").await.unwrap();
+        assert_ne!(pinned.config_sha256, unpinned.config_sha256);
+        let mut uncertain = false;
+        assert!(restore_snapshot(&f.cfg, &pinned, "before-pin", &mut uncertain).is_err());
+        assert!(!uncertain);
+        create_snapshot(&f.cfg, &pinned, "owner-a").unwrap();
+        state.store.write().await.cells.get_mut("alpha").unwrap().volume_owner = Some("owner-b".into());
+        let other = stopped_identity(&state, "alpha").await.unwrap();
+        assert_ne!(other.config_sha256, pinned.config_sha256);
+        assert!(restore_snapshot(&f.cfg, &other, "owner-a", &mut uncertain).is_err());
+        assert!(!uncertain);
+    }
+
     fn app_state(f: &Fixture) -> AppState {
         use crate::api::{CredentialStore, PersistedState};
         use ironcell_core::{auth::hash_token, CellInfo, CellKind};
@@ -1412,6 +1448,7 @@ mod tests {
                 process_identity: None,
                 container_count: 0,
                 pending_deployments: Vec::new(),
+                volume_owner: None,
                 created_at: f.cell.created_at,
                 last_error: None,
             },

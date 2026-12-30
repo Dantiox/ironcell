@@ -84,9 +84,9 @@ pub fn compute_risk_score(req: &DeployContainerRequest) -> (u32, Vec<&'static st
         score += 15;
         factors.push("exposes low port (<1024)");
     }
-    if req.volumes.iter().any(|v| v.contains(":/etc") || v.contains(":/var") || v.contains(":/run")) {
+    if !req.volumes.is_empty() {
         score += 40;
-        factors.push("mounts sensitive host path");
+        factors.push("persistent guest volume requested");
     }
     if !req.ports.is_empty() {
         score += 10;
@@ -380,6 +380,7 @@ mod tests {
             process_identity: None,
             container_count: containers,
             pending_deployments: Vec::new(),
+            volume_owner: None,
             created_at: Utc::now(),
             last_error: None,
         }

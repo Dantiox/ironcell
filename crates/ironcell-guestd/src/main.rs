@@ -26,6 +26,8 @@ use tokio::process::Command;
 use tower_http::limit::RequestBodyLimitLayer;
 use tracing::{info, warn};
 
+mod volumes;
+
 #[derive(Parser, Debug)]
 #[command(name = "ironcell-guestd", about = "IronCell microVM guest container agent")]
 struct Args {
@@ -134,7 +136,7 @@ fn check_auth(headers: &HeaderMap, state: &AppState) -> std::result::Result<(), 
 
 async fn health(headers: HeaderMap, State(state): State<AppState>) -> Response {
     if let Err(response) = check_auth(&headers, &state) { return response; }
-    Json(serde_json::json!({"status": "ok", "agent": "ironcell-guestd", "admission_inventory": 1})).into_response()
+    Json(serde_json::json!({"status": "ok", "agent": "ironcell-guestd", "admission_inventory": 1, "named_volume_mounts": ironcell_core::volumes::NAMED_VOLUME_CAPABILITY})).into_response()
 }
 
 async fn list_containers(
@@ -221,7 +223,11 @@ async fn run_container(
     check_auth(&headers, &state)?;
     validate_guest_request(&req, state.listen_port)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let claims = ironcell_core::volumes::parse_volume_claims(&req.volumes)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
     let _guard = state.mutation_lock.lock().await;
+    let mounts = volumes::prepare(&req.name, &claims).await
+        .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "managed named volume preparation failed; local volume state requires reconciliation".into()))?;
 
     let mut cmd = Command::new("podman");
     // No implicit replacement; preserve beta's pasta and log-driver.
@@ -249,6 +255,7 @@ async fn run_container(
         cmd.arg("-p")
             .arg(format!("{}:{}/{}", p.host_port, p.container_port, p.protocol));
     }
+    for mount in &mounts { cmd.arg("--volume").arg(mount.arg()); }
     cmd.arg(&req.image);
     for arg in &req.command {
         cmd.arg(arg);
@@ -265,6 +272,8 @@ async fn run_container(
         return Err(command_failed(StatusCode::INTERNAL_SERVER_ERROR, "podman run", output.status));
     }
     verify_running(&req.name).await?;
+    volumes::verify_container(&req.name, &mounts).await
+        .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "guest did not confirm the requested named volume mounts".into()))?;
     Ok((
         StatusCode::CREATED,
         Json(GuestContainerSummary {

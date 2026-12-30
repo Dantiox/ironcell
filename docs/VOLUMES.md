@@ -1,0 +1,112 @@
+# Guest-local named data volumes (first phase)
+
+IronCell supports bounded **workload-local named Podman data volumes on the
+existing persistent microVM disk** for explicitly dedicated isolated workloads.
+A volume is not a host directory, external disk, network filesystem, shared
+volume claim, portable storage pool or backup. No host paths, bind mounts,
+arbitrary Podman flags, plugins, device mappings or custom drivers are
+accepted. Shared, named and auto placement are currently refused for a request
+with volume claims, even if a policy heuristic would choose isolation.
+
+## Declare a volume
+
+The API and declarative TOML stack use the existing `volumes` field. For
+example, using a local or appropriately trusted OCI image:
+
+```toml
+[[containers]]
+name = "example"
+image = "docker.io/library/alpine:latest"
+placement = "isolated"
+command = ["sh", "-c", "sleep infinity"]
+volumes = ["data:/data"]
+```
+
+```bash
+ironcellctl container deploy --name example \
+  --image docker.io/library/alpine:latest --placement isolated \
+  --volume data:/data
+```
+
+The mount syntax is exactly `NAME:/absolute/container/path`, maximum eight
+claims per workload. The claim is a 1–48 character lowercase slug (letters,
+digits and hyphens, beginning alphanumerically). The target is a normalized
+ASCII absolute container path, maximum 256 bytes, with no empty, dot or
+parent segments, trailing slash, whitespace, delimiters or extra option
+suffix. Sensitive system/runtime mount namespaces (including ancestors
+which would cover those namespaces) are refused. Duplicate names, duplicate
+targets and nested overlapping targets are refused.
+
+The host and guest independently validate the request. The host checks that
+the guest explicitly advertises named-volume contract version 1 before
+reserving or sending the deployment. Older guests that silently ignore
+new fields cannot receive a volume-bearing deployment; existing
+volume-free requests remain compatible. Deployments with volumes are
+registered with their validated claims in the workload metadata and the
+existing spec hash.
+
+## Lifecycle and isolation
+
+Inside the dedicated microVM only, the agent derives the actual Podman
+volume name from a domain-separated SHA-256 of the workload name and
+logical claim, not from a caller-selected storage path. It creates or
+checks the local driver volume with fixed owner/claim/schema labels and
+no driver options, refusing mismatched existing volumes. It attaches an
+exact generated volume name and validated target with Podman's fixed
+`nocopy` option, and confirms the actual writable named mount before
+admission succeeds. The mount is initially empty, not copied from the
+container image. The image must handle initialization and permissions;
+there is no arbitrary host-side chown or UID-mapping control.
+
+* Stopping a workload or the cell does not remove its Podman volume.
+  Existing workload recovery starts its container in place, rather than
+  replacing its filesystem.
+* Admin deletion of a workload removes its Podman container but retains
+  managed named volumes on the surviving cell's disk. Re-deploying the
+  same logical workload and claim with explicit isolated placement **in
+  the same surviving dedicated cell** refers to that retained volume.
+  A new/recreated cell has its own empty volume store. Do not assume a
+  successful redeployment implies continuity of data.
+* Different workload names cannot request another workload's managed
+  volume, even with the same logical claim name. Before the guest request
+  a durable owner pin is recorded on the isolated cell, retained through
+  failed/pending admission and workload deletion. Neither explicit
+  named placement nor automatic placement may admit another workload to
+  that surviving VM. Inconsistent volume-bearing state without the
+  pin causes startup refusal. The stopped-cell snapshot allocation
+  fingerprint binds this pin; snapshots made before pinning or under
+  another owner cannot be restored into a pinned cell. No sharing,
+  migration, host access or cross-cell resolution is provided.
+* Admin deletion of the entire cell deletes its guest disk and all data
+  volumes in it. There is no separate per-volume delete/list/prune API;
+  retained orphan data consumes the existing cell disk allocation and
+  must be accounted for. A failed or ambiguous deployment can also leave
+  a retained managed volume; use the existing explicit pending workload
+  reconciliation rather than silently replacing data.
+* Disk snapshots copy the entire stopped guest disk, not independent
+  volumes. Existing same-cell snapshot identity/recovery rules still
+  apply; volume-specific end-to-end KVM snapshot restoration has not
+  yet been validated. Always maintain independent application backups
+  before deleting a cell or relying on recovery.
+
+These are writable, workload-sensitive data volumes, not independently
+encrypted or independently quota-managed storage. The existing logical
+cell disk bound applies to all of the guest data; it does not reserve
+separate physical space for each named volume. No portable import,
+read-only/shared claim mode, remote volume plugin or volume-level
+snapshot/resize functionality is claimed.
+
+## Verification scope
+
+Rust tests cover strict path/claim/namespace validation, host and guest
+policy, refusal of old/mismatched guest capability before the guest POST,
+durable inventory propagation, and rejection of incorrect Podman driver,
+options, labels or actual mount metadata. The offline
+`scripts/test-named-volume-podman.sh` fixture uses locally generated
+static executable bytes and a temporary isolated Podman root/runroot.
+It checks actual Podman volume inspection and retained data bytes across
+container deletion/replacement without pulling any image or using
+network services. It is not a substitute for a real KVM data/recovery
+acceptance test with the new guest image. The web catalog deliberately
+does not offer stateful templates or claim application-level durability
+on the strength of this fixture alone.

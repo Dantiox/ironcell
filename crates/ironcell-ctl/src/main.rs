@@ -216,6 +216,38 @@ enum SnapshotCmd {
         #[arg(long)]
         expected_sha256: Option<String>,
     },
+    /// Read-only portable restore preflight against operator-declared target identity.
+    PlanImport {
+        /// Absolute path of the private, decrypted two-file bundle.
+        bundle: PathBuf,
+        /// Independently trusted disk SHA-256 (required).
+        #[arg(long)]
+        expected_sha256: String,
+        /// Independently trusted exact manifest.json file SHA-256, if available.
+        #[arg(long)]
+        expected_manifest_sha256: Option<String>,
+        /// Declared target cell name, not read from a daemon.
+        #[arg(long)]
+        target_cell: String,
+        /// Declared exact current target disk logical length in bytes.
+        #[arg(long)]
+        target_disk_bytes: u64,
+        /// Declared cell incarnation timestamp (RFC3339).
+        #[arg(long)]
+        target_created_at: Option<chrono::DateTime<chrono::Utc>>,
+        /// Declared exact daemon allocation fingerprint.
+        #[arg(long)]
+        target_config_sha256: Option<String>,
+        /// Complete declared inventory (repeat for every workload NAME=RFC3339).
+        #[arg(long, conflicts_with = "target_empty_workloads")]
+        target_workload: Vec<String>,
+        /// Declare an empty target inventory, rather than unknown.
+        #[arg(long)]
+        target_empty_workloads: bool,
+        /// Maximum logical bytes to hash, default 32 GiB; hard maximum 1 TiB.
+        #[arg(long, default_value_t = backup::DEFAULT_MAX_BYTES)]
+        max_bytes: u64,
+    },
     /// Encrypt a verified local bundle to an existing public OpenPGP recipient (GnuPG AEAD).
     Encrypt {
         /// Absolute, private exported bundle containing manifest.json and rootfs.ext4.
@@ -292,6 +324,19 @@ async fn main() -> Result<()> {
             }
             SnapshotCmd::Verify { bundle, max_bytes, expected_sha256 } => {
                 let report = backup::verify(bundle, *max_bytes, expected_sha256.as_deref())?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(());
+            }
+            SnapshotCmd::PlanImport { bundle, expected_sha256, expected_manifest_sha256, target_cell, target_disk_bytes, target_created_at, target_config_sha256, target_workload, target_empty_workloads, max_bytes } => {
+                let target = backup::PlanTarget {
+                    cell: target_cell,
+                    disk_bytes: *target_disk_bytes,
+                    created_at: *target_created_at,
+                    config_sha256: target_config_sha256.as_deref(),
+                    workloads: target_workload,
+                    empty_workloads: *target_empty_workloads,
+                };
+                let report = backup::plan_import(bundle, *max_bytes, expected_sha256, expected_manifest_sha256.as_deref(), target)?;
                 println!("{}", serde_json::to_string_pretty(&report)?);
                 return Ok(());
             }
@@ -599,7 +644,7 @@ async fn main() -> Result<()> {
                 }
                 println!("{}", serde_json::to_string_pretty(&client.restore_snapshot(&cell, &id).await?)?);
             }
-            SnapshotCmd::Export { .. } | SnapshotCmd::Verify { .. } | SnapshotCmd::Encrypt { .. } => unreachable!("offline backup commands handled before API construction"),
+            SnapshotCmd::Export { .. } | SnapshotCmd::Verify { .. } | SnapshotCmd::Encrypt { .. } | SnapshotCmd::PlanImport { .. } => unreachable!("offline backup commands handled before API construction"),
             SnapshotCmd::Delete { cell, id, confirm } => {
                 if !confirm {
                     anyhow::bail!("deletion permanently removes this named snapshot; review the snapshot and pass --confirm");

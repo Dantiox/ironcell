@@ -20,7 +20,9 @@ use std::{
 use uuid::Uuid;
 
 mod encrypt;
+mod plan_import;
 pub(super) use encrypt::encrypt;
+pub(super) use plan_import::{plan_import, PlanTarget};
 
 pub(super) const DEFAULT_MAX_BYTES: u64 = 32 * (1 << 30);
 const HARD_MAX_BYTES: u64 = 1 << 40;
@@ -45,12 +47,11 @@ struct Manifest {
     cell_config_sha256: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct WorkloadIdentity {
     name: String,
-    #[serde(rename = "created_at")]
-    _created_at: DateTime<Utc>,
+    created_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Serialize)]
@@ -578,11 +579,11 @@ fn export_local(
     Ok(exported.manifest.report(&destination.join(name), true))
 }
 
-pub(super) fn verify(
+fn verified_files(
     bundle: &Path,
     max_bytes: u64,
     expected_sha256: Option<&str>,
-) -> Result<BackupReport> {
+) -> Result<SnapshotFiles> {
     check_max(max_bytes)?;
     ensure!(
         bundle.to_str().is_some(),
@@ -612,7 +613,16 @@ pub(super) fn verify(
         "bundle directory changed during verification"
     );
     recheck_source(&current, &files)?;
-    Ok(files.manifest.report(bundle, false))
+    ensure!(current.entries()? == [MANIFEST, DISK], "bundle entries changed during verification");
+    Ok(files)
+}
+
+pub(super) fn verify(
+    bundle: &Path,
+    max_bytes: u64,
+    expected_sha256: Option<&str>,
+) -> Result<BackupReport> {
+    Ok(verified_files(bundle, max_bytes, expected_sha256)?.manifest.report(bundle, false))
 }
 
 #[cfg(test)]

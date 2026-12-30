@@ -232,3 +232,188 @@ fn actual_offline_encryption_uses_public_recipient_and_leaves_no_plaintext_stage
     assert!(!encrypt(true, &recipient, 1024).status.success());
     assert_eq!(fs::read(&output).unwrap(), ciphertext);
 }
+
+#[test]
+fn offline_import_plan_checks_claims_without_authorizing_or_mutating_restore() {
+    let dir = TestDir::new();
+    let bundle = dir.0.join("bundle");
+    private_dir(&bundle);
+    let bytes = b"fixture application bytes";
+    let digest = hex::encode(Sha256::digest(bytes));
+    let manifest = serde_json::json!({
+        "schema_version":1, "cell_name":"alpha", "snapshot_id":"first",
+        "cell_created_at":"2026-01-01T00:00:00Z", "created_at":"2026-01-02T00:00:00Z",
+        "disk_bytes":bytes.len(), "sha256":digest, "workloads":[
+            {"name":"db","created_at":"2026-01-01T00:01:00Z"}
+        ], "cell_config_sha256":"a".repeat(64)
+    })
+    .to_string();
+    let manifest_digest = hex::encode(Sha256::digest(manifest.as_bytes()));
+    private_file(&bundle.join("rootfs.ext4"), bytes);
+    private_file(&bundle.join("manifest.json"), manifest.as_bytes());
+    let run = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ironcellctl"))
+            .args(["--api-url", "http://127.0.0.1:1", "snapshot", "plan-import"])
+            .arg(&bundle)
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let length = bytes.len().to_string();
+    let config_hash = "a".repeat(64);
+    let invalid = "b".repeat(64);
+    let basic = [
+        "--expected-sha256",
+        &digest,
+        "--target-cell",
+        "alpha",
+        "--target-disk-bytes",
+        &length,
+    ];
+    let report = |output: std::process::Output| {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("fixture application bytes"));
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let partial = report(run(&basic));
+    assert_eq!(
+        partial["source_disk_digest_matched_independent_value"],
+        true
+    );
+    assert_eq!(
+        partial["source_manifest_digest_matched_independent_value"],
+        false
+    );
+    assert_eq!(
+        partial["target_identity_origin"],
+        "operator_declared_not_observed"
+    );
+    assert_eq!(
+        partial["target_identity_checks"]["workload_inventory"],
+        "unknown"
+    );
+    assert_eq!(partial["all_identity_checks_match"], false);
+    assert_eq!(partial["import_supported"], false);
+    assert_eq!(partial["restore_authorized"], false);
+    assert!(partial["blockers"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!(
+            "source_manifest_digest_not_independently_supplied"
+        )));
+
+    let full = [
+        basic.as_slice(),
+        &[
+            "--expected-manifest-sha256",
+            &manifest_digest,
+            "--target-created-at",
+            "2026-01-01T00:00:00Z",
+            "--target-config-sha256",
+            &config_hash,
+            "--target-workload",
+            "db=2026-01-01T00:01:00Z",
+        ],
+    ]
+    .concat();
+    let complete = report(run(&full));
+    assert_eq!(
+        complete["source_manifest_digest_matched_independent_value"],
+        true
+    );
+    assert_eq!(complete["all_identity_checks_match"], true);
+    assert_eq!(complete["restore_authorized"], false);
+    assert!(complete["blockers"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!("portable_import_not_implemented")));
+    let mismatch = report(run(&[
+        "--expected-sha256",
+        &digest,
+        "--target-cell",
+        "beta",
+        "--target-disk-bytes",
+        "1024",
+        "--target-created-at",
+        "2026-01-02T00:00:00Z",
+        "--target-config-sha256",
+        &invalid,
+        "--target-empty-workloads",
+    ]));
+    for field in [
+        "cell_name",
+        "disk_bytes",
+        "cell_created_at",
+        "cell_config_sha256",
+        "workload_inventory",
+    ] {
+        assert_eq!(mismatch["target_identity_checks"][field], "mismatch");
+    }
+    assert!(!run(&basic[2..]).status.success()); // no independently supplied disk digest
+    assert!(!run(&[
+        "--expected-sha256",
+        &invalid,
+        "--target-cell",
+        "alpha",
+        "--target-disk-bytes",
+        &length
+    ])
+    .status
+    .success());
+    assert!(
+        !run(&[basic.as_slice(), &["--expected-manifest-sha256", &invalid]].concat())
+            .status
+            .success()
+    );
+    assert!(
+        !run(&[basic.as_slice(), &["--target-workload", "db=bad"]].concat())
+            .status
+            .success()
+    );
+    assert!(!run(&[
+        basic.as_slice(),
+        &[
+            "--target-workload",
+            "db=2026-01-01T00:01:00Z",
+            "--target-workload",
+            "db=2026-01-01T00:01:00Z"
+        ]
+    ]
+    .concat())
+    .status
+    .success());
+    assert!(!run(&[
+        basic.as_slice(),
+        &[
+            "--target-workload",
+            "db=2026-01-01T00:01:00Z",
+            "--target-empty-workloads"
+        ]
+    ]
+    .concat())
+    .status
+    .success());
+    assert!(!run(&[basic.as_slice(), &["--max-bytes", "1"]].concat())
+        .status
+        .success());
+
+    // A changed but syntactically valid manifest can still match the disk
+    // checksum. Independent manifest digest checking refuses the change.
+    private_file(
+        &bundle.join("manifest.json"),
+        manifest.replace("first", "other").as_bytes(),
+    );
+    assert!(!run(&full).status.success());
+    private_file(&bundle.join("manifest.json"), manifest.as_bytes());
+    assert_eq!(fs::read(bundle.join("rootfs.ext4")).unwrap(), bytes);
+    assert_eq!(
+        fs::read(bundle.join("manifest.json")).unwrap(),
+        manifest.as_bytes()
+    );
+    assert_eq!(fs::read_dir(&bundle).unwrap().count(), 2);
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+}

@@ -342,3 +342,62 @@ multiple-key packet inputs, actual GnuPG AEAD execution, bounded/corrupt
 source failures, isolated home cleanup and no overwrite. Recipient
 decryption and recovery remain separate acceptance work. Full KVM application
 recovery evidence is a separate acceptance requirement.
+
+## Portable restore planning (read-only)
+
+A verified portable export is **not an importable cell**. Version-1
+snapshot metadata contains the source incarnation, allocation fingerprint,
+workload name/creation identities and disk digest, not a reconstruction
+specification. `plan-import` compares that bundle with explicit
+operator-declared target facts without creating, changing or contacting
+any destination, daemon, workload or live disk. It uses no credentials,
+keys or target-state files. Decrypt an encrypted archive externally in
+private trusted storage before supplying the exact two-file bundle.
+
+```bash
+ironcellctl snapshot plan-import /mnt/backup/ironcell/alpha__before-update \
+  --expected-sha256 "$TRUSTED_DISK_SHA256" \
+  --target-cell alpha \
+  --target-disk-bytes 8589934592
+```
+
+Record the source disk digest independently at export, and if possible
+record the exact `manifest.json` file SHA-256 separately (for example via
+`sha256sum` in the trusted export environment). To independently compare
+that metadata digest, pass `--expected-manifest-sha256 DIGEST`. The disk
+digest alone does not authenticate the manifest; neither digest proves
+signer identity. The report distinguishes matching independently
+supplied disk and manifest digests. A source integrity/validation failure
+returns nonzero, including a wrong independently supplied digest.
+
+Optional declared target identity details, if independently known:
+
+* `--target-created-at RFC3339`: exact target cell incarnation.
+* `--target-config-sha256 DIGEST`: exact daemon allocation fingerprint,
+  not a hash of the entire configuration file.
+* Repeat `--target-workload NAME=RFC3339` for the **complete** target
+  inventory, or pass `--target-empty-workloads` only if known empty.
+  Without either, the inventory is unknown.
+
+The source bundle uses the same strict paths, ownership, schema,
+checksums, local filesystem allowlist and logical input cap as verify
+(`--max-bytes`, default 32 GiB, hard maximum 1 TiB). Target disk length
+must be declared within 1 byte to 1 TiB; matching checks require exact
+logical length, not mere free capacity, because current daemon restore
+does too. No actual target is opened or observed. Target identity
+comparison is an operator-declared claim, not attestation.
+
+A valid plan returns JSON with individual `matches`, `mismatch` or
+`unknown` checks, independently matched digest indicators and a list
+of unresolved blockers. Mismatches and unknown checks are planning
+results, not command failures. **Every report has
+`import_supported:false` and `restore_authorized:false`**, even if
+`all_identity_checks_match:true`. A successful command exit only means
+that a valid plan was produced. Actual target quiescence, disk handles,
+recovery state, ownership, free space, guest filesystem consistency and
+runtime compatibility are not checked. Version-1 does not carry
+reconstructable cell allocation/network configuration, deployment
+specifications or credential reprovisioning information. Existing
+daemon restoration remains restricted to its own stopped-cell snapshot
+tree. Never manually insert a bundle or replace a target disk based on
+this planning receipt.

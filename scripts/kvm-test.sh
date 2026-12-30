@@ -490,6 +490,53 @@ if nft list chain inet ironcell prerouting | grep -q 'dport 18081 '; then
 fi
 volume_unreachable
 echo "Named volume exact bytes retained after workload recreation and cell restart; owner pin, placement denial, redacted metadata observation, and teardown verified on real KVM"
+
+# Mandatory privilege regression, deliberately outside all 13 timing
+# windows. Use the same already-reviewed pinned BusyBox image, no new app
+# template or privileged/host setting. A successful HTTP response is emitted
+# only after actual in-workload /proc/self/status and UID checks pass.
+cap_awk=$(<scripts/kvm-capability-status.awk)
+cap_script='test "$(id -u)" = "$1"; awk -v expected="$2" "$3" /proc/self/status; mkdir -p /tmp/ironcell-cap-test; printf "ironcell-capability-profile-verified\n" >/tmp/ironcell-cap-test/index.html; exec /bin/busybox httpd -f -p "$4" -h /tmp/ironcell-cap-test'
+cap_probe() {
+  local host_port=$1
+  ip netns exec client curl --noproxy '*' --retry 5 --retry-connrefused --max-time 10 \
+    --max-filesize 128 -fsS "http://192.0.2.1:$host_port/" | grep -Fxq 'ironcell-capability-profile-verified'
+}
+cap_zero=$(jq -cn --arg image "$volume_image" --arg script "$cap_script" --arg check "$cap_awk" '
+  {name:"cap-zero",image:$image,placement:"isolated",vcpus:1,memory_mib:128,
+   user:"1000:1000",ports:[{host_port:18100,container_port:8080,protocol:"tcp"}],
+   command:["/bin/sh","-ec",$script,"ironcell-cap-test","1000","0000000000000000",$check,"8080"]}')
+# Omit cap_add to exercise the actual zero-cap default. The fixture proves
+# a non-root process identity, not that the whole Podman engine is rootless.
+store_api /v1/containers "$cap_zero" 300 |
+  jq -e --arg image "$volume_image" '.name == "cap-zero" and .image == $image
+    and .cell_name == "iso-cap-zero" and .state == "running" and .last_error == null'
+cap_probe 18100
+ctl container delete cap-zero
+
+# Reuse the same surviving non-volume cell, with UID 0 only for this fixed
+# low-port test. Linux CAP_NET_BIND_SERVICE is bit 10 (0x400); no other
+# effective, permitted or bounding capability is accepted. Do not infer
+# missing-cap denial of port 80 from a guest's unprivileged-port sysctl.
+cap_bind=$(jq -cn --arg image "$volume_image" --arg script "$cap_script" --arg check "$cap_awk" '
+  {name:"cap-bind",image:$image,placement:{named:"iso-cap-zero"},vcpus:1,memory_mib:128,
+   user:"0:0",cap_add:["NET_BIND_SERVICE"],ports:[{host_port:18101,container_port:80,protocol:"tcp"}],
+   command:["/bin/sh","-ec",$script,"ironcell-cap-test","0","0000000000000400",$check,"80"]}')
+store_api /v1/containers "$cap_bind" 300 |
+  jq -e --arg image "$volume_image" '.name == "cap-bind" and .image == $image
+    and .cell_name == "iso-cap-zero" and .state == "running" and .last_error == null'
+cap_probe 18101
+ctl container delete cap-bind
+ctl cell delete iso-cap-zero
+ctl status | jq -e '.cells_total == 0 and .containers_total == 0 and .port_forwards_total == 0'
+test ! -e /var/lib/ironcell/vms/iso-cap-zero
+test ! -e /run/ironcell/vms/iso-cap-zero.sock
+if nft list chain inet ironcell prerouting | grep -Eq 'dport (18100|18101) '; then
+  echo "Capability fixture left a stale DNAT rule" >&2
+  exit 1
+fi
+echo "Guest zero-cap non-root high-port and explicit NET_BIND_SERVICE low-port profiles verified with NoNewPrivs and real HTTP"
+
 if [[ -n "$benchmark_log" ]]; then
   python3 -B scripts/kvm-benchmark.py write --acceptance-passed \
     --source-commit "$IRONCELL_KVM_BENCHMARK_SOURCE_COMMIT" \

@@ -210,6 +210,8 @@ pub struct GuestRunRequest {
     #[serde(default)]
     pub memory_mib: Option<u64>,
     #[serde(default)]
+    pub vcpus: Option<u32>,
+    #[serde(default)]
     pub privileged: bool,
 }
 

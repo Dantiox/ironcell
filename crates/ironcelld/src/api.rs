@@ -15,8 +15,7 @@ use chrono::Utc;
 use ironcell_client::ApiClient;
 use ironcell_core::auth::{generate_token, hash_token, verify_token_hash};
 use ironcell_core::validate::{
-    validate_cell_name, validate_container_image, validate_container_name, validate_env_key,
-    validate_port_mapping,
+    validate_cell_name, validate_container_name, validate_deploy_request,
 };
 use ironcell_core::{
     decide_placement, ApiErrorBody, AuditEvent, AuditOutcome, BatchDeployError, BatchDeployRequest,
@@ -548,27 +547,17 @@ async fn deploy_one(
     if state.persistence_failed.load(Ordering::Acquire) {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "persistent state unavailable; operator recovery required".to_string()));
     }
-    validate_container_name(&body.name).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    validate_container_image(&body.image).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    for k in body.env.keys() {
-        validate_env_key(k).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    }
-    let reserved_port = state
-        .cfg
-        .api
-        .tcp_addr
-        .rsplit(':')
-        .next()
-        .and_then(|p| p.parse::<u16>().ok())
-        .unwrap_or(9443);
-    for p in &body.ports {
-        validate_port_mapping(p, reserved_port)
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    }
+    let reserved_port = state.cfg.api.tcp_addr.rsplit(':').next()
+        .and_then(|p| p.parse::<u16>().ok()).unwrap_or(9443);
+    validate_deploy_request(&body, &state.cfg.placement, reserved_port, state.cfg.runtime.guest_agent_port)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
 
     // Check host port conflicts before mutating anything.
     {
         let store = state.store.read().await;
+        if store.containers.contains_key(&body.name) {
+            return Err((StatusCode::CONFLICT, "workload already exists; use its lifecycle operations rather than replacing it implicitly".to_string()));
+        }
         for p in &body.ports {
             if let Some(conflict) = store.port_forwards.iter().find(|r| {
                 r.host_port == p.host_port
@@ -592,6 +581,28 @@ async fn deploy_one(
         let existing: Vec<CellInfo> = store.cells.values().cloned().collect();
         decide_placement(&body, &existing, &state.cfg.placement)
     };
+    validate_cell_name(&decision.cell_name).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    {
+        let store = state.store.read().await;
+        if let Some(cell) = store.cells.get(&decision.cell_name) {
+            if cell.kind != decision.cell_kind || cell.state != CellState::Running {
+                return Err((StatusCode::CONFLICT, "selected cell has incompatible type or is not ready".to_string()));
+            }
+            if cell.kind == ironcell_core::CellKind::Isolated && cell.container_count != 0 {
+                return Err((StatusCode::CONFLICT, "isolated cell is already occupied".to_string()));
+            }
+            if cell.kind != ironcell_core::CellKind::Isolated && cell.container_count >= state.cfg.placement.shared_max_containers {
+                return Err((StatusCode::CONFLICT, "selected cell reached its workload limit".to_string()));
+            }
+            if cell.memory_mib.saturating_sub(cell.reserved_memory_mib) < body.memory_mib.unwrap_or(128)
+                || cell.vcpus < body.vcpus.unwrap_or(1) {
+                return Err((StatusCode::CONFLICT, "selected cell lacks requested capacity".to_string()));
+            }
+            if store.port_forwards.iter().any(|r| r.cell_name == cell.name && body.ports.iter().any(|p| p.container_port == r.container_port && p.protocol == r.protocol)) {
+                return Err((StatusCode::CONFLICT, "guest port already occupied in selected cell".to_string()));
+            }
+        }
+    }
     info!(
         container = %body.name,
         cell = %decision.cell_name,
@@ -643,7 +654,8 @@ async fn deploy_one(
                     command: body.command.clone(),
                     env: body.env.clone(),
                     ports: body.ports.clone(),
-                    memory_mib: body.memory_mib,
+                    memory_mib: Some(body.memory_mib.unwrap_or(128)),
+                    vcpus: Some(body.vcpus.unwrap_or(1)),
                     privileged: body.privileged,
                 };
                 match client.guest_run(&guest_req).await {
@@ -668,7 +680,7 @@ async fn deploy_one(
 
     // Configure nftables DNAT forwards automatically.
     let mut new_rules = Vec::new();
-    for p in &body.ports {
+    for p in body.ports.iter().filter(|_| c_state == "running" && state.cfg.network.auto_port_forward) {
         let mut rule = PortForwardRule {
             host_port: p.host_port,
             container_port: p.container_port,

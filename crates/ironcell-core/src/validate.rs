@@ -2,7 +2,10 @@
 //! Strict input validation preventing command injection, path traversal, and reserved port hijack.
 
 use crate::config::DEFAULT_API_PORT;
-use crate::types::PortMapping;
+use crate::placement::{compute_risk_score, PlacementMode};
+use crate::types::{DeployContainerRequest, GuestRunRequest, PortMapping};
+use crate::config::PlacementConfig;
+use std::collections::BTreeSet;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -15,6 +18,8 @@ pub enum ValidationError {
     InvalidEnvKey(String),
     #[error("invalid port mapping: {0}")]
     InvalidPort(String),
+    #[error("workload rejected: {0}")]
+    InvalidWorkload(&'static str),
 }
 
 fn is_valid_slug(name: &str) -> bool {
@@ -48,7 +53,7 @@ pub fn validate_container_name(name: &str) -> Result<(), ValidationError> {
 
 pub fn validate_container_image(image: &str) -> Result<(), ValidationError> {
     let trimmed = image.trim();
-    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.starts_with('-') {
+    if trimmed != image || trimmed.is_empty() || trimmed.len() > 256 || trimmed.starts_with('-') {
         return Err(ValidationError::InvalidImage(image.to_string()));
     }
     let ok = trimmed.bytes().all(|b| {
@@ -98,9 +103,139 @@ pub fn validate_port_mapping(port: &PortMapping, reserved_api_port: u16) -> Resu
     Ok(())
 }
 
+/// Validate before planning or mutating any host resources. Unsupported
+/// security-sensitive fields must never silently become no-ops.
+pub fn validate_deploy_request(
+    req: &DeployContainerRequest,
+    cfg: &PlacementConfig,
+    reserved_api_port: u16,
+    guest_port: u16,
+) -> Result<(), ValidationError> {
+    validate_container_name(&req.name)?;
+    validate_container_image(&req.image)?;
+    if let Some(stack) = &req.stack { validate_cell_name(stack)?; }
+    if let PlacementMode::Named(name) = &req.placement { validate_cell_name(name)?; }
+    if req.privileged { return Err(ValidationError::InvalidWorkload("privileged execution requires a future explicit policy profile")); }
+    if req.host_network { return Err(ValidationError::InvalidWorkload("host networking is not supported")); }
+    if !req.devices.is_empty() { return Err(ValidationError::InvalidWorkload("device passthrough is not supported")); }
+    if !req.volumes.is_empty() { return Err(ValidationError::InvalidWorkload("volume claims are not implemented")); }
+    let risk = compute_risk_score(req).0;
+    let memory = req.memory_mib.unwrap_or(128);
+    if (req.sensitive || risk >= cfg.isolate_risk_threshold || memory >= cfg.isolate_memory_threshold_mib)
+        && matches!(req.placement, PlacementMode::Shared | PlacementMode::Named(_)) {
+        return Err(ValidationError::InvalidWorkload("required isolation cannot be overridden by shared or named placement"));
+    }
+    validate_guest_fields(req.memory_mib, req.vcpus, &req.env, &req.ports, reserved_api_port, guest_port)
+}
+
+/// Defense in depth: the guest independently validates the subset of the
+/// same contract that it executes.
+pub fn validate_guest_request(req: &GuestRunRequest, guest_port: u16) -> Result<(), ValidationError> {
+    validate_container_name(&req.name)?;
+    validate_container_image(&req.image)?;
+    if req.privileged { return Err(ValidationError::InvalidWorkload("privileged execution is not supported")); }
+    validate_guest_fields(req.memory_mib, req.vcpus, &req.env, &req.ports, DEFAULT_API_PORT, guest_port)
+}
+
+fn validate_guest_fields(
+    memory_mib: Option<u64>,
+    vcpus: Option<u32>,
+    env: &std::collections::BTreeMap<String, String>,
+    ports: &[PortMapping],
+    reserved_api_port: u16,
+    guest_port: u16,
+) -> Result<(), ValidationError> {
+    if !matches!(memory_mib.unwrap_or(128), 16..=1_048_576) {
+        return Err(ValidationError::InvalidWorkload("memory_mib must be between 16 and 1048576"));
+    }
+    if !matches!(vcpus.unwrap_or(1), 1..=64) {
+        return Err(ValidationError::InvalidWorkload("vcpus must be between 1 and 64"));
+    }
+    for key in env.keys() { validate_env_key(key)?; }
+    let mut host_ports = BTreeSet::new();
+    let mut guest_ports = BTreeSet::new();
+    for port in ports {
+        validate_port_mapping(port, reserved_api_port)?;
+        if port.container_port == guest_port {
+            return Err(ValidationError::InvalidWorkload("guest agent port is reserved"));
+        }
+        if !host_ports.insert((port.host_port, port.protocol.as_str())) ||
+            !guest_ports.insert((port.container_port, port.protocol.as_str())) {
+            return Err(ValidationError::InvalidWorkload("duplicate port mapping"));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn workload() -> DeployContainerRequest {
+        toml::from_str(r#"name = "example"
+image = "docker.io/library/alpine:latest""#).unwrap()
+    }
+
+    #[test]
+    fn rejects_unsupported_workload_fields_before_mutation() {
+        let cfg = PlacementConfig::default();
+        for field in ["privileged", "host_network", "devices", "volumes"] {
+            let mut req = workload();
+            match field {
+                "privileged" => req.privileged = true,
+                "host_network" => req.host_network = true,
+                "devices" => req.devices.push("example".into()),
+                "volumes" => req.volumes.push("example".into()),
+                _ => unreachable!(),
+            }
+            assert!(validate_deploy_request(&req, &cfg, 9443, 9444).is_err(), "{field}");
+        }
+        let mut req = workload();
+        req.memory_mib = Some(0);
+        assert!(validate_deploy_request(&req, &cfg, 9443, 9444).is_err());
+        req.memory_mib = Some(128);
+        req.vcpus = Some(0);
+        assert!(validate_deploy_request(&req, &cfg, 9443, 9444).is_err());
+    }
+
+    #[test]
+    fn policy_precedes_explicit_colocation_and_validates_names() {
+        let cfg = PlacementConfig::default();
+        let mut req = workload();
+        req.sensitive = true;
+        for placement in [PlacementMode::Shared, PlacementMode::Named("cell".into())] {
+            req.placement = placement;
+            assert!(validate_deploy_request(&req, &cfg, 9443, 9444).is_err());
+        }
+        req.placement = PlacementMode::Isolated;
+        assert!(validate_deploy_request(&req, &cfg, 9443, 9444).is_ok());
+        req.sensitive = false;
+        req.placement = PlacementMode::Named("../bad".into());
+        assert!(validate_deploy_request(&req, &cfg, 9443, 9444).is_err());
+        req.placement = PlacementMode::Auto;
+        req.stack = Some("../bad".into());
+        assert!(validate_deploy_request(&req, &cfg, 9443, 9444).is_err());
+    }
+
+    #[test]
+    fn guest_and_host_reject_duplicate_and_control_ports() {
+        let cfg = PlacementConfig::default();
+        let mut req = workload();
+        req.ports = vec![PortMapping { host_port: 8080, container_port: 9444, protocol: "tcp".into() }];
+        assert!(validate_deploy_request(&req, &cfg, 9443, 9444).is_err());
+        req.ports[0].container_port = 80;
+        req.ports.push(req.ports[0].clone());
+        assert!(validate_deploy_request(&req, &cfg, 9443, 9444).is_err());
+        let mut guest: GuestRunRequest = toml::from_str(r#"name = "example"
+image = "alpine""#).unwrap();
+        guest.ports = req.ports;
+        assert!(validate_guest_request(&guest, 9444).is_err());
+        guest.ports.clear();
+        guest.privileged = true;
+        assert!(validate_guest_request(&guest, 9444).is_err());
+        guest.privileged = false;
+        assert!(validate_guest_request(&guest, 9444).is_ok());
+    }
 
     #[test]
     fn rejects_traversal_and_shell_chars() {

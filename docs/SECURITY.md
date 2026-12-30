@@ -17,6 +17,17 @@ IronCell inherits **`secureblue` IoT** hardening (SELinux enforcing, `hardened_m
 | Input validation | NIST SP 800-53 SI-10 | Strict slug/image/env-key/port validation; no shell invocation anywhere in `ironcelld` or `ironcell-guestd`. |
 | Artifact integrity | NIST SP 800-53 SI-7 | `cloud-hypervisor`, `ch-remote`, `hypervisor-fw`, and `CLOUDHV.fd` are pinned by SHA-256 checksum during image build. |
 
+## Workload admission (roadmap development branch)
+
+The default policy rejects privileged workloads, host networking, devices and
+volume declarations until their explicit, auditable implementations exist.
+Sensitive/high-risk/high-memory workloads cannot override required isolation
+with shared/named placement. Both the host and guest validate workload
+identity, CPU/RAM limits, duplicate port mappings and the guest control port.
+The guest requests Podman CPU and memory limits even when omitted by the caller;
+hardware-backed cgroup enforcement remains an acceptance test, not a claim.
+The guest readiness endpoint also requires its bearer credential.
+
 ## Known Alpha Limitations (Do Not Expose Directly to the Internet)
 
 - **No RBAC / multi-user accounts yet:** single admin Bearer token.

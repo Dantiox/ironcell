@@ -12,8 +12,9 @@
 - **Auto-placed Podman microVMs:** Deploy one container or a batch TOML stack (`ironcellctl stack <file>`) with `placement = "auto"`:
   - Low-risk containers are packed into a shared microVM (`shared-1`, rolling over to `shared-2` when capacity is reached).
   - Containers declaring the same `stack` are grouped into a dedicated `stack-<name>` microVM.
-  - Sensitive/privileged/high-memory/database workloads are automatically isolated into their own `iso-<name>` microVM.
-  - Every exposed port is automatically mapped via `nftables` DNAT (`table inet ironcell`).
+  - Sensitive/high-memory/high-risk database workloads are automatically isolated into their own `iso-<name>` microVM.
+  - Privileged mode, host networking, devices and volume claims are rejected until explicit policy/enforcement is available.
+  - Every successfully published port is automatically mapped via `nftables` DNAT (`table inet ironcell`).
 - **API-first management (no web UI in alpha):**
   - Local Unix socket: `unix:///run/ironcell/api.sock` (`0660`).
   - Remote HTTPS API: non-standard port **`:9443`** with auto-generated TLS cert (SHA-256 fingerprint pinning supported), 256-bit CSPRNG Bearer token (stored as SHA-256 hash, verified in constant time), per-IP rate limiting, request body limits, and append-only JSONL audit logs.

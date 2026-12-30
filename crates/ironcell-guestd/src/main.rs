@@ -12,7 +12,7 @@ use axum::{Json, Router};
 use clap::Parser;
 use ironcell_core::auth::verify_token_hash;
 use ironcell_core::validate::{
-    validate_container_image, validate_container_name, validate_env_key,
+    validate_container_name, validate_guest_request,
 };
 use ironcell_core::{GuestContainerSummary, GuestLogsResponse, GuestRunRequest};
 use std::path::PathBuf;
@@ -38,6 +38,7 @@ struct Args {
 #[derive(Clone)]
 struct AppState {
     token_hash: Arc<Option<String>>,
+    listen_port: u16,
 }
 
 #[tokio::main]
@@ -55,8 +56,11 @@ async fn main() -> Result<()> {
         warn!("no guest token hash configured; all mutating endpoints will reject requests");
     }
 
+    let listen_port = args.listen.parse::<std::net::SocketAddr>()
+        .context("invalid guest agent listen address")?.port();
     let state = AppState {
         token_hash: Arc::new(token_hash),
+        listen_port,
     };
 
     let app = Router::new()
@@ -117,8 +121,9 @@ fn check_auth(headers: &HeaderMap, state: &AppState) -> std::result::Result<(), 
     }
 }
 
-async fn health() -> impl IntoResponse {
-    Json(serde_json::json!({"status": "ok", "agent": "ironcell-guestd"}))
+async fn health(headers: HeaderMap, State(state): State<AppState>) -> Response {
+    if let Err(response) = check_auth(&headers, &state) { return response; }
+    Json(serde_json::json!({"status": "ok", "agent": "ironcell-guestd"})).into_response()
 }
 
 async fn list_containers(
@@ -174,28 +179,18 @@ async fn run_container(
     Json(req): Json<GuestRunRequest>,
 ) -> std::result::Result<(StatusCode, Json<GuestContainerSummary>), Response> {
     check_auth(&headers, &state)?;
-    validate_container_name(&req.name)
+    validate_guest_request(&req, state.listen_port)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
-    validate_container_image(&req.image)
-        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
-    for k in req.env.keys() {
-        validate_env_key(k).map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
-    }
 
     let mut cmd = Command::new("podman");
-    cmd.arg("run").arg("-d").arg("--replace");
+    // Never replace an unrelated existing container as an implicit create.
+    cmd.arg("run").arg("-d");
     cmd.arg("--name").arg(&req.name);
-    // Basic NIST SP 800-190 hardening inside the microVM when not explicitly privileged.
-    if !req.privileged {
-        cmd.arg("--security-opt=no-new-privileges");
-        cmd.arg("--cap-drop=ALL");
-        cmd.arg("--cap-add=NET_BIND_SERVICE");
-    } else {
-        cmd.arg("--privileged");
-    }
-    if let Some(mem) = req.memory_mib {
-        cmd.arg(format!("--memory={mem}m"));
-    }
+    cmd.arg("--security-opt=no-new-privileges");
+    cmd.arg("--cap-drop=ALL");
+    cmd.arg("--cap-add=NET_BIND_SERVICE");
+    cmd.arg(format!("--memory={}m", req.memory_mib.unwrap_or(128)));
+    cmd.arg(format!("--cpus={}", req.vcpus.unwrap_or(1)));
     for (k, v) in &req.env {
         cmd.arg("-e").arg(format!("{k}={v}"));
     }

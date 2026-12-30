@@ -155,6 +155,7 @@ pub fn decide_placement(
                 existing_cells,
                 cfg,
                 requested_mem,
+                requested_vcpus,
                 risk_score,
                 PlacementReason::ExplicitShared,
                 "explicitly requested shared microVM pool",
@@ -164,7 +165,7 @@ pub fn decide_placement(
     }
 
     // Auto mode step 1: isolate high-risk workloads in their own microVM.
-    if risk_score >= cfg.isolate_risk_threshold {
+    if req.sensitive || risk_score >= cfg.isolate_risk_threshold {
         let name = sanitize_cell_slug(&format!("iso-{}", req.name));
         let exists = existing_cells.iter().any(|c| c.name == name);
         let why = if risk_factors.is_empty() {
@@ -181,7 +182,7 @@ pub fn decide_placement(
             reason: PlacementReason::HighRiskIsolated,
             risk_score,
             explanation: format!(
-                "auto-isolated: risk_score={risk_score} >= {} ({why})",
+                "auto-isolated: required policy (risk_score={risk_score}, threshold={}, {why})",
                 cfg.isolate_risk_threshold
             ),
         };
@@ -214,8 +215,8 @@ pub fn decide_placement(
             cell_name: name,
             create_new_cell: !exists,
             cell_kind: CellKind::Stack,
-            vcpus: cfg.shared_vcpus,
-            memory_mib: cfg.shared_memory_mib.max(requested_mem * 2),
+            vcpus: cfg.shared_vcpus.max(requested_vcpus),
+            memory_mib: cfg.shared_memory_mib.max(requested_mem.saturating_mul(2)),
             reason: PlacementReason::StackGrouped,
             risk_score,
             explanation: format!(
@@ -229,6 +230,7 @@ pub fn decide_placement(
         existing_cells,
         cfg,
         requested_mem,
+        requested_vcpus,
         risk_score,
         PlacementReason::SharedPacked,
         "auto-packed low-risk container into shared microVM pool",
@@ -239,13 +241,15 @@ fn pick_or_create_shared(
     existing_cells: &[CellInfo],
     cfg: &PlacementConfig,
     requested_mem: u64,
+    requested_vcpus: u32,
     risk_score: u32,
     reuse_reason: PlacementReason,
     reuse_msg: &str,
 ) -> PlacementDecision {
     let candidate = existing_cells.iter().find(|c| {
         c.kind == CellKind::Shared
-            && matches!(c.state, CellState::Running | CellState::Starting | CellState::Stopped)
+            && c.state == CellState::Running
+            && c.vcpus >= requested_vcpus
             && c.container_count < cfg.shared_max_containers
             && c.memory_mib.saturating_sub(c.reserved_memory_mib) >= requested_mem
     });
@@ -280,14 +284,14 @@ fn pick_or_create_shared(
             cell_name: name.clone(),
             create_new_cell: true,
             cell_kind: CellKind::Shared,
-            vcpus: cfg.shared_vcpus,
-            memory_mib: cfg.shared_memory_mib.max(requested_mem * 2),
+            vcpus: cfg.shared_vcpus.max(requested_vcpus),
+            memory_mib: cfg.shared_memory_mib.max(requested_mem.saturating_mul(2)),
             reason: PlacementReason::NewSharedPool,
             risk_score,
             explanation: format!(
                 "no shared cell with enough capacity; creating new shared microVM '{name}' ({} vCPU, {} MiB)",
                 cfg.shared_vcpus,
-                cfg.shared_memory_mib.max(requested_mem * 2)
+                cfg.shared_memory_mib.max(requested_mem.saturating_mul(2))
             ),
         }
     }
@@ -308,11 +312,14 @@ fn sanitize_cell_slug(raw: &str) -> String {
         out = out.replace("--", "-");
     }
     let trimmed = out.trim_matches('-');
-    let truncated = if trimmed.len() > 40 { &trimmed[..40] } else { trimmed };
-    if truncated.is_empty() {
+    if trimmed.is_empty() {
         "cell-auto".to_string()
+    } else if trimmed.len() > 48 {
+        use sha2::{Digest, Sha256};
+        let suffix = hex::encode(&Sha256::digest(raw.as_bytes())[..6]);
+        format!("{}-{suffix}", &trimmed[..35])
     } else {
-        truncated.to_string()
+        trimmed.to_string()
     }
 }
 

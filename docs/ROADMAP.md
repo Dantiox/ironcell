@@ -79,6 +79,11 @@ These are release blockers. Prioritize a correct single node over multi-node or 
 - **Starting point:** `DeployContainerRequest` has volumes, devices, host networking and vCPU fields; `GuestRunRequest`/current run path carries a smaller subset. `ironcell-guestd` currently invokes Podman with ad hoc args and supports explicitly privileged requests.
 - **Exit gate:** Every exposed API field has positive and negative end-to-end tests showing its enforcement (including no-op rejection); a denied privilege is never silently accepted; restart policies and health checks survive guest reboot; secrets are absent from retained command/output metadata.
 
+### Implementation evidence (development branch)
+
+- IC-01 partial: versioned legacy-compatible JSON, private atomic fsync/rename, malformed/unknown schema refusal, mutation serialization, fail-closed persistence error and duplicate VMM start guard. Durable operation journal, service ownership and reconciliation still open.
+- IC-04/06 partial: host/guest admission validation, explicit rejection of unimplemented privilege/device/network/volume fields, policy-before-colocation, existing-cell resource checks, default CPU/RAM arguments and authenticated guest readiness. Real cgroup, network and lifecycle acceptance still open.
+
 **Alpha exit:** IC-00–06 accepted on a clean host. Document exact supported hardware, risk model and remaining limitations. The existing alpha may remain available as experimental; do not describe it as production-safe.
 
 ## Phase 1 — hardened single-node beta (P1; depends on Phase 0)

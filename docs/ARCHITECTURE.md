@@ -49,11 +49,12 @@ Each container receives a transparent `risk_score` and decision explanation:
 - published port: `+10`
 
 Decision order:
-1. Explicit mode (`isolated`, `shared`, `named:<cell>`) always wins.
-2. If `risk_score >= placement.isolate_risk_threshold` (default `40`) → dedicated `iso-<name>` microVM.
-3. If `memory_mib >= placement.isolate_memory_threshold_mib` (default `512`) → dedicated `iso-<name>` microVM.
-4. If `stack` is set → grouped into `stack-<stack>` microVM.
-5. Otherwise → packed into an existing `shared-N` microVM with free RAM and container slots (or creates `shared-(N+1)`).
+1. Admission policy precedes placement: unsupported requests fail, and required isolation cannot be overridden by shared or named placement. Named targets must be compatible isolated cells. A sensitive workload is always isolated.
+2. Within admitted requests, explicit placement is honored.
+3. If `risk_score >= placement.isolate_risk_threshold` (default `40`) → dedicated `iso-<name>` microVM.
+4. If `memory_mib >= placement.isolate_memory_threshold_mib` (default `512`) → dedicated `iso-<name>` microVM.
+5. If `stack` is set → grouped into `stack-<stack>` microVM.
+6. Otherwise → packed into an existing `shared-N` microVM with free RAM and container slots (or creates `shared-(N+1)`).
 
 ## QEMU-Free Enforcement
 

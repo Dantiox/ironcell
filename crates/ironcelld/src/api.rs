@@ -146,9 +146,32 @@ fn state_fd_path(file: &std::fs::File) -> std::path::PathBuf {
     std::path::PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
+fn is_private_writer_temp(name: &std::ffi::OsStr) -> bool {
+    let Some(raw) = name.to_str()
+        .and_then(|name| name.strip_prefix(".ironcell-"))
+        .and_then(|name| name.strip_suffix(".tmp"))
+    else { return false; };
+    uuid::Uuid::parse_str(raw).is_ok_and(|id|
+        id.get_version_num() == 4 && id.get_variant() == uuid::Variant::RFC4122
+            && id.hyphenated().to_string() == raw)
+}
+
 fn check_missing_state_storage(parent: &std::fs::File) -> anyhow::Result<()> {
     use anyhow::Context;
     use std::os::unix::fs::MetadataExt;
+    // The atomic private writer uses exactly .ironcell-<UUIDv4>.tmp in
+    // the destination directory. It is shared by several private stores;
+    // without state.json a leftover is ambiguous, not a blank-node signal.
+    // Inspect names only, boundedly; never open, promote or remove content.
+    let entries = std::fs::read_dir(state_fd_path(parent))
+        .context("state.json missing and temporary-write inspection failed; operator recovery required")?;
+    for (index, entry) in entries.enumerate() {
+        anyhow::ensure!(index < 4096,
+            "state.json missing and temporary-write inspection limit exceeded; operator recovery required");
+        let entry = entry.context("state.json missing and temporary-write inspection failed; operator recovery required")?;
+        anyhow::ensure!(!is_private_writer_temp(&entry.file_name()),
+            "state.json missing with an interrupted private-write temporary file; operator recovery required");
+    }
     // Empty pre-created directories are legitimate on a fresh node. Any
     // retained or uninspectable child is not safe evidence of a blank node.
     // Open each directory relative to the already-open state directory;
@@ -2340,6 +2363,43 @@ mod persistence_tests {
         std::os::unix::fs::symlink(dir.0.join("nonexistent"), state_dir.join("vms")).unwrap();
         assert!(read_state(&path).is_err());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn missing_state_refuses_exact_private_write_temporary_names_without_recovery_side_effects() {
+        let dir = TestDir::new();
+        let path = dir.0.join("state.json");
+        // Lookalikes are not produced by uuid::Uuid::new_v4(). Display is
+        // canonical lowercase hyphenated UUIDv4; the generic writer never
+        // uses arbitrary .tmp names.
+        for name in [
+            ".ironcell-not-a-uuid.tmp",
+            ".ironcell-00000000-0000-1000-8000-000000000000.tmp",
+            ".ironcell-AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA.tmp",
+        ] {
+            std::fs::write(dir.0.join(name), b"unrelated").unwrap();
+        }
+        assert!(read_state(&path).is_ok());
+        let interrupted = dir.0.join(format!(".ironcell-{}.tmp", uuid::Uuid::new_v4()));
+        write_private_file(&interrupted, b"partial-private-write").unwrap();
+        let original = std::fs::read(&interrupted).unwrap();
+        let error = read_state(&path).unwrap_err();
+        assert!(error.to_string().contains("interrupted private-write temporary file"));
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(&interrupted).unwrap(), original);
+        // The name is enough for ambiguity even if the entry is a symlink.
+        std::fs::remove_file(&interrupted).unwrap();
+        let target = dir.0.join("no-such-target");
+        std::os::unix::fs::symlink(&target, &interrupted).unwrap();
+        assert!(read_state(&path).is_err());
+        assert_eq!(std::fs::read_link(&interrupted).unwrap(), target);
+        assert!(!path.exists());
+
+        // With an authoritative state.json present, this narrow missing-state
+        // check does not change ordinary reads or delete uncertain temp files.
+        write_state(&path, &PersistedState::default()).unwrap();
+        assert!(read_state(&path).is_ok());
+        assert!(std::fs::symlink_metadata(&interrupted).unwrap().is_symlink());
     }
 
     #[test]

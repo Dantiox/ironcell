@@ -172,7 +172,9 @@ def base(state="unavailable", reason="helper_unavailable"):
     return {"state": state, "reason": reason, "booted": None, "staged": None,
             "rollback": None, "update_candidate": None, "boot_order": None,
             "can_check": False, "can_stage": False, "can_rollback": False,
-            "reboot_required": None, "operation_performed": False}
+            "reboot_required": None, "operation_performed": False,
+            "tracked_channel": None, "next_boot_state": None,
+            "candidate_evidence": None, "release_signature_verified_here": False}
 
 
 def parse_status(value):
@@ -210,13 +212,24 @@ def parse_status(value):
         candidate = None
     project = lambda item: {"digest": item["digest"], "version": item["version"]} if item else None
     available = staged is None and order == "default"
+    # Local status is not a registry verification. In particular, a locked
+    # download-only slot is not scheduled to boot. An older bootc status
+    # without the explicit downloadOnly field leaves that distinction unknown;
+    # preserve the legacy reboot_required projection for old clients.
+    next_boot = ("queued_rollback" if order == "rollback" else
+                 "none" if staged is None else
+                 None if "downloadOnly" not in status["staged"] else
+                 "download_only" if staged["download_only"] else "queued_update")
     result = base("ready", "ok" if available else "staged_or_rollback_queued")
     result.update(booted=project(booted), staged=project(staged), rollback=project(rollback),
                   update_candidate={"digest": candidate, "version": version(cached)} if candidate else None,
                   boot_order=order, can_check=True, can_stage=available,
                   can_rollback=available and rollback is not None and rollback["digest"] != booted["digest"]
                   and status["rollback"]["image"]["image"] == spec["image"],
-                  reboot_required=order == "rollback" or bool(staged and not staged["download_only"]))
+                  reboot_required=order == "rollback" or bool(staged and not staged["download_only"]),
+                  tracked_channel="home-beta" if spec["image"]["image"] == REPO + ":home-beta" else "latest",
+                  next_boot_state=next_boot,
+                  candidate_evidence="advisory_local_cache" if candidate else "not_observed")
     return result
 
 
@@ -326,10 +339,11 @@ def invoke(action, *, directory=STATE, bootc=BOOTC, run=run_absolute,
                 run(bootc, COMMANDS[action], TIMEOUTS[action], False)
                 after = parse_status(decode(run(bootc, COMMANDS["status"], TIMEOUTS["status"], True)))
                 same_boot = before["booted"] == after["booted"]
-                if not same_boot:
+                if not same_boot or before["tracked_channel"] != after["tracked_channel"]:
                     raise Refusal("outcome_unconfirmed")
                 if action == "check":
-                    if before["staged"] != after["staged"] or before["boot_order"] != after["boot_order"]:
+                    if (before["staged"] != after["staged"] or before["boot_order"] != after["boot_order"]
+                            or before["next_boot_state"] != after["next_boot_state"]):
                         raise Refusal("outcome_unconfirmed")
                 elif action == "stage":
                     if after["boot_order"] != "default" or (after["staged"] is not None and not after["reboot_required"]):

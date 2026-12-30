@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Actual CLI/http wire tests using a disposable Unix socket and no OS update.
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     fs,
     io::{Read, Write},
@@ -61,9 +61,11 @@ impl Fixture {
             };
             let (request, request_body) = read_request(&mut stream);
             assert!(request.starts_with(&format!("{method} {path} HTTP/1.1\r\n")));
-            assert!(request
-                .to_ascii_lowercase()
-                .contains("authorization: bearer fixture-admin"));
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer fixture-admin")
+            );
             assert_eq!(request_body, body);
             let result = result.to_string();
             write!(stream, "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", result.len(), result).unwrap();
@@ -242,4 +244,46 @@ fn unknown_reason_and_invalid_version_not_reflected() {
     assert_eq!(out["reason"], "unknown");
     assert!(out["booted"]["version"].is_null());
     assert!(!String::from_utf8_lossy(&output.stdout).contains("DO_NOT_SHOW"));
+}
+
+#[test]
+fn cli_preserves_optional_observations_and_rejects_false_verification_claim() {
+    let f = Fixture::new();
+    let mut observation = report();
+    observation["tracked_channel"] = json!("latest");
+    observation["next_boot_state"] = json!("download_only");
+    observation["candidate_evidence"] = json!("advisory_local_cache");
+    observation["release_signature_verified_here"] = json!(false);
+    observation["staged"] = observation["booted"].clone();
+    observation["can_stage"] = json!(false);
+    observation["can_rollback"] = json!(false);
+    let server = f.respond("GET", "/v1/os-update", None, 200, observation.clone());
+    let output = f.cli(&["status"]);
+    server.join().unwrap();
+    assert!(output.status.success());
+    let out: Value = serde_json::from_slice(&output.stdout).unwrap();
+    for field in [
+        "tracked_channel",
+        "next_boot_state",
+        "candidate_evidence",
+        "release_signature_verified_here",
+    ] {
+        assert_eq!(out[field], observation[field]);
+    }
+    for (field, bad) in [
+        ("tracked_channel", json!("SECRET_OR_MALFORMED")),
+        ("next_boot_state", json!("queued_update")),
+        ("candidate_evidence", json!("not_observed")),
+        ("release_signature_verified_here", json!(true)),
+    ] {
+        let f = Fixture::new();
+        let mut malformed = observation.clone();
+        malformed[field] = bad;
+        let server = f.respond("GET", "/v1/os-update", None, 200, malformed);
+        let output = f.cli(&["status"]);
+        server.join().unwrap();
+        assert!(!output.status.success());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("SECRET_OR_MALFORMED"));
+        assert!(output.stdout.is_empty());
+    }
 }

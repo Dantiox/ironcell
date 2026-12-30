@@ -52,6 +52,32 @@ pub struct HostUpdateDeployment {
     pub version: Option<String>,
 }
 
+/// Only locally observed, allowlisted bootc tracking channels.
+#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum HostUpdateChannel {
+    HomeBeta,
+    Latest,
+}
+
+/// Whether a local slot is locked, or selected for a future boot.
+#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HostNextBootState {
+    None,
+    DownloadOnly,
+    QueuedUpdate,
+    QueuedRollback,
+}
+
+/// A candidate observed in bootc's local metadata, not a verified release.
+#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HostUpdateCandidateEvidence {
+    AdvisoryLocalCache,
+    NotObserved,
+}
+
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
 pub struct HostUpdateStatus {
     pub state: String,
@@ -66,4 +92,54 @@ pub struct HostUpdateStatus {
     pub can_rollback: bool,
     pub maintenance_enabled: bool,
     pub reboot_required: Option<bool>,
+    #[serde(default)]
+    pub tracked_channel: Option<HostUpdateChannel>,
+    #[serde(default)]
+    pub next_boot_state: Option<HostNextBootState>,
+    #[serde(default)]
+    pub candidate_evidence: Option<HostUpdateCandidateEvidence>,
+    #[serde(default)]
+    pub release_signature_verified_here: bool,
+}
+
+impl HostUpdateStatus {
+    /// Optional observations tolerate older helpers/API; provided assertions
+    /// must agree with local deployment fields and cannot claim signature verification.
+    pub fn local_observation_consistent(&self) -> bool {
+        if self.release_signature_verified_here
+            || (self.tracked_channel.is_some()
+                || self.next_boot_state.is_some()
+                || self.candidate_evidence.is_some())
+                && self.booted.is_none()
+            || self
+                .next_boot_state
+                .is_some_and(|state| state != HostNextBootState::None)
+                && (self.can_stage || self.can_rollback)
+            || self.candidate_evidence.is_some_and(|evidence| {
+                (evidence == HostUpdateCandidateEvidence::AdvisoryLocalCache)
+                    != self.update_candidate.is_some()
+            })
+        {
+            return false;
+        }
+        let default_order = self.boot_order.as_deref() == Some("default");
+        match self.next_boot_state {
+            None => true,
+            Some(HostNextBootState::None) => {
+                default_order && self.staged.is_none() && self.reboot_required == Some(false)
+            }
+            Some(HostNextBootState::DownloadOnly) => {
+                default_order && self.staged.is_some() && self.reboot_required == Some(false)
+            }
+            Some(HostNextBootState::QueuedUpdate) => {
+                default_order && self.staged.is_some() && self.reboot_required == Some(true)
+            }
+            Some(HostNextBootState::QueuedRollback) => {
+                self.boot_order.as_deref() == Some("rollback")
+                    && self.staged.is_none()
+                    && self.rollback.is_some()
+                    && self.reboot_required == Some(true)
+            }
+        }
+    }
 }

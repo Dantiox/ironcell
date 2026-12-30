@@ -5,6 +5,10 @@
 use anyhow::{Result, anyhow, ensure};
 use clap::Subcommand;
 use ironcell_client::ApiClient;
+use ironcell_core::management::{
+    HostNextBootState, HostUpdateCandidateEvidence, HostUpdateChannel, HostUpdateDeployment,
+    HostUpdateStatus,
+};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -42,7 +46,7 @@ enum UpdateState {
     RecoveryRequired,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
 enum BootOrder {
     Default,
@@ -57,7 +61,7 @@ where
     Option::deserialize(deserializer)
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Deployment {
     #[serde(deserialize_with = "required_nullable")]
     digest: Option<String>,
@@ -85,6 +89,14 @@ struct Status {
     maintenance_enabled: bool,
     #[serde(deserialize_with = "required_nullable")]
     reboot_required: Option<bool>,
+    #[serde(default)]
+    tracked_channel: Option<HostUpdateChannel>,
+    #[serde(default)]
+    next_boot_state: Option<HostNextBootState>,
+    #[serde(default)]
+    candidate_evidence: Option<HostUpdateCandidateEvidence>,
+    #[serde(default)]
+    release_signature_verified_here: bool,
 }
 
 const REASONS: &[&str] = &[
@@ -147,6 +159,37 @@ impl Status {
                 item.version = None;
             }
         }
+        let project = |value: &Option<Deployment>| {
+            value.as_ref().map(|slot| HostUpdateDeployment {
+                digest: slot.digest.clone(),
+                version: slot.version.clone(),
+            })
+        };
+        let observed = HostUpdateStatus {
+            state: String::new(),
+            reason: String::new(),
+            booted: project(&self.booted),
+            staged: project(&self.staged),
+            rollback: project(&self.rollback),
+            update_candidate: project(&self.update_candidate),
+            boot_order: self.boot_order.map(|order| match order {
+                BootOrder::Default => "default".into(),
+                BootOrder::Rollback => "rollback".into(),
+            }),
+            can_check: self.can_check,
+            can_stage: self.can_stage,
+            can_rollback: self.can_rollback,
+            maintenance_enabled: self.maintenance_enabled,
+            reboot_required: self.reboot_required,
+            tracked_channel: self.tracked_channel,
+            next_boot_state: self.next_boot_state,
+            candidate_evidence: self.candidate_evidence,
+            release_signature_verified_here: self.release_signature_verified_here,
+        };
+        ensure!(
+            observed.local_observation_consistent(),
+            "host update returned inconsistent local observation"
+        );
         Ok(self)
     }
 }

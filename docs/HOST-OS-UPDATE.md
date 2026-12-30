@@ -37,6 +37,19 @@ the tracked signed registry channel again. It does **not** guarantee the
 digest observed in a prior check; review the actual staged digest before
 rebooting.
 
+Local status also distinguishes the allowlisted tracked channel
+(`home-beta` or `latest`), the exact next-boot observation (`none`,
+`download_only`, `queued_update`, `queued_rollback`), and whether the
+candidate is present only as advisory bootc cache metadata. Older helpers
+or unknown local state return null for missing observations; a missing
+candidate is not proof of no signed update. `release_signature_verified_here`
+is always false: this status is not the independent signed release
+verification workflow. It does not query GHCR or prove any channel currently
+contains a signed image. A download-only slot is not selected for a normal
+next boot; IronCell does not expose activation of such a slot. The existing
+maintenance, state compatibility, trust checks and mutation controls still
+apply; these fields add no new bootc command or activation path.
+
 Stage/rollback require healthy durable state, enabled maintenance, and all
 registered managed cells and containers stopped, without live process
 identity, guest sockets/TAP interfaces, active publication rules, pending

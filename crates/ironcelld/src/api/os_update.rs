@@ -10,7 +10,10 @@ use axum::{
 };
 use ironcell_core::{
     AuditEvent, AuditOutcome, CellState,
-    management::{HostUpdateDeployment, HostUpdateStatus},
+    management::{
+        HostNextBootState, HostUpdateCandidateEvidence, HostUpdateChannel, HostUpdateDeployment,
+        HostUpdateStatus,
+    },
 };
 use serde::Deserialize;
 use std::{
@@ -73,6 +76,14 @@ struct HelperReply {
     can_rollback: bool,
     reboot_required: Option<bool>,
     operation_performed: bool,
+    #[serde(default)]
+    tracked_channel: Option<HostUpdateChannel>,
+    #[serde(default)]
+    next_boot_state: Option<HostNextBootState>,
+    #[serde(default)]
+    candidate_evidence: Option<HostUpdateCandidateEvidence>,
+    #[serde(default)]
+    release_signature_verified_here: bool,
 }
 
 impl HelperReply {
@@ -143,23 +154,28 @@ impl HelperReply {
         {
             return None;
         }
-        Some((
-            HostUpdateStatus {
-                state: self.state,
-                reason: self.reason,
-                booted: self.booted,
-                staged: self.staged,
-                rollback: self.rollback,
-                update_candidate: self.update_candidate,
-                boot_order: self.boot_order,
-                can_check: self.can_check,
-                can_stage: self.can_stage,
-                can_rollback: self.can_rollback,
-                maintenance_enabled: false,
-                reboot_required: self.reboot_required,
-            },
-            self.operation_performed,
-        ))
+        let result = HostUpdateStatus {
+            state: self.state,
+            reason: self.reason,
+            booted: self.booted,
+            staged: self.staged,
+            rollback: self.rollback,
+            update_candidate: self.update_candidate,
+            boot_order: self.boot_order,
+            can_check: self.can_check,
+            can_stage: self.can_stage,
+            can_rollback: self.can_rollback,
+            maintenance_enabled: false,
+            reboot_required: self.reboot_required,
+            tracked_channel: self.tracked_channel,
+            next_boot_state: self.next_boot_state,
+            candidate_evidence: self.candidate_evidence,
+            release_signature_verified_here: self.release_signature_verified_here,
+        };
+        if !result.local_observation_consistent() {
+            return None;
+        }
+        Some((result, self.operation_performed))
     }
 }
 
@@ -177,6 +193,10 @@ fn unavailable(state: &str, reason: &str) -> HostUpdateStatus {
         can_rollback: false,
         maintenance_enabled: false,
         reboot_required: None,
+        tracked_channel: None,
+        next_boot_state: None,
+        candidate_evidence: None,
+        release_signature_verified_here: false,
     }
 }
 
@@ -634,6 +654,74 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
         assert!(exchange(&path, Action::Status, owner).is_none());
         fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn local_observation_fields_are_optional_and_strictly_consistent() {
+        let old = serde_json::from_value::<HelperReply>(fixture_reply())
+            .unwrap()
+            .checked(Action::Status)
+            .unwrap()
+            .0;
+        assert!(old.tracked_channel.is_none());
+        assert!(old.next_boot_state.is_none());
+        assert!(old.candidate_evidence.is_none());
+        assert!(!old.release_signature_verified_here);
+        let mut current = fixture_reply();
+        current["tracked_channel"] = serde_json::json!("home-beta");
+        current["next_boot_state"] = serde_json::json!("none");
+        current["candidate_evidence"] = serde_json::json!("not_observed");
+        current["release_signature_verified_here"] = serde_json::json!(false);
+        let accepted = serde_json::from_value::<HelperReply>(current.clone())
+            .unwrap()
+            .checked(Action::Status)
+            .unwrap()
+            .0;
+        assert_eq!(accepted.tracked_channel, Some(HostUpdateChannel::HomeBeta));
+        assert_eq!(accepted.next_boot_state, Some(HostNextBootState::None));
+        assert_eq!(
+            accepted.candidate_evidence,
+            Some(HostUpdateCandidateEvidence::NotObserved)
+        );
+        for (field, bad) in [
+            ("tracked_channel", serde_json::json!("private-token")),
+            ("next_boot_state", serde_json::json!("download_only")),
+            (
+                "candidate_evidence",
+                serde_json::json!("advisory_local_cache"),
+            ),
+            ("release_signature_verified_here", serde_json::json!(true)),
+        ] {
+            let mut malformed = current.clone();
+            malformed[field] = bad;
+            assert!(
+                serde_json::from_value::<HelperReply>(malformed)
+                    .ok()
+                    .and_then(|reply| reply.checked(Action::Status))
+                    .is_none()
+            );
+        }
+        current["next_boot_state"] = serde_json::json!("download_only");
+        current["staged"] = current["booted"].clone();
+        current["can_stage"] = serde_json::json!(false);
+        let locked = serde_json::from_value::<HelperReply>(current.clone())
+            .unwrap()
+            .checked(Action::Status)
+            .unwrap()
+            .0;
+        assert_eq!(
+            locked.next_boot_state,
+            Some(HostNextBootState::DownloadOnly)
+        );
+        assert!(!locked.can_stage && !locked.can_rollback);
+        assert_eq!(locked.reboot_required, Some(false));
+        current["reboot_required"] = serde_json::json!(true);
+        assert!(
+            serde_json::from_value::<HelperReply>(current)
+                .unwrap()
+                .checked(Action::Status)
+                .is_none()
+        );
     }
 
     #[test]

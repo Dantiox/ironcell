@@ -85,6 +85,55 @@ data.write_text(json.dumps(value))
     def argv(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
 
+    def test_local_status_distinguishes_channel_cache_and_download_only(self):
+        value = self.invoke("status")
+        self.assertEqual(value["tracked_channel"], "home-beta")
+        self.assertEqual(value["next_boot_state"], "none")
+        self.assertEqual(value["candidate_evidence"], "not_observed")
+        self.assertFalse(value["release_signature_verified_here"])
+        fixture = status()
+        fixture["status"]["booted"]["cachedUpdate"] = image("2")
+        fixture["status"]["staged"] = deployment("3")
+        fixture["status"]["staged"]["downloadOnly"] = True
+        self.data.write_text(json.dumps(fixture))
+        value = self.invoke("status")
+        self.assertEqual(value["next_boot_state"], "download_only")
+        self.assertEqual(value["candidate_evidence"], "advisory_local_cache")
+        self.assertFalse(value["reboot_required"])
+        self.assertFalse(value["can_stage"])
+        self.assertFalse(value["can_rollback"])
+        self.assertFalse(value["release_signature_verified_here"])
+        self.assertEqual(self.argv(), [list(helper.COMMANDS["status"])] * 2)
+        fixture["status"]["staged"]["downloadOnly"] = False
+        self.data.write_text(json.dumps(fixture))
+        self.assertEqual(self.invoke("status")["next_boot_state"], "queued_update")
+        del fixture["status"]["staged"]["downloadOnly"]
+        self.data.write_text(json.dumps(fixture))
+        self.assertIsNone(self.invoke("status")["next_boot_state"])
+        fixture["status"]["staged"]["downloadOnly"] = "false"
+        self.data.write_text(json.dumps(fixture))
+        self.assertEqual(self.invoke("status")["state"], "unavailable")
+
+    def test_local_status_channel_and_recovery_projection(self):
+        fixture = status()
+        ref = {**REF, "image": helper.REPO + ":latest"}
+        fixture["spec"]["image"] = ref
+        fixture["status"]["booted"] = deployment("1", ref)
+        fixture["status"]["rollback"] = deployment("0", ref)
+        fixture["spec"]["bootOrder"] = "rollback"
+        fixture["status"]["rollbackQueued"] = True
+        self.data.write_text(json.dumps(fixture))
+        value = self.invoke("status")
+        self.assertEqual(value["tracked_channel"], "latest")
+        self.assertEqual(value["next_boot_state"], "queued_rollback")
+        self.assertTrue(value["reboot_required"])
+        self.assertFalse(value["release_signature_verified_here"])
+        (self.directory / "operation.pending").write_text("rollback")
+        value = self.invoke("status")
+        self.assertEqual(value["state"], "recovery_required")
+        self.assertEqual(value["next_boot_state"], "queued_rollback")
+        self.assertFalse(value["can_stage"] or value["can_rollback"] or value["can_check"])
+
     def test_check_then_stage_actual_digest_no_reboot(self):
         self.assertEqual(self.invoke("status")["state"], "ready")
         checked = self.invoke("check")
@@ -96,6 +145,7 @@ data.write_text(json.dumps(value))
         self.assertEqual(staged["staged"]["digest"], "sha256:" + "3" * 64)
         self.assertEqual(staged["staged"]["version"], "2026.3")
         self.assertTrue(staged["reboot_required"])
+        self.assertEqual(staged["next_boot_state"], "queued_update")
         self.assertFalse(staged["can_stage"])
         self.assertFalse(staged["can_rollback"])
         self.assertFalse((self.directory / "operation.pending").exists())

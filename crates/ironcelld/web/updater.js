@@ -51,15 +51,38 @@
             !["can_check", "can_stage", "can_rollback", "maintenance_enabled"].every(key => typeof raw[key] === "boolean")) {
             throw new Error("invalid host update status");
         }
+        // Optional local observation fields are absent on older API versions.
+        // Never reinterpret a cached candidate as verified registry availability.
+        const trackedChannel = raw.tracked_channel ?? null;
+        const nextBoot = raw.next_boot_state ?? null;
+        const evidence = raw.candidate_evidence ?? null;
+        if (!(trackedChannel === null || ["home-beta", "latest"].includes(trackedChannel))
+            || !(nextBoot === null || ["none", "download_only", "queued_update", "queued_rollback"].includes(nextBoot))
+            || !(evidence === null || ["advisory_local_cache", "not_observed"].includes(evidence))
+            || (raw.release_signature_verified_here !== undefined && raw.release_signature_verified_here !== false)
+            || (trackedChannel !== null || nextBoot !== null || evidence !== null) && raw.booted === null
+            || evidence !== null && (evidence === "advisory_local_cache") !== (raw.update_candidate !== null)) {
+            throw new Error("invalid local update observation");
+        }
+        const booted = slot(raw.booted), staged = slot(raw.staged);
+        const rollback = slot(raw.rollback), candidate = slot(raw.update_candidate);
+        if (nextBoot === "none" && (raw.boot_order !== "default" || staged !== null || raw.reboot_required !== false)
+            || nextBoot === "download_only" && (raw.boot_order !== "default" || staged === null || raw.reboot_required !== false)
+            || nextBoot === "queued_update" && (raw.boot_order !== "default" || staged === null || raw.reboot_required !== true)
+            || nextBoot === "queued_rollback" && (raw.boot_order !== "rollback" || staged !== null || rollback === null || raw.reboot_required !== true)) {
+            throw new Error("inconsistent next boot observation");
+        }
         // Only project exact fields and digest format. Never reflect a
         // free-form daemon/subprocess error, reason code or image reference.
         return {
             state: raw.state, reason: raw.reason,
-            booted: slot(raw.booted), staged: slot(raw.staged),
-            rollback: slot(raw.rollback), candidate: slot(raw.update_candidate),
+            booted, staged, rollback, candidate, trackedChannel, nextBoot, evidence,
             bootOrder: raw.boot_order, reboot: raw.reboot_required,
-            check: raw.can_check, stage: raw.can_stage && raw.reason !== "schema_compatibility_unverified",
-            revert: raw.can_rollback && raw.reason !== "schema_compatibility_unverified",
+            check: raw.can_check,
+            stage: raw.can_stage && raw.reason !== "schema_compatibility_unverified"
+                && (nextBoot === null || nextBoot === "none"),
+            revert: raw.can_rollback && raw.reason !== "schema_compatibility_unverified"
+                && (nextBoot === null || nextBoot === "none"),
             maintenance: raw.maintenance_enabled,
         };
     }
@@ -87,11 +110,22 @@
     function describe(model) {
         const reboot = model.reboot === true && model.reason === "schema_compatibility_unverified"
             ? "Изменение следующей загрузки уже подготовлено. Не перезагружайте узел до локальной проверки совместимости целевого образа с текущей схемой состояния."
-            : model.reboot === true ? "Требуется отдельная плановая перезагрузка для применения выбранного образа." :
-            model.reboot === false ? "По текущим сведениям перезагрузка для обновления не требуется." :
-            "Узел не сообщил, требуется ли перезагрузка.";
-        const order = model.bootOrder === "default" ? "Обычная последовательность" :
-            model.bootOrder === "rollback" ? "Выбран предыдущий образ" : "Неизвестно";
+            : model.nextBoot === "download_only"
+                ? "Образ только скачан и не выбран для следующей загрузки. Панель не активирует такой образ автоматически."
+                : model.reboot === true ? "Требуется отдельная плановая перезагрузка для применения выбранного образа."
+                : model.reboot === false ? "По текущим сведениям перезагрузка для обновления не требуется."
+                : "Узел не сообщил, требуется ли перезагрузка.";
+        const order = model.bootOrder === "default" ? "Обычная последовательность" : model.bootOrder === "rollback" ? "Выбран предыдущий образ" : "Неизвестно";
+        const channel = model.trackedChannel === "home-beta" ? "Домашняя бета (home-beta)"
+            : model.trackedChannel === "latest" ? "Основной канал (latest)" : "Узел не указал канал";
+        const nextBootText = model.nextBoot === "none" ? "Нет выбранного изменения"
+            : model.nextBoot === "download_only" ? "Только скачан, не активирован"
+            : model.nextBoot === "queued_update" ? "Выбрано обновление"
+            : model.nextBoot === "queued_rollback" ? "Выбран откат" : "Не уточнено узлом";
+        const candidateText = model.evidence === "advisory_local_cache"
+            ? "Кандидат в локальном кеше bootc. Эти сведения могут устареть."
+            : model.evidence === "not_observed" ? "Кандидат в локальном кеше не наблюдается."
+            : "Наличие кандидата в локальном кеше не уточнено узлом.";
         return [
             el("div", { className: "toolbar" }, el("span", { className: "badge", "data-update-state": model.state }, stateLabels[model.state])),
             el("p", { className: model.reason === "schema_compatibility_unverified" ? "error" : "muted" }, Object.hasOwn(reasonLabels, model.reason) ? reasonLabels[model.reason] : stateLabels[model.state] + ". Дополнительные сведения проверьте на узле."),
@@ -99,10 +133,14 @@
                 deployment("Загруженный образ", model.booted),
                 deployment("Подготовленный образ", model.staged),
                 deployment("Предыдущий образ", model.rollback),
-                deployment("Доступный кандидат", model.candidate)),
+                deployment("Кандидат (локальные сведения)", model.candidate)),
             el("div", { className: "grid cols-2" },
                 info("Режим обслуживания", el("span", { className: "badge" }, model.maintenance ? "Включён" : "Выключен")),
-                info("Очередность загрузки", el("span", {}, order))),
+                info("Очередность загрузки", el("span", {}, order)),
+                info("Отслеживаемый канал", el("span", {}, channel)),
+                info("Следующая загрузка", el("span", {}, nextBootText))),
+            el("p", { className: "muted" }, candidateText
+                + " Подпись кандидата не проверена независимо этим статусом; наличие или отсутствие подписанного обновления в реестре не подтверждено."),
             el("p", { className: model.reboot === true ? "error" : "muted" }, reboot),
         ];
     }

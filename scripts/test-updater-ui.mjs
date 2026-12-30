@@ -160,3 +160,39 @@ test("schema v2 compatibility fence keeps status/check and blocks boot changes i
     assert.equal(v.calls[1].path, "/v1/os-update/check");
     assert.ok(!v.check.disabled && v.stage.disabled && v.rollback.disabled);
 });
+
+test("local observation distinguishes download-only from signed availability; old API is explicit unknown", async () => {
+    let v = await render(ready());
+    assert.match(text(v.summary), /Узел не указал канал/);
+    assert.match(text(v.summary), /Наличие кандидата в локальном кеше не уточнено/);
+    assert.match(text(v.summary), /наличие или отсутствие подписанного обновления в реестре не подтверждено/);
+    v = await render({
+        ...ready(), tracked_channel: "home-beta", next_boot_state: "download_only",
+        candidate_evidence: "advisory_local_cache", release_signature_verified_here: false,
+        staged: { digest: digest("d") }, can_stage: false, can_rollback: false,
+    });
+    assert.match(text(v.summary), /Домашняя бета \(home-beta\)/);
+    assert.match(text(v.summary), /Образ только скачан и не выбран для следующей загрузки/);
+    assert.match(text(v.summary), /Кандидат в локальном кеше bootc/);
+    assert.match(text(v.summary), /Подпись кандидата не проверена независимо/);
+    assert.ok(v.stage.disabled && v.rollback.disabled && !v.check.disabled);
+    assert.equal(v.calls.length, 1);
+    v = await render({
+        ...ready(), tracked_channel: "latest", next_boot_state: "none", update_candidate: null,
+        candidate_evidence: "not_observed", release_signature_verified_here: false,
+    });
+    assert.match(text(v.summary), /Основной канал \(latest\)/);
+    assert.match(text(v.summary), /Кандидат в локальном кеше не наблюдается/);
+    assert.match(text(v.summary), /наличие или отсутствие подписанного обновления в реестре не подтверждено/);
+    for (const fields of [
+        { tracked_channel: "DO_NOT_SHOW" },
+        { next_boot_state: "queued_update" },
+        { candidate_evidence: "not_observed" },
+        { release_signature_verified_here: true },
+    ]) {
+        v = await render({ ...ready(), ...fields });
+        assert.equal(v.status.attrs["data-state"], "error");
+        assert.ok(v.stage.disabled && v.rollback.disabled);
+        assert.ok(!text(v.root).includes("DO_NOT_SHOW"));
+    }
+});

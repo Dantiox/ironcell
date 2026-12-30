@@ -1,0 +1,101 @@
+# Optional example alerts. Scrape with a scoped viewer token over verified TLS.
+groups:
+  - name: ironcell-node
+    rules:
+      - alert: IronCellScrapeUnavailable
+        expr: >-
+          up{job="ironcell"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "IronCell metrics scrape failed"
+      - alert: IronCellMetricsMissing
+        expr: >-
+          (up{job="ironcell"} == 1) unless on(job, instance) ironcell_persistence_healthy{job="ironcell"}
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "IronCell scrape is missing required metrics"
+      - alert: IronCellPersistenceUnhealthy
+        expr: >-
+          ironcell_persistence_healthy{job="ironcell"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "IronCell persistent state is unhealthy"
+      - alert: IronCellDegradedCells
+        expr: >-
+          ironcell_cells_by_state{job="ironcell", state="degraded"} > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "IronCell has recorded degraded cells"
+      - alert: IronCellAllocationCellsNearLimit
+        expr: >-
+          (ironcell_allocation_cells{job="ironcell",kind="used"} > ignoring(kind) ironcell_allocation_cells{job="ironcell",kind="limit"})
+          or ((ironcell_allocation_cells{job="ironcell",kind="used"} >= ignoring(kind) (ironcell_allocation_cells{job="ironcell",kind="limit"} * 0.9))
+          and ignoring(kind) (ironcell_allocation_cells{job="ironcell",kind="limit"} > 0))
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "IronCell cell count allocation near or over configured limit"
+      - alert: IronCellAllocationVcpusNearLimit
+        expr: >-
+          (ironcell_allocation_vcpus{job="ironcell",kind="used"} > ignoring(kind) ironcell_allocation_vcpus{job="ironcell",kind="limit"})
+          or ((ironcell_allocation_vcpus{job="ironcell",kind="used"} >= ignoring(kind) (ironcell_allocation_vcpus{job="ironcell",kind="limit"} * 0.9))
+          and ignoring(kind) (ironcell_allocation_vcpus{job="ironcell",kind="limit"} > 0))
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "IronCell vCPU allocation near or over configured limit"
+      - alert: IronCellAllocationMemoryNearLimit
+        expr: >-
+          (ironcell_allocation_memory_bytes{job="ironcell",kind="used"} > ignoring(kind) ironcell_allocation_memory_bytes{job="ironcell",kind="limit"})
+          or ((ironcell_allocation_memory_bytes{job="ironcell",kind="used"} >= ignoring(kind) (ironcell_allocation_memory_bytes{job="ironcell",kind="limit"} * 0.9))
+          and ignoring(kind) (ironcell_allocation_memory_bytes{job="ironcell",kind="limit"} > 0))
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "IronCell memory allocation near or over configured limit"
+      - alert: IronCellAllocationDiskNearLimit
+        expr: >-
+          (ironcell_allocation_disk_bytes{job="ironcell",kind="used"} > ignoring(kind) ironcell_allocation_disk_bytes{job="ironcell",kind="limit"})
+          or ((ironcell_allocation_disk_bytes{job="ironcell",kind="used"} >= ignoring(kind) (ironcell_allocation_disk_bytes{job="ironcell",kind="limit"} * 0.9))
+          and ignoring(kind) (ironcell_allocation_disk_bytes{job="ironcell",kind="limit"} > 0))
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "IronCell logical disk allocation near or over configured limit"
+      - alert: IronCellStateFilesystemLow
+        expr: >-
+          (ironcell_host_state_filesystem_available_bytes{job="ironcell"} < (10 * 1024^3))
+          or ((ironcell_host_state_filesystem_available_bytes{job="ironcell"} / ironcell_host_state_filesystem_total_bytes{job="ironcell"}) < 0.1)
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "IronCell state filesystem has low available space"
+      - alert: IronCellHostMemoryLow
+        expr: >-
+          (ironcell_host_memory_available_bytes{job="ironcell"} / ironcell_host_memory_total_bytes{job="ironcell"}) < 0.1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "IronCell host memory availability is low"
+      - alert: IronCellHostTelemetryMissing
+        expr: >-
+          (up{job="ironcell"} == 1) unless on(job, instance) (ironcell_host_memory_available_bytes{job="ironcell"} and on(job, instance) ironcell_host_state_filesystem_available_bytes{job="ironcell"})
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "IronCell host telemetry is unavailable"

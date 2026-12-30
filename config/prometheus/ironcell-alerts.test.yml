@@ -1,0 +1,110 @@
+rule_files:
+  - ironcell-alerts.yml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'up{job="ironcell",instance="good"}'
+        values: '1x6'
+      - series: 'ironcell_persistence_healthy{job="ironcell",instance="good"}'
+        values: '1x6'
+      - series: 'ironcell_allocation_cells{job="ironcell",instance="good",kind="used"}'
+        values: '0x6'
+      - series: 'ironcell_allocation_cells{job="ironcell",instance="good",kind="limit"}'
+        values: '0x6'
+      - series: 'ironcell_host_memory_total_bytes{job="ironcell",instance="good"}'
+        values: '100x6'
+      - series: 'ironcell_host_memory_available_bytes{job="ironcell",instance="good"}'
+        values: '50x6'
+      - series: 'ironcell_host_state_filesystem_total_bytes{job="ironcell",instance="good"}'
+        values: '107374182400x6'
+      - series: 'ironcell_host_state_filesystem_available_bytes{job="ironcell",instance="good"}'
+        values: '53687091200x6'
+      - series: 'up{job="ironcell",instance="offline"}'
+        values: '0x6'
+      - series: 'up{job="ironcell",instance="missing"}'
+        values: '1x6'
+      - series: 'up{job="ironcell",instance="bad"}'
+        values: '1x6'
+      - series: 'ironcell_persistence_healthy{job="ironcell",instance="bad"}'
+        values: '0x6'
+      - series: 'ironcell_cells_by_state{job="ironcell",instance="bad",state="degraded"}'
+        values: '1x6'
+      - series: 'ironcell_allocation_cells{job="ironcell",instance="bad",kind="used"}'
+        values: '1x6'
+      - series: 'ironcell_allocation_cells{job="ironcell",instance="bad",kind="limit"}'
+        values: '0x6'
+      - series: 'ironcell_allocation_vcpus{job="ironcell",instance="bad",kind="used"}'
+        values: '9x6'
+      - series: 'ironcell_allocation_vcpus{job="ironcell",instance="bad",kind="limit"}'
+        values: '10x6'
+      - series: 'ironcell_allocation_memory_bytes{job="ironcell",instance="bad",kind="used"}'
+        values: '80x6'
+      - series: 'ironcell_allocation_memory_bytes{job="ironcell",instance="bad",kind="limit"}'
+        values: '100x6'
+      - series: 'ironcell_allocation_disk_bytes{job="ironcell",instance="bad",kind="used"}'
+        values: '101x6'
+      - series: 'ironcell_allocation_disk_bytes{job="ironcell",instance="bad",kind="limit"}'
+        values: '100x6'
+      - series: 'ironcell_host_memory_total_bytes{job="ironcell",instance="bad"}'
+        values: '100x6'
+      - series: 'ironcell_host_memory_available_bytes{job="ironcell",instance="bad"}'
+        values: '9x6'
+      - series: 'ironcell_host_state_filesystem_total_bytes{job="ironcell",instance="bad"}'
+        values: '107374182400x6'
+      - series: 'ironcell_host_state_filesystem_available_bytes{job="ironcell",instance="bad"}'
+        values: '5368709120x6'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: IronCellScrapeUnavailable
+        exp_alerts:
+          - exp_labels: {job: ironcell, instance: offline, severity: critical}
+            exp_annotations: {summary: IronCell metrics scrape failed}
+      - eval_time: 6m
+        alertname: IronCellMetricsMissing
+        exp_alerts:
+          - exp_labels: {job: ironcell, instance: missing, severity: critical}
+            exp_annotations: {summary: IronCell scrape is missing required metrics}
+      - eval_time: 6m
+        alertname: IronCellPersistenceUnhealthy
+        exp_alerts:
+          - exp_labels: {job: ironcell, instance: bad, severity: critical}
+            exp_annotations: {summary: IronCell persistent state is unhealthy}
+      - eval_time: 6m
+        alertname: IronCellDegradedCells
+        exp_alerts:
+          - exp_labels: {job: ironcell, instance: bad, state: degraded, severity: warning}
+            exp_annotations: {summary: IronCell has recorded degraded cells}
+      - eval_time: 6m
+        alertname: IronCellAllocationCellsNearLimit
+        exp_alerts:
+          - exp_labels: {job: ironcell, instance: bad, severity: warning}
+            exp_annotations: {summary: IronCell cell count allocation near or over configured limit}
+      - eval_time: 6m
+        alertname: IronCellAllocationVcpusNearLimit
+        exp_alerts:
+          - exp_labels: {job: ironcell, instance: bad, severity: warning}
+            exp_annotations: {summary: IronCell vCPU allocation near or over configured limit}
+      - eval_time: 6m
+        alertname: IronCellAllocationMemoryNearLimit
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: IronCellAllocationDiskNearLimit
+        exp_alerts:
+          - exp_labels: {job: ironcell, instance: bad, severity: warning}
+            exp_annotations: {summary: IronCell logical disk allocation near or over configured limit}
+      - eval_time: 6m
+        alertname: IronCellStateFilesystemLow
+        exp_alerts:
+          - exp_labels: {job: ironcell, instance: bad, severity: warning}
+            exp_annotations: {summary: IronCell state filesystem has low available space}
+      - eval_time: 6m
+        alertname: IronCellHostMemoryLow
+        exp_alerts:
+          - exp_labels: {job: ironcell, instance: bad, severity: warning}
+            exp_annotations: {summary: IronCell host memory availability is low}
+      - eval_time: 6m
+        alertname: IronCellHostTelemetryMissing
+        exp_alerts:
+          - exp_labels: {job: ironcell, instance: missing, severity: warning}
+            exp_annotations: {summary: IronCell host telemetry is unavailable}

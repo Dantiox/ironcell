@@ -1,0 +1,31 @@
+name: Prometheus alert rules
+on:
+  push:
+    paths:
+      - "config/prometheus/**"
+      - ".github/workflows/metrics-alerts.yml"
+  pull_request:
+    paths:
+      - "config/prometheus/**"
+      - ".github/workflows/metrics-alerts.yml"
+permissions:
+  contents: read
+jobs:
+  promtool:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Extract distribution promtool without starting a service
+        run: |
+          sudo apt-get -qq update
+          cd "$RUNNER_TEMP"
+          apt-get download prometheus
+          dpkg-deb -x prometheus_*.deb "$RUNNER_TEMP/ironcell-promtool"
+      - name: Validate rules and time-series fixtures
+        working-directory: config/prometheus
+        run: |
+          "$RUNNER_TEMP/ironcell-promtool/usr/bin/promtool" check rules ironcell-alerts.yml
+          "$RUNNER_TEMP/ironcell-promtool/usr/bin/promtool" test rules ironcell-alerts.test.yml

@@ -119,6 +119,16 @@ with tempfile.TemporaryDirectory() as tmp:
             assert metrics["allocation"]["cells"] == {"used": 0, "limit": 32}
             assert metrics["cells"]["total"] == 0 and metrics["ports"]["active"] == 0
             assert metrics["persistence_healthy"] and not metrics["maintenance_enabled"]
+            host = metrics["host"]
+            assert set(host) == {"load_1m", "load_5m", "load_15m", "memory_total_bytes", "memory_available_bytes",
+                                 "state_filesystem_total_bytes", "state_filesystem_available_bytes"}
+            for load in ("load_1m", "load_5m", "load_15m"):
+                assert host[load] is None or (isinstance(host[load], (int, float)) and host[load] >= 0)
+            for total, available in (("memory_total_bytes", "memory_available_bytes"),
+                                     ("state_filesystem_total_bytes", "state_filesystem_available_bytes")):
+                assert (host[total] is None and host[available] is None) or (
+                    isinstance(host[total], int) and isinstance(host[available], int)
+                    and 0 <= host[available] <= host[total])
             diagnostics = json.loads(cli(url, "diagnostics", secret=viewer))
             assert diagnostics["ready_for_workloads"] is False
             checks = diagnostics["checks"]

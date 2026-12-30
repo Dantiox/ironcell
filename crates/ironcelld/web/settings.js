@@ -150,7 +150,30 @@
       el("span", { id, className: "badge " + kind }, state)));
   }
 
-  view("metrics", "Capacity and metrics", "Inspect logical allocations, configured quotas, inventory states, and daemon health.", async (container) => {
+  function measuredValue(value, unit, scale = 1) {
+    return typeof value === "number" && Number.isFinite(value) && value >= 0
+      && (scale === 1 || Number.isSafeInteger(value))
+      ? (value / scale).toFixed(2) + (unit ? " " + unit : "") : "Unknown";
+  }
+
+  function measuredHost(host) {
+    const panel = card("Measured Linux host", "Kernel load averages and memory availability, plus the filesystem containing IronCell state. Values are host-wide, not per-cell measurements; unavailable samples are shown as Unknown.");
+    panel.id = "metrics-host";
+    panel.append(el("dl", { className: "operation-counts" },
+      ...[
+        ["load_1m", "Load (1 minute)", "", 1],
+        ["load_5m", "Load (5 minutes)", "", 1],
+        ["load_15m", "Load (15 minutes)", "", 1],
+        ["memory_total_bytes", "Memory total", "GiB", 1073741824],
+        ["memory_available_bytes", "Memory available", "GiB", 1073741824],
+        ["state_filesystem_total_bytes", "State filesystem total", "GiB", 1073741824],
+        ["state_filesystem_available_bytes", "State filesystem available", "GiB", 1073741824],
+      ].map(([key, label, unit, scale]) => el("div", {},
+        el("dt", {}, label), el("dd", { "data-host-metric": key }, measuredValue(host?.[key], unit, scale))))));
+    return panel;
+  }
+
+  view("metrics", "Capacity and metrics", "Inspect logical allocations, measured host resources, inventory states, and daemon health.", async (container) => {
     const metrics = await api("/v1/metrics");
     if (!metrics || typeof metrics !== "object" || Array.isArray(metrics)) {
       container.replaceChildren(card("Capacity unavailable", "The node did not return a metrics object. Refresh and retry."));
@@ -183,7 +206,7 @@
     const ports = countGroup("metrics-ports", "Port publication", metrics.ports, [
       ["total", "Recorded"], ["active", "Active"],
     ]);
-    container.replaceChildren(allocationPanel, runtime, el("div", { className: "grid cols-3" }, cells, workloads, ports));
+    container.replaceChildren(allocationPanel, measuredHost(metrics.host), runtime, el("div", { className: "grid cols-3" }, cells, workloads, ports));
   });
 
   const diagnosticStates = Object.freeze({
@@ -199,7 +222,13 @@
     guest_rootfs: "Guest root filesystem",
     firmware: "Guest firmware",
     nftables: "nftables",
-    qemu_absent: "Forbidden QEMU binaries absent",
+    qemu_absence: "Forbidden QEMU binaries absent",
+    default_disk: "Guest disk configuration",
+    state_filesystem: "State filesystem",
+    selinux: "SELinux enforcement",
+    bootc: "Bootc",
+    artifact_signature: "Artifact signature",
+    logical_capacity: "Logical capacity",
     persistence: "Persistence",
     maintenance: "Maintenance",
   });

@@ -300,6 +300,12 @@ async fn main() -> Result<()> {
                     let suffix = if usage.used > usage.limit { " (OVER LIMIT)" } else { "" };
                     println!("  {label:<12} {:>12} / {:<12}{suffix}", usage.used, usage.limit);
                 }
+                println!("Measured Linux host (not per-cell usage):");
+                let load = |value: Option<f64>| value.map(|v| format!("{v:.2}")).unwrap_or_else(|| "unknown".into());
+                let gib = |value: Option<u64>| value.map(|v| format!("{:.2} GiB", v as f64 / (1_u64 << 30) as f64)).unwrap_or_else(|| "unknown".into());
+                println!("  Load 1/5/15m: {} / {} / {}", load(metrics.host.load_1m), load(metrics.host.load_5m), load(metrics.host.load_15m));
+                println!("  Memory available / total: {} / {}", gib(metrics.host.memory_available_bytes), gib(metrics.host.memory_total_bytes));
+                println!("  State filesystem available / total: {} / {}", gib(metrics.host.state_filesystem_available_bytes), gib(metrics.host.state_filesystem_total_bytes));
                 println!("Cells: {} total, {} running, {} stopped, {} degraded, {} starting, {} other",
                     metrics.cells.total, metrics.cells.running, metrics.cells.stopped, metrics.cells.degraded,
                     metrics.cells.starting, metrics.cells.other);

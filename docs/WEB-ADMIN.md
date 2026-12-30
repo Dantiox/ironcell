@@ -55,7 +55,7 @@ node's bounded local audit log is not independently tamper-proof.
 
 ## Management views
 
-- **Metrics:** logical allocation reservations and limits, aggregate workload/port state, persistence and maintenance. These are not physical utilization measurements.
+- **Metrics:** logical allocation reservations and limits, aggregate workload/port state, persistence and maintenance, plus measured Linux load, memory availability and state-filesystem headroom. Host measurements are not per-cell utilization; missing samples are shown as Unknown.
 - **Diagnostics:** read-only workload preflight with pass/warn/fail/unknown results; not upgrade safety proof.
 - **Overview:** node status, cell and workload counts, host checks, and management endpoint information.
 - **Cells:** list resources; create, start, stop and delete cells. The daemon enforces allocation limits and safe lifecycle state.

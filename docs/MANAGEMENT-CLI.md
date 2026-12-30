@@ -75,7 +75,9 @@ ironcellctl diagnostics
 ironcellctl --json diagnostics
 ```
 
-Metrics report logical allocation reservations (including failed and stopped
-cells), not the host's measured CPU, memory, or disk use. Diagnostics perform
+Metrics distinguish logical allocation reservations (including failed and stopped
+cells) from measured Linux load averages, host memory availability and state
+filesystem space. Missing measurements are unknown, not zero; these do not
+measure per-cell resource use. Diagnostics perform
 bounded read-only preflight checks; a passing result is not proof of upgrade
 safety, verified boot, or successful workload startup.

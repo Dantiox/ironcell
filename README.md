@@ -36,8 +36,10 @@
 - [docs/AUDIT.md](docs/AUDIT.md) — bounded local audit retention and privacy.
 - [docs/MTLS.md](docs/MTLS.md) — optional management client-certificate authentication.
 - [docs/WEB-ADMIN.md](docs/WEB-ADMIN.md) — optional HTTPS management console.
-- [docs/METRICS.md](docs/METRICS.md) — authenticated logical allocations and aggregate Prometheus gauges.
+- [docs/METRICS.md](docs/METRICS.md) — authenticated logical allocations, measured Linux host metrics and Prometheus gauges.
+- [docs/PROMETHEUS-ALERTS.md](docs/PROMETHEUS-ALERTS.md) — optional collector configuration and example alert rules.
 - [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md) — read-only node preflight checks.
+- [docs/RELEASE-INTEGRITY.md](docs/RELEASE-INTEGRITY.md) — strict ISO bundle verification with optional independently trusted digest.
 
 ## Quick Start (after installing the ISO)
 

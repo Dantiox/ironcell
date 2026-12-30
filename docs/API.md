@@ -25,7 +25,7 @@ All management interfaces (`ironcellctl`, `ironcell-tui`, and remote host client
 |---|---|---|---|
 | `GET` | `/v1/health` | Public | Liveness check (`{"status":"ok","version":"..."}`). |
 | `GET` | `/v1/status` | Viewer | Node summary, uptime, TLS fingerprint, KVM & QEMU-free checks. |
-| `GET` | `/v1/metrics` | Viewer | Aggregate logical node allocations, capacity limits, workload totals, maintenance/persistence status; see [metrics](METRICS.md). |
+| `GET` | `/v1/metrics` | Viewer | Aggregate logical node allocations, capacity limits, workload totals, measured Linux host load/memory/filesystem availability, maintenance/persistence status; see [metrics](METRICS.md). |
 | `GET` | `/v1/metrics/prometheus` | Viewer | Prometheus text-format aggregate gauges, no public scrape endpoint. |
 | `GET` | `/v1/diagnostics` | Viewer | Read-only workload preflight checks with pass/warn/fail/unknown results; see [diagnostics](DIAGNOSTICS.md). |
 | `GET` | `/v1/maintenance` | Viewer | Inspect the durable admission freeze and deferred recovery status. |

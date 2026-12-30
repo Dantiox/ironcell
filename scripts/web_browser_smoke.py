@@ -189,6 +189,7 @@ def exercise_panel(cdp, admin_token, viewer_token):
     login(viewer_token)
     navigate("metrics", "#metrics-allocation")
     cdp.wait(exists('[data-resource="cells"]'), "logical capacity rendered")
+    cdp.wait(exists('#metrics-host [data-host-metric="memory_available_bytes"]'), "measured host telemetry rendered")
     navigate("diagnostics", "#diagnostics-checks")
     cdp.wait(exists("[data-check-id]"), "node preflight checks rendered")
     navigate("credentials", "#view-content")

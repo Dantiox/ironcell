@@ -112,3 +112,6 @@ allocation may be a useful signal to investigate, but is not physical
 resource exhaustion by itself. A zero configured limit is a hard limit; any
 ratio/dashboard query must handle zero explicitly. Both endpoints avoid
 response caching via `Cache-Control: no-store`.
+
+See [optional Prometheus alerts](PROMETHEUS-ALERTS.md) for a TLS-authenticated
+scrape configuration and tested example conditions.

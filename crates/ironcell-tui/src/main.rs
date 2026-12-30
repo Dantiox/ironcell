@@ -424,7 +424,14 @@ fn render_metrics(f: &mut ratatui::Frame<'_>, area: ratatui::layout::Rect, snap:
         let text = format!("{name:<12} {:>12} / {:<12}{}", resource.used, resource.limit, if over { " OVER LIMIT" } else { "" });
         lines.push(Line::styled(text, Style::default().fg(if over { Color::Red } else { Color::White })));
     }
+    let load = |value: Option<f64>| value.map(|v| format!("{v:.2}")).unwrap_or_else(|| "unknown".into());
+    let gib = |value: Option<u64>| value.map(|v| format!("{:.2} GiB", v as f64 / (1_u64 << 30) as f64)).unwrap_or_else(|| "unknown".into());
     lines.extend([
+        Line::from(""),
+        Line::from("Measured Linux host (not per-cell usage):"),
+        Line::from(format!("Load 1/5/15m: {} / {} / {}", load(metrics.host.load_1m), load(metrics.host.load_5m), load(metrics.host.load_15m))),
+        Line::from(format!("Memory available / total: {} / {}", gib(metrics.host.memory_available_bytes), gib(metrics.host.memory_total_bytes))),
+        Line::from(format!("State filesystem available / total: {} / {}", gib(metrics.host.state_filesystem_available_bytes), gib(metrics.host.state_filesystem_total_bytes))),
         Line::from(""),
         Line::from(format!("Cells: {} total, {} running, {} stopped, {} degraded, {} starting", metrics.cells.total, metrics.cells.running, metrics.cells.stopped, metrics.cells.degraded, metrics.cells.starting)),
         Line::from(format!("Containers: {} running / {} total", metrics.containers.running, metrics.containers.total)),
@@ -489,6 +496,18 @@ mod operations_view_tests {
         assert!(text.contains("OVER LIMIT"));
         assert!(text.contains("not measured physical utilization"));
         assert!(text.contains("Persistence healthy: true"));
+        assert!(text.contains("Measured Linux host"));
+        assert!(text.contains("Load 1/5/15m: unknown / unknown / unknown"));
+        let mut measured = snap;
+        let host = &mut measured.metrics.as_mut().unwrap().host;
+        host.load_1m = Some(0.75);
+        host.load_5m = Some(0.0);
+        host.load_15m = Some(1.0);
+        host.memory_available_bytes = Some(1_u64 << 30);
+        host.memory_total_bytes = Some(4_u64 << 30);
+        let text = render_text(|frame| { let area = frame.area(); render_metrics(frame, area, &measured) });
+        assert!(text.contains("Load 1/5/15m: 0.75 / 0.00 / 1.00"));
+        assert!(text.contains("Memory available / total: 1.00 GiB / 4.00 GiB"));
     }
 
     #[test]

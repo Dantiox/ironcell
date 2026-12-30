@@ -38,6 +38,7 @@ pub use credentials::CredentialStore;
 use credentials::{authenticate_bearer, required_role, Identity, Role};
 mod maintenance;
 pub use maintenance::MaintenanceStore;
+mod snapshots;
 mod recovery;
 pub use recovery::restore_on_startup;
 const STATE_SCHEMA_VERSION: u32 = 1;
@@ -164,6 +165,9 @@ pub fn build_router(state: AppState, is_unix: bool) -> Router {
         .route("/v1/cells", get(list_cells).post(create_cell))
         .route("/v1/cells/{name}/start", post(start_cell))
         .route("/v1/cells/{name}/stop", post(stop_cell))
+        .route("/v1/cells/{name}/snapshots", get(snapshots::list))
+        .route("/v1/cells/{name}/snapshots/{snapshot}", post(snapshots::create))
+        .route("/v1/cells/{name}/snapshots/{snapshot}/restore", post(snapshots::restore))
         .route("/v1/cells/{name}", delete(delete_cell))
         .route("/v1/containers", get(list_containers).post(deploy_container))
         .route("/v1/containers/batch", post(deploy_batch))
@@ -453,6 +457,8 @@ async fn boot_existing(state: &AppState, name: &str) -> Result<CellInfo, (Status
         if cell.pid.is_some() || matches!(cell.state, CellState::Running | CellState::Starting) {
             return Err((StatusCode::CONFLICT, "stop the active cell first".into()));
         }
+        snapshots::ensure_no_interrupted_restore(&state.cfg, name)
+            .map_err(|e| (StatusCode::CONFLICT, e.to_string()))?;
         let token = token.ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "missing guest token".into()))?;
         cell.state = CellState::Starting;
         (cell.clone(), token)

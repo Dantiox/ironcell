@@ -194,6 +194,7 @@ async fn main() -> Result<()> {
                     }
                     KeyCode::Char('y') if confirmed && active_tab == CONTAINERS_TAB => {
                         let req = DeployContainerRequest {
+                            runtime_profile: None,
                             name: format!("demo-{}", chrono::Utc::now().timestamp() % 10000),
                             image: "docker.io/nginx/nginx-unprivileged:stable-alpine".to_string(),
                             command: vec![],

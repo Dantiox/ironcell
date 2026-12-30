@@ -502,6 +502,7 @@ mod tests {
             last_error: None,
         };
         let container = ContainerInfo {
+            runtime_profile: None,
             name: request.name.clone(),
             image: request.image.clone(),
             cell_name: cell_name.clone(),

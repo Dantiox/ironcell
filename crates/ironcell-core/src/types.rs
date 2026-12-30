@@ -106,6 +106,18 @@ pub const FIXED_WORKLOAD_PIDS_LIMIT: u64 = 512;
 /// and disabled automatic systemd mode on new Podman containers.
 pub const VENDOR_SECCOMP_POLICY_VERSION: u64 = 1;
 
+/// Exact reviewed OCI child, not a mutable tag or multiarch index.
+pub const NGINX_READONLY_IMAGE: &str = "docker.io/nginx/nginx-unprivileged@sha256:eacb615ec4fa54e6b5d0781606f43b015fcee40016a309be63f22b41464d0ec8";
+pub const NGINX_READONLY_PROFILE_VERSION: u64 = 1;
+
+/// Deliberately closed set of reviewed runtime policies. No caller-supplied
+/// mount path, tmpfs options, flags or arbitrary image read-only mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeProfile {
+    NginxReadonlyV1,
+}
+
 /// Explicitly requested, allowlisted capabilities; none are granted by IronCell by default.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -133,6 +145,8 @@ impl ContainerCapability {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeployContainerRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_profile: Option<RuntimeProfile>,
     pub name: String,
     pub image: String,
     #[serde(default)]
@@ -167,6 +181,8 @@ pub struct DeployContainerRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContainerInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_profile: Option<RuntimeProfile>,
     pub name: String,
     pub image: String,
     pub cell_name: String,
@@ -263,6 +279,8 @@ pub struct ApiErrorBody {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GuestRunRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_profile: Option<RuntimeProfile>,
     pub name: String,
     pub image: String,
     #[serde(default)]

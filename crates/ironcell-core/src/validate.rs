@@ -129,6 +129,23 @@ pub fn validate_workload_identity(user: Option<&str>, cap_add: &[ContainerCapabi
     Ok(())
 }
 
+/// No arbitrary mount profile or entrypoint override. The fixed image's
+/// checked OCI config declares UID 101, TCP 8080 and no image volumes.
+/// Other profiles/images must be reviewed independently.
+fn validate_nginx_readonly(
+    image: &str, command: &[String], env: &std::collections::BTreeMap<String, String>,
+    ports: &[PortMapping], volumes: &[String], cap_add: &[ContainerCapability],
+    user: Option<&str>,
+) -> Result<(), ValidationError> {
+    if image != crate::NGINX_READONLY_IMAGE || !command.is_empty() || !env.is_empty()
+        || !volumes.is_empty() || !cap_add.is_empty() || user.is_some()
+        || ports.len() > 1 || ports.iter().any(|port| port.container_port != 8080 || port.protocol != "tcp")
+    {
+        return Err(ValidationError::InvalidWorkload("nginx_readonly_v1 requires the exact pinned stock image, no overrides or volumes, and at most one TCP 8080 publication"));
+    }
+    Ok(())
+}
+
 /// Validate before planning or mutating any host resources. Unsupported
 /// security-sensitive fields must never silently become no-ops.
 pub fn validate_deploy_request(
@@ -140,6 +157,14 @@ pub fn validate_deploy_request(
     validate_container_name(&req.name)?;
     validate_container_image(&req.image)?;
     validate_workload_identity(req.user.as_deref(), &req.cap_add)?;
+    if req.runtime_profile == Some(crate::RuntimeProfile::NginxReadonlyV1) {
+        validate_nginx_readonly(&req.image, &req.command, &req.env, &req.ports, &req.volumes, &req.cap_add, req.user.as_deref())?;
+        if req.placement != PlacementMode::Isolated || req.stack.is_some()
+            || req.memory_mib.unwrap_or(128) != 128 || req.vcpus.unwrap_or(1) != 1 {
+            return Err(ValidationError::InvalidWorkload("nginx_readonly_v1 requires a fresh dedicated isolated cell, 1 vCPU and 128 MiB"));
+        }
+    }
+
     if let Some(stack) = &req.stack { validate_cell_name(stack)?; }
     if let PlacementMode::Named(name) = &req.placement { validate_cell_name(name)?; }
     if req.privileged { return Err(ValidationError::InvalidWorkload("privileged execution requires a future explicit policy profile")); }
@@ -164,6 +189,13 @@ pub fn validate_guest_request(req: &GuestRunRequest, guest_port: u16) -> Result<
     validate_container_name(&req.name)?;
     validate_container_image(&req.image)?;
     validate_workload_identity(req.user.as_deref(), &req.cap_add)?;
+    if req.runtime_profile == Some(crate::RuntimeProfile::NginxReadonlyV1) {
+        validate_nginx_readonly(&req.image, &req.command, &req.env, &req.ports, &req.volumes, &req.cap_add, req.user.as_deref())?;
+        if req.memory_mib.unwrap_or(128) != 128 || req.vcpus.unwrap_or(1) != 1 {
+            return Err(ValidationError::InvalidWorkload("nginx_readonly_v1 requires 1 vCPU and 128 MiB"));
+        }
+    }
+
     if req.privileged { return Err(ValidationError::InvalidWorkload("privileged execution is not supported")); }
     crate::volumes::parse_volume_claims(&req.volumes)?;
     validate_guest_fields(req.memory_mib, req.vcpus, &req.env, &req.ports, DEFAULT_API_PORT, guest_port)
@@ -230,6 +262,52 @@ mod tests {
     fn workload() -> DeployContainerRequest {
         toml::from_str(r#"name = "example"
 image = "docker.io/library/alpine:latest""#).unwrap()
+    }
+
+    #[test]
+    fn typed_nginx_readonly_is_exact_and_legacy_serialization_unchanged() {
+        let cfg = PlacementConfig::default();
+        let base = serde_json::json!({"name":"fixture","image":crate::NGINX_READONLY_IMAGE,
+            "runtime_profile":"nginx_readonly_v1","placement":"isolated","memory_mib":128,"vcpus":1,
+            "ports":[{"host_port":18080,"container_port":8080}]});
+        let req: DeployContainerRequest = serde_json::from_value(base.clone()).unwrap();
+        assert!(validate_deploy_request(&req,&cfg,9443,9444).is_ok());
+        let mut guest_json=base.clone();
+        guest_json.as_object_mut().unwrap().remove("placement");
+        let guest: GuestRunRequest = serde_json::from_value(guest_json.clone()).unwrap();
+        assert!(validate_guest_request(&guest,9444).is_ok());
+        for (field, value) in [
+            ("image", serde_json::json!("docker.io/nginx/nginx-unprivileged:stable-alpine")),
+            ("command", serde_json::json!(["sh"])), ("env", serde_json::json!({"A":"secret"})),
+            ("volumes", serde_json::json!(["claim:/data"])), ("cap_add", serde_json::json!(["NET_BIND_SERVICE"])),
+            ("user", serde_json::json!("0:0")), ("memory_mib", serde_json::json!(64)), ("vcpus", serde_json::json!(2)),
+            ("ports", serde_json::json!([{"host_port":18080,"container_port":80}])),
+            ("privileged", serde_json::json!(true))
+        ] {
+            let mut item=base.clone(); item[field]=value.clone();
+            assert!(validate_deploy_request(&serde_json::from_value(item).unwrap(),&cfg,9443,9444).is_err(),"{field}");
+            let mut item=guest_json.clone(); item[field]=value;
+            assert!(validate_guest_request(&serde_json::from_value(item).unwrap(),9444).is_err(),"{field}");
+        }
+        for (field,value) in [("placement",serde_json::json!("auto")),("stack",serde_json::json!("fixture"))] {
+            let mut item=base.clone();item[field]=value;
+            assert!(validate_deploy_request(&serde_json::from_value(item).unwrap(),&cfg,9443,9444).is_err());
+        }
+        for value in ["arbitrary", "read_only", "legacy"] {
+            let mut item=base.clone();item["runtime_profile"]=serde_json::json!(value);
+            assert!(serde_json::from_value::<DeployContainerRequest>(item).is_err());
+        }
+        let old=workload();
+        assert_eq!(old.runtime_profile,None);
+        assert!(serde_json::to_value(&old).unwrap().get("runtime_profile").is_none());
+        // Exact pre-profile request bytes (field ordering matters to SHA).
+        assert_eq!(serde_json::to_string(&old).unwrap(),
+            r#"{"name":"example","image":"docker.io/library/alpine:latest","command":[],"env":{},"ports":[],"volumes":[],"stack":null,"placement":"auto","memory_mib":null,"vcpus":null,"privileged":false,"cap_add":[],"user":null,"host_network":false,"sensitive":false,"devices":[]}"#);
+
+        let mut typed=serde_json::to_value(&old).unwrap();
+        typed["runtime_profile"]=serde_json::Value::Null;
+        let null: DeployContainerRequest=serde_json::from_value(typed).unwrap();
+        assert_eq!(serde_json::to_vec(&old).unwrap(),serde_json::to_vec(&null).unwrap());
     }
 
     #[test]

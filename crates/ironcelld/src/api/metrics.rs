@@ -550,6 +550,7 @@ mod tests {
 
     fn test_container(name: String, state: &str) -> ContainerInfo {
         ContainerInfo {
+            runtime_profile: None,
             name,
             image: "private-registry.example/custom-workload".into(),
             cell_name: "private-cell-0".into(),

@@ -381,6 +381,7 @@ mod tests {
             last_error: None,
         };
         let item = ContainerInfo {
+            runtime_profile: None,
             name: request.name.clone(),
             image: request.image.clone(),
             cell_name: cell.name.clone(),

@@ -32,6 +32,7 @@ impl KumaCatalogRequest {
             vec![port]
         } else { vec![] };
         Ok(DeployContainerRequest {
+            runtime_profile: None,
             name: self.name.clone(), image: KUMA_IMAGE.into(), placement: PlacementMode::Isolated,
             memory_mib: Some(1024), vcpus: Some(1), user: Some("1000:1000".into()),
             sensitive: true, volumes: vec!["data:/app/data".into()], ports,
@@ -138,6 +139,7 @@ impl PublicCatalogRequest {
             vec![port]
         } else { vec![] };
         Ok(DeployContainerRequest {
+            runtime_profile: None,
             name: self.name.clone(), image: format!("docker.io/{}@{}", self.repository, self.manifest_digest),
             command: vec![], env: Default::default(), ports, volumes: vec![], stack: None,
             placement: PlacementMode::Isolated, memory_mib: Some(512), vcpus: Some(1), privileged: false,

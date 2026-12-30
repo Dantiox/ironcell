@@ -194,6 +194,11 @@ async fn health(headers: HeaderMap, State(state): State<AppState>) -> Response {
     if state.vendor_seccomp_ready {
         report["vendor_seccomp_policy"] = serde_json::json!(ironcell_core::VENDOR_SECCOMP_POLICY_VERSION);
     }
+    // Versioned implementation capability, not proof of actual mount flags.
+    if state.vendor_seccomp_ready && state.pids_controller_ready {
+        report["nginx_readonly_profile"] = serde_json::json!(ironcell_core::NGINX_READONLY_PROFILE_VERSION);
+    }
+
     Json(report).into_response()
 }
 
@@ -227,6 +232,12 @@ async fn list_containers(
 ) -> std::result::Result<Json<Vec<GuestContainerSummary>>, Response> {
     check_auth(&headers, &state)?;
     let _guard = state.mutation_lock.lock().await;
+    Ok(Json(guest_inventory().await?))
+}
+
+// Caller holds the guest mutation lock. For the typed profile, an empty
+// inventory must still be true at the actual guest admission boundary.
+async fn guest_inventory() -> std::result::Result<Vec<GuestContainerSummary>, Response> {
     let output = Command::new("podman")
         .args(["ps", "-a", "--format", "json"])
         .kill_on_drop(true)
@@ -236,9 +247,8 @@ async fn list_containers(
     if !output.status.success() {
         return Err(command_failed(StatusCode::INTERNAL_SERVER_ERROR, "podman ps", output.status));
     }
-    let summaries = parse_container_inventory(&output.stdout)
-        .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "invalid guest container inventory".to_string()))?;
-    Ok(Json(summaries))
+    parse_container_inventory(&output.stdout)
+        .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "invalid guest container inventory".to_string()))
 }
 
 fn parse_container_inventory(bytes: &[u8]) -> std::result::Result<Vec<GuestContainerSummary>, ()> {
@@ -311,6 +321,13 @@ fn podman_run_command(
     // Podman auto-systemd mode can mount the cgroup-v2 hierarchy writable.
     // These are application containers, not privileged system containers.
     cmd.arg("--systemd=false");
+    if req.runtime_profile == Some(ironcell_core::RuntimeProfile::NginxReadonlyV1) {
+        cmd.arg("--read-only");
+        cmd.arg("--read-only-tmpfs=false");
+        cmd.arg("--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777,notmpcopyup");
+        cmd.arg("--image-volume=ignore");
+    }
+
     cmd.arg("--cap-drop=ALL");
     // Fixed policy, not caller-configurable. Only podman run creates a new
     // container; stop/start/recovery of existing containers never recreate.
@@ -365,6 +382,9 @@ async fn run_container(
     }
     if !pids_controller_ready() {
         return Err(err_resp(StatusCode::SERVICE_UNAVAILABLE, "guest pids controller unavailable for new workload".into()));
+    }
+    if req.runtime_profile.is_some() && !guest_inventory().await?.is_empty() {
+        return Err(err_resp(StatusCode::CONFLICT, "nginx_readonly_v1 requires an empty fresh isolated guest".into()));
     }
     let mounts = volumes::prepare(&req.name, &claims).await
         .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "managed named volume preparation failed; local volume state requires reconciliation".into()))?;
@@ -614,6 +634,28 @@ mod tests {
         })).unwrap();
         let result = run_container(headers, State(state), Ok(Json(request))).await;
         assert!(matches!(result, Err(response) if response.status() == StatusCode::SERVICE_UNAVAILABLE));
+    }
+
+    #[test]
+    fn nginx_readonly_profile_argv_is_fixed_and_not_applied_to_legacy() {
+        let mut request: GuestRunRequest = serde_json::from_value(serde_json::json!({
+            "name":"readonly-fixture","image":ironcell_core::NGINX_READONLY_IMAGE,"runtime_profile":"nginx_readonly_v1"
+        })).unwrap();
+        assert!(validate_guest_request(&request,9444).is_ok());
+        let fixed = [
+            "--read-only", "--read-only-tmpfs=false",
+            "--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777,notmpcopyup",
+            "--image-volume=ignore",
+        ];
+        let command=podman_run_command(&request,None,&[]);
+        let args: Vec<_>=command.as_std().get_args().map(|arg| arg.to_str().unwrap()).collect();
+        let image=args.iter().position(|arg| *arg==ironcell_core::NGINX_READONLY_IMAGE).unwrap();
+        assert!(fixed.iter().all(|flag| args[..image].iter().filter(|arg| *arg==flag).count()==1));
+        assert_eq!(&args[image+1..],&[] as &[&str]);
+        request.runtime_profile=None;
+        let command=podman_run_command(&request,None,&[]);
+        let args: Vec<_>=command.as_std().get_args().map(|arg|arg.to_str().unwrap()).collect();
+        assert!(fixed.iter().all(|flag|!args.contains(flag)));
     }
 
     #[test]

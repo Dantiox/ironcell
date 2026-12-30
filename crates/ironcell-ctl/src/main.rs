@@ -640,6 +640,7 @@ async fn main() -> Result<()> {
                 ironcell_core::volumes::parse_volume_claims(&volumes)?;
                 anyhow::ensure!(volumes.is_empty() || mode == PlacementMode::Isolated, "named volumes require --placement isolated");
                 let req = DeployContainerRequest {
+                    runtime_profile: None,
                     name,
                     image,
                     command: vec![],

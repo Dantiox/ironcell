@@ -32,6 +32,9 @@ pub(super) struct PendingDeployment {
     /// Volume intent must have a matching durable cell owner pin.
     #[serde(default)]
     pub(super) named_volumes: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) runtime_profile: Option<ironcell_core::RuntimeProfile>,
+
 }
 
 /// A surviving volume-bearing VM is data-bearing even with zero registered
@@ -84,7 +87,7 @@ pub(super) async fn require_named_volumes(client: &ApiClient) -> Result<(), (Sta
     Ok(())
 }
 
-async fn inventory(client: &ApiClient, new_deploy: bool) -> Result<Vec<GuestContainerSummary>, (StatusCode, String)> {
+async fn inventory(client: &ApiClient, new_deploy: bool, profile: Option<ironcell_core::RuntimeProfile>) -> Result<Vec<GuestContainerSummary>, (StatusCode, String)> {
     // Older guests may silently turn malformed Podman output into an empty
     // array. Require the admission-inventory capability before trusting it.
     let health = tokio::time::timeout(
@@ -114,6 +117,10 @@ async fn inventory(client: &ApiClient, new_deploy: bool) -> Result<Vec<GuestCont
     }
     if new_deploy && health["vendor_seccomp_policy"] != ironcell_core::VENDOR_SECCOMP_POLICY_VERSION {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "guest does not support the fixed vendor seccomp policy; update/recreate guest before new deployment".into()));
+    }
+    if new_deploy && profile.is_some()
+        && health["nginx_readonly_profile"] != ironcell_core::NGINX_READONLY_PROFILE_VERSION {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "guest does not support nginx_readonly_v1; use an upgraded guest before deploying".into()));
     }
     let records = tokio::time::timeout(
         Duration::from_secs(10),
@@ -229,11 +236,17 @@ pub(super) async fn reserve(
     if port_intents.len() > MAX_PENDING_PORT_INTENTS {
         return Err((StatusCode::BAD_REQUEST, "too many port publication intents".into()));
     }
-    let records = inventory(client, true).await?;
+    let records = inventory(client, true, request.runtime_profile).await?;
     let projected = {
         let mut store = state.store.write().await;
         let current_cell = store.cells.get(&cell.name).ok_or((StatusCode::CONFLICT, "selected cell no longer exists".into()))?;
         check_volume_owner(current_cell, name)?;
+        if request.runtime_profile.is_some() && (current_cell.kind != ironcell_core::CellKind::Isolated
+            || current_cell.volume_owner.is_some() || !records.is_empty()
+            || store.containers.values().any(|item| item.cell_name == cell.name)) {
+            return Err((StatusCode::CONFLICT, "nginx_readonly_v1 requires an empty fresh isolated guest".into()));
+        }
+
         if named_volumes && current_cell.kind != ironcell_core::CellKind::Isolated {
             return Err((StatusCode::CONFLICT, "named volumes require an isolated cell".into()));
         }
@@ -265,8 +278,11 @@ pub(super) async fn reserve(
             // Old daemons deserialize v1 and discard these new fields.
             // Persist v2 in the very same pre-POST transaction as the
             // owner pin; the fence survives deletion and reconciliation.
-            store.schema_version = super::VOLUME_STATE_SCHEMA_VERSION;
+            store.schema_version = store.schema_version.max(super::VOLUME_STATE_SCHEMA_VERSION);
             store.cells.get_mut(&cell.name).expect("checked above").volume_owner = Some(name.into());
+        }
+        if request.runtime_profile.is_some() {
+            store.schema_version = super::RUNTIME_PROFILE_STATE_SCHEMA_VERSION;
         }
         store.pending_deployments.insert(
             name.into(),
@@ -275,6 +291,7 @@ pub(super) async fn reserve(
                 vmm_identity: cell.process_identity.clone(),
                 port_intents: port_intents.to_vec(),
                 named_volumes,
+                runtime_profile: request.runtime_profile,
             },
         );
         projected
@@ -370,7 +387,7 @@ async fn cleanup_pending_checked(state: &AppState, name: &str) -> Result<(), (St
         )
     })?;
     // Verify the strict, serialized inventory capability before removal.
-    let before = inventory(&client, false).await?;
+    let before = inventory(&client, false, None).await?;
     if before.iter().any(|record| record.name == name) {
         let removed = tokio::time::timeout(
             Duration::from_secs(30),
@@ -389,7 +406,7 @@ async fn cleanup_pending_checked(state: &AppState, name: &str) -> Result<(), (St
                 "pending workload removal not confirmed; reservation retained".into(),
             ));
         }
-        let after = inventory(&client, false).await?;
+        let after = inventory(&client, false, None).await?;
         if after.iter().any(|record| record.name == name) {
             return Err((
                 StatusCode::CONFLICT,
@@ -456,6 +473,8 @@ mod tests {
         minimal_capability_version: Arc<AtomicU8>,
         fixed_pids_limit: Arc<std::sync::atomic::AtomicU16>,
         vendor_seccomp_policy: Arc<AtomicU8>,
+        nginx_readonly_profile: Arc<AtomicU8>,
+        observe_profile_fence: Arc<Mutex<Option<PathBuf>>>,
         volume_requests: Arc<Mutex<Vec<Vec<String>>>>,
         observe_volume_fence: Arc<Mutex<Option<PathBuf>>>,
     }
@@ -476,6 +495,12 @@ mod tests {
             report["vendor_seccomp_policy"] = serde_json::json!("1");
         } else if seccomp != 0 {
             report["vendor_seccomp_policy"] = serde_json::json!(seccomp);
+        }
+        let profile = mock.nginx_readonly_profile.load(Ordering::SeqCst);
+        if profile == u8::MAX {
+            report["nginx_readonly_profile"] = serde_json::json!("1");
+        } else if profile != 0 {
+            report["nginx_readonly_profile"] = serde_json::json!(profile);
         }
         Json(report)
     }
@@ -498,6 +523,13 @@ mod tests {
                 assert_eq!(pending["named_volumes"], true);
                 let cell = pending["cell_name"].as_str().unwrap();
                 assert_eq!(durable["cells"][cell]["volume_owner"], req.name);
+            }
+        }
+        if req.runtime_profile.is_some() {
+            if let Some(path) = mock.observe_profile_fence.lock().await.as_ref() {
+                let durable: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                assert_eq!(durable["schema_version"], 3);
+                assert_eq!(durable["pending_deployments"][&req.name]["runtime_profile"], "nginx_readonly_v1");
             }
         }
         let mode = mock.mode.load(Ordering::SeqCst);
@@ -679,7 +711,7 @@ mod tests {
             drop(store);
             // Old guests can still be inventoried for explicit recovery and
             // cleanup; the new admission-only capability cannot block it.
-            assert!(inventory(&client, false).await.is_ok());
+            assert!(inventory(&client, false, None).await.is_ok());
         }
         mock.fixed_pids_limit.store(ironcell_core::FIXED_WORKLOAD_PIDS_LIMIT as u16, Ordering::SeqCst);
         let refused = request(app.clone(), "POST", "/v1/containers",
@@ -710,7 +742,7 @@ mod tests {
             let store = state.store.read().await;
             assert!(store.pending_deployments.is_empty() && store.containers.is_empty());
             drop(store);
-            assert!(inventory(&client, false).await.is_ok()); // legacy recovery is not fenced
+            assert!(inventory(&client, false, None).await.is_ok()); // legacy recovery is not fenced
         }
         mock.vendor_seccomp_policy.store(ironcell_core::VENDOR_SECCOMP_POLICY_VERSION as u8, Ordering::SeqCst);
         for bad in [
@@ -724,6 +756,89 @@ mod tests {
         let result = request(app, "POST", "/v1/containers", body).await;
         assert_eq!(result.status(), StatusCode::CREATED);
         assert_eq!(mock.runs.load(Ordering::SeqCst), 1);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn typed_readonly_requires_exact_guest_version_and_sticky_v3_before_post() {
+        let dir = TestDir::new();
+        let (state,mock,task)=fixture(&dir).await;
+        {
+            let mut store=state.store.write().await;
+            store.cells.get_mut("test-cell").unwrap().kind=CellKind::Isolated;
+        }
+        let cell=state.store.read().await.cells["test-cell"].clone();
+        let client=ApiClient::new(&format!("http://127.0.0.1:{}",state.cfg.runtime.guest_agent_port),
+            Some("fixture-guest-token".into()),None,None).unwrap();
+        let req: DeployContainerRequest=serde_json::from_value(serde_json::json!({
+            "name":"profile-test","image":ironcell_core::NGINX_READONLY_IMAGE,"runtime_profile":"nginx_readonly_v1","placement":"isolated"
+        })).unwrap();
+        for version in [0,2,u8::MAX] {
+            mock.nginx_readonly_profile.store(version,Ordering::SeqCst);
+            assert_eq!(reserve(&state,&cell,&client,&req,&[]).await.unwrap_err().0,StatusCode::SERVICE_UNAVAILABLE);
+            assert!(state.store.read().await.pending_deployments.is_empty());
+            assert_eq!(state.store.read().await.schema_version,1);
+            assert_eq!(mock.runs.load(Ordering::SeqCst),0);
+            assert!(inventory(&client,false,None).await.is_ok());
+        }
+        mock.nginx_readonly_profile.store(1,Ordering::SeqCst);
+        *mock.observe_profile_fence.lock().await=Some(state.cfg.state_dir.join("state.json"));
+        reserve(&state,&cell,&client,&req,&[]).await.unwrap();
+        let guest: GuestRunRequest=serde_json::from_value(serde_json::json!({
+            "name":req.name,"image":req.image,"runtime_profile":"nginx_readonly_v1"
+        })).unwrap();
+        assert_eq!(create_guest_workload(&client,&guest).await.unwrap().status,"running");
+        assert_eq!(mock.runs.load(Ordering::SeqCst),1);
+        let durable=AppState::load_state(&state.cfg).unwrap();
+        assert_eq!(durable.schema_version,3);
+        assert_eq!(durable.pending_deployments["profile-test"].runtime_profile,Some(ironcell_core::RuntimeProfile::NginxReadonlyV1));
+        // Registered-profile state also round-trips, but malformed image
+        // identity or a lower schema cannot be written/loaded as trusted.
+        let mut registered: PersistedState=serde_json::from_value(serde_json::to_value(&durable).unwrap()).unwrap();
+        registered.pending_deployments.clear();
+        let decision=ironcell_core::decide_placement(&req,&[],&state.cfg.placement);
+        registered.containers.insert(req.name.clone(),ironcell_core::ContainerInfo {
+            runtime_profile:req.runtime_profile,name:req.name.clone(),image:req.image.clone(),
+            cell_name:cell.name.clone(),state:"running".into(),ports:vec![],volumes:vec![],stack:None,
+            memory_mib:128,vcpus:Some(1),placement:decision,created_at:Utc::now(),last_error:None
+        });
+        let registered_path=dir.0.join("registered.json");
+        super::super::write_state(&registered_path,&registered).unwrap();
+        let loaded=super::super::read_state(&registered_path).unwrap();
+        assert_eq!(loaded.containers["profile-test"].runtime_profile,req.runtime_profile);
+        registered.schema_version=2;
+        assert!(super::super::write_state(&registered_path,&registered).is_err());
+        let mut bad=serde_json::to_value(&loaded).unwrap();
+        bad["containers"]["profile-test"]["image"]=serde_json::json!("alpine");
+        super::super::write_private_file(&registered_path,&serde_json::to_vec(&bad).unwrap()).unwrap();
+        assert!(super::super::read_state(&registered_path).is_err());
+        // Previous exact 1|2 reader check rejects v3 and cannot erase the
+        // new profile. Lower-version records with a profile fail closed.
+        assert!(!matches!(durable.schema_version,1|2));
+        let path=state.cfg.state_dir.join("state.json");
+        let mut downgraded=serde_json::to_value(&durable).unwrap();
+        downgraded["schema_version"]=serde_json::json!(2);
+        super::super::write_private_file(&path,&serde_json::to_vec(&downgraded).unwrap()).unwrap();
+        assert!(super::super::read_state(&path).is_err());
+        // Restore the test-owned authoritative bytes, then exercise actual
+        // pending reconciliation. The v3 marker survives the last profile.
+        super::super::write_state(&path,&durable).unwrap();
+        mock.nginx_readonly_profile.store(0,Ordering::SeqCst);
+        cleanup_pending_checked(&state,"profile-test").await.unwrap();
+        let cleared=AppState::load_state(&state.cfg).unwrap();
+        assert_eq!(cleared.schema_version,3);
+        assert!(cleared.pending_deployments.is_empty());
+        // Subsequent named volumes must not lower a sticky v3 marker.
+        let mut named=req.clone();
+        named.name="volume-next".into();
+        named.image="alpine".into();
+        named.runtime_profile=None;
+        named.volumes=vec!["claim:/data".into()];
+        reserve(&state,&cell,&client,&named,&[]).await.unwrap();
+        let both=AppState::load_state(&state.cfg).unwrap();
+        assert_eq!(both.schema_version,3);
+        assert!(both.pending_deployments["volume-next"].named_volumes);
+        assert_eq!(both.cells["test-cell"].volume_owner.as_deref(),Some("volume-next"));
         task.abort();
     }
 

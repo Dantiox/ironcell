@@ -373,12 +373,17 @@ fn catalog_fresh(state: &AppState, plan: &StackPlan, name: &str) -> bool {
         return false;
     }
     let Some(cell) = entry.proposed_cell.as_deref().filter(|n| validate_cell_name(n).is_ok()) else { return false; };
+    fresh_cell_paths(&state.cfg, cell)
+}
+
+pub(super) fn fresh_cell_paths(cfg: &Config, cell: &str) -> bool {
+    if validate_cell_name(cell).is_err() { return false; }
     // A missing registry entry alone cannot prove that physical data is
     // absent. A catalog create never claims a retained or uninspectable path.
     [
-        state.cfg.state_dir.join("vms").join(cell),
-        state.cfg.state_dir.join("snapshots").join(cell),
-        state.cfg.runtime.run_dir.join(format!("{cell}.sock")),
+        cfg.state_dir.join("vms").join(cell),
+        cfg.state_dir.join("snapshots").join(cell),
+        cfg.runtime.run_dir.join(format!("{cell}.sock")),
     ].iter().all(|path| {
         let Some(parent) = path.parent() else { return false; };
         match std::fs::symlink_metadata(parent) {
@@ -881,6 +886,10 @@ fn classify_checked(
         }
     }
     if let Some(record) = store.containers.get(&req.name) {
+        if req.runtime_profile.is_some() {
+            return Err(conflict("nginx_readonly_v1 requires a fresh workload; existing data is preserved"));
+        }
+
         let digest = super::recovery::spec_hash(req)
             .map_err(|_| unknown("could not compare recorded request"))?;
         return match store.spec_hashes.get(&req.name) {
@@ -935,6 +944,10 @@ fn classify_checked(
         .map_err(|_| conflict("invalid selected cell identifier"))?;
     entry.proposed_cell = Some(decision.cell_name.clone());
     entry.creates_cell = Some(decision.create_new_cell);
+    if req.runtime_profile.is_some() && (!decision.create_new_cell || !fresh_cell_paths(cfg, &decision.cell_name)) {
+        return Err(conflict("nginx_readonly_v1 requires a fresh isolated cell; retained data recovery is manual"));
+    }
+
     let usage = if let Some(cell) = store.cells.get(&decision.cell_name) {
         workload_admission::check_volume_owner(cell, &req.name).map_err(|(_, reason)| conflict(reason))?;
         if cell.kind != decision.cell_kind
@@ -1027,6 +1040,7 @@ fn classify_checked(
     store.containers.insert(
         req.name.clone(),
         ContainerInfo {
+            runtime_profile: req.runtime_profile,
             name: req.name.clone(),
             image: String::new(),
             cell_name: decision.cell_name.clone(),

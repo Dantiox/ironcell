@@ -296,7 +296,8 @@ fn disable_all(status: &mut HostUpdateStatus) {
 const SCHEMA_COMPATIBILITY_UNVERIFIED: &str = "schema_compatibility_unverified";
 
 fn schema_blocks_boot_change(schema_version: u32, action: Action) -> bool {
-    // v2 contains sticky named-volume ownership semantics. No trusted exact
+    // v2 contains sticky named-volume ownership; v3 preserves runtime profiles.
+    // No trusted exact
     // target image/schema compatibility evidence is available yet. Never
     // assume a newer or previous signed image can read this state.
     schema_version >= 2 && action.changes_boot()

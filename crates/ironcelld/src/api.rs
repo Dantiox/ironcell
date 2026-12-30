@@ -59,6 +59,10 @@ pub use recovery::restore_on_startup;
 // deserialize away ownership metadata while the data survives on disk.
 const STATE_SCHEMA_VERSION: u32 = 1;
 const VOLUME_STATE_SCHEMA_VERSION: u32 = 2;
+// v3 is sticky on the first typed-profile reservation. Older readers must
+// reject it, not silently lose the policy from pending/registered records.
+const RUNTIME_PROFILE_STATE_SCHEMA_VERSION: u32 = 3;
+
 // Bound secret-bearing registry input and output identically. This is a
 // file-format safety limit, not a physical node capacity guarantee.
 const MAX_PERSISTED_STATE_BYTES: usize = 64 * 1024 * 1024;
@@ -108,6 +112,11 @@ impl Default for PersistedState {
 }
 
 impl PersistedState {
+    fn has_runtime_profile_state(&self) -> bool {
+        self.containers.values().any(|item| item.runtime_profile.is_some())
+            || self.pending_deployments.values().any(|pending| pending.runtime_profile.is_some())
+    }
+
     fn has_named_volume_state(&self) -> bool {
         self.cells.values().any(|cell| cell.volume_owner.is_some())
             || self.containers.values().any(|item| !item.volumes.is_empty())
@@ -269,8 +278,19 @@ fn read_state(path: &std::path::Path) -> anyhow::Result<PersistedState> {
         "persisted IronCell state changed while reading; operator recovery required");
     let state: PersistedState = serde_json::from_slice(&bytes)
         .context("invalid persisted IronCell state; refusing to initialize empty state")?;
-    anyhow::ensure!(matches!(state.schema_version, STATE_SCHEMA_VERSION | VOLUME_STATE_SCHEMA_VERSION),
+    anyhow::ensure!(matches!(state.schema_version, STATE_SCHEMA_VERSION | VOLUME_STATE_SCHEMA_VERSION | RUNTIME_PROFILE_STATE_SCHEMA_VERSION),
         "unsupported persisted state schema {}", state.schema_version);
+    anyhow::ensure!(!state.has_runtime_profile_state() || state.schema_version == RUNTIME_PROFILE_STATE_SCHEMA_VERSION,
+        "runtime profile state requires the durable v3 downgrade fence");
+    for item in state.containers.values().filter(|item| item.runtime_profile.is_some()) {
+        anyhow::ensure!(item.image == ironcell_core::NGINX_READONLY_IMAGE && item.volumes.is_empty()
+            && item.memory_mib == 128 && item.vcpus == Some(1) && item.stack.is_none()
+            && item.ports.len() <= 1 && item.ports.iter().all(|p| p.protocol == "tcp" && p.container_port == 8080)
+            && state.cells.get(&item.cell_name).is_some_and(|cell| cell.kind == ironcell_core::CellKind::Isolated
+                && cell.volume_owner.is_none())
+            && state.containers.values().filter(|record| record.cell_name == item.cell_name).count() == 1,
+            "invalid retained runtime profile; operator reconciliation required");
+    }
     for cell in state.cells.values() {
         if let Some(owner) = &cell.volume_owner {
             anyhow::ensure!(
@@ -301,6 +321,14 @@ fn read_state(path: &std::path::Path) -> anyhow::Result<PersistedState> {
             "invalid pending deployment reservation; operator reconciliation required"
         );
         let cell = &state.cells[&pending.cell_name];
+        anyhow::ensure!(pending.runtime_profile.is_none() ||
+            (!pending.named_volumes && cell.kind == ironcell_core::CellKind::Isolated
+                && cell.volume_owner.is_none()
+                && pending.port_intents.len() <= 1
+                && pending.port_intents.iter().all(|p| p.protocol == "tcp" && p.container_port == 8080)
+                && !state.containers.values().any(|record| record.cell_name == pending.cell_name)),
+            "invalid pending runtime profile; operator reconciliation required");
+
         anyhow::ensure!(
             !pending.named_volumes || (cell.volume_owner.as_ref() == Some(name)
                 && workload_admission::check_volume_owner(cell, name).is_ok()),
@@ -341,8 +369,10 @@ impl std::io::Write for BoundedStateBuffer {
 }
 
 fn write_state_with_limit(path: &std::path::Path, state: &PersistedState, limit: usize) -> anyhow::Result<()> {
-    anyhow::ensure!(!state.has_named_volume_state() || state.schema_version == VOLUME_STATE_SCHEMA_VERSION,
+    anyhow::ensure!(!state.has_named_volume_state() || matches!(state.schema_version, VOLUME_STATE_SCHEMA_VERSION | RUNTIME_PROFILE_STATE_SCHEMA_VERSION),
         "named volume state requires the durable v2 downgrade fence");
+    anyhow::ensure!(!state.has_runtime_profile_state() || state.schema_version == RUNTIME_PROFILE_STATE_SCHEMA_VERSION,
+        "runtime profile state requires the durable v3 downgrade fence");
     let mut buffer = BoundedStateBuffer { bytes: Vec::new(), limit };
     serde_json::to_writer_pretty(&mut buffer, state)?;
     write_private_file(path, &buffer.bytes)
@@ -1098,6 +1128,9 @@ async fn deploy_checked(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let existing = state.store.read().await.containers.get(&body.name).cloned();
     if let Some(info) = existing {
+        if body.runtime_profile.is_some() {
+            return Err((StatusCode::CONFLICT, "nginx_readonly_v1 requires a fresh workload; use lifecycle management for existing containers".into()));
+        }
         let result = recovery::reapply(state, info, &digest).await?;
         state.audit.record(&AuditEvent::new(
             &meta.request_id, &meta.actor, &meta.source, "container.reapply", &body.name,
@@ -1119,6 +1152,10 @@ async fn deploy_checked(
         })
     };
     validate_cell_name(&decision.cell_name).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    if body.runtime_profile.is_some() && (!decision.create_new_cell || !stack_plan::fresh_cell_paths(&state.cfg, &decision.cell_name)) {
+        return Err((StatusCode::CONFLICT, "nginx_readonly_v1 requires a fresh isolated cell; retained data recovery is manual".into()));
+    }
+
     {
         let store = state.store.read().await;
         if let Some(cell) = store.cells.get(&decision.cell_name) {
@@ -1207,6 +1244,7 @@ async fn deploy_checked(
         state, &cell, &client, &body, &new_rules,
     ).await?;
     let guest_req = GuestRunRequest {
+        runtime_profile: body.runtime_profile,
         name: body.name.clone(),
         image: body.image.clone(),
         command: body.command,
@@ -1240,6 +1278,7 @@ async fn deploy_checked(
 
     let req_mem = body.memory_mib.unwrap_or(128);
     let info = ContainerInfo {
+        runtime_profile: body.runtime_profile,
         name: body.name.clone(),
         image: body.image,
         cell_name: cell.name.clone(),
@@ -1770,6 +1809,7 @@ mod persistence_tests {
                 store.guest_tokens.insert(name.into(), "fixture-guest-token".into());
                 if pending {
                     store.pending_deployments.insert("owner".into(), workload_admission::PendingDeployment {
+                        runtime_profile: None,
                         cell_name: name.into(), vmm_identity: None,
                         named_volumes, port_intents: vec![],
                     });
@@ -2435,6 +2475,41 @@ mod persistence_tests {
     }
 
     #[tokio::test]
+    async fn nginx_readonly_profile_plan_refuses_retained_storage_before_any_effect() {
+        let _fixture_epoch = CHECKED_PLAN_FIXTURE.lock().await;
+        let dir = TestDir::new();
+        let mut state = fixture_state(&dir);
+        Arc::make_mut(&mut state.cfg).runtime.run_dir=dir.0.join("fixture-run");
+        let body=serde_json::json!({"name":"readonly-demo","image":ironcell_core::NGINX_READONLY_IMAGE,
+            "runtime_profile":"nginx_readonly_v1","placement":"isolated","vcpus":1,"memory_mib":128});
+        let input=serde_json::json!({"containers":[body.clone()]});
+        let app=build_router(state.clone(),true);
+        async fn plan(app:Router,input:&serde_json::Value)->serde_json::Value {
+            let response=call(app,"POST","/v1/containers/plan",Some("fixture"),&input.to_string()).await;
+            assert_eq!(response.status(),StatusCode::OK);
+            serde_json::from_slice(&axum::body::to_bytes(response.into_body(),8192).await.unwrap()).unwrap()
+        }
+        let initial=serde_json::to_vec(&*state.store.read().await).unwrap();
+        let ready=plan(app.clone(),&input).await;
+        assert_eq!(ready["entries"][0]["action"],"create");
+        let mut legacy=input.clone();
+        legacy["containers"][0].as_object_mut().unwrap().remove("runtime_profile");
+        assert_ne!(ready["plan_digest"],plan(app.clone(),&legacy).await["plan_digest"]);
+        let retained=state.cfg.state_dir.join("vms/iso-readonly-demo");
+        std::fs::create_dir_all(&retained).unwrap();
+        std::fs::write(retained.join("rootfs.ext4"),b"retained").unwrap();
+        let blocked=plan(app.clone(),&input).await;
+        assert_eq!(blocked["entries"][0]["action"],"conflict");
+        assert_eq!(call(app.clone(),"POST","/v1/containers",Some("fixture"),&body.to_string()).await.status(),StatusCode::CONFLICT);
+        let mut apply=input;
+        apply["plan_digest"]=ready["plan_digest"].clone();
+        assert_eq!(call(app,"POST","/v1/containers/apply",Some("fixture"),&apply.to_string()).await.status(),StatusCode::CONFLICT);
+        assert_eq!(std::fs::read(retained.join("rootfs.ext4")).unwrap(),b"retained");
+        assert_eq!(serde_json::to_vec(&*state.store.read().await).unwrap(),initial);
+        assert!(!state.cfg.runtime.run_dir.exists());
+    }
+
+    #[tokio::test]
     async fn checked_stack_apply_is_actor_bound_stale_safe_noop_and_stops_after_failure() {
         let _fixture_epoch = CHECKED_PLAN_FIXTURE.lock().await;
         use ironcell_core::stack_plan::{ApplyAction, CheckedStackApply, StackPlan};
@@ -2459,6 +2534,7 @@ mod persistence_tests {
                 container_count: 1, pending_deployments: Vec::new(), volume_owner: None, created_at: Utc::now(), last_error: None,
             });
             store.containers.insert(req.name.clone(), ContainerInfo {
+                runtime_profile: None,
                 name: req.name.clone(), image: req.image.clone(), cell_name: "fixture-cell".into(),
                 state:"stopped".into(), ports:Vec::new(), stack:None, memory_mib:128, vcpus:Some(1),
                 placement:decision, volumes: vec![], created_at:Utc::now(), last_error:None,
@@ -2599,12 +2675,14 @@ mod persistence_tests {
             container_count: 1, pending_deployments: Vec::new(), volume_owner: None, created_at: Utc::now(), last_error: None,
         });
         store.containers.insert(req.name.clone(), ContainerInfo {
+            runtime_profile: None,
             name: req.name.clone(), image: req.image.clone(), cell_name: "fixture-cell".into(),
             state: "running".into(), ports: Vec::new(), volumes: vec![], stack: None, memory_mib: 128, vcpus: Some(1),
             placement: decision, created_at: Utc::now(), last_error: None,
         });
         store.spec_hashes.insert(req.name.clone(), recovery::spec_hash(&req).unwrap());
         store.pending_deployments.insert("pending".into(), workload_admission::PendingDeployment {
+            runtime_profile: None,
             cell_name: "other-cell".into(), vmm_identity: None,
             named_volumes: false,
             port_intents: vec![PortForwardRule { host_port: 18080, container_port: 8080, protocol: "tcp".into(),
@@ -2707,6 +2785,7 @@ mod persistence_tests {
                 volume_owner: Some(req.name.clone()), created_at: Utc::now(), last_error: None,
             });
             store.containers.insert(req.name.clone(), ContainerInfo {
+                runtime_profile: None,
                 name: req.name.clone(), image: req.image.clone(), cell_name: cell_name.clone(),
                 state:"stopped".into(), ports:vec![], stack:None, memory_mib:128, vcpus:Some(1),
                 placement:decision, volumes: req.volumes.clone(), created_at:Utc::now(), last_error:None,
@@ -2739,6 +2818,7 @@ mod persistence_tests {
         {
             let mut store = state.store.write().await;
             store.pending_deployments.insert("owner".into(), workload_admission::PendingDeployment {
+                runtime_profile: None,
                 cell_name:cell_name.clone(), vmm_identity: None, named_volumes:true, port_intents:vec![],
             });
         }

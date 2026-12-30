@@ -67,7 +67,7 @@ pub(super) async fn observe(
         let token = store.guest_tokens.get(&info.cell_name).cloned();
         let pending = store.pending_deployments.contains_key(&name)
             || store.pending_deployments.values().any(|p| p.cell_name == info.cell_name);
-        let valid_owner_registry = store.schema_version == super::VOLUME_STATE_SCHEMA_VERSION
+        let valid_owner_registry = matches!(store.schema_version, super::VOLUME_STATE_SCHEMA_VERSION | super::RUNTIME_PROFILE_STATE_SCHEMA_VERSION)
             && store.containers.values().filter(|record| record.cell_name == info.cell_name).count() == 1;
         (info, cell, token, pending, valid_owner_registry)
     };

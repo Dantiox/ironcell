@@ -108,3 +108,219 @@ tests:
         exp_alerts:
           - exp_labels: {job: ironcell, instance: missing, severity: warning}
             exp_annotations: {summary: IronCell host telemetry is unavailable}
+  # API counters reset with daemon restart. Check high traffic, low traffic,
+  # partial/legacy/missing samples, per-target matching and the sustained window.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="ironcell",instance="good"}'
+        values: '1x15'
+      - series: 'ironcell_api_requests_completed_total{job="ironcell",instance="good"}'
+        values: '0+20x15'
+      - series: 'ironcell_api_responses_total{job="ironcell",instance="good",class="5xx"}'
+        values: '0x15'
+      - series: 'ironcell_api_request_duration_seconds_count{job="ironcell",instance="good"}'
+        values: '0+20x15'
+      - series: 'ironcell_api_request_duration_seconds_bucket{job="ironcell",instance="good",le="5"}'
+        values: '0+20x15'
+      - series: 'up{job="ironcell",instance="same-name",site="error-site"}'
+        values: '1x15'
+      - series: 'ironcell_api_requests_completed_total{job="ironcell",instance="same-name",site="error-site"}'
+        values: '0+20x15'
+      - series: 'ironcell_api_responses_total{job="ironcell",instance="same-name",site="error-site",class="5xx"}'
+        values: '0+3x15'
+      - series: 'ironcell_api_request_duration_seconds_count{job="ironcell",instance="same-name",site="error-site"}'
+        values: '0+20x15'
+      - series: 'ironcell_api_request_duration_seconds_bucket{job="ironcell",instance="same-name",site="error-site",le="5"}'
+        values: '0+20x15'
+      - series: 'up{job="ironcell",instance="same-name",site="slow-site"}'
+        values: '1x15'
+      - series: 'ironcell_api_requests_completed_total{job="ironcell",instance="same-name",site="slow-site"}'
+        values: '0+20x15'
+      - series: 'ironcell_api_responses_total{job="ironcell",instance="same-name",site="slow-site",class="5xx"}'
+        values: '0x15'
+      - series: 'ironcell_api_request_duration_seconds_count{job="ironcell",instance="same-name",site="slow-site"}'
+        values: '0+20x15'
+      - series: 'ironcell_api_request_duration_seconds_bucket{job="ironcell",instance="same-name",site="slow-site",le="5.0"}'
+        values: '0+15x15'
+      - series: 'up{job="ironcell",instance="low-traffic"}'
+        values: '1x15'
+      - series: 'ironcell_api_requests_completed_total{job="ironcell",instance="low-traffic"}'
+        values: '0+1x15'
+      - series: 'ironcell_api_responses_total{job="ironcell",instance="low-traffic",class="5xx"}'
+        values: '0+1x15'
+      - series: 'ironcell_api_request_duration_seconds_count{job="ironcell",instance="low-traffic"}'
+        values: '0+1x15'
+      - series: 'ironcell_api_request_duration_seconds_bucket{job="ironcell",instance="low-traffic",le="5"}'
+        values: '0x15'
+      - series: 'up{job="ironcell",instance="healthy-ratios"}'
+        values: '1x15'
+      - series: 'ironcell_api_requests_completed_total{job="ironcell",instance="healthy-ratios"}'
+        values: '0+100x15'
+      - series: 'ironcell_api_responses_total{job="ironcell",instance="healthy-ratios",class="5xx"}'
+        values: '0+3x15'
+      - series: 'ironcell_api_request_duration_seconds_count{job="ironcell",instance="healthy-ratios"}'
+        values: '0+100x15'
+      - series: 'ironcell_api_request_duration_seconds_bucket{job="ironcell",instance="healthy-ratios",le="5"}'
+        values: '0+95x15'
+      - series: 'up{job="ironcell",instance="few-errors"}'
+        values: '1x15'
+      - series: 'ironcell_api_requests_completed_total{job="ironcell",instance="few-errors"}'
+        values: '0+7x15'
+      - series: 'ironcell_api_responses_total{job="ironcell",instance="few-errors",class="5xx"}'
+        values: '0 0 1 1 2 2 3 3 4 4 5 5 6 6 7 7'
+      - series: 'ironcell_api_request_duration_seconds_count{job="ironcell",instance="few-errors"}'
+        values: '0+7x15'
+      - series: 'ironcell_api_request_duration_seconds_bucket{job="ironcell",instance="few-errors",le="5"}'
+        values: '0+7x15'
+      - series: 'up{job="ironcell",instance="old-server"}'
+        values: '1x15'
+      - series: 'up{job="ironcell",instance="missing-inputs"}'
+        values: '1x15'
+      - series: 'ironcell_api_requests_completed_total{job="ironcell",instance="missing-inputs"}'
+        values: '0+20x15'
+      - series: 'ironcell_api_request_duration_seconds_count{job="ironcell",instance="missing-inputs"}'
+        values: '0+20x15'
+      - series: 'up{job="ironcell",instance="partial-inputs"}'
+        values: '1x15'
+      - series: 'ironcell_api_requests_completed_total{job="ironcell",instance="partial-inputs"}'
+        values: '0+20x15'
+      - series: 'ironcell_api_responses_total{job="ironcell",instance="partial-inputs",class="5xx"}'
+        values: '0 _ 6 _ 12 _ 18 _ 24 _ 30 _ 36 _ 42 _'
+      - series: 'ironcell_api_request_duration_seconds_count{job="ironcell",instance="partial-inputs"}'
+        values: '0+20x15'
+      - series: 'ironcell_api_request_duration_seconds_bucket{job="ironcell",instance="partial-inputs",le="5"}'
+        values: '0 _ 20 _ 40 _ 60 _ 80 _ 100 _ 120 _ 140 _'
+      - series: 'up{job="ironcell",instance="stale-inputs"}'
+        values: '1x15'
+      - series: 'ironcell_api_requests_completed_total{job="ironcell",instance="stale-inputs"}'
+        values: '0+20x15'
+      - series: 'ironcell_api_responses_total{job="ironcell",instance="stale-inputs",class="5xx"}'
+        values: '0+3x6 stale _ _ _ _ _ _ _ _'
+      - series: 'ironcell_api_request_duration_seconds_count{job="ironcell",instance="stale-inputs"}'
+        values: '0+20x15'
+      - series: 'ironcell_api_request_duration_seconds_bucket{job="ironcell",instance="stale-inputs",le="5"}'
+        values: '0+15x6 stale _ _ _ _ _ _ _ _'
+      - series: 'up{job="ironcell",instance="down"}'
+        values: '1x5 0x9'
+      - series: 'ironcell_api_requests_completed_total{job="ironcell",instance="down"}'
+        values: '0+20x15'
+      - series: 'ironcell_api_responses_total{job="ironcell",instance="down",class="5xx"}'
+        values: '0+3x15'
+      - series: 'ironcell_api_request_duration_seconds_count{job="ironcell",instance="down"}'
+        values: '0+20x15'
+      - series: 'ironcell_api_request_duration_seconds_bucket{job="ironcell",instance="down",le="5"}'
+        values: '0+15x15'
+      - series: 'up{job="ironcell",instance="reset-healthy"}'
+        values: '1x15'
+      - series: 'ironcell_api_requests_completed_total{job="ironcell",instance="reset-healthy"}'
+        values: '10000+20x5 0+20x9'
+      - series: 'ironcell_api_responses_total{job="ironcell",instance="reset-healthy",class="5xx"}'
+        values: '9000x5 0x9'
+      - series: 'ironcell_api_request_duration_seconds_count{job="ironcell",instance="reset-healthy"}'
+        values: '10000+20x5 0+20x9'
+      - series: 'ironcell_api_request_duration_seconds_bucket{job="ironcell",instance="reset-healthy",le="5"}'
+        values: '1000+20x5 0+20x9'
+      - series: 'up{job="ironcell",instance="reset-high"}'
+        values: '1x15'
+      - series: 'ironcell_api_requests_completed_total{job="ironcell",instance="reset-high"}'
+        values: '100+20x5 0+20x9'
+      - series: 'ironcell_api_responses_total{job="ironcell",instance="reset-high",class="5xx"}'
+        values: '10+3x5 0+3x9'
+      - series: 'ironcell_api_request_duration_seconds_count{job="ironcell",instance="reset-high"}'
+        values: '100+20x5 0+20x9'
+      - series: 'ironcell_api_request_duration_seconds_bucket{job="ironcell",instance="reset-high",le="5"}'
+        values: '50+15x5 0+15x9'
+      - series: 'up{job="ironcell",instance="ambiguous-bucket"}'
+        values: '1x15'
+      - series: 'ironcell_api_requests_completed_total{job="ironcell",instance="ambiguous-bucket"}'
+        values: '0+20x15'
+      - series: 'ironcell_api_responses_total{job="ironcell",instance="ambiguous-bucket",class="5xx"}'
+        values: '0x15'
+      - series: 'ironcell_api_request_duration_seconds_count{job="ironcell",instance="ambiguous-bucket"}'
+        values: '0+20x15'
+      - series: 'ironcell_api_request_duration_seconds_bucket{job="ironcell",instance="ambiguous-bucket",le="5"}'
+        values: '0+5x15'
+      - series: 'ironcell_api_request_duration_seconds_bucket{job="ironcell",instance="ambiguous-bucket",le="5.0"}'
+        values: '0+5x15'
+      - series: 'up{job="ironcell",instance="brief-burst"}'
+        values: '1x15'
+      - series: 'ironcell_api_requests_completed_total{job="ironcell",instance="brief-burst"}'
+        values: '0+20x15'
+      - series: 'ironcell_api_responses_total{job="ironcell",instance="brief-burst",class="5xx"}'
+        values: '0 0 0 0 0 0 15 15 15 15 15 15 15 15 15 15'
+      - series: 'ironcell_api_request_duration_seconds_count{job="ironcell",instance="brief-burst"}'
+        values: '0+20x15'
+      - series: 'ironcell_api_request_duration_seconds_bucket{job="ironcell",instance="brief-burst",le="5"}'
+        values: '0 20 40 60 80 100 105 125 145 165 185 205 225 245 265 285'
+      - series: 'up{job="different",instance="other-job"}'
+        values: '1x15'
+      - series: 'ironcell_api_requests_completed_total{job="different",instance="other-job"}'
+        values: '0+20x15'
+      - series: 'ironcell_api_responses_total{job="different",instance="other-job",class="5xx"}'
+        values: '0+20x15'
+      - series: 'ironcell_api_request_duration_seconds_count{job="different",instance="other-job"}'
+        values: '0+20x15'
+      - series: 'ironcell_api_request_duration_seconds_bucket{job="different",instance="other-job",le="5"}'
+        values: '0x15'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: IronCellApiServerErrorsHigh
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: IronCellApiSlowResponsesHigh
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: IronCellApiServerErrorsHigh
+        exp_alerts:
+          - exp_labels: {job: ironcell, instance: same-name, site: error-site, severity: warning}
+            exp_annotations: {summary: IronCell management API has sustained server errors}
+          - exp_labels: {job: ironcell, instance: reset-high, severity: warning}
+            exp_annotations: {summary: IronCell management API has sustained server errors}
+      - eval_time: 12m
+        alertname: IronCellApiSlowResponsesHigh
+        exp_alerts:
+          - exp_labels: {job: ironcell, instance: same-name, site: slow-site, severity: warning}
+            exp_annotations: {summary: IronCell management API has sustained slow responses}
+          - exp_labels: {job: ironcell, instance: reset-high, severity: warning}
+            exp_annotations: {summary: IronCell management API has sustained slow responses}
+      - eval_time: 15m
+        alertname: IronCellApiServerErrorsHigh
+        exp_alerts:
+          - exp_labels: {job: ironcell, instance: same-name, site: error-site, severity: warning}
+            exp_annotations: {summary: IronCell management API has sustained server errors}
+          - exp_labels: {job: ironcell, instance: reset-high, severity: warning}
+            exp_annotations: {summary: IronCell management API has sustained server errors}
+      - eval_time: 15m
+        alertname: IronCellApiSlowResponsesHigh
+        exp_alerts:
+          - exp_labels: {job: ironcell, instance: same-name, site: slow-site, severity: warning}
+            exp_annotations: {summary: IronCell management API has sustained slow responses}
+          - exp_labels: {job: ironcell, instance: reset-high, severity: warning}
+            exp_annotations: {summary: IronCell management API has sustained slow responses}
+  # Even without a stale marker, historical API samples remaining inside
+  # Prometheus' lookback period must not substitute for the current scrape.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="ironcell",instance="lookback-only"}'
+        values: '1x12'
+      - series: 'ironcell_api_requests_completed_total{job="ironcell",instance="lookback-only"}'
+        values: '0+20x6 _ _ _ _ _ _'
+      - series: 'ironcell_api_responses_total{job="ironcell",instance="lookback-only",class="5xx"}'
+        values: '0+3x6 _ _ _ _ _ _'
+      - series: 'ironcell_api_request_duration_seconds_count{job="ironcell",instance="lookback-only"}'
+        values: '0+20x6 _ _ _ _ _ _'
+      - series: 'ironcell_api_request_duration_seconds_bucket{job="ironcell",instance="lookback-only",le="5"}'
+        values: '0+15x6 _ _ _ _ _ _'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: IronCellApiServerErrorsHigh
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: IronCellApiSlowResponsesHigh
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: IronCellApiServerErrorsHigh
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: IronCellApiSlowResponsesHigh
+        exp_alerts: []

@@ -99,3 +99,71 @@ groups:
           severity: warning
         annotations:
           summary: "IronCell host telemetry is unavailable"
+      # Compare real completed HTTP responses, not started requests, and
+      # rate counters before removing the fixed class label. Keep all scrape
+      # target labels so nodes sharing an instance string are not merged.
+      # Require matching sample coverage and a present, healthy scrape.
+      - alert: IronCellApiServerErrorsHigh
+        expr: >-
+          (
+            sum without(class) (rate(ironcell_api_responses_total{job="ironcell",class="5xx"}[5m]))
+            / rate(ironcell_api_requests_completed_total{job="ironcell"}[5m])
+          ) > 0.05
+          and (increase(ironcell_api_requests_completed_total{job="ironcell"}[5m]) >= 30)
+          and (sum without(class) (increase(ironcell_api_responses_total{job="ironcell",class="5xx"}[5m])) >= 5)
+          and (count_over_time(ironcell_api_requests_completed_total{job="ironcell"}[5m]) >= 3)
+          and (
+            sum without(class) (count_over_time(ironcell_api_responses_total{job="ironcell",class="5xx"}[5m]))
+            == count_over_time(ironcell_api_requests_completed_total{job="ironcell"}[5m])
+          )
+          and (
+            timestamp(ironcell_api_requests_completed_total{job="ironcell"})
+            == timestamp(up{job="ironcell"})
+          )
+          and (
+            sum without(class) (timestamp(ironcell_api_responses_total{job="ironcell",class="5xx"}))
+            == timestamp(up{job="ironcell"})
+          )
+          and (up{job="ironcell"} == 1)
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "IronCell management API has sustained server errors"
+      # Exact observed fraction above the five-second bucket, not an
+      # interpolated quantile. Prometheus 3 normalizes integer le values to
+      # float strings; accept either representation but not mixed windows.
+      - alert: IronCellApiSlowResponsesHigh
+        expr: >-
+          (
+            1 - (
+              sum without(le) (rate(ironcell_api_request_duration_seconds_bucket{job="ironcell",le=~"5([.]0+)?"}[5m]))
+              / rate(ironcell_api_request_duration_seconds_count{job="ironcell"}[5m])
+            )
+          ) > 0.10
+          and (increase(ironcell_api_request_duration_seconds_count{job="ironcell"}[5m]) >= 30)
+          and (
+            increase(ironcell_api_request_duration_seconds_count{job="ironcell"}[5m])
+            - sum without(le) (increase(ironcell_api_request_duration_seconds_bucket{job="ironcell",le=~"5([.]0+)?"}[5m]))
+            >= 5
+          )
+          and (count_over_time(ironcell_api_request_duration_seconds_count{job="ironcell"}[5m]) >= 3)
+          and (
+            sum without(le) (count_over_time(ironcell_api_request_duration_seconds_bucket{job="ironcell",le=~"5([.]0+)?"}[5m]))
+            == count_over_time(ironcell_api_request_duration_seconds_count{job="ironcell"}[5m])
+          )
+          and (count without(le) (count_over_time(ironcell_api_request_duration_seconds_bucket{job="ironcell",le=~"5([.]0+)?"}[5m])) == 1)
+          and (
+            timestamp(ironcell_api_request_duration_seconds_count{job="ironcell"})
+            == timestamp(up{job="ironcell"})
+          )
+          and (
+            sum without(le) (timestamp(ironcell_api_request_duration_seconds_bucket{job="ironcell",le=~"5([.]0+)?"}))
+            == timestamp(up{job="ironcell"})
+          )
+          and (up{job="ironcell"} == 1)
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "IronCell management API has sustained slow responses"

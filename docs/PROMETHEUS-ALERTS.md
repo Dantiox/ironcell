@@ -12,7 +12,9 @@ cover:
   intentionally does not alert);
 - state-filesystem availability below 10 GiB or 10% and Linux memory
   availability below 10%;
-- unavailable measured memory or filesystem telemetry.
+- unavailable measured memory or filesystem telemetry;
+- sustained management API server errors and slow responses, gated by traffic
+  volume and available samples.
 
 These thresholds are examples, not resource reservations or guaranteed safe
 limits. Tune them for hardware, maintenance schedules and workload requirements.
@@ -20,6 +22,54 @@ An absent scrape target removed from Prometheus configuration cannot alert;
 monitor configuration drift separately. Manual maintenance alone is not an
 availability failure. Backup age, per-cell physical usage, CPU saturation,
 I/O latency and off-node backup health are not measured by this rule pack.
+
+## Management API warning conditions
+
+The optional request alerts use [protected API middleware metrics](METRICS.md)
+from newer IronCell daemons. They are per scrape target; they do not combine
+nodes even if the `instance` strings coincide and custom target labels differ.
+Neither rule treats a single failure or a low-traffic spike as a sustained
+management API incident.
+
+| Alert | Condition over preceding 5 minutes | Hold time |
+| --- | --- | --- |
+| `IronCellApiServerErrorsHigh` | More than 5% of completed responses are HTTP 5xx, at least 30 completed and at least 5 server errors | 5 minutes |
+| `IronCellApiSlowResponsesHigh` | More than 10% of completed responses take over 5 seconds in middleware, at least 30 completed and at least 5 slow | 5 minutes |
+
+Both are example `warning` thresholds. The volume gates use Prometheus
+`increase()` estimates, and the ratios use `rate()`, so counter resets after
+a daemon restart are handled rather than interpreted as a negative rate or
+a large cumulative error count. Rates are calculated per counter before
+removing only the fixed `class` or `le` metric label. The rule must remain
+true at each evaluation for its entire hold time; a new sustained issue can
+therefore take several minutes to fire. With a 30-second scrape interval,
+scrapes alone ordinarily contribute about 10 completed requests per 5-minute
+window, below the 30-request gate. High ratios on lower traffic remain visible
+in the metrics but deliberately do not alert through these examples.
+
+The slow-response rule calculates the fraction above the exact cumulative
+5-second bucket, not an interpolated p95/p99. It accepts bucket labels
+`le="5"` and `le="5.0"` for [Prometheus 2/3 compatibility](https://prometheus.io/docs/prometheus/latest/migration/); a mixed-format
+range is suppressed until it contains only one bucket representation.
+Latency includes authentication, policy checks, queueing and handler
+execution through response creation, across all protected API responses.
+It excludes network/TLS setup and response-body transmission. Normal VM
+start/deploy operations can take longer than five seconds; tune the threshold
+and hold time for your management traffic mix before treating this example
+as an SLO. Planned maintenance alone does not fire either rule, but clients
+continuing to make rejected 503 mutations during maintenance can cause a
+real server-error alert.
+
+Both conditions require `up == 1`, the relevant metric inputs to have the
+same current scrape timestamp as `up` (the IronCell endpoint does not supply
+its own timestamps), at least three samples of each counter in the range and
+equal sample counts for numerator and denominator. Missing, stale, incompatible
+or partially scraped inputs do **not** substitute a zero or an inferred
+failure: the management API warning is suppressed rather than fabricated.
+Earlier daemons without these optional metrics intentionally do not fire
+these two rules. The existing scrape-unavailable and required-metric alerts
+still apply, and a collector operator should separately verify that each
+upgraded node exports the request counter and histogram families.
 
 ## Scrape example
 
@@ -66,5 +116,8 @@ promtool test rules ironcell-alerts.test.yml
 
 The included simulated time-series tests cover healthy/missing samples,
 unreachable scrapes, degraded cells, low physical headroom and the zero-quota
-edge case. Alert condition tests do not prove that notification delivery is
+edge case. Management API fixtures cover healthy and degraded ratios,
+low traffic, short bursts, counter reset, missing/stale/partial inputs,
+failed scrape, distinct target labels, and both/ambiguous histogram label
+formats. Alert condition tests do not prove that notification delivery is
 configured; test the actual Alertmanager receiver independently.

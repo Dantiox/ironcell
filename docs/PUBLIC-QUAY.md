@@ -208,3 +208,43 @@ offline. Explicit extra read-only router probe:
 checks both providers' pinned NGINX unprivileged 1.28.0-alpine index, child
 and config, obtains real local actor-bound receipts and produces only
 registered-state previews; no image layer or workload is deployed.
+
+### Optional dual-provider runtime acceptance
+
+The separate `workflow_dispatch` boolean `provider_catalog_candidate=true`
+runs only on the disposable hosted KVM runner, after normal acceptance and
+its independent timing artifact. Do not select it together with the existing
+Docker HTTP Echo or Uptime Kuma candidate. Ordinary runs execute only the
+offline fixture contract tests, not this extra image lookup or deployment.
+
+The fixture uses the official [NGINX unprivileged upstream](https://github.com/nginx/docker-nginx-unprivileged)
+publication at both `quay.io/nginx/nginx-unprivileged` and
+`ghcr.io/nginx/nginx-unprivileged`. Each provider must independently return
+these reviewed immutable observations for explicit tag `1.28.0-alpine`:
+
+- index SHA-256 `c97ff0bf7cbae369953c6da1232ec14ad9f971d66360c5698db0856a4cd657a0`
+- Linux/amd64 child SHA-256 `a6bd0e0995ab4723fb65068665f8016decb67dc6a6a32eddc415c7d1229cada6`
+- raw config SHA-256 `4a0915357175dbe21d4a8a05fd0438580f6dbb950011b8f3e6495551ab22408f`, no declared image volumes
+
+The upstream app family already has a separate Docker KVM fixture; this
+test is deliberately about independent Quay/GHCR admission and runtime
+pull. Anonymous tag resolution, verified exact metadata inspection,
+cross-provider v1/v2 receipt and checked-plan replay (including otherwise
+identical descriptors), and foreign actor denial are exercised against
+the real daemon before any workload mutation. Each distinct provider
+reference is then deployed once using the fixed default nonroot
+UID:GID 1000:1000, isolated cell, no additions, and one explicitly
+approved private test mapping (Quay 23003:8080, GHCR 23004:8080).
+The two tests run sequentially to bound resources; the second provider
+requires an explicitly fresh resolution, inspection and review after
+the first workload/cell is removed because the mutation epoch changed.
+Both must serve the expected NGINX welcome content and clean up their
+workload/cell/port; stale forwarding or residual state fails the test.
+Temporary scoped credentials are revoked. Raw candidate logs are not
+published. The fixture never silently changes a pin if a tag is rebuilt
+or retired and never falls back to another provider.
+
+A passing run is evidence only for those exact two provider references
+on the runner's KVM runtime, not a publisher signature, general
+compatibility or installed ISO test. The additional runtime fixture must
+pass before claiming its acceptance.

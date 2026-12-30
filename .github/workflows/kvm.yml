@@ -14,14 +14,20 @@ on:
         required: false
         type: boolean
         default: false
+      provider_catalog_candidate:
+        description: "Opt in to exact Quay and GHCR NGINX checked installs (disposable runner only)"
+        required: false
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
   integration:
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate) && 45 || 25 }}
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate) && 45 || 25 }}
     env:
       IRONCELL_KVM_STATEFUL_ACCEPTANCE: ${{ github.event_name == 'workflow_dispatch' && inputs.stateful_candidate && 'uptime-kuma' || '' }}
+      IRONCELL_KVM_PROVIDER_ACCEPTANCE: ${{ github.event_name == 'workflow_dispatch' && inputs.provider_catalog_candidate && 'nginx-dual' || '' }}
       IRONCELL_KVM_PUBLIC_ACCEPTANCE: ${{ github.event_name == 'workflow_dispatch' && inputs.public_catalog_candidate && 'http-echo' || '' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -31,6 +37,7 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         run: |
           test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE" || test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE"
+          test -z "$IRONCELL_KVM_PROVIDER_ACCEPTANCE" || { test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE" && test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE"; }
       - name: Check hardware virtualization
         run: |
           ls -l /dev/kvm /dev/net/tun
@@ -112,6 +119,8 @@ jobs:
           retention-days: 7
       - name: Verify public catalog candidate contract (offline)
         run: python3 -B scripts/test-public-catalog-candidate.py
+      - name: Verify dual-provider catalog candidate contract (offline)
+        run: python3 -B scripts/test-provider-catalog-candidate.py
       - name: Verify held stateful candidate input (offline)
         run: python3 -B scripts/test-stateful-catalog-candidate.py target/debug/ironcellctl
       - name: Provision opt-in app test browser driver
@@ -136,7 +145,7 @@ jobs:
           benchmark_dir="$RUNNER_TEMP/ironcell-kvm-benchmark-$GITHUB_RUN_ATTEMPT"
           mkdir -m 700 "$benchmark_dir"
           deadline=900
-          if [[ "$IRONCELL_KVM_STATEFUL_ACCEPTANCE" == uptime-kuma || "$IRONCELL_KVM_PUBLIC_ACCEPTANCE" == http-echo ]]; then
+          if [[ "$IRONCELL_KVM_STATEFUL_ACCEPTANCE" == uptime-kuma || "$IRONCELL_KVM_PUBLIC_ACCEPTANCE" == http-echo || "$IRONCELL_KVM_PROVIDER_ACCEPTANCE" == nginx-dual ]]; then
             test "$RUNNER_ENVIRONMENT" = github-hosted
             test "$GITHUB_EVENT_NAME" = workflow_dispatch
             deadline=1800
@@ -145,6 +154,7 @@ jobs:
             GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" \
             IRONCELL_KVM_STATEFUL_ACCEPTANCE="$IRONCELL_KVM_STATEFUL_ACCEPTANCE" \
             IRONCELL_KVM_PUBLIC_ACCEPTANCE="$IRONCELL_KVM_PUBLIC_ACCEPTANCE" \
+            IRONCELL_KVM_PROVIDER_ACCEPTANCE="$IRONCELL_KVM_PROVIDER_ACCEPTANCE" \
             IRONCELL_KVM_CANDIDATE_PYTHON="$RUNNER_TEMP/ironcell-kuma-venv/bin/python" \
             IRONCELL_KVM_CANDIDATE_BROWSER=/usr/bin/google-chrome \
             IRONCELL_KVM_BENCHMARK_PATH="$benchmark_dir/report.json" \
@@ -212,8 +222,20 @@ jobs:
       - name: Report opted-in public catalog failure without raw logs
         if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.public_catalog_candidate && steps.kvm.outcome != 'success' }}
         run: echo 'Dedicated public catalog acceptance did not complete; no runtime claim.' >>"$GITHUB_STEP_SUMMARY"
+      - name: Summarize opted-in dual-provider catalog acceptance
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.provider_catalog_candidate && steps.kvm.outcome == 'success' }}
+        run: |
+          cat >>"$GITHUB_STEP_SUMMARY" <<'EOF'
+          ### Dual-provider public catalog: dedicated acceptance passed
+          - Actual anonymous Quay and GHCR lookups and immutable config verification matched the same reviewed Linux/amd64 NGINX pins, without declared volumes.
+          - Cross-provider receipt and checked-plan replay were denied; each exact image ran separately and served HTTP through the isolated peer, then cleaned up.
+          - This is candidate-specific runtime evidence, not a publisher signature, universal app guarantee, or installed ISO test.
+          EOF
+      - name: Report opted-in dual-provider catalog failure without raw logs
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.provider_catalog_candidate && steps.kvm.outcome != 'success' }}
+        run: echo 'Dedicated dual-provider catalog acceptance did not complete; no runtime claim.' >>"$GITHUB_STEP_SUMMARY"
       - name: Collect diagnostic logs
-        if: ${{ always() && !(github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate)) }}
+        if: ${{ always() && !(github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate)) }}
         run: |
           mkdir -p diagnostics
           sudo bash -c '
@@ -228,7 +250,7 @@ jobs:
             tail -30 "$f"
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: ${{ always() && !(github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate)) }}
+        if: ${{ always() && !(github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate)) }}
         with:
           name: kvm-diagnostics
           path: diagnostics/

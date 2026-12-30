@@ -5,6 +5,15 @@ test "${GITHUB_ACTIONS:-}" = true
 test ! -e /var/lib/ironcell
 stateful_candidate="${IRONCELL_KVM_STATEFUL_ACCEPTANCE:-}"
 public_candidate="${IRONCELL_KVM_PUBLIC_ACCEPTANCE:-}"
+provider_candidate="${IRONCELL_KVM_PROVIDER_ACCEPTANCE:-}"
+if [[ -n "$provider_candidate" ]]; then
+  test "$provider_candidate" = nginx-dual
+  test -z "$public_candidate"
+  test -z "$stateful_candidate"
+  test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+  test "${GITHUB_EVENT_NAME:-}" = workflow_dispatch
+  test -x /usr/bin/python3
+fi
 if [[ -n "$public_candidate" ]]; then
   test "$public_candidate" = http-echo
   test -z "$stateful_candidate"
@@ -606,7 +615,7 @@ if [[ "$public_candidate" == http-echo ]]; then
       PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 LC_ALL=C.UTF-8 \
       GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted GITHUB_EVENT_NAME=workflow_dispatch \
       IRONCELL_KVM_PUBLIC_ACCEPTANCE=http-echo /usr/bin/python3 -B scripts/kvm-public-catalog-candidate.py
-  ) 2>/dev/null | grep -Ex 'Public catalog dedicated KVM acceptance completed|Public catalog KVM acceptance failed at (preflight|authenticated resolution and checked install|real HTTP and inventory|disposable teardown)'; then
+  ) 2>/dev/null | grep -Ex 'Public catalog dedicated KVM acceptance completed|Public catalog KVM acceptance failed at (preflight|authenticated resolution, immutable inspection and checked install|real HTTP and inventory|disposable teardown)'; then
     echo "Dedicated public catalog fixture failed (raw diagnostics withheld)" >&2
     exit 1
   fi
@@ -615,6 +624,32 @@ if [[ "$public_candidate" == http-echo ]]; then
   test ! -e /run/ironcell/vms/iso-public-http-echo.sock
   if nft list chain inet ironcell prerouting | grep -q 'dport 23002 '; then
     echo "Public catalog fixture left a stale DNAT rule" >&2
+    exit 1
+  fi
+fi
+
+# Separate dual-provider candidate; normal timing already completed.
+if [[ "$provider_candidate" == nginx-dual ]]; then
+  ctl status | jq -e '.cells_total == 0 and .containers_total == 0 and .port_forwards_total == 0' >/dev/null
+  grep -qx 'trust_unix_socket = false' /etc/ironcell/config.toml
+  if ! (
+    ulimit -c 0
+    timeout 900 ip netns exec client env -i \
+      PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 LC_ALL=C.UTF-8 \
+      GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted GITHUB_EVENT_NAME=workflow_dispatch \
+      IRONCELL_KVM_PROVIDER_ACCEPTANCE=nginx-dual /usr/bin/python3 -B scripts/kvm-provider-catalog-candidate.py
+  ) 2>/dev/null | grep -Ex 'Provider catalog dual KVM acceptance completed|Provider catalog dual KVM acceptance failed at (preflight|dual immutable metadata and replay rejection|Quay checked install and HTTP|GHCR checked install and HTTP|disposable teardown)'; then
+    echo "Dedicated provider catalog fixture failed (raw diagnostics withheld)" >&2
+    exit 1
+  fi
+  ctl status 2>/dev/null | jq -e '.cells_total == 0 and .containers_total == 0 and .port_forwards_total == 0' >/dev/null 2>&1
+  for provider in quay ghcr; do
+    test ! -e "/var/lib/ironcell/vms/iso-public-$provider-nginx"
+    test ! -e "/run/ironcell/vms/iso-public-$provider-nginx.sock"
+    test ! -e "/var/lib/ironcell/snapshots/iso-public-$provider-nginx"
+  done
+  if nft list chain inet ironcell prerouting | grep -Eq 'dport (23003|23004) '; then
+    echo "Provider catalog fixture left a stale DNAT rule" >&2
     exit 1
   fi
 fi

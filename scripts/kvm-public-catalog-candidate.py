@@ -80,7 +80,7 @@ def api(token, method, path, body=None, statuses=(200,)):
         response = conn.getresponse()
         data = response.read(MAX_BODY + 1)
         require(len(data) <= MAX_BODY and response.status in statuses)
-        if path.startswith("/v1/catalog/public/"):
+        if path.startswith(("/v1/catalog/public/", "/v1/catalog/quay/", "/v1/catalog/ghcr/")):
             require(response.getheader("Cache-Control") == "no-store")
         return json.loads(data) if data else None
     finally:

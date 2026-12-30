@@ -9,7 +9,7 @@ use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScree
 use crossterm::ExecutableCommand;
 use ironcell_client::ApiClient;
 use ironcell_core::diagnostics::NodeDiagnostics;
-use ironcell_core::metrics::NodeMetrics;
+use ironcell_core::metrics::{ApiLatencyMetrics, NodeMetrics, API_LATENCY_BUCKETS_MS};
 use ironcell_core::{
     AuditEvent, CellInfo, ContainerInfo, DeployContainerRequest, NodeStatus, PlacementMode,
     PortForwardRule,
@@ -59,9 +59,12 @@ struct Snapshot {
     error: Option<String>,
 }
 
-const TABS: [&str; 7] = ["Overview", "Cells", "Containers", "Ports", "Audit", "Metrics", "Preflight"];
+const TABS: [&str; 8] = ["Overview", "Cells", "Containers", "Ports", "Audit", "Metrics", "Preflight", "API"];
 const METRICS_TAB: usize = 5;
 const DIAGNOSTICS_TAB: usize = 6;
+const API_TAB: usize = 7;
+const CONTAINERS_TAB: usize = 2;
+const CONTROLS: &str = "r: refresh | d: demo (Containers, confirmation) | Tab/Left/Right: switch | q: quit";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -94,7 +97,8 @@ async fn main() -> Result<()> {
 
     let mut active_tab = 0usize;
     let mut snap = fetch_snapshot(&client, active_tab).await;
-    let mut notice = String::from("r: refresh | d: deploy demo nginx | Tab/Left/Right: switch | q: quit");
+    let mut notice = String::from(CONTROLS);
+    let mut confirm_demo = false;
     let mut last_refresh = Instant::now();
 
     loop {
@@ -134,10 +138,13 @@ async fn main() -> Result<()> {
                 3 => render_ports(f, chunks[1], &snap),
                 METRICS_TAB => render_metrics(f, chunks[1], &snap),
                 DIAGNOSTICS_TAB => render_diagnostics(f, chunks[1], &snap),
+                API_TAB => render_api_metrics(f, chunks[1], &snap),
                 _ => render_audit(f, chunks[1], &snap),
             }
 
-            let status_text = if let Some(err) = &snap.error {
+            let status_text = if confirm_demo {
+                "Deploy demo nginx into auto-placed demo stack? y: confirm | any other key: cancel".to_owned()
+            } else if let Some(err) = &snap.error {
                 format!("API ERROR: {err}  |  {notice}")
             } else {
                 notice.clone()
@@ -157,28 +164,35 @@ async fn main() -> Result<()> {
                 if key.kind != KeyEventKind::Press {
                     continue;
                 }
+                let confirmed = confirm_demo && key.code == KeyCode::Char('y');
+                if confirm_demo {
+                    confirm_demo = false;
+                    if !confirmed {
+                        notice = "Demo deployment cancelled.".into();
+                        continue;
+                    }
+                }
                 match key.code {
                     KeyCode::Char('q') | KeyCode::Esc => break,
                     KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
                         active_tab = (active_tab + 1) % TABS.len();
-                        if matches!(active_tab, METRICS_TAB | DIAGNOSTICS_TAB) {
-                            snap = fetch_snapshot(&client, active_tab).await;
-                            last_refresh = Instant::now();
-                        }
+                        snap = fetch_snapshot(&client, active_tab).await;
+                        last_refresh = Instant::now();
                     }
                     KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
                         active_tab = if active_tab == 0 { TABS.len() - 1 } else { active_tab - 1 };
-                        if matches!(active_tab, METRICS_TAB | DIAGNOSTICS_TAB) {
-                            snap = fetch_snapshot(&client, active_tab).await;
-                            last_refresh = Instant::now();
-                        }
+                        snap = fetch_snapshot(&client, active_tab).await;
+                        last_refresh = Instant::now();
                     }
                     KeyCode::Char('r') => {
                         snap = fetch_snapshot(&client, active_tab).await;
                         last_refresh = Instant::now();
                         notice = "Refreshed via REST API.".to_string();
                     }
-                    KeyCode::Char('d') => {
+                    KeyCode::Char('d') if active_tab == CONTAINERS_TAB => {
+                        confirm_demo = true;
+                    }
+                    KeyCode::Char('y') if confirmed && active_tab == CONTAINERS_TAB => {
                         let req = DeployContainerRequest {
                             name: format!("demo-{}", chrono::Utc::now().timestamp() % 10000),
                             image: "docker.io/library/nginx:alpine".to_string(),
@@ -204,13 +218,10 @@ async fn main() -> Result<()> {
                         };
                         match client.deploy_container(&req).await {
                             Ok(info) => {
-                                notice = format!(
-                                    "Deployed '{}' -> cell '{}' ({})",
-                                    info.name, info.cell_name, info.placement.explanation
-                                );
+                                notice = format!("Deployed '{}' -> cell '{}'", info.name, info.cell_name);
                             }
                             Err(e) => {
-                                notice = format!("Deploy failed: {e}");
+                                notice = safe_api_error(&e, "Demo deployment");
                             }
                         }
                         snap = fetch_snapshot(&client, active_tab).await;
@@ -226,31 +237,61 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+fn safe_api_error(error: &anyhow::Error, action: &str) -> String {
+    // The raw response/server error can include internal paths or workload
+    // values. Only retain known HTTP status meaning, never the body.
+    let text = error.to_string();
+    let reason = if text.starts_with("API returned HTTP 401:") {
+        "authentication required (401)"
+    } else if text.starts_with("API returned HTTP 403:") {
+        "credential lacks permission (403)"
+    } else if text.starts_with("API returned HTTP 429:") {
+        "rate limited (429); retry later"
+    } else if text.starts_with("API returned HTTP 409:") {
+        "request conflicts with current state (409)"
+    } else {
+        "unavailable; check API access and node state"
+    };
+    format!("{action}: {reason}.")
+}
+
 async fn fetch_snapshot(client: &ApiClient, active_tab: usize) -> Snapshot {
     let mut s = Snapshot::default();
     match client.status().await {
         Ok(st) => s.status = Some(st),
         Err(e) => {
-            s.error = Some(e.to_string());
+            s.error = Some(safe_api_error(&e, "Node status"));
             return s;
         }
     }
-    s.cells = client.list_cells().await.unwrap_or_default();
-    s.containers = client.list_containers().await.unwrap_or_default();
-    s.ports = client.list_ports().await.unwrap_or_default();
-    s.audit = client.audit_events(40).await.unwrap_or_default();
-    match active_tab {
-        METRICS_TAB => match client.metrics().await {
-            Ok(metrics) => s.metrics = Some(metrics),
-            Err(_) => s.operations_error = Some("Metrics unavailable; check API access and node state.".into()),
-        },
-        DIAGNOSTICS_TAB => match client.diagnostics().await {
-            Ok(diagnostics) => s.diagnostics = Some(diagnostics),
-            Err(_) => s.operations_error = Some("Diagnostics unavailable; check API access and node state.".into()),
-        },
-        _ => {}
+    // Query only the active view. In particular a viewer does not hit the
+    // administrator-only audit endpoint on every background refresh.
+    let result = match active_tab {
+        1 => client.list_cells().await.map(|value| s.cells = value),
+        CONTAINERS_TAB => client.list_containers().await.map(|value| s.containers = value),
+        3 => client.list_ports().await.map(|value| s.ports = value),
+        4 => client.audit_events(40).await.map(|value| s.audit = value),
+        METRICS_TAB | API_TAB => client.metrics().await.map(|value| s.metrics = Some(value)),
+        DIAGNOSTICS_TAB => client.diagnostics().await.map(|value| s.diagnostics = Some(value)),
+        _ => Ok(()),
+    };
+    if let Err(e) = result {
+        s.operations_error = Some(safe_api_error(&e, TABS[active_tab]));
     }
     s
+}
+
+fn render_view_error(f: &mut ratatui::Frame<'_>, area: ratatui::layout::Rect, snap: &Snapshot, title: &str) -> bool {
+    if let Some(error) = snap.error.as_ref().or(snap.operations_error.as_ref()) {
+        f.render_widget(
+            Paragraph::new(error.as_str()).style(Style::default().fg(Color::Yellow))
+                .block(Block::default().borders(Borders::ALL).title(title))
+                .wrap(ratatui::widgets::Wrap { trim: true }), area,
+        );
+        true
+    } else {
+        false
+    }
 }
 
 fn render_overview(f: &mut ratatui::Frame<'_>, area: ratatui::layout::Rect, snap: &Snapshot) {
@@ -299,6 +340,7 @@ fn render_overview(f: &mut ratatui::Frame<'_>, area: ratatui::layout::Rect, snap
 }
 
 fn render_cells(f: &mut ratatui::Frame<'_>, area: ratatui::layout::Rect, snap: &Snapshot) {
+    if render_view_error(f, area, snap, " Cloud Hypervisor Cells ") { return; }
     let rows = snap.cells.iter().map(|c| {
         Row::new(vec![
             Cell::from(c.name.clone()),
@@ -328,6 +370,7 @@ fn render_cells(f: &mut ratatui::Frame<'_>, area: ratatui::layout::Rect, snap: &
 }
 
 fn render_containers(f: &mut ratatui::Frame<'_>, area: ratatui::layout::Rect, snap: &Snapshot) {
+    if render_view_error(f, area, snap, " Podman Containers ") { return; }
     let rows = snap.containers.iter().map(|c| {
         Row::new(vec![
             Cell::from(c.name.clone()),
@@ -353,11 +396,12 @@ fn render_containers(f: &mut ratatui::Frame<'_>, area: ratatui::layout::Rect, sn
 }
 
 fn render_ports(f: &mut ratatui::Frame<'_>, area: ratatui::layout::Rect, snap: &Snapshot) {
+    if render_view_error(f, area, snap, " Auto Port Forwards (nftables) ") { return; }
     let rows = snap.ports.iter().map(|r| {
         Row::new(vec![
             Cell::from(r.protocol.clone()),
             Cell::from(r.host_port.to_string()),
-            Cell::from(format!("{}:{}", r.target_ip, r.host_port)),
+            Cell::from(format!("{}:{}", r.target_ip, r.container_port)),
             Cell::from(r.cell_name.clone()),
             Cell::from(r.container_name.clone()),
             Cell::from(if r.active { "active" } else { "pending" }),
@@ -380,6 +424,7 @@ fn render_ports(f: &mut ratatui::Frame<'_>, area: ratatui::layout::Rect, snap: &
 }
 
 fn render_audit(f: &mut ratatui::Frame<'_>, area: ratatui::layout::Rect, snap: &Snapshot) {
+    if render_view_error(f, area, snap, " NIST Audit Log (JSONL) ") { return; }
     let lines: Vec<Line> = snap
         .audit
         .iter()
@@ -439,6 +484,62 @@ fn render_metrics(f: &mut ratatui::Frame<'_>, area: ratatui::layout::Rect, snap:
         Line::from(format!("Persistence healthy: {}  |  Maintenance enabled: {}", metrics.persistence_healthy, metrics.maintenance_enabled)),
     ]);
     f.render_widget(Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(title)).wrap(ratatui::widgets::Wrap { trim: true }), area);
+}
+
+/// A cumulative histogram yields a bound, not an observed exact percentile.
+fn latency_summary(latency: &ApiLatencyMetrics) -> (String, String) {
+    if !latency.sum_seconds.is_finite() || latency.sum_seconds < 0.0 {
+        return ("unknown".into(), "unknown".into());
+    }
+    let mut previous = 0;
+    for (bucket, limit) in latency.buckets.iter().zip(API_LATENCY_BUCKETS_MS) {
+        if bucket.le_seconds != limit as f64 / 1000.0
+            || bucket.count < previous || bucket.count > latency.count
+        {
+            return ("unknown".into(), "unknown".into());
+        }
+        previous = bucket.count;
+    }
+    if latency.count == 0 {
+        return if latency.sum_seconds == 0.0 { ("—".into(), "—".into()) }
+               else { ("unknown".into(), "unknown".into()) };
+    }
+    let mean = latency.sum_seconds / latency.count as f64 * 1000.0;
+    let mean = if mean.is_finite() { format!("{mean:.2} ms") } else { "unknown".into() };
+    let rank = (u128::from(latency.count) * 95).div_ceil(100) as u64;
+    let p95 = latency.buckets.iter().zip(API_LATENCY_BUCKETS_MS)
+        .find(|(bucket, _)| bucket.count >= rank)
+        .map_or_else(|| "> 300000 ms".into(), |(_, limit)| format!("<= {limit} ms"));
+    (mean, p95)
+}
+
+fn render_api_metrics(f: &mut ratatui::Frame<'_>, area: ratatui::layout::Rect, snap: &Snapshot) {
+    let title = " Management API telemetry ";
+    if render_view_error(f, area, snap, title) { return; }
+    let Some(metrics) = snap.metrics.as_ref().and_then(|metrics| metrics.api_requests.as_ref()) else {
+        f.render_widget(Paragraph::new("API request telemetry unavailable on this node.")
+            .block(Block::default().borders(Borders::ALL).title(title)), area);
+        return;
+    };
+    let (mean, p95) = latency_summary(&metrics.latency);
+    let response = &metrics.responses;
+    let selected = &metrics.selected_status;
+    let lines = vec![
+        Line::from("Protected management requests since daemon start (includes scrapes)."),
+        Line::from(format!("Started: {}  Completed: {}  Aborted: {}  In flight: {}", metrics.started, metrics.completed, metrics.aborted, metrics.in_flight)),
+        Line::from(""),
+        Line::from(format!("Responses: 1xx {}  2xx {}  3xx {}  4xx {}  5xx {}  other {}", response.informational, response.success, response.redirection, response.client_error, response.server_error, response.other)),
+        Line::from(format!("Selected 4xx: 401 {}  403 {}  429 {}", selected.unauthorized, selected.forbidden, selected.rate_limited)),
+        Line::from(""),
+        Line::from(format!("Completed latency samples: {}", metrics.latency.count)),
+        Line::from(format!("Mean response latency: {mean}")),
+        Line::from(format!("p95 bucket upper bound: {p95}")),
+        Line::from(""),
+        Line::from("Server middleware time, not client/network or VM startup latency."),
+        Line::from("Counters reset on restart; aborted requests are not latency samples."),
+    ];
+    f.render_widget(Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(title))
+        .wrap(ratatui::widgets::Wrap { trim: true }), area);
 }
 
 fn render_diagnostics(f: &mut ratatui::Frame<'_>, area: ratatui::layout::Rect, snap: &Snapshot) {
@@ -508,6 +609,105 @@ mod operations_view_tests {
         let text = render_text(|frame| { let area = frame.area(); render_metrics(frame, area, &measured) });
         assert!(text.contains("Load 1/5/15m: 0.75 / 0.00 / 1.00"));
         assert!(text.contains("Memory available / total: 1.00 GiB / 4.00 GiB"));
+    }
+
+    #[test]
+    fn request_telemetry_renders_bounds_without_inventing_missing_data() {
+        use ironcell_core::metrics::ApiRequestMetrics;
+        let mut metrics: NodeMetrics = serde_json::from_value(serde_json::json!({
+            "allocation": { "cells":{"used":0,"limit":1}, "vcpus":{"used":0,"limit":4},
+              "memory_mib":{"used":0,"limit":1024}, "disk_gib":{"used":0,"limit":16} },
+            "cells":{"total":0,"running":0,"stopped":0,"degraded":0,"starting":0,"other":0},
+            "containers":{"total":0,"running":0,"stopped":0,"other":0},
+            "ports":{"total":0,"active":0}, "uptime_secs":10,
+            "persistence_healthy":true, "maintenance_enabled":false
+        })).unwrap();
+        let mut snapshot = Snapshot { metrics: Some(metrics), ..Default::default() };
+        let draw = |snapshot: &Snapshot| render_text(|frame| render_api_metrics(frame, frame.area(), snapshot));
+        assert!(draw(&snapshot).contains("telemetry unavailable"));
+        let mut api = ApiRequestMetrics { completed: 100, started: 102, in_flight: 1, aborted: 1, ..Default::default() };
+        api.responses.success = 90;
+        api.responses.client_error = 8;
+        api.responses.server_error = 2;
+        api.selected_status.forbidden = 3;
+        api.latency.count = 100;
+        api.latency.sum_seconds = 8.0;
+        for (bucket, limit) in api.latency.buckets.iter_mut().zip(API_LATENCY_BUCKETS_MS) {
+            bucket.count = if limit < 100 { 90 } else if limit < 250 { 95 } else { 100 };
+        }
+        metrics.api_requests = Some(api);
+        snapshot.metrics = Some(metrics);
+        let text = draw(&snapshot);
+        assert!(text.contains("Started: 102  Completed: 100  Aborted: 1  In flight: 1"));
+        assert!(text.contains("4xx 8  5xx 2"));
+        assert!(text.contains("Mean response latency: 80.00 ms"));
+        assert!(text.contains("p95 bucket upper bound: <= 100 ms"));
+        let mut malformed = api.latency;
+        malformed.buckets[1].count = 1;
+        assert_eq!(latency_summary(&malformed), ("unknown".into(), "unknown".into()));
+        let mut slow = api.latency;
+        for bucket in &mut slow.buckets { bucket.count = 90; }
+        assert_eq!(latency_summary(&slow).1, "> 300000 ms");
+        assert_eq!(latency_summary(&ApiLatencyMetrics::default()), ("—".into(), "—".into()));
+    }
+
+    #[tokio::test]
+    async fn viewer_fetches_only_active_tab_and_audit_denial_is_visible_and_redacted() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("ironcell-tui-{}-{unique}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("s");
+        let listener = UnixListener::bind(&path).unwrap();
+        let status = serde_json::json!({"node_name":"fixture", "version":"test", "uptime_secs":1,
+            "api_tcp_addr":null, "api_unix_socket":"/fixture", "tls_fingerprint_sha256":null,
+            "cells_total":0,"cells_running":0,"containers_total":0,"port_forwards_total":0,
+            "checks":{"kvm_available":false,"cloud_hypervisor_present":false,"guest_kernel_present":false,
+                      "guest_rootfs_present":false,"firmware_present":false,"nftables_present":true,"qemu_absent":true}}).to_string();
+        let fixture = tokio::spawn(async move {
+            for (route, code, body) in [
+                ("/v1/status", "200 OK", status.clone()),
+                ("/v1/status", "200 OK", status),
+                ("/v1/audit?limit=40", "403 Forbidden", r#"{"error":"SECRET_RAW_ERROR_PATH"}"#.into()),
+            ] {
+                let (stream, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await.unwrap().unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut request = String::new();
+                stream.read_line(&mut request).await.unwrap();
+                assert!(request.starts_with(&format!("GET {route} HTTP/1.1")));
+                loop {
+                    let mut line = String::new();
+                    let n = stream.read_line(&mut line).await.unwrap();
+                    assert_ne!(n, 0);
+                    if line == "\r\n" { break; }
+                }
+                let response = format!("HTTP/1.1 {code}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}", body.len());
+                stream.get_mut().write_all(response.as_bytes()).await.unwrap();
+                stream.get_mut().shutdown().await.unwrap();
+            }
+        });
+        let client = ApiClient::new(&format!("unix://{}", path.display()), Some("fixture-viewer".into()), None, None).unwrap();
+        let overview = tokio::time::timeout(Duration::from_secs(5), fetch_snapshot(&client, 0)).await.unwrap();
+        assert!(overview.status.is_some() && overview.operations_error.is_none());
+        let audit = tokio::time::timeout(Duration::from_secs(5), fetch_snapshot(&client, 4)).await.unwrap();
+        fixture.await.unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let text = render_text(|frame| render_audit(frame, frame.area(), &audit));
+        assert!(text.contains("credential lacks permission (403)"));
+        assert!(!text.contains("SECRET_RAW_ERROR_PATH"));
+    }
+
+    #[test]
+    fn ports_show_container_target_not_host_port() {
+        let snapshot = Snapshot { ports: vec![PortForwardRule {
+            host_port: 18080, container_port: 8080, protocol: "tcp".into(),
+            cell_name: "cell".into(), target_ip: "192.0.2.1".into(),
+            container_name: "app".into(), active: true,
+        }], ..Default::default() };
+        let text = render_text(|frame| render_ports(frame, frame.area(), &snapshot));
+        assert!(text.contains("192.0.2.1:8080"));
+        assert!(!text.contains("192.0.2.1:18080"));
     }
 
     #[test]

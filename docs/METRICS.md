@@ -145,6 +145,13 @@ These are aggregate **server middleware** latency and errors, not a per-cell
 performance profile or end-to-end client experience. For fresh-connection
 client-side measurements see [API benchmark](PERFORMANCE.md).
 
+The TUI's **API** tab shows started/completed/aborted/in-flight totals,
+HTTP response classes, selected 401/403/429 counts, and mean/p95 bucket
+upper bound. An empty histogram shows no sample; older nodes explicitly
+report telemetry unavailable. The TUI polls the active view only and
+does not repeatedly request the admin-only audit list from other views.
+
+
 ## Prometheus: `GET /v1/metrics/prometheus`
 
 The same aggregate snapshot is rendered in Prometheus text exposition format

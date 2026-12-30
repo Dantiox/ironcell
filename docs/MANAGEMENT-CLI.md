@@ -95,3 +95,14 @@ filesystem space. Missing measurements are unknown, not zero; these do not
 measure per-cell resource use. Diagnostics perform
 bounded read-only preflight checks; a passing result is not proof of upgrade
 safety, verified boot, or successful workload startup.
+
+
+### Terminal management panel
+
+The TUI refreshes the current view every five seconds; use Tab/Left/Right
+to switch and `r` for a manual refresh. A denied or failed API request is
+shown explicitly, never as an apparently empty authorized list. The API
+tab shows aggregate request counts and latency bounds. On the Containers
+tab, `d` proposes a demo nginx deployment; only a separate `y` confirms it,
+and any other key cancels. Use the CLI or HTTPS web panel for explicit
+real workload configuration.

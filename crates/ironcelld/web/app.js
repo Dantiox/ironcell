@@ -5,8 +5,8 @@
   "use strict";
 
   const views = new Map();
-  const numberFormat = new Intl.NumberFormat();
-  const CANCELLED = "View changed; request interrupted.";
+  const numberFormat = new Intl.NumberFormat("ru-RU");
+  const CANCELLED = "Раздел изменён; запрос прерван.";
   const validMethods = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]);
   const safeAttributes = new Set([
     "id", "class", "name", "type", "placeholder", "value", "title", "role",
@@ -41,7 +41,7 @@
 
   function el(tag, attrs = {}, ...children) {
     const name = String(tag).toLowerCase();
-    if (!/^[a-z][a-z0-9-]*$/.test(name) || blockedTags.has(name)) throw new Error("Unsupported element");
+    if (!/^[a-z][a-z0-9-]*$/.test(name) || blockedTags.has(name)) throw new Error("Неподдерживаемый элемент");
     const element = document.createElement(name);
     for (const [rawKey, value] of Object.entries(attrs || {})) {
       if (value === undefined || value === null || (value === false && !rawKey.startsWith("aria-"))) continue;
@@ -51,7 +51,7 @@
         element.textContent = String(value);
       } else if (rawKey === "dataset" && typeof value === "object") {
         for (const [dataKey, dataValue] of Object.entries(value)) {
-          if (!/^[a-z][a-zA-Z0-9]*$/.test(dataKey)) throw new Error("Unsupported data attribute");
+          if (!/^[a-z][a-zA-Z0-9]*$/.test(dataKey)) throw new Error("Неподдерживаемый атрибут данных");
           const attr = "data-" + dataKey.replace(/[A-Z]/g, c => "-" + c.toLowerCase());
           element.setAttribute(attr, String(dataValue));
         }
@@ -60,7 +60,7 @@
       } else {
         const key = rawKey === "htmlFor" ? "for" : rawKey.toLowerCase();
         if (!safeAttributes.has(key) && !/^(data|aria)-[a-z0-9-]+$/.test(key)) {
-          throw new Error("Unsupported element attribute");
+          throw new Error("Неподдерживаемый атрибут элемента");
         }
         // ARIA false is data, not a boolean HTML attribute.
         if (typeof value === "boolean" && !key.startsWith("aria-")) {
@@ -76,7 +76,7 @@
 
   function format(value) {
     if (value === null || value === undefined || value === "") return "—";
-    if (typeof value === "boolean") return value ? "Yes" : "No";
+    if (typeof value === "boolean") return value ? "Да" : "Нет";
     if (typeof value === "number") return Number.isFinite(value) ? numberFormat.format(value) : "—";
     if (typeof value === "string") return value;
     return "—";
@@ -99,21 +99,21 @@
 
   function statusMessage(status) {
     const messages = {
-      400: "The node rejected this request. Check the supplied fields.",
-      401: "The bearer credential is invalid, revoked, or expired.",
-      403: "Your credential does not have permission for this action.",
-      404: "The requested resource is not available on this node.",
-      405: "This operation is not supported by the node.",
-      409: "The requested change conflicts with the node's current state.",
-      413: "The request exceeds the node's allowed size.",
-      422: "The node could not validate the supplied configuration.",
-      429: "The node is rate-limiting requests. Try again shortly.",
-      500: "The node encountered an internal error.",
-      502: "An upstream service did not respond correctly.",
-      503: "The node is not ready to perform this operation.",
-      504: "The operation timed out on the node.",
+      400: "Узел отклонил запрос. Проверьте введённые данные.",
+      401: "Токен доступа недействителен, отозван или просрочен.",
+      403: "Недостаточно прав для этого действия.",
+      404: "Запрошенный ресурс недоступен на этом узле.",
+      405: "Узел не поддерживает эту операцию.",
+      409: "Запрошенное изменение несовместимо с текущим состоянием узла.",
+      413: "Размер запроса превышает допустимый предел.",
+      422: "Узел не смог проверить указанную конфигурацию.",
+      429: "Узел ограничивает частоту запросов. Повторите попытку чуть позже.",
+      500: "На узле произошла внутренняя ошибка.",
+      502: "Внешний сервис вернул некорректный ответ.",
+      503: "Узел не готов выполнить эту операцию.",
+      504: "На узле истекло время ожидания операции.",
     };
-    return messages[status] || "The management API returned HTTP " + status + ".";
+    return messages[status] || "API управления вернул HTTP " + status + ".";
   }
 
   function validBearer(value) {
@@ -133,36 +133,36 @@
   }
 
   async function api(path, { method = "GET", body, responseLimit } = {}) {
-    if (!token) throw new ApiError(401, "Connect to the node before making a request.");
+    if (!token) throw new ApiError(401, "Подключитесь к узлу, прежде чем отправлять запрос.");
     if (typeof path !== "string" || !path.startsWith("/v1/") || /[\\\u0000-\u001f\u007f]/.test(path)) {
-      throw new ApiError(0, "Invalid management API path.");
+      throw new ApiError(0, "Недопустимый путь API управления.");
     }
     let url;
     try {
       url = new URL(path, window.location.origin);
     } catch {
-      throw new ApiError(0, "Invalid management API path.");
+      throw new ApiError(0, "Недопустимый путь API управления.");
     }
     if (url.origin !== window.location.origin || !url.pathname.startsWith("/v1/")
         || url.hash || url.username || url.password) {
-      throw new ApiError(0, "Invalid management API path.");
+      throw new ApiError(0, "Недопустимый путь API управления.");
     }
     // Never use a query parameter or resource path to carry the session bearer.
     for (const key of url.searchParams.keys()) {
       if (/^(token|access_token|authorization|password|secret|bearer)$/i.test(key)) {
-        throw new ApiError(0, "Credentials are not allowed in API URLs.");
+        throw new ApiError(0, "Токены доступа запрещено передавать в URL API.");
       }
     }
     if (token.length >= 16) {
       let decoded;
       try { decoded = decodeURIComponent(url.pathname + url.search); } catch {
-        throw new ApiError(0, "Invalid management API path.");
+        throw new ApiError(0, "Недопустимый путь API управления.");
       }
-      if (decoded.includes(token)) throw new ApiError(0, "Credentials are not allowed in API URLs.");
+      if (decoded.includes(token)) throw new ApiError(0, "Токены доступа запрещено передавать в URL API.");
     }
     const verb = typeof method === "string" ? method.toUpperCase() : "";
     if (!validMethods.has(verb) || (body !== undefined && (verb === "GET" || verb === "HEAD"))) {
-      throw new ApiError(0, "Invalid management API method.");
+      throw new ApiError(0, "Недопустимый метод API управления.");
     }
 
     const capturedSession = sessionVersion;
@@ -177,11 +177,11 @@
     if (body !== undefined) {
       headers["Content-Type"] = "application/json";
       try { options.body = JSON.stringify(body); } catch {
-        throw new ApiError(0, "Could not encode the supplied request.");
+        throw new ApiError(0, "Не удалось сформировать запрос.");
       }
     }
     if (responseLimit !== undefined && (!Number.isSafeInteger(responseLimit) || responseLimit < 1 || responseLimit > 1048576)) {
-      throw new ApiError(0, "Invalid management API response limit.");
+      throw new ApiError(0, "Недопустимый предел размера ответа API управления.");
     }
     let response, raw;
     try {
@@ -200,7 +200,7 @@
             received += value.byteLength;
             if (received > responseLimit) {
               await reader.cancel();
-              throw new ApiError(0, "Management API response exceeded the size limit.");
+              throw new ApiError(0, "Размер ответа API управления превысил допустимый предел.");
             }
             raw += decoder.decode(value, { stream: true });
           }
@@ -212,14 +212,14 @@
     } catch {
       if (!live()) throw interrupted();
       setConnection(false);
-      throw new ApiError(0, "Unable to reach the management API. Check the node connection.");
+      throw new ApiError(0, "Не удалось связаться с API управления. Проверьте подключение к узлу.");
     }
     if (!live()) throw interrupted();
 
     let data = null;
     if (raw) {
       try { data = JSON.parse(raw); } catch {
-        if (response.ok) throw new ApiError(response.status, "The node returned an unexpected response.");
+        if (response.ok) throw new ApiError(response.status, "Узел вернул неожиданный ответ.");
       }
     }
     if (!response.ok) {
@@ -237,15 +237,16 @@
   }
 
   function routeGroup(id) {
-    if (id === "dashboard" || id === "status" || id === "metrics") return "Overview";
-    if (/^(cell|container|workload|port|network|snapshot)/.test(id)) return "Compute";
-    return "Administration";
+    if (id === "dashboard" || id === "status" || id === "metrics") return "Обзор";
+    if (id === "store" || /^(cell|container|workload|port|network|snapshot)/.test(id)) return "Вычисления";
+    return "Администрирование";
   }
 
   function routeIcon(id) {
     if (id === "dashboard" || id === "status") return "◫";
     if (id === "metrics") return "▥";
     if (id === "diagnostics") return "◉";
+    if (id === "store") return "▧";
     if (id.startsWith("cell")) return "▦";
     if (id.startsWith("container") || id.startsWith("workload")) return "◇";
     if (id.startsWith("port") || id.startsWith("network")) return "↔";
@@ -260,7 +261,7 @@
     if (typeof id !== "string" || !/^[a-z][a-z0-9-]*$/.test(id) || views.has(id)
         || typeof title !== "string" || !title || typeof description !== "string"
         || typeof renderFn !== "function") {
-      throw new Error("Invalid or duplicate management view");
+      throw new Error("Недопустимый или повторяющийся раздел управления");
     }
     views.set(id, { id, title, description, renderFn });
     if (initialized && signedIn) renderNav();
@@ -291,14 +292,14 @@
     dom.connection.classList.toggle("offline", !connected);
     dom.connection.replaceChildren(
       el("span", { className: "small-dot", "aria-hidden": "true" }),
-      document.createTextNode(connected ? "Connected" : "Connection unavailable")
+      document.createTextNode(connected ? "Подключено" : "Нет подключения")
     );
   }
 
   function showNode(status) {
     if (!dom || !signedIn) return;
     dom.node.textContent = format(status?.node_name);
-    dom.version.textContent = status?.version ? "v" + status.version : "Authenticated";
+    dom.version.textContent = status?.version ? "v" + status.version : "Вход выполнен";
     setConnection(true);
   }
 
@@ -311,13 +312,13 @@
   function notify(message, kind = "info") {
     if (!initialized || !signedIn || message === CANCELLED) return;
     const label = ["info", "success", "warning", "error"].includes(kind) ? kind : "info";
-    let safe = typeof message === "string" ? message : "Operation completed.";
-    if (token && token.length >= 8) safe = safe.split(token).join("[credential omitted]");
+    let safe = typeof message === "string" ? message : "Операция завершена.";
+    if (token && token.length >= 8) safe = safe.split(token).join("[токен скрыт]");
     // Bound UI messages and retain only a small number of transient toasts.
     safe = safe.slice(0, 1000);
     const item = el("div", { className: "toast " + label },
       el("span", {}, safe),
-      el("button", { type: "button", "aria-label": "Dismiss notification" }, "×"));
+      el("button", { type: "button", "aria-label": "Закрыть уведомление" }, "×"));
     let timer;
     function remove() {
       if (timer !== undefined) {
@@ -345,8 +346,8 @@
   function confirmAction(message) {
     if (!signedIn || !dom) return Promise.resolve(false);
     closeConfirm(false);
-    let safe = typeof message === "string" ? message : "Continue with this management action?";
-    if (token && token.length >= 8) safe = safe.split(token).join("[credential omitted]");
+    let safe = typeof message === "string" ? message : "Продолжить выполнение этой операции?";
+    if (token && token.length >= 8) safe = safe.split(token).join("[токен скрыт]");
     safe = safe.slice(0, 1500);
     if (typeof dom.confirm.showModal !== "function") {
       return Promise.resolve(window.confirm(safe));
@@ -380,7 +381,7 @@
     // Every render owns a new detached-on-navigation node. A slow component
     // can never put old results into the active page after logout or navigation.
     const host = el("div", { className: "view-render", "data-render-view": id, "aria-busy": "true" },
-      el("div", { className: "loading", role: "status" }, "Loading node data…"));
+      el("div", { className: "loading", role: "status" }, "Загрузка данных узла…"));
     dom.title.textContent = entry.title;
     dom.breadcrumb.textContent = entry.title;
     dom.description.textContent = entry.description;
@@ -395,17 +396,17 @@
       if (!signedIn || version !== viewVersion || session !== sessionVersion || !host.isConnected) return;
       const loading = host.querySelector(":scope > .loading");
       if (loading) loading.remove();
-      if (!host.hasChildNodes()) host.replaceChildren(el("p", { className: "empty" }, "No data returned for this view."));
+      if (!host.hasChildNodes()) host.replaceChildren(el("p", { className: "empty" }, "Нет данных для этого раздела."));
       host.setAttribute("aria-busy", "false");
-      dom.lastRefresh.textContent = "Updated " + new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" }).format(new Date());
+      dom.lastRefresh.textContent = "Обновлено: " + new Intl.DateTimeFormat("ru-RU", { hour: "2-digit", minute: "2-digit" }).format(new Date());
     } catch (error) {
       if (!signedIn || version !== viewVersion || session !== sessionVersion || !host.isConnected || error?.name === "AbortError") return;
-      const message = error instanceof ApiError ? error.message : "Unable to render this management view.";
+      const message = error instanceof ApiError ? error.message : "Не удалось отобразить этот раздел управления.";
       host.replaceChildren(el("section", { className: "card stack" },
-        el("h2", {}, error?.status === 403 ? "Permission required" : "View unavailable"),
+        el("h2", {}, error?.status === 403 ? "Недостаточно прав" : "Раздел недоступен"),
         el("p", { className: "error", role: "alert" }, message),
-        error instanceof ApiError && error.requestId ? el("p", { className: "muted mono" }, "Request ID: " + error.requestId) : null,
-        el("div", { className: "toolbar" }, el("button", { className: "btn primary", type: "button", onClick: refresh }, "Try again"))));
+        error instanceof ApiError && error.requestId ? el("p", { className: "muted mono" }, "ID запроса: " + error.requestId) : null,
+        el("div", { className: "toolbar" }, el("button", { className: "btn primary", type: "button", onClick: refresh }, "Повторить попытку"))));
       host.setAttribute("aria-busy", "false");
     }
   }
@@ -430,13 +431,13 @@
     dom.shell.hidden = true;
     clearView();
     dom.navigation.replaceChildren();
-    dom.node.textContent = "IronCell node";
-    dom.version.textContent = "Authenticated";
+    dom.node.textContent = "Узел IronCell";
+    dom.version.textContent = "Вход выполнен";
     dom.lastRefresh.textContent = "";
     dom.loginToken.value = "";
     dom.loginToken.disabled = false;
     dom.loginSubmit.disabled = false;
-    dom.loginSubmit.replaceChildren(document.createTextNode("Connect "), el("span", { "aria-hidden": "true" }, "→"));
+    dom.loginSubmit.replaceChildren(document.createTextNode("Подключиться "), el("span", { "aria-hidden": "true" }, "→"));
     dom.login.hidden = false;
     loginError(message);
     if (focus) dom.loginToken.focus();
@@ -448,7 +449,7 @@
     const candidate = dom.loginToken.value.trim();
     dom.loginToken.value = "";
     if (!validBearer(candidate)) {
-      loginError("Enter a non-empty bearer credential without spaces.");
+      loginError("Введите непустой токен доступа без пробелов.");
       dom.loginToken.focus();
       return;
     }
@@ -456,13 +457,13 @@
     loginError("");
     dom.loginToken.disabled = true;
     dom.loginSubmit.disabled = true;
-    dom.loginSubmit.textContent = "Connecting…";
+    dom.loginSubmit.textContent = "Подключение…";
     replaceToken(candidate);
     const session = sessionVersion;
     try {
       const status = await api("/v1/status");
       if (session !== sessionVersion) return;
-      if (!status || typeof status.node_name !== "string") throw new ApiError(0, "Unexpected node status response.");
+      if (!status || typeof status.node_name !== "string") throw new ApiError(0, "Узел вернул неожиданный ответ о состоянии.");
       signedIn = true;
       dom.login.hidden = true;
       dom.shell.hidden = false;
@@ -470,7 +471,7 @@
       await renderView("dashboard", true);
     } catch (error) {
       if (session !== sessionVersion) return;
-      endSession(error instanceof ApiError ? error.message : "Unable to authenticate with the node.");
+      endSession(error instanceof ApiError ? error.message : "Не удалось пройти аутентификацию на узле.");
     }
   }
 
@@ -478,10 +479,10 @@
     if (!Number.isFinite(seconds) || seconds < 0) return "—";
     const n = Math.floor(seconds);
     const days = Math.floor(n / 86400), hours = Math.floor(n / 3600) % 24, minutes = Math.floor(n / 60) % 60;
-    if (days) return days + "d " + hours + "h";
-    if (hours) return hours + "h " + minutes + "m";
-    if (minutes) return minutes + "m";
-    return n + "s";
+    if (days) return days + " д " + hours + " ч";
+    if (hours) return hours + " ч " + minutes + " мин";
+    if (minutes) return minutes + " мин";
+    return n + " с";
   }
 
   function metric(label, icon, value, note) {
@@ -492,7 +493,7 @@
   }
 
   function checkRow(label, state) {
-    const text = state === true ? "Ready" : state === false ? "Not ready" : "Unknown";
+    const text = state === true ? "Готово" : state === false ? "Не готово" : "Неизвестно";
     const kind = state === true ? "success" : state === false ? "warning" : "";
     return el("div", { className: "check-row" },
       el("span", { className: "check-label" }, label),
@@ -505,48 +506,48 @@
 
   async function dashboard(container) {
     const status = await api("/v1/status");
-    if (!status || typeof status.node_name !== "string") throw new ApiError(0, "Unexpected node status response.");
+    if (!status || typeof status.node_name !== "string") throw new ApiError(0, "Узел вернул неожиданный ответ о состоянии.");
     showNode(status);
     const checks = status.checks || {};
     const readiness = [
-      ["KVM available", checks.kvm_available],
-      ["Cloud Hypervisor binary", checks.cloud_hypervisor_present],
-      ["Guest kernel", checks.guest_kernel_present],
-      ["Guest root filesystem", checks.guest_rootfs_present],
-      ["Guest firmware", checks.firmware_present],
-      ["nftables utility", checks.nftables_present],
-      ["Forbidden QEMU binaries absent", checks.qemu_absent],
+      ["Доступность KVM", checks.kvm_available],
+      ["Cloud Hypervisor", checks.cloud_hypervisor_present],
+      ["Ядро гостевой системы", checks.guest_kernel_present],
+      ["Корневая ФС гостевой системы", checks.guest_rootfs_present],
+      ["Прошивка гостевой системы", checks.firmware_present],
+      ["Утилита nftables", checks.nftables_present],
+      ["Отсутствие запрещённых файлов QEMU", checks.qemu_absent],
     ];
     const readyCount = readiness.filter(([,state]) => state === true).length;
-    const preferred = ["metrics", "diagnostics", "cells", "containers"];
-    const quickViews = preferred.map(id => views.get(id)).filter(Boolean);
+    const preferred = ["store", "metrics", "diagnostics", "cells", "containers"];
+    const quickViews = preferred.map(id => views.get(id)).filter(Boolean).slice(0, 4);
     for (const entry of views.values()) {
       if (quickViews.length >= 4) break;
       if (entry.id !== "dashboard" && !quickViews.includes(entry)) quickViews.push(entry);
     }
     container.replaceChildren(...[
-      el("section", { className: "grid metrics-grid", "aria-label": "Node resource counts" },
-        metric("MicroVM cells", "▦", status.cells_total, "All registered cells"),
-        metric("Running cells", "◎", status.cells_running, "Currently running"),
-        metric("Containers", "◇", status.containers_total, "Deployed workloads"),
-        metric("Published ports", "↔", status.port_forwards_total, "Recorded forwarding rules")),
+      el("section", { className: "grid metrics-grid", "aria-label": "Сводка ресурсов узла" },
+        metric("Ячейки microVM", "▦", status.cells_total, "Все зарегистрированные ячейки"),
+        metric("Запущенные ячейки", "◎", status.cells_running, "Работают в данный момент"),
+        metric("Контейнеры", "◇", status.containers_total, "Развёрнутые нагрузки"),
+        metric("Опубликованные порты", "↔", status.port_forwards_total, "Зарегистрированные правила перенаправления")),
       el("div", { className: "dashboard-grid" },
         el("section", { className: "card" },
           el("div", { className: "card-title" },
-            el("div", {}, el("h2", {}, "Host readiness"), el("p", { className: "muted" }, "Presence indicators from the node")),
-            el("span", { className: "badge " + (readyCount === readiness.length ? "success" : "warning") }, readyCount + " / " + readiness.length + " ready")),
+            el("div", {}, el("h2", {}, "Готовность узла"), el("p", { className: "muted" }, "Результаты проверки наличия компонентов")),
+            el("span", { className: "badge " + (readyCount === readiness.length ? "success" : "warning") }, readyCount + " / " + readiness.length + " пройдено")),
           el("div", { className: "checks-list" }, readiness.map(([label, state]) => checkRow(label, state)))),
         el("section", { className: "card" },
-          el("div", { className: "card-title" }, el("h2", {}, "Node information"), el("span", { className: "badge success" }, "Reachable")),
+          el("div", { className: "card-title" }, el("h2", {}, "Сведения об узле"), el("span", { className: "badge success" }, "Доступен")),
           el("dl", { className: "definition-list" },
-            definition("Node name", status.node_name, { id: "status-node" }),
-            definition("IronCell version", status.version),
-            definition("Daemon uptime", uptime(status.uptime_secs)),
-            definition("Management TCP listener", status.api_tcp_addr || "Disabled", { className: "mono" }),
-            definition("Unix socket", status.api_unix_socket, { className: "mono" }),
-            definition("TLS certificate SHA-256 fingerprint", status.tls_fingerprint_sha256 || "Not advertised", { className: "mono" })))),
+            definition("Имя узла", status.node_name, { id: "status-node" }),
+            definition("Версия IronCell", status.version),
+            definition("Время работы службы", uptime(status.uptime_secs)),
+            definition("Адрес TCP API управления", status.api_tcp_addr || "Отключён", { className: "mono" }),
+            definition("Сокет Unix", status.api_unix_socket, { className: "mono" }),
+            definition("Отпечаток SHA-256 TLS-сертификата", status.tls_fingerprint_sha256 || "Не указан", { className: "mono" })))),
       quickViews.length ? el("section", { className: "card stack" },
-        el("div", {}, el("h2", {}, "Manage this node"), el("p", { className: "muted" }, "Open a management view. The node enforces all permissions.")),
+        el("div", {}, el("h2", {}, "Управление узлом"), el("p", { className: "muted" }, "Откройте нужный раздел. Узел проверяет права доступа ко всем операциям.")),
         el("div", { className: "quick-actions" }, quickViews.map(entry => el("button", {
           type: "button", className: "btn", onClick: () => void renderView(entry.id, true),
         }, entry.title, el("span", { "aria-hidden": "true" }, "→"))))) : null].filter(Boolean));
@@ -575,7 +576,7 @@
       confirmCancel: document.getElementById("confirm-cancel"),
     };
     initialized = true;
-    document.getElementById("login-endpoint").textContent = window.location.host || "Same origin";
+    document.getElementById("login-endpoint").textContent = window.location.host || "Текущий узел";
     dom.loginForm.addEventListener("submit", event => void connect(event));
     document.getElementById("logout").addEventListener("click", () => endSession());
     document.getElementById("refresh-view").addEventListener("click", () => void refresh());
@@ -592,11 +593,11 @@
     api, el, view, notify, confirm: confirmAction, refresh, format,
     tokenPresent: () => signedIn && Boolean(token),
     setToken: value => {
-      if (!signedIn || !validBearer(value)) throw new ApiError(0, "Invalid replacement credential.");
+      if (!signedIn || !validBearer(value)) throw new ApiError(0, "Недопустимый новый токен доступа.");
       closeConfirm(false);
       replaceToken(value);
     },
   });
-  view("dashboard", "Overview", "Inspect your node, microVM inventory, and host readiness.", dashboard);
+  view("dashboard", "Обзор", "Состояние узла, список microVM и готовность к работе.", dashboard);
   document.addEventListener("DOMContentLoaded", initialize, { once: true });
 })();

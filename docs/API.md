@@ -25,6 +25,8 @@ All management interfaces (`ironcellctl`, `ironcell-tui`, and remote host client
 |---|---|---|---|
 | `GET` | `/v1/health` | Public | Liveness check (`{"status":"ok","version":"..."}`). |
 | `GET` | `/v1/status` | Viewer | Node summary, uptime, TLS fingerprint, KVM & QEMU-free checks. |
+| `GET` | `/v1/maintenance` | Viewer | Inspect the durable admission freeze and deferred recovery status. |
+| `POST` | `/v1/maintenance` | Admin | Enable or disable maintenance with `{"enabled":true/false}`. See [maintenance workflow](MAINTENANCE.md). |
 | `GET` | `/v1/cells` | Viewer | List all Cloud Hypervisor microVM cells. |
 | `POST` | `/v1/cells` | Operator | Create and boot a new microVM cell. |
 | `POST` | `/v1/cells/{name}/start` | Operator | Start an existing stopped/degraded cell. |

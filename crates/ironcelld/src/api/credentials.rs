@@ -45,7 +45,7 @@ pub(super) fn required_role(method: &Method, matched_path: &str) -> Option<Role>
     match (method, matched_path) {
         (
             &Method::GET | &Method::HEAD,
-            "/v1/status" | "/v1/cells" | "/v1/containers" | "/v1/ports",
+            "/v1/status" | "/v1/cells" | "/v1/containers" | "/v1/ports" | "/v1/maintenance",
         ) => Some(Viewer),
         (&Method::GET | &Method::HEAD, "/v1/containers/{name}/logs") => Some(Operator),
         (
@@ -62,7 +62,7 @@ pub(super) fn required_role(method: &Method, matched_path: &str) -> Option<Role>
             "/v1/cells/{name}" | "/v1/containers/{name}" | "/v1/auth/credentials/{id}",
         ) => Some(Admin),
         (&Method::GET | &Method::HEAD, "/v1/audit" | "/v1/auth/credentials") => Some(Admin),
-        (&Method::POST, "/v1/auth/rotate" | "/v1/auth/credentials") => Some(Admin),
+        (&Method::POST, "/v1/auth/rotate" | "/v1/auth/credentials" | "/v1/maintenance") => Some(Admin),
         _ => None,
     }
 }

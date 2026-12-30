@@ -36,6 +36,8 @@ use tracing::{info, warn};
 mod credentials;
 pub use credentials::CredentialStore;
 use credentials::{authenticate_bearer, required_role, Identity, Role};
+mod maintenance;
+pub use maintenance::MaintenanceStore;
 mod recovery;
 pub use recovery::restore_on_startup;
 const STATE_SCHEMA_VERSION: u32 = 1;
@@ -86,6 +88,7 @@ pub struct AppState {
     pub tls_fingerprint: Arc<Option<String>>,
     pub token_hash: Arc<RwLock<String>>,
     pub credentials: Arc<RwLock<CredentialStore>>,
+    pub maintenance: Arc<RwLock<MaintenanceStore>>,
     pub audit: Arc<AuditLog>,
     pub store: Arc<RwLock<PersistedState>>,
     pub rate_limiter: Arc<RwLock<HashMap<String, (Instant, u32)>>>,
@@ -157,6 +160,7 @@ pub fn build_router(state: AppState, is_unix: bool) -> Router {
     let max_body = state.cfg.api.max_body_bytes;
     let protected = Router::new()
         .route("/v1/status", get(get_status))
+        .route("/v1/maintenance", get(maintenance::status).post(maintenance::change))
         .route("/v1/cells", get(list_cells).post(create_cell))
         .route("/v1/cells/{name}/start", post(start_cell))
         .route("/v1/cells/{name}/stop", post(stop_cell))
@@ -309,6 +313,19 @@ async fn auth_and_ratelimit(
     }
     if mutation && state.persistence_failed.load(Ordering::Acquire) {
         return json_err(StatusCode::SERVICE_UNAVAILABLE, "persistent state unavailable; operator recovery required", &request_id);
+    }
+
+    // Check admission only after acquiring mutation_lock and revalidating
+    // credentials so a request queued before entering maintenance cannot
+    // start a workload after the durable freeze has been activated.
+    if mutation && state.maintenance.read().await.enabled() &&
+        !req.extensions().get::<MatchedPath>()
+            .is_some_and(|path| maintenance::allows_while_frozen(req.method(), path.as_str()))
+    {
+        state.audit.record(&AuditEvent::new(&request_id, &identity.actor, &source,
+            format!("{} {}", req.method(), req.uri().path()), req.uri().path(),
+            AuditOutcome::Denied, Some("maintenance admission freeze".into()))).await;
+        return json_err(StatusCode::SERVICE_UNAVAILABLE, "maintenance mode: workload admission frozen", &request_id);
     }
 
     let actor = identity.actor;
@@ -937,26 +954,39 @@ async fn stop_container(
     if let Err(e) = validate_container_name(&name) {
         return json_err(StatusCode::BAD_REQUEST, &e.to_string(), &meta.request_id);
     }
-    let (mut info, target_ip, guest_token) = {
+    let (mut info, cell, guest_token) = {
         let store = state.store.read().await;
         let Some(c) = store.containers.get(&name).cloned() else {
             return json_err(StatusCode::NOT_FOUND, "container not found", &meta.request_id);
         };
-        let ip = store.cells.get(&c.cell_name).and_then(|cell| cell.ip_address.clone());
+        let cell = store.cells.get(&c.cell_name).cloned();
         let tok = store.guest_tokens.get(&c.cell_name).cloned().unwrap_or_default();
-        (c, ip, tok)
+        (c, cell, tok)
     };
-    let Some(ip) = target_ip else {
-        return json_err(StatusCode::SERVICE_UNAVAILABLE, "cell IP unavailable", &meta.request_id);
-    };
-    let Ok(client) = ApiClient::new(
-        &format!("http://{ip}:{}", state.cfg.runtime.guest_agent_port),
-        Some(guest_token), None, None,
-    ) else {
-        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "invalid guest endpoint", &meta.request_id);
-    };
-    if let Err(e) = client.guest_stop(&name).await {
-        return json_err(StatusCode::BAD_GATEWAY, &e.to_string(), &meta.request_id);
+    let offline = state.maintenance.read().await.enabled() &&
+        cell.as_ref().is_some_and(|cell| cell.state == CellState::Stopped && cell.pid.is_none());
+    if offline {
+        // A deferred container can be explicitly held stopped even if its
+        // VM has not been started. Verify absence of VMM runtime resources;
+        // never suppress an unresolved running guest's intent silently.
+        if let Some(mut cell) = cell {
+            if let Err(error) = stop_microvm(&state.cfg, &mut cell).await {
+                return json_err(StatusCode::CONFLICT, &error.to_string(), &meta.request_id);
+            }
+        }
+    } else {
+        let Some(ip) = cell.and_then(|cell| cell.ip_address) else {
+            return json_err(StatusCode::SERVICE_UNAVAILABLE, "cell IP unavailable", &meta.request_id);
+        };
+        let Ok(client) = ApiClient::new(
+            &format!("http://{ip}:{}", state.cfg.runtime.guest_agent_port),
+            Some(guest_token), None, None,
+        ) else {
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, "invalid guest endpoint", &meta.request_id);
+        };
+        if let Err(e) = client.guest_stop(&name).await {
+            return json_err(StatusCode::BAD_GATEWAY, &e.to_string(), &meta.request_id);
+        }
     }
     info.state = "stopped".to_string();
     let rules = {
@@ -1252,6 +1282,7 @@ mod persistence_tests {
             tls_fingerprint: Arc::new(None),
             token_hash: Arc::new(RwLock::new(hash_token("fixture"))),
             credentials: Default::default(),
+            maintenance: Default::default(),
             store: Arc::new(RwLock::new(PersistedState::default())),
             rate_limiter: Arc::new(RwLock::new(HashMap::new())),
             mutation_lock: Arc::new(Mutex::new(())),

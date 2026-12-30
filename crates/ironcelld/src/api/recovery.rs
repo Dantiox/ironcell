@@ -6,15 +6,16 @@ use sha2::{Digest, Sha256};
 use std::time::Duration;
 
 impl PersistedState {
-    pub fn prepare_recovery(&mut self, cfg: &Config) {
+    pub fn prepare_recovery(&mut self, cfg: &Config, maintenance: bool) {
         // Migrate old state only where intent is unambiguous. Never auto-start
         // a legacy stopped container, which may have been stopped by the user.
+        let mut verified_active = BTreeSet::new();
         for cell in self.cells.values_mut() {
             if cell.state == CellState::Running {
                 self.desired_cells.insert(cell.name.clone());
             }
             match crate::vmm::recover_process_identity(cfg, cell) {
-                Ok(true) => {},
+                Ok(true) => { if maintenance { verified_active.insert(cell.name.clone()); } },
                 Ok(false) => {
                     cell.pid = None;
                     cell.process_identity = None;
@@ -23,7 +24,7 @@ impl PersistedState {
                 Err(error) => {
                     cell.state = CellState::Degraded;
                     cell.last_error = Some(error.to_string());
-                    self.desired_cells.remove(&cell.name);
+                    if !maintenance { self.desired_cells.remove(&cell.name); }
                     // Keep unresolved process identity for explicit operator recovery.
                 }
             }
@@ -32,7 +33,13 @@ impl PersistedState {
             if item.state == "running" {
                 self.desired_containers.insert(item.name.clone());
             }
-            item.state = "stopped".into();
+            // A surviving verified VM may still have running containers,
+            // but guest recovery/inspection is deliberately deferred.
+            item.state = if maintenance && verified_active.contains(&item.cell_name) {
+                "unknown".into()
+            } else {
+                "stopped".into()
+            };
         }
         for rule in &mut self.port_forwards {
             rule.active = false;
@@ -59,7 +66,8 @@ pub(super) fn spec_hash(req: &DeployContainerRequest) -> serde_json::Result<Stri
     Ok(hex::encode(Sha256::digest(serde_json::to_vec(req)?)))
 }
 
-pub async fn restore_on_startup(state: &AppState) {
+pub async fn restore_on_startup(state: &AppState) -> Result<(), String> {
+    let frozen = state.maintenance.read().await.enabled();
     let (cells, rules) = {
         let store = state.store.read().await;
         (store.desired_cells.clone(), store.port_forwards.clone())
@@ -70,10 +78,17 @@ pub async fn restore_on_startup(state: &AppState) {
         if let Err(error) = remove_port_forward(&state.cfg.network, &rule).await {
             warn!(%error, "cannot withdraw stale port during recovery");
             state.persistence_failed.store(true, Ordering::Release);
-            return;
+            return Err("cannot withdraw stale port during recovery".into());
         }
     }
+    if frozen {
+        return defer_workload_recovery(state).await;
+    }
+    let mut failures = 0usize;
     for name in cells {
+        if state.persistence_failed.load(Ordering::Acquire) {
+            return Err("durable state unavailable; recovery stopped".into());
+        }
         let active = {
             let store = state.store.read().await;
             store.cells.get(&name).filter(|c| c.pid.is_some()).cloned()
@@ -96,7 +111,14 @@ pub async fn restore_on_startup(state: &AppState) {
                 .and_then(|cell| cell.last_error.map_or(Ok(()), Err))
         };
         if let Err(message) = &result {
+            failures += 1;
             warn!(cell = %name, error = %message, "automatic recovery failed");
+            if let Some(record) = state.store.write().await.cells.get_mut(&name) {
+                record.last_error = Some(message.clone());
+                if record.pid.is_none() {
+                    record.state = CellState::Degraded;
+                }
+            }
         }
         state
             .audit
@@ -115,9 +137,48 @@ pub async fn restore_on_startup(state: &AppState) {
             ))
             .await;
     }
-    if let Err((_, error)) = state.save_state().await {
-        warn!(%error, "failed to save recovery state");
+    if state.persistence_failed.load(Ordering::Acquire) {
+        return Err("durable state unavailable; recovery stopped".into());
     }
+    state.save_state().await.map_err(|(_, error)| error)?;
+    // The deferred recovery was attempted. Individual failures remain
+    // observable in audit/state; do not silently retry all healthy cells.
+    state.maintenance.write().await.set_recovery_deferred(false);
+    if failures > 0 {
+        return Err(format!("{failures} cell(s) failed recovery; inspect cell state and audit"));
+    }
+    Ok(())
+}
+
+async fn defer_workload_recovery(state: &AppState) -> Result<(), String> {
+    state.maintenance.write().await.set_recovery_deferred(true);
+    // Keep host-to-guest control available for inspection and safe stop of
+    // existing verified VMMs. Never publish workload ports or call guest
+    // start/boot while maintenance is enabled.
+    let active = state.store.read().await.cells.values()
+        .filter(|cell| cell.pid.is_some())
+        .cloned().collect::<Vec<_>>();
+    let mut failures = 0usize;
+    for cell in active {
+        if let Err(error) = crate::vmm::restore_cell_network(&state.cfg, &cell).await {
+            failures += 1;
+            warn!(cell = %cell.name, %error, "maintenance: verified guest network recovery failed");
+            if let Some(record) = state.store.write().await.cells.get_mut(&cell.name) {
+                record.state = CellState::Degraded;
+                record.last_error = Some(format!("maintenance: network identity recovery failed: {error}"));
+            }
+        }
+    }
+    // Preserve all desired records across repeated restarts while frozen.
+    state.save_state().await.map_err(|(_, error)| error)?;
+    state.audit.record(&AuditEvent::new(AuditEvent::fresh_request_id(), "system", "local",
+        "maintenance.defer_recovery", "node",
+        if failures == 0 { AuditOutcome::Success } else { AuditOutcome::Failure },
+        Some("workload autostart and publication deferred".into()))).await;
+    if failures > 0 {
+        return Err(format!("{failures} existing cell(s) failed network recovery"));
+    }
+    Ok(())
 }
 
 pub(super) async fn restore_workloads(
@@ -348,18 +409,18 @@ mod tests {
         }
         let mut store: PersistedState = serde_json::from_value(legacy)?;
         let cfg = Config::default();
-        store.prepare_recovery(&cfg);
+        store.prepare_recovery(&cfg, false);
         assert!(store.desired_cells.contains("shared-1"));
         assert_eq!(store.cells["shared-1"].state, CellState::Stopped);
         assert_eq!(store.workloads("shared-1"), ["web"]);
         // Manual cell stop suppresses autostart but retains container intent.
         store.desired_cells.remove("shared-1");
         let mut reloaded: PersistedState = serde_json::from_slice(&serde_json::to_vec(&store)?)?;
-        reloaded.prepare_recovery(&cfg);
+        reloaded.prepare_recovery(&cfg, false);
         assert!(reloaded.desired_cells.is_empty());
         assert_eq!(reloaded.workloads("shared-1"), ["web"]);
         reloaded.desired_containers.remove("web");
-        reloaded.prepare_recovery(&cfg);
+        reloaded.prepare_recovery(&cfg, false);
         assert!(reloaded.workloads("shared-1").is_empty());
         Ok(())
     }
@@ -394,7 +455,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
         let digest = spec_hash(&request)?;
         store.spec_hashes.insert("web".into(), digest.clone());
-        store.prepare_recovery(&cfg);
+        store.prepare_recovery(&cfg, false);
         let mut cell = store.cells["shared-1"].clone();
         cell.pid = Some(42);
         cell.state = CellState::Running;
@@ -405,6 +466,7 @@ mod tests {
             store: Arc::new(RwLock::new(store)),
             token_hash: Default::default(),
             credentials: Default::default(),
+            maintenance: Default::default(),
             mutation_lock: Default::default(),
             persistence_failed: Default::default(),
             rate_limiter: Default::default(),

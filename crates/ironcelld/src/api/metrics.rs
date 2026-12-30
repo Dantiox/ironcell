@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Authenticated aggregate metrics. Snapshot inventory under one read lock,
-//! without probing host resources or waiting behind long-running mutations.
+//! and sample bounded optional host telemetry outside inventory locks.
 use super::{json_err, meta_of, AppState};
 use axum::{
     extract::{Request, State},
@@ -107,14 +107,18 @@ async fn collect(state: &AppState) -> anyhow::Result<NodeMetrics> {
     };
     // Policy and persistence health are sampled separately, outside the
     // inventory lock, so readers do not block recovery or invert lock order.
+    let maintenance_enabled = state.maintenance.read().await.enabled();
+    let persistence_healthy = !state.persistence_failed.load(Ordering::Acquire);
+    let host = super::host_telemetry::sample(&state.cfg.state_dir).await;
     Ok(NodeMetrics {
         allocation,
         cells,
         containers,
         ports,
         uptime_secs: state.started_at.elapsed().as_secs(),
-        persistence_healthy: !state.persistence_failed.load(Ordering::Acquire),
-        maintenance_enabled: state.maintenance.read().await.enabled(),
+        persistence_healthy,
+        maintenance_enabled,
+        host,
     })
 }
 
@@ -281,6 +285,60 @@ fn render_prometheus(metrics: &NodeMetrics) -> String {
         "Maintenance admission freeze is enabled (1) or disabled (0).",
         u64::from(metrics.maintenance_enabled),
     );
+    // Optional measured gauges are absent when the corresponding probe
+    // was unavailable, malformed, busy or timed out. A real measured zero
+    // remains a present zero-valued sample.
+    for (name, description, value) in [
+        (
+            "ironcell_host_load_1m",
+            "Daemon-visible Linux one-minute load average.",
+            metrics.host.load_1m,
+        ),
+        (
+            "ironcell_host_load_5m",
+            "Daemon-visible Linux five-minute load average.",
+            metrics.host.load_5m,
+        ),
+        (
+            "ironcell_host_load_15m",
+            "Daemon-visible Linux fifteen-minute load average.",
+            metrics.host.load_15m,
+        ),
+    ] {
+        if let Some(value) = value.filter(|v| v.is_finite() && !v.is_sign_negative()) {
+            describe(&mut out, name, description);
+            writeln!(out, "{name} {value}").expect("write String");
+        }
+    }
+    for (total_name, available_name, total_description, available_description, pair) in [
+        (
+            "ironcell_host_memory_total_bytes",
+            "ironcell_host_memory_available_bytes",
+            "Daemon-visible Linux MemTotal in bytes.",
+            "Daemon-visible Linux MemAvailable in bytes.",
+            metrics
+                .host
+                .memory_total_bytes
+                .zip(metrics.host.memory_available_bytes)
+                .filter(|(total, available)| *total > 0 && available <= total),
+        ),
+        (
+            "ironcell_host_state_filesystem_total_bytes",
+            "ironcell_host_state_filesystem_available_bytes",
+            "State filesystem total logical capacity in bytes.",
+            "State filesystem available unreserved blocks in bytes.",
+            metrics
+                .host
+                .state_filesystem_total_bytes
+                .zip(metrics.host.state_filesystem_available_bytes)
+                .filter(|(total, available)| available <= total),
+        ),
+    ] {
+        if let Some((total, available)) = pair {
+            gauge(&mut out, total_name, total_description, total);
+            gauge(&mut out, available_name, available_description, available);
+        }
+    }
     out
 }
 
@@ -608,6 +666,79 @@ mod tests {
         assert!(audit
             .iter()
             .any(|entry| entry.target == "/v1/metrics/prometheus"));
+    }
+
+    #[test]
+    fn older_metrics_wire_response_defaults_measured_host_fields_to_unknown() {
+        let json = serde_json::json!({
+            "allocation": {
+                "cells": {"used": 0, "limit": 32},
+                "vcpus": {"used": 0, "limit": 64},
+                "memory_mib": {"used": 0, "limit": 32768},
+                "disk_gib": {"used": 0, "limit": 256}
+            },
+            "cells": {"total":0,"running":0,"stopped":0,"degraded":0,"starting":0,"other":0},
+            "containers": {"total":0,"running":0,"stopped":0,"other":0},
+            "ports": {"total":0,"active":0},
+            "uptime_secs":0,
+            "persistence_healthy":true,
+            "maintenance_enabled":false
+        });
+        let mut metrics: NodeMetrics = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            metrics.host,
+            ironcell_core::metrics::HostTelemetry::default()
+        );
+        metrics.host.load_1m = Some(0.0);
+        let json = serde_json::to_value(metrics).unwrap();
+        assert_eq!(json["host"]["load_1m"], 0.0);
+        assert!(json["host"]["memory_available_bytes"].is_null());
+        let roundtrip: NodeMetrics = serde_json::from_value(json).unwrap();
+        assert_eq!(roundtrip, metrics);
+    }
+
+    #[test]
+    fn prometheus_omits_unknown_host_values_but_keeps_measured_zero() {
+        let mut metrics = NodeMetrics {
+            allocation: AllocationMetrics::from_usage(
+                AllocationUsage::default(),
+                &CapacityConfig::default(),
+            ),
+            cells: CellMetrics::default(),
+            containers: ContainerMetrics::default(),
+            ports: PortMetrics::default(),
+            uptime_secs: 0,
+            persistence_healthy: true,
+            maintenance_enabled: false,
+            host: Default::default(),
+        };
+        let empty = render_prometheus(&metrics);
+        assert!(!empty.contains("ironcell_host_"));
+        assert!(empty.contains("ironcell_cells 0"));
+        metrics.host.load_1m = Some(0.0);
+        metrics.host.load_15m = Some(1.25);
+        metrics.host.memory_total_bytes = Some(4096);
+        metrics.host.memory_available_bytes = Some(0);
+        metrics.host.state_filesystem_total_bytes = Some(8192);
+        metrics.host.state_filesystem_available_bytes = Some(4096);
+        let measured = render_prometheus(&metrics);
+        for line in [
+            "# TYPE ironcell_host_load_1m gauge",
+            "ironcell_host_load_1m 0",
+            "ironcell_host_load_15m 1.25",
+            "ironcell_host_memory_total_bytes 4096",
+            "ironcell_host_memory_available_bytes 0",
+            "ironcell_host_state_filesystem_total_bytes 8192",
+            "ironcell_host_state_filesystem_available_bytes 4096",
+        ] {
+            assert!(measured.contains(line), "missing {line}");
+        }
+        assert!(!measured.contains("ironcell_host_load_5m"));
+        metrics.host.memory_available_bytes = None;
+        metrics.host.state_filesystem_available_bytes = Some(8193);
+        let inconsistent = render_prometheus(&metrics);
+        assert!(!inconsistent.contains("ironcell_host_memory_"));
+        assert!(!inconsistent.contains("ironcell_host_state_filesystem_"));
     }
 
     #[tokio::test]

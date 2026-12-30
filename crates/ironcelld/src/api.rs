@@ -40,6 +40,7 @@ pub use credentials::CredentialStore;
 use credentials::{authenticate_bearer, required_role, Identity, Role};
 mod maintenance;
 mod metrics;
+mod host_telemetry;
 pub use maintenance::MaintenanceStore;
 mod snapshots;
 mod recovery;

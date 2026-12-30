@@ -70,10 +70,25 @@ pub struct PortMetrics {
     pub active: u64,
 }
 
+/// Optional measured values from the daemon-visible Linux procfs and state
+/// filesystem. Missing/inconsistent probes are unknown, not zero; these do
+/// not measure individual cells, workload cgroups or CPU utilization percent.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HostTelemetry {
+    pub load_1m: Option<f64>,
+    pub load_5m: Option<f64>,
+    pub load_15m: Option<f64>,
+    pub memory_total_bytes: Option<u64>,
+    pub memory_available_bytes: Option<u64>,
+    pub state_filesystem_total_bytes: Option<u64>,
+    pub state_filesystem_available_bytes: Option<u64>,
+}
+
 /// Authenticated, point-in-time aggregate inventory and node status. Logical
 /// allocations include stopped/degraded/starting cells until deletion and do
 /// not measure physical RAM/CPU utilization or actual disk blocks consumed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct NodeMetrics {
     pub allocation: AllocationMetrics,
     pub cells: CellMetrics,
@@ -82,4 +97,7 @@ pub struct NodeMetrics {
     pub uptime_secs: u64,
     pub persistence_healthy: bool,
     pub maintenance_enabled: bool,
+    /// Optional additive field; clients can still decode an older server.
+    #[serde(default)]
+    pub host: HostTelemetry,
 }

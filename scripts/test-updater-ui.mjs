@@ -45,12 +45,12 @@ function ready() {
     };
 }
 async function render(model, error = null) {
-    const scenario = { calls: [], confirms: [], statusResponse: model, actionResponse: model, error };
+    const scenario = { calls: [], confirms: [], confirmationTexts: [], statusResponse: model, actionResponse: model, error };
     let renderer;
     const IC = {
         el: (tag, attrs = {}, ...children) => new Element(tag, attrs, children),
         view: (id, _t, _d, fn) => { assert.equal(id, "host-update"); renderer = fn; },
-        confirm: async () => scenario.confirms.shift() ?? true,
+        confirm: async message => { scenario.confirmationTexts.push(message); return scenario.confirms.shift() ?? true; },
         api: async (path, opts) => {
             scenario.calls.push({ path, opts: structuredClone(opts) });
             if (scenario.error) throw scenario.error;
@@ -91,6 +91,9 @@ test("maintenance gates mutations; cancel sends nothing; stage and rollback are 
     await v.stage.click();
     assert.equal(v.calls.length, 1);
     assert.ok(!v.stage.disabled);
+    assert.match(v.scenario.confirmationTexts[0], /резервную копию приложений/);
+    assert.match(text(v.root), /\/etc вернётся/);
+    assert.match(text(v.root), /\/var и данные нагрузок не откатываются/);
     v.scenario.actionResponse = {
         ...ready(), staged: { digest: digest("d"), version: "0.1.1" },
         can_stage: false, can_rollback: false, reboot_required: true,
@@ -108,6 +111,9 @@ test("maintenance gates mutations; cancel sends nothing; stage and rollback are 
     };
     await v.rollback.click();
     assert.equal(v.calls[1].path, "/v1/os-update/rollback");
+    assert.match(v.scenario.confirmationTexts[0], /резервную копию приложений/);
+    assert.match(v.scenario.confirmationTexts[0], /\/etc вернётся/);
+    assert.match(v.scenario.confirmationTexts[0], /\/var и данные нагрузок НЕ откатываются/);
     assert.deepEqual(v.calls[1].opts.body, { confirm: true });
     assert.ok(v.rollback.disabled);
 });

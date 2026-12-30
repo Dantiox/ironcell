@@ -28,6 +28,7 @@ use tokio::net::{TcpStream, UnixStream};
 use tokio_rustls::TlsConnector;
 
 pub mod tls_material;
+pub mod public_hub;
 
 /// HTTP status is available to callers without printing an untrusted
 /// response body. Existing error formatting remains compatible.

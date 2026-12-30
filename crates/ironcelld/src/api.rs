@@ -50,6 +50,7 @@ mod recovery;
 mod workload_admission;
 mod volume_observation;
 mod stack_plan;
+mod public_hub;
 pub use recovery::restore_on_startup;
 // Keep the legacy schema for nodes that have never admitted named volumes.
 // A v2 fence is sticky: older daemons reject this version rather than
@@ -425,6 +426,8 @@ pub fn build_router(state: AppState, is_unix: bool) -> Router {
         .route("/v1/containers/apply", post(stack_plan::apply))
         .route("/v1/catalog/uptime-kuma/plan", post(stack_plan::catalog_preview))
         .route("/v1/catalog/uptime-kuma/apply", post(stack_plan::catalog_apply))
+        .route("/v1/catalog/public/search", get(public_hub::search))
+        .route("/v1/catalog/public/resolve", get(public_hub::resolve))
         .route("/v1/containers/{name}/stop", post(stop_container))
         .route("/v1/containers/{name}", delete(delete_container))
         .route("/v1/containers/{name}/logs", get(container_logs))
@@ -461,6 +464,7 @@ pub fn build_router(state: AppState, is_unix: bool) -> Router {
             state.request_metrics.clone(),
             request_metrics::observe,
         ))
+        .layer(middleware::from_fn(public_hub::no_store))
         .with_state(state)
 }
 
@@ -1874,6 +1878,70 @@ mod persistence_tests {
         assert_eq!(call(app.clone(), "POST", "/v1/maintenance", Some("fixture"), r#"{"enabled":false}"#).await.status(), StatusCode::CONFLICT);
         assert!(state.maintenance.read().await.enabled());
         assert_eq!(call(app, "POST", "/v1/os-update/check", Some("fixture"), "{}").await.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn public_hub_routes_auth_and_invalid_input_never_fetch() {
+        let dir = TestDir::new();
+        let state = fixture_state(&dir);
+        let app = build_router(state.clone(), false);
+        let (_, viewer) = issue_scoped(app.clone(), "fixture", "viewer", 3600).await;
+        let before = serde_json::to_vec(&*state.store.read().await).unwrap();
+        for path in [
+            "/v1/catalog/public/search?q=x",
+            "/v1/catalog/public/search?q=nginx&page=0",
+            "/v1/catalog/public/search?q=nginx&url=https%3A%2F%2Fexample.com",
+            "/v1/catalog/public/resolve?repository=library%2F..%2Fnginx&tag=latest",
+            "/v1/catalog/public/resolve?repository=library%2Fnginx&tag=bad%2Ftag",
+            "/v1/catalog/public/resolve?repository=library%2Fnginx&tag=latest&tag=alpine",
+        ] {
+            let unauthorized = call(app.clone(), "GET", path, None, "").await;
+            assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(unauthorized.headers()[header::CACHE_CONTROL], "no-store");
+            let invalid = call(app.clone(), "GET", path, Some(&viewer), "").await;
+            assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(invalid.headers()[header::CACHE_CONTROL], "no-store");
+            let body: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(invalid.into_body(), 4096).await.unwrap()).unwrap();
+            assert_eq!(body["code"], "public_registry_invalid");
+            assert!(!body.to_string().contains("example.com"));
+        }
+        assert_eq!(serde_json::to_vec(&*state.store.read().await).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn public_hub_cached_resolution_tickets_are_per_actor_not_cached() {
+        let dir = TestDir::new();
+        let state = fixture_state(&dir);
+        let app = build_router(state.clone(), false);
+        let (id_a, viewer_a) = issue_scoped(app.clone(), "fixture", "viewer", 3600).await;
+        let (id_b, viewer_b) = issue_scoped(app.clone(), "fixture", "viewer", 3600).await;
+        let before = serde_json::to_vec(&*state.store.read().await).unwrap();
+        let digest = format!("sha256:{}", "a".repeat(64));
+        public_hub::seed_test_cache("/v2/namespaces/library/repositories/ironcell-fixture/tags/test", serde_json::json!({
+            "registry":"docker.io","source":"docker_hub_tag_metadata","repository":"library/ironcell-fixture",
+            "tag":"test","platform":"linux/amd64","manifest_digest":digest,
+            "image_reference":format!("docker.io/library/ironcell-fixture@{digest}"),"verification":"registry_reported_unverified",
+            "observed_at":"2026-01-01T00:00:00Z"
+        }));
+        async fn read(app: Router, token: &str) -> serde_json::Value {
+            let response = call(app, "GET", "/v1/catalog/public/resolve?repository=library%2Fironcell-fixture&tag=test", Some(token), "").await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 4096).await.unwrap()).unwrap()
+        }
+        let a = read(app.clone(), &viewer_a).await;
+        let b = read(app, &viewer_b).await;
+        let ta = a["resolution_ticket"].as_str().unwrap();
+        let tb = b["resolution_ticket"].as_str().unwrap();
+        assert_ne!(ta, tb);
+        let actor_a = format!("credential:{id_a}");
+        let actor_b = format!("credential:{id_b}");
+        assert!(public_hub::verify_resolution_ticket(&actor_a, "library/ironcell-fixture", "test", &digest, ta));
+        assert!(public_hub::verify_resolution_ticket(&actor_b, "library/ironcell-fixture", "test", &digest, tb));
+        assert!(!public_hub::verify_resolution_ticket(&actor_b, "library/ironcell-fixture", "test", &digest, ta));
+        assert!(!a.to_string().contains(&actor_a) && !b.to_string().contains(&actor_b));
+        assert_eq!(serde_json::to_vec(&*state.store.read().await).unwrap(), before);
     }
 
     #[tokio::test]

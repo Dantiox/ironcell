@@ -1329,23 +1329,39 @@ mod tests {
             io::{BufRead, BufReader},
             process::{Command, Stdio},
         };
-        let f = Fixture::new();
+        let mut f = Fixture::new();
         f.write_initial();
-        // Disposable child holds a real descriptor and identifies itself as
-        // a VMM. It never invokes a hypervisor or alters host configuration.
+        let other = Fixture::new();
+        other.write_initial();
+        // Match this fixture's configured VMM basename using a unique Linux
+        // comm (at most 15 bytes). Naming the child "cloud-hyperviso" makes
+        // every parallel fixture inspect it, and /proc/<pid>/fd may briefly
+        // become inaccessible during child exit. Keep the actual scanner's
+        // conservative error behavior and isolate only the test identity.
+        let fake_name = format!("icvmm-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        f.cfg.runtime.cloud_hypervisor_bin = f.root.join(&fake_name);
         let mut child = Command::new("python3")
-            .args(["-c", "import ctypes,sys,time; h=open(sys.argv[1],'rb'); assert ctypes.CDLL(None).prctl(15,b'cloud-hyperviso',0,0,0)==0; print('ready',flush=True); time.sleep(20)"])
-            .arg(f.disk()).stdout(Stdio::piped()).spawn().unwrap();
+            .args(["-c", "import ctypes,sys,time; h=open(sys.argv[1],'rb'); assert ctypes.CDLL(None).prctl(15,sys.argv[2].encode('ascii'),0,0,0)==0; print('ready',flush=True); time.sleep(20)"])
+            .arg(f.disk())
+            .arg(&fake_name)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
         let mut ready = String::new();
         BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut ready)
             .unwrap();
         let result = create_snapshot(&f.cfg, &f.cell, "blocked");
+        // An unrelated default-config fixture should remain usable while
+        // the synthetic VMM is alive with the first disk open.
+        let unrelated = create_snapshot(&other.cfg, &other.cell, "unrelated");
         let _ = child.kill();
         let _ = child.wait();
         assert_eq!(ready.trim(), "ready");
         assert!(result.unwrap_err().to_string().contains("disk open"));
         assert!(!f.snapshot("blocked").exists());
+        assert!(unrelated.is_ok(), "{unrelated:?}");
+        assert!(other.snapshot("unrelated").exists());
     }
 
     #[test]

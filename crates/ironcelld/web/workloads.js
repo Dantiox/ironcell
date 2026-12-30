@@ -403,6 +403,240 @@
         return form;
     }
 
+    // A separate read-only batch preview; never shares inputs or handlers
+    // with the mutating deployment form. The daemon remains authoritative.
+    const PLAN_LIMIT = 256 * 1024;
+    const planFields = new Set([
+        "name", "image", "command", "env", "ports", "volumes", "stack", "placement",
+        "memory_mib", "vcpus", "privileged", "cap_add", "user", "host_network", "sensitive", "devices",
+    ]);
+    const planActions = new Set(["create", "match", "conflict", "unknown"]);
+    const planStates = new Set(["running", "stopped", "configured", "exited", "created", "degraded", "unknown"]);
+    const isRecord = value => value !== null && typeof value === "object" && !Array.isArray(value);
+    const validSlug = value => typeof value === "string" && !/[\r\n]/.test(value) && slugPattern.test(value);
+    const whole = (value, min, max) => Number.isSafeInteger(value) && value >= min && value <= max;
+    const planEncoder = new TextEncoder();
+
+    function validateStackPlanInput(raw) {
+        if (raw.length > PLAN_LIMIT || planEncoder.encode(raw).length > PLAN_LIMIT) {
+            throw new Error("Stack preview input must not exceed 256 KiB.");
+        }
+        if (!raw.trim()) throw new Error("Paste a JSON stack manifest to preview.");
+        let manifest;
+        try { manifest = JSON.parse(raw); } catch (_) {
+            throw new Error("Use valid JSON with a containers array. Manifest values are not shown in errors.");
+        }
+        if (!isRecord(manifest) || Object.keys(manifest).length !== 1 ||
+            !Object.hasOwn(manifest, "containers") || !Array.isArray(manifest.containers) ||
+            manifest.containers.length < 1 || manifest.containers.length > 128) {
+            throw new Error("Use a JSON object with 1–128 containers and no additional top-level fields.");
+        }
+        const names = new Set();
+        const ports = new Set();
+        for (const [index, item] of manifest.containers.entries()) {
+            const invalid = (message) => { throw new Error("Entry " + (index + 1) + ": " + message); };
+            if (!isRecord(item) || Object.keys(item).some(key => !planFields.has(key))) {
+                invalid("unknown or invalid workload field.");
+            }
+            if (!validSlug(item.name) || typeof item.image !== "string" || /[\r\n]/.test(item.image) || !imagePattern.test(item.image)) {
+                invalid("valid workload name and OCI image reference required.");
+            }
+            if (names.has(item.name)) invalid("duplicate workload name.");
+            names.add(item.name);
+            if (Object.hasOwn(item, "placement")) {
+                const placement = item.placement;
+                if (!["auto", "shared", "isolated"].includes(placement) &&
+                    !(isRecord(placement) && Object.keys(placement).length === 1 &&
+                    Object.hasOwn(placement, "named") && validSlug(placement.named))) invalid("invalid placement.");
+            }
+            for (const key of ["sensitive", "privileged", "host_network"]) {
+                if (Object.hasOwn(item, key) && typeof item[key] !== "boolean") invalid("invalid boolean field.");
+            }
+            if (item.stack !== undefined && item.stack !== null && !validSlug(item.stack)) invalid("invalid stack name.");
+            if (item.user !== undefined && item.user !== null &&
+                (typeof item.user !== "string" || /[\u0000\r\n]/.test(item.user))) invalid("invalid user field.");
+            if (item.vcpus !== undefined && item.vcpus !== null && !whole(item.vcpus, 1, 64)) invalid("invalid vCPU request.");
+            if (item.memory_mib !== undefined && item.memory_mib !== null && !whole(item.memory_mib, 16, 1048576)) {
+                invalid("invalid memory request.");
+            }
+            for (const key of ["command", "volumes", "devices", "cap_add"]) {
+                if (Object.hasOwn(item, key) && (!Array.isArray(item[key]) ||
+                    item[key].some(value => typeof value !== "string" || value.includes("\u0000")))) {
+                    invalid("invalid array field.");
+                }
+            }
+            if (item.cap_add?.some(value => !["CHOWN", "SETUID", "SETGID", "FOWNER"].includes(value))) {
+                invalid("invalid capability.");
+            }
+            if (Object.hasOwn(item, "env")) {
+                if (!isRecord(item.env)) invalid("invalid environment object.");
+                for (const [key, value] of Object.entries(item.env)) {
+                    if (/[\r\n]/.test(key) || !envKeyPattern.test(key) || typeof value !== "string" || /[\u0000\r\n]/.test(value) ||
+                        planEncoder.encode(key + "=" + value).length > 32 * 1024) invalid("invalid environment entry.");
+                }
+            }
+            if (Object.hasOwn(item, "ports")) {
+                if (!Array.isArray(item.ports) || item.ports.length > 128) invalid("invalid port list (maximum 128).");
+                for (const mapping of item.ports) {
+                    if (!isRecord(mapping) || Object.keys(mapping).some(key =>
+                        !["host_port", "container_port", "protocol"].includes(key)) ||
+                        !whole(mapping.host_port, 1, 65535) || !whole(mapping.container_port, 1, 65535) ||
+                        (Object.hasOwn(mapping, "protocol") && !["tcp", "udp"].includes(mapping.protocol))) {
+                        invalid("invalid port mapping.");
+                    }
+                    const key = mapping.host_port + "/" + (mapping.protocol ?? "tcp");
+                    if (ports.has(key)) invalid("duplicate published host port/protocol.");
+                    ports.add(key);
+                }
+            }
+        }
+        // Keep the serialized API request within the same browser-side cap.
+        if (planEncoder.encode(JSON.stringify(manifest)).length > PLAN_LIMIT) {
+            throw new Error("Stack preview request must not exceed 256 KiB.");
+        }
+        return manifest;
+    }
+
+    function projectStackPlan(result, manifest) {
+        if (!isRecord(result) || result.mode !== "live_registered_preview" ||
+            typeof result.maintenance_enabled !== "boolean" || typeof result.persistence_healthy !== "boolean" ||
+            result.live_guest_checked !== false || !Array.isArray(result.entries) ||
+            result.entries.length !== manifest.containers.length) {
+            throw new Error("invalid plan response");
+        }
+        const cell = value => value === null ? null : validSlug(value) ? value : "Unknown";
+        return result.entries.map((entry, index) => {
+            if (!isRecord(entry) || entry.entry !== index + 1 ||
+                entry.name !== manifest.containers[index].name || !planActions.has(entry.action) ||
+                typeof entry.reason !== "string" || !entry.reason || entry.reason.length > 512 ||
+                /[\u0000-\u001f\u007f]/.test(entry.reason) ||
+                !(entry.creates_cell === null || typeof entry.creates_cell === "boolean")) {
+                throw new Error("invalid plan entry");
+            }
+            return [
+                String(entry.entry) + ". " + entry.name,
+                badge(entry.action),
+                entry.reason,
+                cell(entry.registered_cell),
+                entry.registered_state === null ? null : planStates.has(entry.registered_state) ? entry.registered_state : "Unknown",
+                cell(entry.pending_cell),
+                cell(entry.proposed_cell),
+                entry.creates_cell === true ? "New cell" : entry.creates_cell === false ? "Reuse cell" : null,
+            ];
+        });
+    }
+
+    function stackPlanPanel() {
+        const input = el("textarea", {
+            id: "stack-plan-manifest", name: "manifest", rows: "7", maxlength: String(PLAN_LIMIT),
+            autocomplete: "off", autocapitalize: "off", spellcheck: "false",
+            placeholder: '{"containers":[{"name":"web","image":"alpine"}]}',
+            "aria-describedby": "stack-plan-warning stack-plan-status",
+        });
+        input.spellcheck = false;
+        const submit = el("button", {
+            type: "submit", className: "btn", "data-action": "preview-stack-plan", disabled: true,
+        }, "Preview stack (read-only)");
+        const clear = el("button", { type: "button", className: "btn", "data-action": "clear-stack-plan" }, "Clear");
+        const status = el("p", { id: "stack-plan-status", className: "muted", role: "status", "aria-live": "polite" },
+            "Paste a JSON stack manifest to preview.");
+        const output = el("div", { id: "stack-plan-result", className: "stack", "aria-live": "polite" });
+        const form = el("form", { id: "stack-plan-form", className: "stack", autocomplete: "off" },
+            el("p", { id: "stack-plan-warning", className: "muted" },
+                "Operator or administrator access is required. Preview sends the entire typed manifest, including environment and command values, over this authenticated HTTPS connection. Use the CLI offline --check instead if you do not want those values sent to the node. Inputs are not saved by this console."),
+            field("Typed JSON stack manifest", input, "1–128 workloads, maximum 256 KiB. No TOML conversion, deployment or reservation is performed."),
+            el("div", { className: "toolbar" }, submit, clear),
+            status, output);
+        let busy = false;
+        let denied = false;
+        let generation = 0;
+        function validateCurrent() {
+            if (denied) {
+                status.textContent = "Operator or administrator permission is required for stack preview. Refresh after changing credentials.";
+                submit.disabled = true;
+                return;
+            }
+            try {
+                validateStackPlanInput(input.value);
+                status.textContent = "Input is ready. Node policy and registered-state checks run only when you preview.";
+                submit.disabled = busy;
+            } catch (error) {
+                status.textContent = error.message;
+                submit.disabled = true;
+            }
+        }
+        function changed() {
+            generation++;
+            output.replaceChildren();
+            validateCurrent();
+        }
+        input.addEventListener("input", changed);
+        clear.addEventListener("click", () => {
+            if (busy) return;
+            input.value = "";
+            changed();
+            input.focus();
+        });
+        form.addEventListener("submit", async event => {
+            event.preventDefault();
+            if (busy || denied || submit.disabled) return;
+            let manifest;
+            try { manifest = validateStackPlanInput(input.value); }
+            catch (_) { changed(); return; }
+            const captured = ++generation;
+            busy = true;
+            submit.disabled = true;
+            clear.disabled = true;
+            input.disabled = true;
+            form.setAttribute("aria-busy", "true");
+            output.replaceChildren();
+            status.textContent = "Reading registered state…";
+            try {
+                const result = await api("/v1/containers/plan", {
+                    method: "POST", body: manifest, responseLimit: 1024 * 1024,
+                });
+                if (!form.isConnected || captured !== generation) return;
+                const rows = projectStackPlan(result, manifest);
+                const blockers = [];
+                if (result.maintenance_enabled) blockers.push("Maintenance is enabled; admission is frozen.");
+                if (!result.persistence_healthy) blockers.push("Persistent state is unhealthy; admission is blocked.");
+                output.replaceChildren(
+                    blockers.length ? el("p", { className: "error", role: "alert" }, blockers.join(" ")) :
+                        el("p", { className: "muted" }, "No global maintenance or persistence blocker reported."),
+                    table(["Entry", "Action", "Reason", "Registered cell", "Recorded state", "Pending cell", "Proposed cell", "Cell allocation"], rows, "No preview entries."),
+                    el("p", { className: "muted" }, "Advisory registered-state preview only. Match compares the saved request, not the live guest. Guest inventory, actual host resources and runtime readiness are not checked. Results can change before apply. No resources were reserved or deployed."));
+                status.textContent = "Preview complete.";
+            } catch (error) {
+                if (!form.isConnected || captured !== generation || error?.name === "AbortError") return;
+                output.replaceChildren();
+                if (error?.status === 403) {
+                    denied = true;
+                    status.textContent = "Permission denied. Operator or administrator access is required for stack preview.";
+                } else if (error?.status === 401) {
+                    status.textContent = "Authentication required. Reconnect with an authorized credential.";
+                } else if (error?.status === 400 || error?.status === 413 || error?.status === 422) {
+                    status.textContent = "The node rejected the stack preview input or its size. Check the manifest and try again.";
+                } else if (error?.status === 404 || error?.status === 405) {
+                    status.textContent = "This daemon does not support live stack preview.";
+                } else {
+                    status.textContent = "The stack preview is unavailable. Check node connectivity and try again.";
+                }
+            } finally {
+                // No retained parsed manifest or response outside this view.
+                manifest = null;
+                if (form.isConnected) {
+                    busy = false;
+                    input.disabled = false;
+                    clear.disabled = false;
+                    submit.disabled = denied;
+                    form.removeAttribute("aria-busy");
+                    if (captured !== generation) validateCurrent();
+                }
+            }
+        });
+        return card("Read-only stack preview", "Compare a proposed batch to registered workloads and logical admission limits without applying it.", form);
+    }
+
     function containerActions(workload, logPanel) {
         const name = workload.name;
         return el("div", { className: "toolbar", "data-container-name": name },
@@ -455,6 +689,7 @@
                     rows, "No workloads have been deployed.")),
             pendingPanel(cells),
             logPanel,
+            stackPlanPanel(),
             card("Deploy workload", "Existing names can be replayed only with matching deployment specifications. The API enforces admission, capacity and isolation.",
                 containerDeployForm(cells)));
     });

@@ -63,10 +63,33 @@ The node's bounded local audit log is not independently tamper-proof.
 - **Diagnostics:** read-only workload preflight with pass/warn/fail/unknown results; not upgrade safety proof. Prepare and explicitly download a redacted support report with viewer access; it contains only fixed preflight statuses and allowlisted aggregate metrics, no logs, secrets or names. Review before sharing.
 - **Overview:** node status, cell and workload counts, host checks, and management endpoint information.
 - **Cells:** list resources; create, start, stop and delete cells. The daemon enforces allocation limits and safe lifecycle state. Pending deployment recovery is shown separately, with explicit administrative deletion only.
-- **Containers:** deploy using the existing placement policy, inspect workload state, view logs, stop and delete workloads; only supported request fields are shown. Recorded vCPU demand is displayed; legacy unknown demand is never treated as zero.
+- **Containers:** deploy using the existing placement policy, inspect workload state, view logs, stop and delete workloads; only supported request fields are shown. Recorded vCPU demand is displayed; legacy unknown demand is never treated as zero. A separate read-only stack preview compares typed JSON manifests with registered state.
 - **Ports:** inspect published mappings and their active state. Port publication is associated with workload deployment.
 - **Snapshots:** list and create offline snapshots of stopped cells, and restore an existing snapshot to the same cell after explicit confirmation, or explicitly delete a named snapshot without touching the live disk/recovery copy. See [snapshot limitations](SNAPSHOTS.md).
 - **Maintenance, Credentials, Audit:** the management operations described above.
+
+### Read-only live stack preview
+
+In **Containers**, paste a typed JSON batch (not TOML), for example
+`{"containers":[{"name":"web","image":"alpine"}]}`, then select
+**Preview stack (read-only)**. This requires Operator or Admin authorization;
+Viewer credentials cannot use the preview endpoint. It accepts 1–128
+workloads, up to 256 KiB in the browser, and at most 128 port mappings per
+entry. Unknown fields, malformed values and duplicate names or host
+port/protocol mappings are rejected locally; the daemon remains authoritative
+for policy and capacity. The form never triggers deployment or reservation,
+is independent of the Deploy workload form, and discards results when edited.
+Inputs are ephemeral to the current view; Clear removes input and output.
+
+Preview sends the typed manifest, including any environment/command values,
+over the console's authenticated HTTPS connection. Use the CLI offline
+`--check` when you do not want those values transmitted. The preview
+does not display raw manifest secrets or server error payloads. Its output
+contains only registered/planned names, action, reason, cell/state and global
+admission blockers. It cannot establish runtime drift, guest readiness or
+physical resource availability; Match means the saved request matches, not
+that the live guest is in sync. Results may change before apply. See
+[stack preflight and live plan](STACK-PREFLIGHT.md).
 
 The console is an additional client, not a new orchestration service. It does
 not implement interactive shells, live migrations, off-node backup, cluster

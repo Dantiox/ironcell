@@ -6,7 +6,7 @@ use anyhow::{bail, Context, Result};
 use ironcell_core::{NetworkConfig, PortForwardRule};
 use std::collections::BTreeSet;
 use tokio::process::Command;
-use tracing::{info, warn};
+use tracing::info;
 
 /// Allocates the first unused guest IP from the configured /24 pool.
 pub fn allocate_guest_ip(cfg: &NetworkConfig, used_ips: &BTreeSet<String>) -> Result<String> {
@@ -120,19 +120,27 @@ pub async fn create_tap(cfg: &NetworkConfig, tap: &str) -> Result<()> {
         .await
         .map(|o| o.status.success())
         .unwrap_or(false);
-    if exists {
-        return Ok(());
-    }
+    if exists { bail!("TAP already exists; refusing to reuse unowned interface"); }
     run_checked("ip", &["tuntap", "add", "dev", tap, "mode", "tap"]).await?;
-    run_checked("ip", &["link", "set", tap, "master", &cfg.bridge_name]).await?;
-    run_checked("ip", &["link", "set", tap, "up"]).await?;
-    Ok(())
+    let setup = async {
+        run_checked("ip", &["link", "set", tap, "master", &cfg.bridge_name]).await?;
+        run_checked("ip", &["link", "set", tap, "up"]).await
+    }.await;
+    if setup.is_err() { let _ = delete_tap(tap).await; }
+    setup
 }
 
-pub async fn delete_tap(tap: &str) {
-    if let Err(e) = run_checked("ip", &["link", "delete", tap]).await {
-        warn!(tap, error = %e, "failed to delete tap interface");
+pub async fn delete_tap(tap: &str) -> Result<()> {
+    let out = Command::new("ip").args(["link", "show", tap]).output().await
+        .context("inspect TAP before removal")?;
+    if !out.status.success() {
+        // Interface lookup returns a nonzero status if the device is absent.
+        // Confirm by checking the kernel interface directory rather than
+        // masking permission or other ip command errors.
+        if !std::path::Path::new("/sys/class/net").join(tap).exists() { return Ok(()); }
+        bail!("could not inspect existing TAP: {}", String::from_utf8_lossy(&out.stderr));
     }
+    run_checked("ip", &["link", "delete", tap]).await
 }
 
 /// Applies nftables DNAT + forward rules for a container port forward.

@@ -13,6 +13,7 @@ hex.workspace = true
 http.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+libc.workspace = true
 ironcell-client = { path = "../ironcell-client" }
 ironcell-core = { path = "../ironcell-core" }
 rcgen.workspace = true

@@ -360,6 +360,7 @@ mod tests {
             ip_address: Some("10.77.0.10".to_string()),
             socket_path: "/run/ironcell/vms/shared-1.sock".to_string(),
             pid: Some(1234),
+            process_identity: None,
             container_count: containers,
             created_at: Utc::now(),
             last_error: None,

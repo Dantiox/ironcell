@@ -5,7 +5,9 @@ use crate::network::{create_tap, delete_tap, mac_for_cell, tap_name_for_cell};
 use anyhow::{bail, Context, Result};
 use ironcell_client::ApiClient;
 use ironcell_core::auth::hash_token;
-use ironcell_core::{CellInfo, CellState, Config, HostChecks};
+use ironcell_core::{CellInfo, CellState, Config, HostChecks, ProcessIdentity};
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::process::Command;
@@ -114,13 +116,10 @@ pub async fn start_microvm(
         .next()
         .unwrap_or("10.77.0.1");
     let tap = tap_name_for_cell(&cell.name);
-    create_tap(&cfg.network, &tap).await?;
     let mac = mac_for_cell(&cell.name);
-
     let sock = cell_socket_path(cfg, &cell.name);
-    if sock.exists() {
-        let _ = tokio::fs::remove_file(&sock).await;
-    }
+    anyhow::ensure!(!sock.exists(), "unowned VMM socket; refusing to replace");
+
 
     let token_hash = hash_token(guest_token);
     let cmdline = format!(
@@ -134,6 +133,7 @@ pub async fn start_microvm(
         .open(cell_log_path(cfg, &cell.name))
         .context("open VM console log")?;
     let err_file = log_file.try_clone()?;
+    create_tap(&cfg.network, &tap).await?;
 
     let mut cmd = Command::new(&cfg.runtime.cloud_hypervisor_bin);
     cmd.arg("--api-socket")
@@ -158,15 +158,29 @@ pub async fn start_microvm(
         .stdout(std::process::Stdio::from(log_file))
         .stderr(std::process::Stdio::from(err_file));
 
-    let child = cmd
-        .spawn()
-        .with_context(|| format!("spawn cloud-hypervisor for cell '{}'", cell.name))?;
-    let pid = child.id();
-    cell.pid = pid;
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            let _ = delete_tap(&tap).await;
+            return Err(e).context("spawn cloud-hypervisor");
+        }
+    };
+    let pid = child.id().context("VMM child has no PID")?;
+    let identity = match process_identity(pid) {
+        Ok(identity) => identity,
+        Err(e) => {
+            // Tokio owns this child directly; no stored PID lookup is used.
+            let _ = child.kill().await;
+            let _ = delete_tap(&tap).await;
+            return Err(e).context("capture VMM process identity");
+        }
+    };
+    cell.pid = Some(pid);
+    cell.process_identity = Some(identity);
     cell.state = CellState::Starting;
     cell.socket_path = sock.display().to_string();
     cell.last_error = None;
-    info!(cell = %cell.name, pid = ?pid, ip = %guest_ip, "started Cloud Hypervisor microVM");
+    info!(cell = %cell.name, pid, ip = %guest_ip, "started Cloud Hypervisor microVM");
 
     // Wait briefly for guest agent readiness.
     let agent_url = format!("http://{guest_ip}:{}", cfg.runtime.guest_agent_port);
@@ -174,10 +188,17 @@ pub async fn start_microvm(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(cfg.runtime.guest_boot_timeout_secs);
     let mut ready = false;
     while tokio::time::Instant::now() < deadline {
-        if client
-            .request::<(), serde_json::Value>("GET", "/guest/v1/health", None)
-            .await
-            .is_ok()
+        if let Some(status) = child.try_wait()? {
+            cell.pid = None;
+            cell.process_identity = None;
+            let _ = delete_tap(&tap).await;
+            let _ = tokio::fs::remove_file(&sock).await;
+            bail!("VMM exited before readiness: {status}");
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if tokio::time::timeout(remaining.min(Duration::from_secs(2)), client
+            .request::<(), serde_json::Value>("GET", "/guest/v1/health", None)).await
+            .is_ok_and(|result| result.is_ok())
         {
             ready = true;
             break;
@@ -191,7 +212,7 @@ pub async fn start_microvm(
     } else {
         cell.state = CellState::Degraded;
         cell.last_error = Some(format!(
-            "VM spawned (pid={pid:?}) but guest agent did not respond within {}s; inspect {}",
+            "VM spawned (pid={pid}) but guest agent did not respond within {}s; inspect {}",
             cfg.runtime.guest_boot_timeout_secs,
             cell_log_path(cfg, &cell.name).display()
         ));
@@ -201,31 +222,127 @@ pub async fn start_microvm(
     Ok(())
 }
 
-/// Gracefully stops a Cloud Hypervisor microVM via `ch-remote` (fallback SIGTERM).
-pub async fn stop_microvm(cfg: &Config, cell: &mut CellInfo) {
-    let sock = Path::new(&cell.socket_path);
-    if sock.exists() && cfg.runtime.ch_remote_bin.exists() {
-        let _ = Command::new(&cfg.runtime.ch_remote_bin)
-            .args(["--api-socket", &cell.socket_path, "shutdown"])
-            .output()
-            .await;
-        tokio::time::sleep(Duration::from_millis(600)).await;
+fn process_identity(pid: u32) -> io::Result<ProcessIdentity> {
+    let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim().to_owned();
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    // The comm field may contain spaces and parentheses; field 3 follows the
+    // final closing parenthesis, and starttime is field 22.
+    let start_ticks = stat.rsplit_once(')').and_then(|(_, tail)| tail.split_whitespace().nth(19))
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid process stat"))?;
+    Ok(ProcessIdentity { boot_id, start_ticks })
+}
+
+fn open_owned_process(pid: u32, expected: &ProcessIdentity) -> Result<Option<OwnedFd>> {
+    anyhow::ensure!(pid > 1 && pid <= i32::MAX as u32, "invalid VMM process ID");
+    // Open a stable kernel process handle before checking identity. The
+    // signal below always targets that handle, never a recycled numeric PID.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+    if fd < 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) { return Ok(None); }
+        return Err(err).context("open VMM pidfd");
     }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+    let observed = match process_identity(pid) {
+        Ok(identity) => identity,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).context("verify VMM process identity"),
+    };
+    anyhow::ensure!(&observed == expected, "persisted VMM process identity does not match; refusing to signal");
+    Ok(Some(fd))
+}
+
+fn pidfd_exited(fd: &OwnedFd) -> io::Result<bool> {
+    let mut entry = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    let rc = unsafe { libc::poll(&mut entry, 1, 0) };
+    if rc < 0 { return Err(io::Error::last_os_error()); }
+    if entry.revents & libc::POLLNVAL != 0 { return Err(io::Error::other("invalid pidfd")); }
+    Ok(rc > 0 && entry.revents & (libc::POLLIN | libc::POLLHUP) != 0)
+}
+
+fn signal_pidfd(fd: &OwnedFd, signal: libc::c_int) -> io::Result<()> {
+    let rc = unsafe { libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), signal, std::ptr::null::<libc::siginfo_t>(), 0) };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ESRCH) { return Err(err); }
+    }
+    Ok(())
+}
+
+async fn wait_exited(fd: &OwnedFd, timeout: Duration) -> Result<bool> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if pidfd_exited(fd)? { return Ok(true); }
+        if tokio::time::Instant::now() >= deadline { return Ok(false); }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Stop only the VMM whose boot ID/start time was captured at launch. Never
+/// remove runtime resources or claim success until the verified process exits.
+pub async fn stop_microvm(cfg: &Config, cell: &mut CellInfo) -> Result<()> {
+    let sock = cell_socket_path(cfg, &cell.name);
+    anyhow::ensure!(Path::new(&cell.socket_path) == sock, "unexpected VMM socket path");
     if let Some(pid) = cell.pid {
-        let _ = Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .output()
-            .await;
+        let expected = cell.process_identity.as_ref().context("legacy VMM lacks process identity; operator reconciliation required")?;
+        if let Some(fd) = open_owned_process(pid, expected)? {
+            if !pidfd_exited(&fd)? && sock.exists() && cfg.runtime.ch_remote_bin.exists() {
+                let mut cmd = Command::new(&cfg.runtime.ch_remote_bin);
+                cmd.args(["--api-socket", &cell.socket_path, "shutdown"]).kill_on_drop(true);
+                let _ = tokio::time::timeout(Duration::from_secs(3), cmd.output()).await;
+            }
+            if !wait_exited(&fd, Duration::from_secs(5)).await? {
+                signal_pidfd(&fd, libc::SIGTERM)?;
+                anyhow::ensure!(wait_exited(&fd, Duration::from_secs(5)).await?, "verified VMM did not exit; operator intervention required");
+            }
+        }
+    } else {
+        anyhow::ensure!(!sock.exists(), "unowned VMM socket; refusing cleanup");
+        let tap = tap_name_for_cell(&cell.name);
+        anyhow::ensure!(!Path::new("/sys/class/net").join(&tap).exists(), "unowned TAP; refusing cleanup");
+        cell.state = CellState::Stopped;
+        return Ok(());
     }
     let tap = tap_name_for_cell(&cell.name);
-    delete_tap(&tap).await;
-    let _ = tokio::fs::remove_file(sock).await;
+    delete_tap(&tap).await?;
+    match tokio::fs::remove_file(&sock).await {
+        Ok(()) => {},
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {},
+        Err(e) => return Err(e).context("remove VMM socket"),
+    }
     cell.pid = None;
+    cell.process_identity = None;
     cell.state = CellState::Stopped;
+    Ok(())
 }
 
 /// Cleans up per-cell persistent disk directory when deleting a cell.
-pub async fn delete_cell_storage(cfg: &Config, name: &str) {
+pub async fn delete_cell_storage(cfg: &Config, name: &str) -> Result<()> {
     let vm_dir = cfg.state_dir.join("vms").join(name);
-    let _ = tokio::fs::remove_dir_all(vm_dir).await;
+    match tokio::fs::remove_dir_all(vm_dir).await {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).context("remove cell storage"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn stale_process_identity_is_rejected_without_signaling() {
+        let mut child = Command::new("sleep").arg("60").kill_on_drop(true).spawn().unwrap();
+        let pid = child.id().unwrap();
+        let actual = process_identity(pid).unwrap();
+        let mut stale = actual.clone();
+        stale.start_ticks = stale.start_ticks.saturating_add(1);
+        assert!(open_owned_process(pid, &stale).is_err());
+        assert!(child.try_wait().unwrap().is_none());
+        let fd = open_owned_process(pid, &actual).unwrap().unwrap();
+        assert!(!pidfd_exited(&fd).unwrap());
+        signal_pidfd(&fd, libc::SIGTERM).unwrap();
+        assert!(wait_exited(&fd, Duration::from_secs(2)).await.unwrap());
+        child.wait().await.unwrap();
+    }
 }

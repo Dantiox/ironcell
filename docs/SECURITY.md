@@ -30,6 +30,12 @@ The guest readiness endpoint also requires its bearer credential.
 
 Remote HTTPS is disabled in fresh defaults; explicitly enable it on a trusted
 management address. Existing configured listeners are not silently changed.
+A VMM created on the development branch records Linux boot ID and process
+start time; stop uses a pidfd rather than a numeric PID. A legacy running cell
+without process identity or stale runtime resources requires operator
+reconciliation before stop/start. The system does not yet automatically
+reconcile surviving VMMs across daemon restart.
+
 Malformed persisted token hashes or partial certificate identities stop startup
 rather than replacing operator trust. Remote connection and per-IP rate-state
 limits provide bounded admission, not full DoS protection.

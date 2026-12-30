@@ -23,6 +23,13 @@ pub enum CellState {
     Degraded,
 }
 
+/// Linux process identity across daemon restarts; a PID alone is not safe.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub boot_id: String,
+    pub start_ticks: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CellInfo {
     pub name: String,
@@ -35,6 +42,8 @@ pub struct CellInfo {
     pub ip_address: Option<String>,
     pub socket_path: String,
     pub pid: Option<u32>,
+    #[serde(default)]
+    pub process_identity: Option<ProcessIdentity>,
     pub container_count: usize,
     pub created_at: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]

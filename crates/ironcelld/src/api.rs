@@ -444,7 +444,9 @@ async fn stop_cell(
         };
         c
     };
-    stop_microvm(&state.cfg, &mut cell).await;
+    if let Err(e) = stop_microvm(&state.cfg, &mut cell).await {
+        return json_err(StatusCode::CONFLICT, &e.to_string(), &meta.request_id);
+    }
     {
         let mut store = state.store.write().await;
         store.cells.insert(name.clone(), cell.clone());
@@ -481,11 +483,21 @@ async fn delete_cell(
             .collect();
         (c, rules)
     };
+    if let Err(e) = stop_microvm(&state.cfg, &mut cell).await {
+        return json_err(StatusCode::CONFLICT, &e.to_string(), &meta.request_id);
+    }
     for r in &rules_to_remove {
         remove_port_forward(&state.cfg.network, r).await;
     }
-    stop_microvm(&state.cfg, &mut cell).await;
-    delete_cell_storage(&state.cfg, &name).await;
+    if let Err(e) = delete_cell_storage(&state.cfg, &name).await {
+        // Keep metadata, credentials and observed stop state if disk cleanup
+        // fails, so a later repair/retry does not operate on a phantom cell.
+        state.store.write().await.cells.insert(name.clone(), cell);
+        if let Err(save_error) = state.save_state().await {
+            return json_err(StatusCode::SERVICE_UNAVAILABLE, &save_error, &meta.request_id);
+        }
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string(), &meta.request_id);
+    }
     {
         let mut store = state.store.write().await;
         store.cells.remove(&name);
@@ -987,6 +999,7 @@ async fn ensure_cell_exists_and_start(
             ip_address: Some(ip),
             socket_path: state.cfg.runtime.run_dir.join(format!("{name}.sock")).display().to_string(),
             pid: None,
+            process_identity: None,
             container_count: 0,
             created_at: Utc::now(),
             last_error: None,

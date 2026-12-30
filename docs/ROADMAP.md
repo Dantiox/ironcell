@@ -81,7 +81,7 @@ These are release blockers. Prioritize a correct single node over multi-node or 
 
 ### Implementation evidence (development branch)
 
-- IC-01 partial: versioned legacy-compatible JSON, private atomic fsync/rename, malformed/unknown schema refusal, mutation serialization, fail-closed persistence error and duplicate VMM start guard. Durable operation journal, service ownership and reconciliation still open.
+- IC-01 partial: versioned legacy-compatible JSON, private atomic fsync/rename, malformed/unknown schema refusal, mutation serialization, fail-closed persistence error and duplicate VMM start guard. VMM shutdown uses persisted boot ID/start time and Linux pidfd; stale identity refusal tested against a disposable child. Durable operation journal, per-cell service ownership and reconciliation still open.
 - IC-03 partial: fresh remote management disabled, bounded TCP connection and rate-source admission, durable private credential writes and explicit malformed identity recovery. Role-scoped identities and mTLS still open.
 - IC-04/06 partial: host/guest admission validation, explicit rejection of unimplemented privilege/device/network/volume fields, policy-before-colocation, existing-cell resource checks, default CPU/RAM arguments and authenticated guest readiness. Real cgroup, network and lifecycle acceptance still open.
 

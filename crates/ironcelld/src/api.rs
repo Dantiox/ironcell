@@ -428,6 +428,8 @@ pub fn build_router(state: AppState, is_unix: bool) -> Router {
         .route("/v1/catalog/uptime-kuma/apply", post(stack_plan::catalog_apply))
         .route("/v1/catalog/public/search", get(public_hub::search))
         .route("/v1/catalog/public/resolve", get(public_hub::resolve))
+        .route("/v1/catalog/public/plan", post(stack_plan::public_preview))
+        .route("/v1/catalog/public/apply", post(stack_plan::public_apply))
         .route("/v1/containers/{name}/stop", post(stop_container))
         .route("/v1/containers/{name}", delete(delete_container))
         .route("/v1/containers/{name}/logs", get(container_logs))
@@ -555,7 +557,7 @@ async fn auth_and_ratelimit(
     // sensitive, so it is never put into the URL. It does not enter the
     // mutation lock or maintenance gate.
     let preview = *req.method() == axum::http::Method::POST &&
-        req.extensions().get::<MatchedPath>().is_some_and(|p| matches!(p.as_str(), "/v1/containers/plan" | "/v1/catalog/uptime-kuma/plan"));
+        req.extensions().get::<MatchedPath>().is_some_and(|p| matches!(p.as_str(), "/v1/containers/plan" | "/v1/catalog/uptime-kuma/plan" | "/v1/catalog/public/plan"));
     let mutation = !preview && !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD);
     let required = req.extensions().get::<MatchedPath>()
         .and_then(|path| required_role(req.method(), path.as_str()));
@@ -1942,6 +1944,147 @@ mod persistence_tests {
         assert!(!public_hub::verify_resolution_ticket(&actor_b, "library/ironcell-fixture", "test", &digest, ta));
         assert!(!a.to_string().contains(&actor_a) && !b.to_string().contains(&actor_b));
         assert_eq!(serde_json::to_vec(&*state.store.read().await).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn public_catalog_ticket_domain_and_fresh_create_guards() {
+        use ironcell_core::{catalog::PublicCatalogRequest, stack_plan::{PlanAction, StackPlan}};
+        let dir = TestDir::new();
+        let mut state = fixture_state(&dir);
+        Arc::make_mut(&mut state.cfg).runtime.run_dir = dir.0.join("fixture-run");
+        let app = build_router(state.clone(), false);
+        let (_, viewer) = issue_scoped(app.clone(), "fixture", "viewer", 3600).await;
+        let (op_id, operator) = issue_scoped(app.clone(), "fixture", "operator", 3600).await;
+        let repository = "library/busybox";
+        let tag = "1.36.1";
+        let manifest_digest = format!("sha256:{}", "a".repeat(64));
+        let ticket = public_hub::fixture_resolution_ticket("bearer-admin", repository, tag, &manifest_digest);
+        let body = serde_json::json!({"repository":repository,"tag":tag,"manifest_digest":manifest_digest,
+            "resolution_ticket":ticket,"name":"public-test","user_mode":"non_root_default",
+            "port":null,"publish_acknowledged":false});
+        let preview_path = "/v1/catalog/public/plan";
+        let apply_path = "/v1/catalog/public/apply";
+        async fn plan(app: Router, path: &str, body: &serde_json::Value, actor: &str) -> StackPlan {
+            let response = call(app, "POST", path, Some(actor), &body.to_string()).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            let bytes = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            if let Some(ticket) = body["resolution_ticket"].as_str() { assert!(!text.contains(ticket)); }
+            assert!(!text.contains("resolution_ticket"));
+            serde_json::from_slice(&bytes).unwrap()
+        }
+        let initial = serde_json::to_vec(&*state.store.read().await).unwrap();
+        assert_eq!(call(app.clone(), "POST", preview_path, None, &body.to_string()).await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(call(app.clone(), "POST", preview_path, Some(&viewer), &body.to_string()).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(call(app.clone(), "POST", preview_path, Some(&operator), &body.to_string()).await.status(), StatusCode::CONFLICT);
+        let mut op_body = body.clone();
+        op_body["resolution_ticket"] = serde_json::json!(public_hub::fixture_resolution_ticket(&format!("credential:{op_id}"), repository, tag, &manifest_digest));
+        assert_eq!(plan(app.clone(), preview_path, &op_body, &operator).await.entries[0].action, PlanAction::Create);
+        for (key, changed, status) in [
+            ("resolution_ticket", serde_json::json!("wrong"), StatusCode::CONFLICT),
+            ("repository", serde_json::json!("library/alpine"), StatusCode::CONFLICT),
+            ("tag", serde_json::json!("latest"), StatusCode::CONFLICT),
+            ("manifest_digest", serde_json::json!(format!("sha256:{}", "b".repeat(64))), StatusCode::CONFLICT),
+            ("image", serde_json::json!("alpine"), StatusCode::BAD_REQUEST),
+            ("cap_add", serde_json::json!(["NET_BIND_SERVICE"]), StatusCode::BAD_REQUEST),
+            ("volumes", serde_json::json!(["data:/data"]), StatusCode::BAD_REQUEST),
+            ("publish_acknowledged", serde_json::json!(true), StatusCode::BAD_REQUEST),
+            ("user_mode", serde_json::json!("root"), StatusCode::BAD_REQUEST),
+        ] {
+            let mut bad = body.clone(); bad[key] = changed;
+            let response = call(app.clone(), "POST", preview_path, Some("fixture"), &bad.to_string()).await;
+            assert_eq!(response.status(), status, "{key}");
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
+        let fresh = plan(app.clone(), preview_path, &body, "fixture").await;
+        assert_eq!(fresh.entries[0].action, PlanAction::Create);
+        assert_eq!(fresh.entries[0].creates_cell, Some(true));
+        assert_eq!(fresh.entries[0].proposed_cell.as_deref(), Some("iso-public-test"));
+        let digest = fresh.plan_digest.unwrap();
+        let mut apply = body.clone();
+        apply["plan_digest"] = serde_json::json!(digest);
+        assert_eq!(call(app.clone(), "POST", apply_path, Some(&viewer), &apply.to_string()).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(call(app.clone(), "POST", apply_path, Some(&operator), &apply.to_string()).await.status(), StatusCode::CONFLICT);
+        for (key, value) in [("user_mode", serde_json::json!("image_user_acknowledged")), ("name", serde_json::json!("different"))] {
+            let mut changed = apply.clone(); changed[key] = value;
+            assert_eq!(call(app.clone(), "POST", apply_path, Some("fixture"), &changed.to_string()).await.status(), StatusCode::CONFLICT);
+        }
+        let mut changed = apply.clone();
+        changed["port"] = serde_json::json!({"host_port":18080,"container_port":8080,"protocol":"tcp"});
+        changed["publish_acknowledged"] = serde_json::json!(true);
+        assert_eq!(call(app.clone(), "POST", apply_path, Some("fixture"), &changed.to_string()).await.status(), StatusCode::CONFLICT);
+        changed.as_object_mut().unwrap().remove("plan_digest");
+        assert_ne!(plan(app.clone(), preview_path, &changed, "fixture").await.plan_digest.as_deref(), Some(digest.as_str()));
+        let workload = serde_json::from_value::<PublicCatalogRequest>(body.clone()).unwrap().workload().unwrap();
+        let generic = serde_json::json!({"containers":[workload.clone()]});
+        let generic_plan = plan(app.clone(), "/v1/containers/plan", &generic, "fixture").await;
+        let mut foreign = body.clone(); foreign["plan_digest"] = serde_json::json!(generic_plan.plan_digest);
+        assert_eq!(call(app.clone(), "POST", apply_path, Some("fixture"), &foreign.to_string()).await.status(), StatusCode::CONFLICT);
+        let foreign = serde_json::json!({"containers":[workload],"plan_digest":digest});
+        assert_eq!(call(app.clone(), "POST", "/v1/containers/apply", Some("fixture"), &foreign.to_string()).await.status(), StatusCode::CONFLICT);
+        let orphan = state.cfg.state_dir.join("vms/iso-public-test");
+        std::fs::create_dir_all(&orphan).unwrap();
+        std::fs::write(orphan.join("rootfs.ext4"), b"retained").unwrap();
+        assert_eq!(call(app.clone(), "POST", apply_path, Some("fixture"), &apply.to_string()).await.status(), StatusCode::CONFLICT);
+        let blocked = plan(app, preview_path, &body, "fixture").await;
+        assert_eq!(blocked.entries[0].action, PlanAction::Conflict);
+        assert!(blocked.plan_digest.is_none());
+        assert_eq!(std::fs::read(orphan.join("rootfs.ext4")).unwrap(), b"retained");
+        assert_eq!(serde_json::to_vec(&*state.store.read().await).unwrap(), initial);
+        assert!(!state.cfg.runtime.run_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn public_catalog_exact_apply_attempt_is_typed_and_consumed_without_guest_assets() {
+        use ironcell_core::stack_plan::{ApplyAction, CheckedStackApply, StackPlan};
+        let dir = TestDir::new();
+        let mut state = fixture_state(&dir);
+        let cfg = Arc::make_mut(&mut state.cfg);
+        cfg.runtime.guest_kernel = dir.0.join("missing-kernel");
+        cfg.runtime.guest_rootfs = dir.0.join("missing-rootfs");
+        cfg.runtime.run_dir = dir.0.join("fixture-run");
+        let app = build_router(state.clone(), false);
+        let repository = "library/busybox";
+        let tag = "1.36.1";
+        let manifest_digest = format!("sha256:{}", "a".repeat(64));
+        let ticket = public_hub::fixture_resolution_ticket("bearer-admin", repository, tag, &manifest_digest);
+        let body = serde_json::json!({"repository":repository,"tag":tag,"manifest_digest":manifest_digest,
+            "resolution_ticket":ticket,"name":"public-test","user_mode":"non_root_default",
+            "port":null,"publish_acknowledged":false});
+        let mut accepted = None;
+        // The global per-process apply epoch may be advanced by other
+        // parallel router unit tests. Only if the attempt was rejected *before*
+        // execution, acquire a fresh fixture plan. No production auto-retry.
+        for _ in 0..4 {
+            let response = call(app.clone(), "POST", "/v1/catalog/public/plan", Some("fixture"), &body.to_string()).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let plan: StackPlan = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+            let mut apply = body.clone();
+            apply["plan_digest"] = serde_json::json!(plan.plan_digest.unwrap());
+            let response = call(app.clone(), "POST", "/v1/catalog/public/apply", Some("fixture"), &apply.to_string()).await;
+            if response.status() == StatusCode::CONFLICT {
+                assert!(state.store.read().await.cells.is_empty());
+                continue;
+            }
+            assert_eq!(response.status(), StatusCode::OK);
+            let report: CheckedStackApply = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+            assert!(!report.complete && !report.live_guest_checked);
+            assert_eq!(report.entries.len(), 1);
+            assert_eq!(report.entries[0].action, ApplyAction::Failed);
+            assert_eq!(report.entries[0].reason, "deployment_failed_or_uncertain");
+            assert!(report.entries[0].registered_cell.is_none());
+            accepted = Some(apply);
+            break;
+        }
+        let apply = accepted.expect("a fresh public catalog fixture attempted its exact reviewed plan");
+        let store = state.store.read().await;
+        assert_eq!(store.cells.len(), 1);
+        assert!(store.cells.contains_key("iso-public-test"));
+        assert!(store.containers.is_empty() && store.pending_deployments.is_empty() && store.port_forwards.is_empty());
+        drop(store);
+        assert!(!state.cfg.runtime.run_dir.exists());
+        assert_eq!(call(app, "POST", "/v1/catalog/public/apply", Some("fixture"), &apply.to_string()).await.status(), StatusCode::CONFLICT);
     }
 
     #[tokio::test]

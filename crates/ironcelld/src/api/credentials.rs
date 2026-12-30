@@ -91,6 +91,8 @@ pub(super) fn required_role(method: &Method, matched_path: &str) -> Option<Role>
             | "/v1/containers/apply"
             | "/v1/catalog/uptime-kuma/plan"
             | "/v1/catalog/uptime-kuma/apply"
+            | "/v1/catalog/public/plan"
+            | "/v1/catalog/public/apply"
             | "/v1/containers/{name}/stop",
         ) => Some(Operator),
         (

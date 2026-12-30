@@ -15,7 +15,7 @@ use ironcell_core::{
     AuditEvent, AuditOutcome, BatchDeployRequest, CellInfo, CellState, Config, ContainerInfo,
     DeployContainerRequest, PortForwardRule,
     capacity::CellAllocation,
-    catalog::{KumaCatalogApply, KumaCatalogRequest},
+    catalog::{KumaCatalogApply, KumaCatalogRequest, PublicCatalogApply, PublicCatalogRequest},
     placement::decide_placement_with_reuse_filter,
     stack_plan::{
         ApplyAction, ApplyEntry, CheckedStackApply, CheckedStackApplyRequest, PlanAction,
@@ -92,6 +92,16 @@ impl Write for BoundedMac {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PlanPurpose<'a> {
+    Stack,
+    Kuma,
+    Public(&'a PublicCatalogRequest),
+}
+impl PlanPurpose<'_> {
+    fn is_catalog(self) -> bool { !matches!(self, Self::Stack) }
+}
+
 fn fingerprint(
     key: &ring::hmac::Key,
     actor: &str,
@@ -99,7 +109,7 @@ fn fingerprint(
     cfg: &Config,
     store: &PersistedState,
     conditions: (bool, bool, u64),
-    catalog: bool,
+    purpose: PlanPurpose<'_>,
 ) -> Option<String> {
     let mut mac = BoundedMac {
         ctx: ring::hmac::Context::with_key(key),
@@ -111,7 +121,12 @@ fn fingerprint(
     serde_json::to_writer(
         &mut mac,
         &(
-            if catalog { "ironcell.catalog.uptime-kuma.v1" } else { "ironcell.checked-stack.v1" },
+            match purpose {
+                PlanPurpose::Stack => "ironcell.checked-stack.v1",
+                PlanPurpose::Kuma => "ironcell.catalog.uptime-kuma.v1",
+                PlanPurpose::Public(_) => "ironcell.catalog.public.v1",
+            },
+            match purpose { PlanPurpose::Public(descriptor) => Some(descriptor), _ => None },
             actor,
             body,
             cfg,
@@ -266,7 +281,7 @@ async fn current_plan(
     state: &AppState,
     actor: &str,
     items: &[DeployContainerRequest],
-    catalog: bool,
+    purpose: PlanPurpose<'_>,
 ) -> Option<StackPlan> {
     let maintenance_enabled = state.maintenance.read().await.enabled();
     let persistence_healthy = !state.persistence_failed.load(Ordering::Acquire);
@@ -286,7 +301,7 @@ async fn current_plan(
                 persistence_healthy,
                 APPLY_EPOCH.load(Ordering::Acquire),
             ),
-            catalog,
+            purpose,
         )
     });
     let entries = projected_entries(&state.cfg, &mut projected, items);
@@ -333,7 +348,7 @@ pub(super) async fn preview(State(state): State<AppState>, req: Request) -> Resp
             &meta.request_id,
         );
     }
-    let Some(plan) = current_plan(&state, &meta.actor, &body.containers, false).await else {
+    let Some(plan) = current_plan(&state, &meta.actor, &body.containers, PlanPurpose::Stack).await else {
         return json_err(
             StatusCode::SERVICE_UNAVAILABLE,
             "registered inventory exceeds bounded stack preview",
@@ -378,19 +393,8 @@ async fn read_catalog_body(state: &AppState, req: Request) -> Option<axum::body:
     ).await.ok()?.ok()
 }
 
-pub(super) async fn catalog_preview(State(state): State<AppState>, req: Request) -> Response {
-    let meta = meta_of(req.extensions());
-    let Some(body) = read_catalog_body(&state, req).await
-        .and_then(|b| parse_strict::<KumaCatalogRequest>(&b)) else {
-        return json_err(StatusCode::BAD_REQUEST, "invalid catalog request; values omitted", &meta.request_id);
-    };
-    let Ok(workload) = body.workload() else {
-        return json_err(StatusCode::BAD_REQUEST, "invalid catalog name or host port", &meta.request_id);
-    };
-    let Some(mut plan) = current_plan(&state, &meta.actor, &[workload], true).await else {
-        return json_err(StatusCode::SERVICE_UNAVAILABLE, "registered inventory exceeds bounded catalog preview", &meta.request_id);
-    };
-    if !catalog_fresh(&state, &plan, &body.name) {
+fn catalog_plan_response(state: &AppState, mut plan: StackPlan, name: &str) -> Response {
+    if !catalog_fresh(state, &plan, name) {
         plan.plan_digest = None;
         if let Some(entry) = plan.entries.first_mut().filter(|e| matches!(e.action, PlanAction::Create | PlanAction::Match)) {
             entry.action = PlanAction::Conflict;
@@ -401,6 +405,43 @@ pub(super) async fn catalog_preview(State(state): State<AppState>, req: Request)
         plan.plan_digest = None;
     }
     private_json(plan)
+}
+
+pub(super) async fn catalog_preview(State(state): State<AppState>, req: Request) -> Response {
+    let meta = meta_of(req.extensions());
+    let Some(body) = read_catalog_body(&state, req).await
+        .and_then(|b| parse_strict::<KumaCatalogRequest>(&b)) else {
+        return json_err(StatusCode::BAD_REQUEST, "invalid catalog request; values omitted", &meta.request_id);
+    };
+    let Ok(workload) = body.workload() else {
+        return json_err(StatusCode::BAD_REQUEST, "invalid catalog name or host port", &meta.request_id);
+    };
+    let Some(plan) = current_plan(&state, &meta.actor, &[workload], PlanPurpose::Kuma).await else {
+        return json_err(StatusCode::SERVICE_UNAVAILABLE, "registered inventory exceeds bounded catalog preview", &meta.request_id);
+    };
+    catalog_plan_response(&state, plan, &body.name)
+}
+
+fn public_ticket_valid(actor: &str, body: &PublicCatalogRequest) -> bool {
+    super::public_hub::verify_resolution_ticket(actor, &body.repository, &body.tag, &body.manifest_digest, &body.resolution_ticket)
+}
+
+pub(super) async fn public_preview(State(state): State<AppState>, req: Request) -> Response {
+    let meta = meta_of(req.extensions());
+    let Some(body) = read_catalog_body(&state, req).await
+        .and_then(|b| parse_strict::<PublicCatalogRequest>(&b)) else {
+        return json_err(StatusCode::BAD_REQUEST, "invalid public catalog request; values omitted", &meta.request_id);
+    };
+    let Ok(workload) = body.workload() else {
+        return json_err(StatusCode::BAD_REQUEST, "invalid public image or workload descriptor", &meta.request_id);
+    };
+    if !public_ticket_valid(&meta.actor, &body) {
+        return json_err(StatusCode::CONFLICT, "public registry resolution expired or mismatched; resolve again", &meta.request_id);
+    }
+    let Some(plan) = current_plan(&state, &meta.actor, &[workload], PlanPurpose::Public(&body)).await else {
+        return json_err(StatusCode::SERVICE_UNAVAILABLE, "registered inventory exceeds bounded catalog preview", &meta.request_id);
+    };
+    catalog_plan_response(&state, plan, &body.name)
 }
 
 fn same_decision(expected: &PlanEntry, actual: &PlanEntry) -> bool {
@@ -569,7 +610,7 @@ pub(super) async fn apply(State(state): State<AppState>, req: Request) -> Respon
             &meta.request_id,
         );
     };
-    apply_checked_request(&state, &meta, body, false).await
+    apply_checked_request(&state, &meta, body, PlanPurpose::Stack).await
 }
 
 pub(super) async fn catalog_apply(State(state): State<AppState>, req: Request) -> Response {
@@ -583,10 +624,28 @@ pub(super) async fn catalog_apply(State(state): State<AppState>, req: Request) -
     };
     apply_checked_request(&state, &meta, CheckedStackApplyRequest {
         plan_digest: body.plan_digest, containers: vec![workload],
-    }, true).await
+    }, PlanPurpose::Kuma).await
 }
 
-async fn apply_checked_request(state: &AppState, meta: &RequestMeta, body: CheckedStackApplyRequest, catalog: bool) -> Response {
+pub(super) async fn public_apply(State(state): State<AppState>, req: Request) -> Response {
+    let meta = meta_of(req.extensions());
+    let Some(body) = read_catalog_body(&state, req).await
+        .and_then(|b| parse_strict::<PublicCatalogApply>(&b)) else {
+        return json_err(StatusCode::BAD_REQUEST, "invalid public catalog apply request; values omitted", &meta.request_id);
+    };
+    let (body, plan_digest) = body.into_request();
+    let Ok(workload) = body.workload() else {
+        return json_err(StatusCode::BAD_REQUEST, "invalid public image or workload descriptor", &meta.request_id);
+    };
+    if !public_ticket_valid(&meta.actor, &body) {
+        return json_err(StatusCode::CONFLICT, "public registry resolution expired or mismatched; resolve again", &meta.request_id);
+    }
+    apply_checked_request(&state, &meta, CheckedStackApplyRequest {
+        plan_digest, containers: vec![workload],
+    }, PlanPurpose::Public(&body)).await
+}
+
+async fn apply_checked_request(state: &AppState, meta: &RequestMeta, body: CheckedStackApplyRequest, purpose: PlanPurpose<'_>) -> Response {
     if !valid_digest(&body.plan_digest) || !valid_manifest(&body.containers) {
         return json_err(
             StatusCode::BAD_REQUEST,
@@ -594,7 +653,7 @@ async fn apply_checked_request(state: &AppState, meta: &RequestMeta, body: Check
             &meta.request_id,
         );
     }
-    let Some(plan) = current_plan(state, &meta.actor, &body.containers, catalog).await else {
+    let Some(plan) = current_plan(state, &meta.actor, &body.containers, purpose).await else {
         return json_err(
             StatusCode::SERVICE_UNAVAILABLE,
             "registered inventory exceeds bounded checked apply",
@@ -609,9 +668,10 @@ async fn apply_checked_request(state: &AppState, meta: &RequestMeta, body: Check
         );
     };
     if !equal_digest(digest, &body.plan_digest)
+        || matches!(purpose, PlanPurpose::Public(descriptor) if !public_ticket_valid(&meta.actor, descriptor))
         || plan.maintenance_enabled
         || !plan.persistence_healthy
-        || catalog && !catalog_fresh(state, &plan, &body.containers[0].name)
+        || purpose.is_catalog() && !catalog_fresh(state, &plan, &body.containers[0].name)
         || plan
             .entries
             .iter()
@@ -961,6 +1021,37 @@ fn classify_checked(
 mod checked_tests {
     use super::*;
     #[test]
+    fn public_plan_domain_binds_ticket_tag_user_and_port() {
+        use ironcell_core::catalog::{PublicUserMode, PublicCatalogPort, PublicPortProtocol};
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &[1; 32]);
+        let cfg = Config::default();
+        let store = PersistedState::default();
+        let descriptor = PublicCatalogRequest {
+            repository: "library/busybox".into(), tag: "1.36.1".into(),
+            manifest_digest: format!("sha256:{}", "a".repeat(64)), resolution_ticket: "fixture".into(),
+            name: "test".into(), user_mode: PublicUserMode::NonRootDefault, port: None, publish_acknowledged: false,
+        };
+        let request = descriptor.workload().unwrap();
+        let fingerprint_for = |body: &PublicCatalogRequest| fingerprint(&key, "actor", &[body.workload().unwrap()], &cfg, &store, (false, true, 0), PlanPurpose::Public(body)).unwrap();
+        let original = fingerprint_for(&descriptor);
+        assert_ne!(original, fingerprint(&key, "actor", std::slice::from_ref(&request), &cfg, &store, (false, true, 0), PlanPurpose::Stack).unwrap());
+        assert_ne!(original, fingerprint(&key, "actor", &[request], &cfg, &store, (false, true, 0), PlanPurpose::Kuma).unwrap());
+        let mut changed = descriptor.clone();
+        changed.resolution_ticket = "other".into();
+        assert_ne!(original, fingerprint_for(&changed));
+        changed = descriptor.clone();
+        changed.tag = "stable".into();
+        assert_ne!(original, fingerprint_for(&changed));
+        changed = descriptor.clone();
+        changed.user_mode = PublicUserMode::ImageUserAcknowledged;
+        assert_ne!(original, fingerprint_for(&changed));
+        changed = descriptor;
+        changed.port = Some(PublicCatalogPort {host_port: 18080, container_port: 8080, protocol: PublicPortProtocol::Tcp});
+        changed.publish_acknowledged = true;
+        assert_ne!(original, fingerprint_for(&changed));
+    }
+
+    #[test]
     fn keyed_fingerprint_changes_with_actor_epoch_request_and_restart_key() {
         let first = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &[1; 32]);
         let second = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &[2; 32]);
@@ -975,7 +1066,7 @@ mod checked_tests {
             &cfg,
             &store,
             conditions,
-            false,
+            PlanPurpose::Stack,
         )
         .unwrap();
         assert_eq!(
@@ -987,7 +1078,7 @@ mod checked_tests {
                 &cfg,
                 &store,
                 conditions,
-                false,
+                PlanPurpose::Stack,
             )
             .unwrap()
         );
@@ -1000,7 +1091,7 @@ mod checked_tests {
                 &cfg,
                 &store,
                 conditions,
-                false,
+                PlanPurpose::Stack,
             )
             .unwrap()
         );
@@ -1013,7 +1104,7 @@ mod checked_tests {
                 &cfg,
                 &store,
                 conditions,
-                false,
+                PlanPurpose::Stack,
             )
             .unwrap()
         );
@@ -1026,7 +1117,7 @@ mod checked_tests {
                 &cfg,
                 &store,
                 (false, true, 1),
-                false,
+                PlanPurpose::Stack,
             )
             .unwrap()
         );
@@ -1043,7 +1134,7 @@ mod checked_tests {
                 &cfg,
                 &store,
                 conditions,
-                false,
+                PlanPurpose::Stack,
             )
             .unwrap()
         );

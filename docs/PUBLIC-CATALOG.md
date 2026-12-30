@@ -23,8 +23,13 @@ It returns the reported child digest and canonical `docker.io/NAMESPACE/REPOSITO
 reference, not the mutable tag or multi-platform index digest. The digest is
 from provider metadata only: IronCell has not fetched or independently hashed
 the manifest bytes, its layers, or verified a publisher signature.
-Each resolution also returns a five-minute opaque, actor-bound node resolution\nticket. It binds the exact canonical repository, tag and reported digest; it\nis issued after shared cache reads, never cached or logged, and is invalidated\nwhen the daemon restarts. It is not a bearer credential or publisher signature.\nUse an explicitly reviewed workload flow for an eventual deployment; normal
-guest registry trust and workload admission still apply.
+Each resolution also returns a five-minute opaque, actor-bound node resolution
+ticket. It binds the exact canonical repository, tag and reported digest; it
+is issued after shared cache reads, never cached or logged, and is invalidated
+when the daemon restarts. It is not a bearer credential or publisher signature.
+Normal guest registry trust and workload admission still apply. The
+ticket is ephemeral and scoped to the currently authenticated actor;
+copying a reference must not copy this ticket.
 
 Requests use only `hub.docker.com:443` with OS CA validation and the
 hostname verified through TLS. No caller-supplied host, bearer, cookie,
@@ -45,3 +50,70 @@ private infrastructure information. The daemon sends no IronCell management
 bearer or configured registry credentials. This feature is independent of
 the existing curated preset and no automatic deployment is performed.
 
+
+
+## Checked installation of an exact public image
+
+This is a distinct, generic public-image path, not a curated application
+template. It does not claim that a discovered image can actually run,
+that setup is complete, or that its image is trusted. The safer fixed
+default uses UID:GID 1000:1000, one vCPU, 512 MiB RAM, a new dedicated
+isolated sensitive cell, and no added Linux capabilities, host publication,
+volumes, environment, commands, secrets, host sockets or devices.
+
+An Operator or Admin may explicitly preview a fresh install using the
+five-minute ticket returned by their own resolved tag. For example, the
+request to POST /v1/catalog/public/plan has this shape (placeholder
+digest/ticket cannot authorize an actual request):
+
+```json
+{
+  "repository": "library/busybox",
+  "tag": "1.36.1",
+  "manifest_digest": "sha256:<exact-64-lowercase-hex>",
+  "resolution_ticket": "<opaque-resolution-ticket>",
+  "name": "my-busybox",
+  "user_mode": "non_root_default",
+  "port": null,
+  "publish_acknowledged": false
+}
+```
+
+The only optional privilege compatibility mode is
+"user_mode":"image_user_acknowledged": this respects the image's
+configured USER, which **may be UID 0**, unlike the default numeric
+override. It still grants no additional capabilities. Never infer that
+an arbitrary image's USER is safe, or automatically broaden privileges
+on failure. The optional port is exactly one TCP pair, e.g.
+{"host_port":18080,"container_port":8080,"protocol":"tcp"}, together
+with "publish_acknowledged":true. Review the actual app first: the
+service could expose unauthenticated setup or sensitive data. Use a
+trusted private network; the catalog does not configure app
+authentication or TLS. No port is published by default. An application
+requiring different resources, credentials, command arguments, volumes
+or capabilities must use a separate explicitly reviewed manual flow.
+
+Review the returned single-entry registered-state plan and confirm the
+deployment separately. POST /v1/catalog/public/apply accepts the
+same exact descriptor plus the returned plan_digest. Both endpoints
+verify the original actor-bound ticket locally; neither performs a second
+tag resolution, substitutes a moving tag, or sends a ticket to Docker
+Hub or the guest. The only image reference constructed for deployment
+is docker.io/NAMESPACE/REPOSITORY@sha256:.... The guest may need to
+retrieve that exact image through its ordinary configured registry policy.
+
+Apply rechecks the exact actor, request, ticket, policy, registered
+state and mutation epoch under the node mutation lock. A generic stack
+or curated catalog digest is not a public-install authorization. Only
+a new isolated cell and workload are allowed; existing, pending,
+retained, or uninspectable target disk/snapshot/socket paths are refused.
+An expired or mismatched ticket, stale plan, or conflict is rejected
+before any entry executes. Resolve explicitly again and review a new
+plan; no automatic retry, privilege escalation, rollback, or legacy
+deployment fallback occurs. A partial/uncertain result requires
+inventory inspection before attempting further work. The registered
+running receipt is not an application health or network availability test.
+
+The local API/core tests prove the fixed request and denial behavior;
+real KVM validation of an exact public install must still pass on the
+target guest/runtime build before making any runtime compatibility claim.

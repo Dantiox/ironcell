@@ -41,9 +41,149 @@ impl KumaCatalogRequest {
     }
 }
 
+/// A public registry receipt is evidence of reported metadata, not trusted
+/// image authenticity. The opaque ticket is verified by the node, never
+/// interpreted by a client or included in a workload request.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PublicUserMode {
+    #[default]
+    NonRootDefault,
+    ImageUserAcknowledged,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PublicPortProtocol { Tcp }
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicCatalogPort {
+    pub host_port: u16,
+    pub container_port: u16,
+    pub protocol: PublicPortProtocol,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicCatalogRequest {
+    pub repository: String,
+    pub tag: String,
+    pub manifest_digest: String,
+    pub resolution_ticket: String,
+    pub name: String,
+    #[serde(default)]
+    pub user_mode: PublicUserMode,
+    #[serde(default)]
+    pub port: Option<PublicCatalogPort>,
+    #[serde(default)]
+    pub publish_acknowledged: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicCatalogApply {
+    pub repository: String,
+    pub tag: String,
+    pub manifest_digest: String,
+    pub resolution_ticket: String,
+    pub name: String,
+    #[serde(default)]
+    pub user_mode: PublicUserMode,
+    #[serde(default)]
+    pub port: Option<PublicCatalogPort>,
+    #[serde(default)]
+    pub publish_acknowledged: bool,
+    pub plan_digest: String,
+}
+
+impl PublicCatalogApply {
+    pub fn into_request(self) -> (PublicCatalogRequest, String) {
+        (PublicCatalogRequest {
+            repository: self.repository, tag: self.tag, manifest_digest: self.manifest_digest,
+            resolution_ticket: self.resolution_ticket, name: self.name, user_mode: self.user_mode,
+            port: self.port, publish_acknowledged: self.publish_acknowledged,
+        }, self.plan_digest)
+    }
+}
+
+impl PublicCatalogRequest {
+    pub fn workload(&self) -> Result<DeployContainerRequest, ValidationError> {
+        fn segment(value: &str, max: usize) -> bool {
+            if value.is_empty() || value.len() > max { return false; }
+            let mut previous_alnum = false;
+            for b in value.bytes() {
+                let alnum = b.is_ascii_lowercase() || b.is_ascii_digit();
+                if !alnum && !(previous_alnum && matches!(b, b'.' | b'_' | b'-')) { return false; }
+                previous_alnum = alnum;
+            }
+            previous_alnum
+        }
+        let repo_valid = self.repository.split_once('/').is_some_and(|(namespace, repo)| segment(namespace, 64) && segment(repo, 128));
+        let tag_valid = (1..=128).contains(&self.tag.len())
+            && self.tag.as_bytes().first().is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            && self.tag.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+        let digest_valid = self.manifest_digest.strip_prefix("sha256:").is_some_and(|hex| hex.len() == 64 &&
+            hex.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')));
+        if !repo_valid || !tag_valid || !digest_valid {
+            return Err(ValidationError::InvalidWorkload("invalid canonical public image descriptor"));
+        }
+        validate_container_name(&self.name)?;
+        if self.publish_acknowledged != self.port.is_some() {
+            return Err(ValidationError::InvalidWorkload("public catalog port requires explicit publication acknowledgement"));
+        }
+        let ports = if let Some(port) = &self.port {
+            let port = PortMapping { host_port: port.host_port, container_port: port.container_port, protocol: "tcp".into() };
+            validate_port_mapping(&port, crate::DEFAULT_API_PORT)?;
+            vec![port]
+        } else { vec![] };
+        Ok(DeployContainerRequest {
+            name: self.name.clone(), image: format!("docker.io/{}@{}", self.repository, self.manifest_digest),
+            command: vec![], env: Default::default(), ports, volumes: vec![], stack: None,
+            placement: PlacementMode::Isolated, memory_mib: Some(512), vcpus: Some(1), privileged: false,
+            cap_add: vec![], user: match self.user_mode {
+                PublicUserMode::NonRootDefault => Some("1000:1000".into()),
+                PublicUserMode::ImageUserAcknowledged => None,
+            }, host_network: false, sensitive: true, devices: vec![],
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn public_catalog_is_fixed_minimal_fresh_workload_descriptor() {
+        let request = PublicCatalogRequest {
+            repository: "library/busybox".into(), tag: "1.36.1".into(),
+            manifest_digest: format!("sha256:{}", "a".repeat(64)), resolution_ticket: "opaque".into(),
+            name: "test".into(), user_mode: PublicUserMode::NonRootDefault, port: None, publish_acknowledged: false,
+        };
+        let body = request.workload().unwrap();
+        assert_eq!(body.image, format!("docker.io/library/busybox@sha256:{}", "a".repeat(64)));
+        assert_eq!(body.user.as_deref(), Some("1000:1000"));
+        assert!(body.sensitive && !body.privileged && !body.host_network && body.ports.is_empty());
+        assert_eq!(body.vcpus, Some(1));
+        assert_eq!(body.memory_mib, Some(512));
+        assert!(body.command.is_empty() && body.env.is_empty() && body.cap_add.is_empty() && body.devices.is_empty() && body.volumes.is_empty());
+        assert!(matches!(body.placement, PlacementMode::Isolated));
+        let mut changed = request.clone();
+        changed.user_mode = PublicUserMode::ImageUserAcknowledged;
+        assert!(changed.workload().unwrap().user.is_none());
+        changed.port = Some(PublicCatalogPort {host_port: 18080, container_port: 8080, protocol: PublicPortProtocol::Tcp});
+        assert!(changed.workload().is_err());
+        changed.publish_acknowledged = true;
+        assert_eq!(changed.workload().unwrap().ports[0].container_port, 8080);
+        for bad in ["quay.io/library/busybox", "library/../busybox", "library/busybox:latest", "Library/busybox", "library/busybox@sha256:abc"] {
+            let mut changed = request.clone();
+            changed.repository = bad.into();
+            assert!(changed.workload().is_err());
+        }
+        let mut changed = request;
+        changed.manifest_digest = "sha256:short".into();
+        assert!(changed.workload().is_err());
+    }
+
     #[test]
     fn exact_preset_and_explicit_publication() {
         let request = KumaCatalogRequest { name: "uptime-kuma".into(), host_port: None };

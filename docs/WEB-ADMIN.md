@@ -42,15 +42,19 @@ deployment's independent management-network protections.
   clipboard is separate from application memory.
 - Use the least privileged role required. Viewing maintenance status is a
   viewer operation; changing maintenance mode, viewing/revoking/issuing
-  credentials, and reading the audit tail require an admin credential.
+  credentials, and reading and exporting audit pages require an admin credential.
   The API, not the web controls, enforces permissions.
 
 The Maintenance view controls the existing durable admission freeze. Entering
 maintenance does not stop healthy workloads; exiting can start deferred
 recovery. Credentials have finite lifetimes (1 second to 30 days), and
 revocation invalidates their bearer use. Audit filters apply only to the
-latest fetched events (up to 500), not to unbounded server history. The
-node's bounded local audit log is not independently tamper-proof.
+current fetched page (10–200 events), not to unbounded server history. Newest
+starts a fresh traversal; Older follows the node's opaque cursor. Expired
+pages require restarting from Newest. Download page JSON explicitly saves
+the entire current page including its continuation cursor, even when local
+filters hide some records. Treat these exports as private operational data.
+The node's bounded local audit log is not independently tamper-proof.
 
 
 ## Management views
@@ -77,5 +81,5 @@ CSP and cache headers, role enforcement, disabled-by-default behavior, and
 mTLS denial without a valid certificate. It also starts a disposable Chromium
 instance in an isolated network namespace and exercises browser sign-in,
 viewer denial, maintenance changes, navigation, cell deletion/cancellation,
-one-time credentials, audit rendering, mobile layout and reload logout. The
+one-time credentials, audit role denial, page traversal, actual JSON download, mobile layout and reload logout. The
 existing KVM workflow separately verifies actual VMM and workload operations.

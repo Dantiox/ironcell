@@ -138,7 +138,10 @@ def browser_smoke(browser, remote, admin_token, viewer_token, work):
             cdp = DevTools(page["webSocketDebuggerUrl"])
             cdp.call("Page.enable")
             cdp.call("Page.navigate", url=remote + "/admin/")
-            exercise_panel(cdp, admin_token, viewer_token)
+            downloads = Path(work) / "browser-downloads"
+            downloads.mkdir(mode=0o700)
+            cdp.call("Page.setDownloadBehavior", behavior="allow", downloadPath=str(downloads))
+            exercise_panel(cdp, admin_token, viewer_token, downloads)
             print("Real Chromium web panel interactions passed")
         finally:
             if cdp is not None:
@@ -151,7 +154,7 @@ def browser_smoke(browser, remote, admin_token, viewer_token, work):
                 process.wait()
 
 
-def exercise_panel(cdp, admin_token, viewer_token):
+def exercise_panel(cdp, admin_token, viewer_token, downloads):
     # Stable selectors are part of the panel's acceptance contract and are
     # asserted against the actual bundled HTML/JavaScript served by the daemon.
     def exists(selector):
@@ -195,6 +198,10 @@ def exercise_panel(cdp, admin_token, viewer_token):
     navigate("credentials", "#view-content")
     cdp.wait("document.querySelector('#view-content')?.innerText.includes('requires an administrator credential')",
              "viewer denied credential administration")
+    navigate("audit", "#audit-events")
+    cdp.wait("document.querySelector('#audit-summary')?.innerText.includes('requires an administrator credential')",
+             "viewer denied audit export")
+    assert cdp.evaluate("document.querySelector('#audit-download').disabled && document.querySelector('#audit-older').disabled")
     navigate("maintenance", "#maintenance-toggle")
     click("#maintenance-toggle")
     accept()
@@ -263,6 +270,40 @@ def exercise_panel(cdp, admin_token, viewer_token):
     cdp.wait("!Array.from(document.querySelectorAll('#credential-list-body tr')).some("
              "r=>r.innerText.includes('browser-test'))", "credential revoked")
     navigate("audit", "#audit-events")
+    cdp.wait("document.querySelector('#audit-summary')?.textContent.startsWith('Page 1:')",
+             "first authenticated audit page")
+    cdp.evaluate("document.querySelector('#audit-limit').value='10';"
+                 "document.querySelector('#audit-limit').dispatchEvent(new Event('change'))")
+    cdp.wait("document.querySelector('#audit-summary')?.textContent.startsWith('Page 1:') && "
+             "document.querySelectorAll('#audit-events tr').length === 10 && "
+             "!document.querySelector('#audit-older').disabled", "bounded page with older events")
+    newest_ids = cdp.evaluate("Array.from(document.querySelectorAll('#audit-events tr')).map(r=>r.cells[4].textContent)")
+    click("#audit-older")
+    cdp.wait("document.querySelector('#audit-summary')?.textContent.startsWith('Page 2:')",
+             "older authenticated page")
+    older_ids = cdp.evaluate("Array.from(document.querySelectorAll('#audit-events tr')).map(r=>r.cells[4].textContent)")
+    assert newest_ids and older_ids and set(newest_ids).isdisjoint(older_ids), "audit pages overlap"
+    # Filter only the visible page. Download intentionally includes all of it.
+    cdp.evaluate("document.querySelector('#audit-search').value='never_match_8517035';"
+                 "document.querySelector('#audit-search').dispatchEvent(new Event('input'))")
+    cdp.wait("document.querySelector('#audit-summary')?.textContent.includes('showing 0 of ')",
+             "page-local filter")
+    click("#audit-download")
+    exported = downloads / "ironcell-audit-page.json"
+    deadline = time.monotonic() + 15
+    while not exported.is_file() and time.monotonic() < deadline:
+        time.sleep(.15)
+    assert exported.is_file(), "browser audit JSON download absent"
+    raw = exported.read_text()
+    assert admin_token not in raw and viewer_token not in raw
+    envelope = json.loads(raw)
+    assert set(envelope) == {"events", "next_cursor"}
+    assert 0 < len(envelope["events"]) <= 10
+    assert [str(entry["request_id"]) for entry in envelope["events"]] == older_ids
+    click("#audit-reload")
+    cdp.wait("document.querySelector('#audit-summary')?.textContent.startsWith('Page 1:')",
+             "return to newest page")
+    assert cdp.evaluate("localStorage.length === 0 && sessionStorage.length === 0 && document.cookie === ''")
 
     # Reload must require fresh login rather than revive the credential.
     cdp.call("Page.reload", ignoreCache=True)

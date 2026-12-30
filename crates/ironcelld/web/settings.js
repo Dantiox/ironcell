@@ -565,11 +565,12 @@
     renderList();
   });
 
-  view("audit", "Audit log", "Review bounded node audit events using the authenticated API.", async (container) => {
-    const panel = card("Audit events", "Newest retained events returned by the node. This local audit log is bounded and not independently tamper-proof.");
+  view("audit", "Audit log", "Review and export bounded node audit events using the authenticated API.", async (container) => {
+    const panel = card("Audit events", "Newest retained events first. Each page is bounded; older pages can expire as logs rotate. This local audit log is not independently tamper-proof.");
     panel.id = "audit-panel";
+    const pageSizes = [10, 50, 100, 200];
     const limit = el("select", { name: "limit" },
-      ...[50, 100, 250, 500].map((number) => el("option", { value: String(number) }, String(number))));
+      ...pageSizes.map((number) => el("option", { value: String(number) }, String(number))));
     limit.id = "audit-limit";
     limit.value = "100";
     const outcome = el("select", { name: "outcome" },
@@ -581,23 +582,36 @@
     const search = el("input", { name: "search", type: "search", placeholder: "Actor, action, target, request ID…" });
     search.id = "audit-search";
     search.autocomplete = "off";
-    const reload = button("Reload");
-    reload.id = "audit-reload";
-    const summary = el("p", { className: "muted" }, "Loading audit events…");
+    const newest = button("Newest");
+    newest.id = "audit-reload";
+    const older = button("Older");
+    older.id = "audit-older";
+    const download = button("Download page JSON");
+    download.id = "audit-download";
+    const summary = el("p", { className: "muted", "aria-live": "polite" }, "Loading audit events…");
     summary.id = "audit-summary";
     const { wrapper, body } = table(["Time", "Outcome", "Actor / source", "Action / target", "Request ID", "Detail"]);
     body.id = "audit-events";
     panel.append(
       el("div", { className: "toolbar" },
-        el("label", {}, "Fetch latest ", limit),
+        el("label", {}, "Page size ", limit),
         el("label", {}, "Filter ", outcome),
-        el("label", {}, "Search ", search), reload),
-      summary, wrapper);
+        el("label", {}, "Search ", search), newest, older, download),
+      summary, wrapper,
+      el("p", { className: "muted" }, "Download contains the entire fetched page, not just displayed matches. Audit events contain private operational information; store exports in an approved protected location."));
     container.replaceChildren(panel);
 
     let events = [];
+    let cursor = null;
+    let page = 1;
     let loaded = false;
     let pending = false;
+    function syncControls() {
+      newest.disabled = pending;
+      limit.disabled = pending;
+      older.disabled = pending || !loaded || cursor === null;
+      download.disabled = pending || !loaded;
+    }
     function applyFilters() {
       if (!loaded) return;
       const needle = search.value.trim().toLowerCase();
@@ -606,7 +620,8 @@
         return !needle || [entry.ts, entry.outcome, entry.actor, entry.source, entry.action, entry.target, entry.request_id, entry.detail]
           .some((value) => txt(value).toLowerCase().includes(needle));
       });
-      summary.textContent = "Showing " + filtered.length + " of " + events.length + " fetched events. Filters apply only to this fetched set.";
+      summary.textContent = "Page " + page + ": showing " + filtered.length + " of " + events.length +
+        " fetched events. Filters apply only to this page." + (cursor === null ? " No older retained events reported." : "");
       body.replaceChildren();
       if (!filtered.length) {
         emptyRow(body, 6, events.length ? "No events match these filters." : "No events were returned by the audit API.");
@@ -620,35 +635,69 @@
           tableCell(entry.request_id), tableCell(entry.detail)));
       }
     }
-    async function loadEvents() {
+    async function loadEvents(before = null, number = 1) {
       if (pending) return;
       pending = true;
-      reload.disabled = true;
-      limit.disabled = true;
+      loaded = false;
+      events = [];
+      cursor = null;
+      body.replaceChildren();
+      syncControls();
       summary.textContent = "Loading audit events…";
       try {
         const selected = Number(limit.value);
-        const count = [50, 100, 250, 500].includes(selected) ? selected : 100;
-        const result = await api("/v1/audit?limit=" + count);
-        if (!Array.isArray(result)) throw new Error("invalid audit response");
-        events = result;
+        const count = pageSizes.includes(selected) ? selected : 100;
+        const params = new URLSearchParams({ limit: String(count) });
+        if (before !== null) params.set("before", before);
+        const result = await api("/v1/audit/page?" + params.toString());
+        if (!result || !Array.isArray(result.events) || result.events.length > count ||
+            result.events.some((entry) => !entry || typeof entry !== "object" || Array.isArray(entry)) ||
+            !(result.next_cursor === null || (typeof result.next_cursor === "string" &&
+              result.next_cursor.length > 0 && result.next_cursor.length <= 2048))) {
+          throw new Error("invalid audit page");
+        }
+        if (!panel.isConnected) return;
+        events = result.events;
+        cursor = result.next_cursor;
+        page = number;
         loaded = true;
         applyFilters();
       } catch (error) {
-        loaded = false;
-        events = [];
-        body.replaceChildren();
-        summary.textContent = messageFor(error, "Audit log", true);
+        if (!panel.isConnected) return;
+        summary.textContent = error?.status === 410
+          ? "This audit page has expired. Select Newest to restart from retained records."
+          : messageFor(error, "Audit log", true);
       } finally {
         pending = false;
-        reload.disabled = false;
-        limit.disabled = false;
+        syncControls();
       }
     }
-    reload.addEventListener("click", loadEvents);
-    limit.addEventListener("change", loadEvents);
+    newest.addEventListener("click", () => loadEvents());
+    older.addEventListener("click", () => { if (loaded && cursor !== null) loadEvents(cursor, page + 1); });
+    limit.addEventListener("change", () => loadEvents());
     outcome.addEventListener("change", applyFilters);
     search.addEventListener("input", applyFilters);
+    download.addEventListener("click", () => {
+      if (!loaded || pending || !panel.isConnected) return;
+      // Only a locally generated blob, never a server-controlled href or
+      // external destination. The operator explicitly chooses to persist
+      // this bounded page; no audit data goes into browser storage.
+      let url;
+      try {
+        const blob = new Blob([JSON.stringify({events, next_cursor: cursor}, null, 2) + "\n"], { type: "application/json" });
+        url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = "ironcell-audit-page.json";
+        panel.append(link);
+        try { link.click(); } finally { link.remove(); }
+      } catch (_error) {
+        notify("Download failed. Retry or use the authenticated CLI export.", "error");
+      } finally {
+        if (url) setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+    });
+    syncControls();
     await loadEvents();
   });
 })();

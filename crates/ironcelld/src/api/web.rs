@@ -105,6 +105,7 @@ mod tests {
             maintenance: Default::default(),
             store: Default::default(),
             rate_limiter: Default::default(),
+            request_metrics: Default::default(),
             mutation_lock: Default::default(),
             persistence_failed: Default::default(),
         }

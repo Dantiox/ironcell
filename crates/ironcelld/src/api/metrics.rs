@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Authenticated aggregate metrics. Snapshot inventory under one read lock,
 //! and sample bounded optional host telemetry outside inventory locks.
-use super::{json_err, meta_of, AppState};
+use super::{AppState, json_err, meta_of};
 use axum::{
-    extract::{Request, State},
-    http::{header, StatusCode},
-    response::{IntoResponse, Response},
     Json,
+    extract::{Request, State},
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
 };
 use ironcell_core::{
+    CellState,
     capacity::AllocationUsage,
     metrics::{
         AllocationMetrics, CellMetrics, ContainerMetrics, MetricLimit, NodeMetrics, PortMetrics,
     },
-    CellState,
 };
 use std::fmt::Write;
 use std::sync::atomic::Ordering;
@@ -119,6 +119,7 @@ async fn collect(state: &AppState) -> anyhow::Result<NodeMetrics> {
         persistence_healthy,
         maintenance_enabled,
         host,
+        api_requests: Some(state.request_metrics.snapshot()),
     })
 }
 
@@ -188,6 +189,85 @@ fn states(out: &mut String, name: &str, description: &str, values: &[(&str, u64)
     for (state, count) in values {
         writeln!(out, "{name}{{state=\"{state}\"}} {count}").expect("write String");
     }
+}
+
+fn render_api_requests(out: &mut String, metrics: ironcell_core::metrics::ApiRequestMetrics) {
+    for (name, help, value) in [
+        (
+            "ironcell_api_requests_started_total",
+            "Protected API middleware requests started.",
+            metrics.started,
+        ),
+        (
+            "ironcell_api_requests_completed_total",
+            "Protected API middleware responses completed.",
+            metrics.completed,
+        ),
+        (
+            "ironcell_api_requests_aborted_total",
+            "Protected API middleware futures dropped before response.",
+            metrics.aborted,
+        ),
+    ] {
+        writeln!(
+            out,
+            "# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}"
+        )
+        .expect("write String");
+    }
+    gauge(
+        out,
+        "ironcell_api_requests_in_flight",
+        "Protected API middleware requests in flight.",
+        metrics.in_flight,
+    );
+
+    const RESPONSES: &str = "ironcell_api_responses_total";
+    writeln!(out, "# HELP {RESPONSES} Completed protected API responses by status class.\n# TYPE {RESPONSES} counter")
+        .expect("write String");
+    for (class, count) in [
+        ("1xx", metrics.responses.informational),
+        ("2xx", metrics.responses.success),
+        ("3xx", metrics.responses.redirection),
+        ("4xx", metrics.responses.client_error),
+        ("5xx", metrics.responses.server_error),
+        ("other", metrics.responses.other),
+    ] {
+        writeln!(out, "{RESPONSES}{{class=\"{class}\"}} {count}").expect("write String");
+    }
+
+    const SELECTED: &str = "ironcell_api_selected_status_total";
+    writeln!(out, "# HELP {SELECTED} Selected completed protected API response codes (subset of 4xx).\n# TYPE {SELECTED} counter")
+        .expect("write String");
+    for (code, count) in [
+        ("401", metrics.selected_status.unauthorized),
+        ("403", metrics.selected_status.forbidden),
+        ("429", metrics.selected_status.rate_limited),
+    ] {
+        writeln!(out, "{SELECTED}{{code=\"{code}\"}} {count}").expect("write String");
+    }
+
+    const DURATION: &str = "ironcell_api_request_duration_seconds";
+    writeln!(out, "# HELP {DURATION} Protected API middleware duration through response creation, excluding response body transmission.\n# TYPE {DURATION} histogram")
+        .expect("write String");
+    // All bounds are the fixed wire schema. The cumulative +Inf bucket
+    // and histogram count are identical to the completed response count.
+    for bucket in metrics.latency.buckets {
+        writeln!(
+            out,
+            "{DURATION}_bucket{{le=\"{}\"}} {}",
+            bucket.le_seconds, bucket.count
+        )
+        .expect("write String");
+    }
+    writeln!(
+        out,
+        "{DURATION}_bucket{{le=\"+Inf\"}} {}",
+        metrics.latency.count
+    )
+    .expect("write String");
+    writeln!(out, "{DURATION}_sum {}", metrics.latency.sum_seconds).expect("write String");
+    writeln!(out, "{DURATION}_count {}", metrics.latency.count).expect("write String");
 }
 
 fn render_prometheus(metrics: &NodeMetrics) -> String {
@@ -339,6 +419,9 @@ fn render_prometheus(metrics: &NodeMetrics) -> String {
             gauge(&mut out, available_name, available_description, available);
         }
     }
+    if let Some(api_requests) = metrics.api_requests {
+        render_api_requests(&mut out, api_requests);
+    }
     out
 }
 
@@ -346,22 +429,22 @@ fn render_prometheus(metrics: &NodeMetrics) -> String {
 mod tests {
     use super::*;
     use crate::{
-        api::{build_router, PersistedState},
+        api::{PersistedState, build_router},
         audit::AuditLog,
     };
     use axum::{
-        body::{to_bytes, Body},
-        http::Request as HttpRequest,
         Router,
+        body::{Body, to_bytes},
+        http::Request as HttpRequest,
     };
     use chrono::Utc;
     use ironcell_core::{
-        auth::hash_token, credentials::IssuedCredential, CapacityConfig, CellInfo, CellKind,
-        Config, ContainerInfo, PlacementDecision, PlacementReason, PortForwardRule,
+        CapacityConfig, CellInfo, CellKind, Config, ContainerInfo, PlacementDecision,
+        PlacementReason, PortForwardRule, auth::hash_token, credentials::IssuedCredential,
     };
     use std::{
         path::PathBuf,
-        sync::{atomic::AtomicBool, Arc},
+        sync::{Arc, atomic::AtomicBool},
         time::Instant,
     };
     use tokio::sync::RwLock;
@@ -399,6 +482,7 @@ mod tests {
             maintenance: Default::default(),
             store: Arc::new(RwLock::new(PersistedState::default())),
             rate_limiter: Default::default(),
+            request_metrics: Default::default(),
             mutation_lock: Default::default(),
             persistence_failed: Arc::new(AtomicBool::new(false)),
         }
@@ -665,9 +749,202 @@ mod tests {
         }
         let audit = state.audit.tail(20).await;
         assert!(audit.iter().any(|entry| entry.target == "/v1/metrics"));
-        assert!(audit
-            .iter()
-            .any(|entry| entry.target == "/v1/metrics/prometheus"));
+        assert!(
+            audit
+                .iter()
+                .any(|entry| entry.target == "/v1/metrics/prometheus")
+        );
+    }
+
+    #[tokio::test]
+    async fn protected_router_metrics_count_denials_limits_errors_and_fixed_labels() {
+        let dir = TestDir::new();
+        let state = fixture(&dir, CapacityConfig::default());
+        let unix = build_router(state.clone(), true);
+        let tcp = build_router(state.clone(), false);
+        assert_eq!(
+            call(tcp.clone(), "GET", "/v1/health", None, "")
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(tcp.clone(), "GET", "/v1/unmatched-private-route", None, "")
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            call(tcp.clone(), "GET", "/admin/", None, "").await.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(state.request_metrics.snapshot().started, 0);
+
+        assert_eq!(
+            call(tcp.clone(), "GET", "/v1/status", None, "")
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let token = viewer(unix.clone()).await;
+        assert_eq!(
+            call(unix.clone(), "GET", "/v1/status", Some(&token), "")
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(unix.clone(), "POST", "/v1/cells", Some(&token), "{}")
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(
+                unix.clone(),
+                "POST",
+                "/v1/cells",
+                Some("admin-test-token"),
+                "{"
+            )
+            .await
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // Body-limit middleware can reject a request before authentication.
+        let oversized = HttpRequest::builder()
+            .method("POST")
+            .uri("/v1/cells")
+            .header(
+                header::CONTENT_LENGTH,
+                (state.cfg.api.max_body_bytes + 1).to_string(),
+            )
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            unix.clone().oneshot(oversized).await.unwrap().status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+
+        state.persistence_failed.store(true, Ordering::Release);
+        assert_eq!(
+            call(
+                unix.clone(),
+                "POST",
+                "/v1/cells",
+                Some("admin-test-token"),
+                "{}"
+            )
+            .await
+            .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        state.rate_limiter.write().await.insert(
+            "tcp".to_string(),
+            (Instant::now(), state.cfg.api.rate_limit_per_min),
+        );
+        assert_eq!(
+            call(tcp.clone(), "GET", "/v1/status", Some(&token), "")
+                .await
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+
+        // Arbitrarily varying actual path components and query values do
+        // not create a series or get retained. The protected routes are real,
+        // but anonymous requests never reach the resource handlers.
+        for index in 0..12 {
+            let path = format!(
+                "/v1/containers/private-resource-{index}/logs?secret=private-query-{index}"
+            );
+            assert_eq!(
+                call(unix.clone(), "GET", &path, None, "").await.status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        let snapshot = state.request_metrics.snapshot();
+        assert_eq!(snapshot.started, 20);
+        assert_eq!(snapshot.completed, 20);
+        assert_eq!(snapshot.aborted, 0);
+        assert_eq!(snapshot.in_flight, 0);
+        assert_eq!(snapshot.responses.success, 2);
+        assert_eq!(snapshot.responses.client_error, 17);
+        assert_eq!(snapshot.responses.server_error, 1);
+        assert_eq!(snapshot.selected_status.unauthorized, 13);
+        assert_eq!(snapshot.selected_status.forbidden, 1);
+        assert_eq!(snapshot.selected_status.rate_limited, 1);
+        assert_eq!(snapshot.latency.count, snapshot.completed);
+        assert!(snapshot.latency.sum_seconds.is_finite() && snapshot.latency.sum_seconds >= 0.0);
+        assert!(
+            snapshot
+                .latency
+                .buckets
+                .windows(2)
+                .all(|pair| pair[0].count <= pair[1].count)
+        );
+        assert!(
+            snapshot
+                .latency
+                .buckets
+                .iter()
+                .all(|bucket| bucket.count <= snapshot.completed)
+        );
+
+        let json_response = call(unix.clone(), "GET", "/v1/metrics", Some(&token), "").await;
+        assert_eq!(json_response.status(), StatusCode::OK);
+        let json = String::from_utf8(bytes(json_response).await).unwrap();
+        let decoded: NodeMetrics = serde_json::from_str(&json).unwrap();
+        let in_scrape = decoded.api_requests.unwrap();
+        // This scrape is already started, but is not yet a completed response.
+        assert_eq!(in_scrape.started, snapshot.started + 1);
+        assert_eq!(in_scrape.in_flight, 1);
+        assert_eq!(in_scrape.completed, snapshot.completed);
+        assert_eq!(in_scrape.latency, snapshot.latency);
+
+        let prom_response = call(unix, "GET", "/v1/metrics/prometheus", Some(&token), "").await;
+        assert_eq!(prom_response.status(), StatusCode::OK);
+        let prom = String::from_utf8(bytes(prom_response).await).unwrap();
+        for line in [
+            "# TYPE ironcell_api_requests_started_total counter",
+            "# TYPE ironcell_api_requests_in_flight gauge",
+            "# TYPE ironcell_api_responses_total counter",
+            "# TYPE ironcell_api_selected_status_total counter",
+            "# TYPE ironcell_api_request_duration_seconds histogram",
+            "ironcell_api_requests_started_total 22",
+            "ironcell_api_requests_completed_total 21",
+            "ironcell_api_requests_aborted_total 0",
+            "ironcell_api_requests_in_flight 1",
+            r#"ironcell_api_responses_total{class="1xx"} 0"#,
+            r#"ironcell_api_responses_total{class="2xx"} 3"#,
+            r#"ironcell_api_responses_total{class="4xx"} 17"#,
+            r#"ironcell_api_responses_total{class="5xx"} 1"#,
+            r#"ironcell_api_selected_status_total{code="401"} 13"#,
+            r#"ironcell_api_selected_status_total{code="403"} 1"#,
+            r#"ironcell_api_selected_status_total{code="429"} 1"#,
+            r#"ironcell_api_request_duration_seconds_bucket{le="+Inf"} 21"#,
+            "ironcell_api_request_duration_seconds_count 21",
+        ] {
+            assert!(prom.contains(line), "missing sample {line}");
+        }
+        let series = prom
+            .lines()
+            .filter(|line| line.starts_with("ironcell_api_"))
+            .count();
+        assert_eq!(
+            series, 32,
+            "must have fixed cardinality including all zero buckets/classes"
+        );
+        for forbidden in [
+            "private-resource",
+            "private-query",
+            "unmatched-private-route",
+            "admin-test-token",
+            token.as_str(),
+        ] {
+            assert!(!json.contains(forbidden));
+            assert!(!prom.contains(forbidden));
+        }
     }
 
     #[test]
@@ -691,6 +968,7 @@ mod tests {
             metrics.host,
             ironcell_core::metrics::HostTelemetry::default()
         );
+        assert!(metrics.api_requests.is_none());
         metrics.host.load_1m = Some(0.0);
         let json = serde_json::to_value(metrics).unwrap();
         assert_eq!(json["host"]["load_1m"], 0.0);
@@ -713,6 +991,7 @@ mod tests {
             persistence_healthy: true,
             maintenance_enabled: false,
             host: Default::default(),
+            api_requests: None,
         };
         let empty = render_prometheus(&metrics);
         assert!(!empty.contains("ironcell_host_"));

@@ -512,6 +512,7 @@ mod tests {
             maintenance: Default::default(),
             store: Arc::new(RwLock::new(store)),
             rate_limiter: Default::default(),
+            request_metrics: Default::default(),
             mutation_lock: Default::default(),
             persistence_failed: Default::default(),
         };

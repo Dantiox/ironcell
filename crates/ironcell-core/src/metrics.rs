@@ -100,4 +100,72 @@ pub struct NodeMetrics {
     /// Optional additive field; clients can still decode an older server.
     #[serde(default)]
     pub host: HostTelemetry,
+    /// None when decoding a server without request instrumentation.
+    #[serde(default)]
+    pub api_requests: Option<ApiRequestMetrics>,
+}
+
+/// Fixed cumulative request latency bucket boundaries, from one millisecond
+/// through five minutes. The +Inf bucket is represented by latency.count.
+pub const API_LATENCY_BUCKETS_MS: [u64; 16] = [
+    1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000, 120000, 300000,
+];
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiResponseCounts {
+    pub informational: u64,
+    pub success: u64,
+    pub redirection: u64,
+    pub client_error: u64,
+    pub server_error: u64,
+    pub other: u64,
+}
+
+/// Selected status codes, a subset of client_error rather than extra
+/// responses. These count response codes, not inferred security incidents.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiSelectedStatusCounts {
+    pub unauthorized: u64,
+    pub forbidden: u64,
+    pub rate_limited: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ApiLatencyBucket {
+    pub le_seconds: f64,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ApiLatencyMetrics {
+    pub count: u64,
+    pub sum_seconds: f64,
+    pub buckets: [ApiLatencyBucket; API_LATENCY_BUCKETS_MS.len()],
+}
+
+impl Default for ApiLatencyMetrics {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            sum_seconds: 0.0,
+            buckets: API_LATENCY_BUCKETS_MS.map(|ms| ApiLatencyBucket {
+                le_seconds: ms as f64 / 1000.0,
+                count: 0,
+            }),
+        }
+    }
+}
+
+/// Process-lifetime aggregate protected API middleware metrics. No URI,
+/// method, identity or resource label is kept. Current scrape is in flight;
+/// completed latency excludes middleware futures dropped before response.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ApiRequestMetrics {
+    pub started: u64,
+    pub completed: u64,
+    pub aborted: u64,
+    pub in_flight: u64,
+    pub responses: ApiResponseCounts,
+    pub selected_status: ApiSelectedStatusCounts,
+    pub latency: ApiLatencyMetrics,
 }

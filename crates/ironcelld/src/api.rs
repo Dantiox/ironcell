@@ -40,6 +40,8 @@ pub use credentials::CredentialStore;
 use credentials::{authenticate_bearer, required_role, Identity, Role};
 mod maintenance;
 mod metrics;
+mod request_metrics;
+pub use request_metrics::RequestMetrics;
 mod host_telemetry;
 pub use maintenance::MaintenanceStore;
 mod snapshots;
@@ -104,6 +106,7 @@ pub struct AppState {
     pub audit: Arc<AuditLog>,
     pub store: Arc<RwLock<PersistedState>>,
     pub rate_limiter: Arc<RwLock<HashMap<String, (Instant, u32)>>>,
+    pub request_metrics: Arc<RequestMetrics>,
     /// Serializes mutating API calls, including allocation and external side effects.
     pub mutation_lock: Arc<Mutex<()>>,
     /// Refuse further writes after durable storage failure; require operator recovery.
@@ -240,7 +243,13 @@ pub fn build_router(state: AppState, is_unix: bool) -> Router {
     } else {
         router
     };
-    router.layer(RequestBodyLimitLayer::new(max_body)).with_state(state)
+    router
+        .layer(RequestBodyLimitLayer::new(max_body))
+        .layer(middleware::from_fn_with_state(
+            state.request_metrics.clone(),
+            request_metrics::observe,
+        ))
+        .with_state(state)
 }
 
 #[derive(Clone)]
@@ -1432,6 +1441,7 @@ mod persistence_tests {
             maintenance: Default::default(),
             store: Arc::new(RwLock::new(PersistedState::default())),
             rate_limiter: Arc::new(RwLock::new(HashMap::new())),
+            request_metrics: Default::default(),
             mutation_lock: Arc::new(Mutex::new(())),
             persistence_failed: Arc::new(AtomicBool::new(false)),
         }

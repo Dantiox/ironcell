@@ -473,6 +473,7 @@ mod tests {
             mutation_lock: Default::default(),
             persistence_failed: Default::default(),
             rate_limiter: Default::default(),
+            request_metrics: Default::default(),
             started_at: Instant::now(),
             tls_fingerprint: Default::default(),
         };

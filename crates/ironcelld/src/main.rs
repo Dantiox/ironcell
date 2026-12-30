@@ -106,6 +106,7 @@ async fn main() -> Result<()> {
         audit,
         store: Arc::new(RwLock::new(persisted)),
         rate_limiter: Arc::new(RwLock::new(Default::default())),
+        request_metrics: Default::default(),
         mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
         persistence_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };

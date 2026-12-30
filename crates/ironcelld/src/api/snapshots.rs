@@ -1413,6 +1413,7 @@ mod tests {
             maintenance: Default::default(),
             store: Arc::new(RwLock::new(store)),
             rate_limiter: Arc::new(RwLock::new(HashMap::new())),
+            request_metrics: Default::default(),
             mutation_lock: Arc::new(Mutex::new(())),
             persistence_failed: Arc::new(AtomicBool::new(false)),
         }

@@ -72,6 +72,79 @@ inventory metrics; concurrent/busy or timed-out samples return unknown host
 values. Clients reading an older server without the `host` object should
 treat every measured value as unknown.
 
+## Protected API request observation
+
+The additive `api_requests` object is an in-memory process-lifetime snapshot of
+the management middleware. An older daemon may omit it; clients should treat
+missing/null as unknown, not as measured zero. A new daemon always supplies it,
+including zero-valued counters and empty histogram buckets.
+
+Example (the bucket array is cumulative, with all 16 finite bounds):
+
+```json
+{
+  "started": 12, "completed": 10, "aborted": 1, "in_flight": 1,
+  "responses": {
+    "informational": 0, "success": 7, "redirection": 0,
+    "client_error": 2, "server_error": 1, "other": 0
+  },
+  "selected_status": {"unauthorized": 1, "forbidden": 1, "rate_limited": 0},
+  "latency": {
+    "count": 10, "sum_seconds": 2.4,
+    "buckets": [
+      {"le_seconds": 0.001, "count": 0}, {"le_seconds": 0.005, "count": 2},
+      {"le_seconds": 0.01, "count": 4}, {"le_seconds": 0.025, "count": 5},
+      {"le_seconds": 0.05, "count": 5}, {"le_seconds": 0.1, "count": 6},
+      {"le_seconds": 0.25, "count": 8}, {"le_seconds": 0.5, "count": 9},
+      {"le_seconds": 1.0, "count": 9}, {"le_seconds": 2.5, "count": 10},
+      {"le_seconds": 5.0, "count": 10}, {"le_seconds": 10.0, "count": 10},
+      {"le_seconds": 30.0, "count": 10}, {"le_seconds": 60.0, "count": 10},
+      {"le_seconds": 120.0, "count": 10}, {"le_seconds": 300.0, "count": 10}
+    ]
+  }
+}
+```
+
+- Scope: matched protected `/v1/` management routes across both Unix and HTTPS
+  listeners, including attempted requests rejected by authentication, role,
+  rate limit, body-size limit, and handler/policy errors. The public `/v1/health`,
+  static admin shell, unmatched-route 404 fallback, rejected TLS handshakes and
+  malformed connections which never reach the router are excluded.
+- `started` increments once at middleware entry; `completed` once when a
+  response is produced. `in_flight` is the current middleware concurrency.
+  `aborted` counts middleware futures dropped before response creation (e.g.
+  cancellation), not all remote disconnects; it is not included in the
+  completed status classes or latency histogram. A response created but not
+  successfully transmitted is still completed. No in-flight gauge is
+  attributed to a resource, endpoint or client.
+- `responses` classifies every completed response exactly once by HTTP class
+  (1xx–5xx or other); `selected_status` counts literal 401, 403, 429 responses
+  and is a subset of 4xx, not additional responses or proof of a security
+  incident. Other 4xx and 5xx are observable through their classes.
+- Latency uses elapsed monotonic time from middleware entry through response
+  creation, including authentication, policy checks, queueing, handler work
+  and body parsing performed inside the handler; it excludes TCP/TLS
+  setup and response body transmission. `latency.count` equals completed
+  responses; `latency.sum_seconds` sums them, not just successes. `buckets`
+  are cumulative counts of completed latency `<= le_seconds`; `count`
+  represents the implicit `+Inf` bucket. Requests longer than 300 seconds
+  are in count/sum but not in finite buckets.
+- The current metrics scrape itself is already started and in flight when
+  it samples these counters; its completion appears on subsequent scrapes.
+  Scrape traffic contributes to the same aggregate. These counters are sampled
+  coherently under one short lock, separately from inventory/host measurements.
+
+Only fixed counters and 16 latency buckets are stored. No URI, route template,
+method, status text, source, resource name, identity or credential is retained
+or used as a metric label. Counters saturate instead of wrapping at integer
+limits (not expected in normal operation), and all request statistics reset
+to zero on daemon restart, with no disk persistence. Use rates/deltas across
+scrapes; do not treat a decrease across restart as negative traffic.
+
+These are aggregate **server middleware** latency and errors, not a per-cell
+performance profile or end-to-end client experience. For fresh-connection
+client-side measurements see [API benchmark](PERFORMANCE.md).
+
 ## Prometheus: `GET /v1/metrics/prometheus`
 
 The same aggregate snapshot is rendered in Prometheus text exposition format
@@ -80,7 +153,7 @@ viewer bearer credential and use trusted TLS (including a client identity if
 configured). Protect the credential and do not expose this path separately
 from your management interface.
 
-All exported metrics are gauges, with a fixed set of non-sensitive labels:
+Inventory and measured host metrics are gauges, with a fixed set of non-sensitive labels:
 
 - `ironcell_allocation_cells`, `ironcell_allocation_vcpus`,
   `ironcell_allocation_memory_bytes`, `ironcell_allocation_disk_bytes`:
@@ -105,9 +178,31 @@ Measured host gauges have no labels and are absent when unknown; paired
 memory/filesystem gauges are emitted only together. They are never fabricated
 from logical cell allocations.
 
+Request-specific metrics are counters and one classic histogram with a fixed
+set of labels (always emitted on a new daemon, including zero):
+
+- `ironcell_api_requests_started_total`, `ironcell_api_requests_completed_total`,
+  `ironcell_api_requests_aborted_total`: unlabeled counters; `ironcell_api_requests_in_flight`
+  is an unlabeled gauge.
+- `ironcell_api_responses_total{class="1xx"|"2xx"|"3xx"|"4xx"|"5xx"|"other"}`:
+  completed response class counters.
+- `ironcell_api_selected_status_total{code="401"|"403"|"429"}`: selected
+  completed status counters, a subset of the 4xx class.
+- `ironcell_api_request_duration_seconds`: histogram with 16 fixed finite
+  cumulative `le` bounds corresponding to JSON plus `+Inf`, `_sum` and `_count`.
+  There is no operation, path, source, client or credential dimension.
+
+For example, the fraction of completed 5xx responses is
+`sum(rate(ironcell_api_responses_total{class="5xx"}[5m])) / sum(rate(ironcell_api_responses_total[5m]))`
+(undefined without completed traffic). Estimate aggregate p95 middleware
+latency with
+`histogram_quantile(0.95, sum by (le) (rate(ironcell_api_request_duration_seconds_bucket[5m])))`.
+Quantiles are bucket estimates over all statuses, not exact request times;
+choose a window with enough traffic and interpret alongside the error rate.
+
 The metrics do not measure CPU utilization percentage, per-cell/cgroup
 resource consumption, physical disk blocks occupied by snapshots or guest
-images, latency histograms, network throughput or workload health. Over-limit
+images, per-cell/VMM lifecycle latency, network throughput or workload health. Over-limit
 allocation may be a useful signal to investigate, but is not physical
 resource exhaustion by itself. A zero configured limit is a hard limit; any
 ratio/dashboard query must handle zero explicitly. Both endpoints avoid

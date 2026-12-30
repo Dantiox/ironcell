@@ -13,6 +13,43 @@ pull requests do not publish OCI tags or GitHub releases. The release job
 downloads the same run's installer artifact and checks its SHA-256 digest
 before publishing or splitting it.
 
+## Locked Rust package inventory
+
+After the locked Rust release build, CI compares `Cargo.lock` with the exact
+checked-out Git revision and generates/verifies a separate
+`rust-dependency-inventory` artifact (14-day retention). Its
+`CARGO-LOCK-INVENTORY.json` is canonical, deterministic JSON schema 1:
+the 40-hex source commit, lock format 4, SHA-256 of exact lock bytes, package
+count, local/registry counts and sorted unique package identities (name,
+version, source kind, source, recorded checksum). Crates.io registry entries
+must have a lowercase SHA-256 checksum. Local/path packages have no source
+or registry checksum; their source files are **not** hashed by this evidence.
+
+The offline Python 3.11+ standard-library tool accepts the repository's current
+lock format and crates.io registry only. New source types or fields require
+explicit review rather than silently misclassifying packages. The lock and
+artifact are bounded to 4 MiB each, with at most 4096 packages; duplicate or
+malformed package identities, missing/invalid checksums, and noncanonical or
+tampered evidence fail closed. It does not resolve or fetch dependencies.
+
+With the matching source checkout, generate or verify:
+
+```sh
+commit="$(git rev-parse HEAD)"
+git show "$commit:Cargo.lock" | cmp - Cargo.lock
+python3 -B scripts/cargo-lock-inventory.py generate --lock Cargo.lock \
+    --commit "$commit" --inventory CARGO-LOCK-INVENTORY.json
+python3 -B scripts/cargo-lock-inventory.py verify --lock Cargo.lock \
+    --commit "$commit" --inventory CARGO-LOCK-INVENTORY.json
+python3 -B scripts/test-cargo-lock-inventory.py
+```
+
+This is a locked package inventory, not CycloneDX/SPDX, a resolved feature or
+target-specific build graph, license analysis, vulnerability scan, independently
+signed provenance, or proof which libraries were linked into an installed
+binary. Registry checksums are copied from the committed lock; this tool does
+not independently authenticate crate bytes or registry operators.
+
 ## Guest artifact evidence
 
 `scripts/build-guest.sh` resolves the Fedora guest base tag to a digest and

@@ -45,6 +45,7 @@ jobs:
           python3 scripts/test-guest-assets.py
           python3 scripts/test-release-assets.py
           python3 -B scripts/test-host-build-evidence.py
+          python3 -B scripts/test-cargo-lock-inventory.py
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo test --workspace --locked
           python3 -B scripts/test-api-benchmark.py
@@ -63,6 +64,24 @@ jobs:
              target/release/ironcellctl target/release/ironcell-tui \
              target/release/ironcell-setup dist/bin/
           ls -lh dist/bin/
+
+      - name: Generate and verify locked Rust package inventory
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git show "$GITHUB_SHA:Cargo.lock" | cmp - Cargo.lock
+          mkdir -p dist/rust-dependency-inventory
+          python3 -B scripts/cargo-lock-inventory.py generate --lock Cargo.lock \
+            --commit "$GITHUB_SHA" --inventory dist/rust-dependency-inventory/CARGO-LOCK-INVENTORY.json
+          python3 -B scripts/cargo-lock-inventory.py verify --lock Cargo.lock \
+            --commit "$GITHUB_SHA" --inventory dist/rust-dependency-inventory/CARGO-LOCK-INVENTORY.json
+
+      - name: Upload locked Rust package inventory
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: rust-dependency-inventory
+          path: dist/rust-dependency-inventory/CARGO-LOCK-INVENTORY.json
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Upload binaries
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

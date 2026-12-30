@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the hosted-runner repair on temporary SQLite databases only."""
 import importlib.util
+from contextlib import closing
 import os
 from pathlib import Path
 import sqlite3
@@ -22,14 +23,14 @@ class StorageTests(unittest.TestCase):
         self.db = Path(self.temp.name) / "db.sql"
 
     def initialize(self, *drivers):
-        with sqlite3.connect(self.db) as connection:
+        with closing(sqlite3.connect(self.db)) as connection, connection:
             connection.execute("CREATE TABLE DBConfig (GraphDriver TEXT, Marker TEXT)")
             connection.executemany("INSERT INTO DBConfig VALUES (?, 'preserve')", [(v,) for v in drivers])
             connection.execute("CREATE TABLE unrelated (value TEXT)")
             connection.execute("INSERT INTO unrelated VALUES ('metadata')")
 
     def read(self):
-        with sqlite3.connect(self.db) as connection:
+        with closing(sqlite3.connect(self.db)) as connection:
             return connection.execute("SELECT * FROM DBConfig").fetchall(), connection.execute("SELECT * FROM unrelated").fetchall()
 
     def test_exact_empty_field_and_repeat(self):

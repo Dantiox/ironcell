@@ -3,6 +3,7 @@
 
 mod api;
 mod audit;
+mod guest_assets;
 mod network;
 mod vmm;
 

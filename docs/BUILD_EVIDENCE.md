@@ -51,10 +51,13 @@ attestation or byte-for-byte reproducibility across dates. The Fedora RPM
 repositories and host/builder base tags remain mutable. A new build can select
 different RPMs and ext4 metadata may differ. The guest checksum manifest is
 generated locally, not independently signed; an attacker with permission to
-replace all assets and the manifest could regenerate it. The daemon does not
-yet enforce a signed manifest at boot. IC-07 remains open for reviewed
-digest locks, signed provenance, SBOM, runtime verification and safe
-update/rollback acceptance.
+replace all assets and the manifest could regenerate it. The daemon now
+checks the packaged guest bundle on the actual VM spawn path, including a
+pinned kernel and supported Fedora/architecture/build-evidence metadata. See
+[GUEST-ASSET-POLICY.md](GUEST-ASSET-POLICY.md). It still does not enforce an
+independently signed manifest, certify a mutable cell disk, or authenticate
+the recorded Fedora/RPM inputs. IC-07 remains open for reviewed immutable
+input locks, signed provenance, SBOM and safe update/rollback acceptance.
 
 The KVM workflow is a separate integration gate for real microVMs on a
 disposable runner. It does not certify the installed ISO, signed boot, or

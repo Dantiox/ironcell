@@ -61,6 +61,9 @@ pub async fn start_microvm(
     cell: &mut CellInfo,
     guest_token: &str,
 ) -> Result<()> {
+    // No disk cloning, TAP or VMM side effects before the complete
+    // packaged guest bundle passes integrity and version policy.
+    let verified_guest = crate::guest_assets::verify_for_spawn(&cfg.runtime).await?;
     let checks = probe_host_checks(cfg);
     if !checks.kvm_available {
         bail!(
@@ -81,6 +84,7 @@ pub async fn start_microvm(
         );
     }
 
+    verified_guest.unchanged()?;
     let vm_dir = cfg.state_dir.join("vms").join(&cell.name);
     tokio::fs::create_dir_all(&vm_dir).await?;
     tokio::fs::create_dir_all(&cfg.runtime.run_dir).await?;
@@ -93,6 +97,12 @@ pub async fn start_microvm(
         if size < tokio::fs::metadata(&cfg.runtime.guest_rootfs).await?.len() {
             bail!("requested disk is smaller than the guest image");
         }
+        // A pre-existing incomplete clone is unowned; never overwrite it.
+        anyhow::ensure!(
+            matches!(std::fs::symlink_metadata(&tmp), Err(ref error) if error.kind() == io::ErrorKind::NotFound),
+            "incomplete or uninspectable guest disk clone exists; operator reconciliation required"
+        );
+        verified_guest.unchanged()?;
         let status = Command::new("cp")
             .arg("--reflink=auto")
             .arg(&cfg.runtime.guest_rootfs)
@@ -100,6 +110,12 @@ pub async fn start_microvm(
             .status().await.context("copy base guest rootfs")?;
         if !status.success() {
             bail!("failed to clone guest image ({status})");
+        }
+        if let Err(error) = verified_guest.unchanged() {
+            // This invocation created the clone. Never publish bytes if
+            // the verified source bundle changed while copying them.
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(error);
         }
         tokio::fs::OpenOptions::new().write(true).open(&tmp).await?.set_len(size).await?;
         let output = Command::new("resize2fs").arg(&tmp).output().await
@@ -138,7 +154,12 @@ pub async fn start_microvm(
         .open(cell_log_path(cfg, &cell.name))
         .context("open VM console log")?;
     let err_file = log_file.try_clone()?;
+    verified_guest.unchanged()?;
     create_tap(&cfg.network, &tap, &guest_ip, &mac).await?;
+    if let Err(error) = verified_guest.unchanged() {
+        let _ = delete_tap(&cfg.network, &tap).await;
+        return Err(error);
+    }
 
     let mut cmd = Command::new(&cfg.runtime.cloud_hypervisor_bin);
     cmd.arg("--api-socket")

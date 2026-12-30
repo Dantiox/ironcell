@@ -1,27 +1,37 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Read-only simulation over a bounded snapshot of the registered inventory.
-use super::{checked_node_usage, json_err, meta_of, workload_admission, AppState, PersistedState};
+//! Bounded registered-state preview and serialized, checked stack apply.
+use super::{
+    AppState, PersistedState, RequestMeta, checked_node_usage, deploy_checked, json_err, meta_of,
+    workload_admission,
+};
 use axum::{
+    Json,
     extract::{Request, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    Json,
 };
 use chrono::Utc;
 use ironcell_core::{
+    AuditEvent, AuditOutcome, BatchDeployRequest, CellInfo, CellState, Config, ContainerInfo,
+    DeployContainerRequest, PortForwardRule,
     capacity::CellAllocation,
     placement::decide_placement_with_reuse_filter,
-    stack_plan::{PlanAction, PlanEntry, StackPlan},
+    stack_plan::{
+        ApplyAction, ApplyEntry, CheckedStackApply, CheckedStackApplyRequest, PlanAction,
+        PlanEntry, StackPlan,
+    },
     validate::{
-        validate_cell_name, validate_container_name, validate_deploy_request, ValidationError,
+        ValidationError, validate_cell_name, validate_container_name, validate_deploy_request,
     },
     workload_capacity::WorkloadUsage,
-    BatchDeployRequest, CellInfo, CellState, Config, ContainerInfo, DeployContainerRequest,
-    PortForwardRule,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::atomic::Ordering,
+    io::{self, Write},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -29,84 +39,266 @@ const MAX_ENTRIES: usize = 128;
 const MAX_INVENTORY: usize = 4096;
 const MAX_BODY: usize = 2 * 1024 * 1024;
 
-pub(super) async fn preview(State(state): State<AppState>, req: Request) -> Response {
-    let meta = meta_of(req.extensions());
-    // Never echo a deserialize error or the supplied manifest.
-    let bytes = match tokio::time::timeout(
+const MAX_FINGERPRINT: usize = 16 * 1024 * 1024;
+static APPLY_EPOCH: AtomicU64 = AtomicU64::new(0);
+static PLAN_KEY: OnceLock<Option<ring::hmac::Key>> = OnceLock::new();
+
+// Consuming a checked plan invalidates all previous previews even if
+// no registry change was observed. Drop also invalidates previews made
+// during a canceled or failed attempt. No replay of a failed plan.
+struct ApplyEpochGuard;
+impl ApplyEpochGuard {
+    fn begin() -> Option<Self> {
+        APPLY_EPOCH
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+            .ok()?;
+        Some(Self)
+    }
+}
+impl Drop for ApplyEpochGuard {
+    fn drop(&mut self) {
+        let _ = APPLY_EPOCH.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1));
+    }
+}
+
+fn plan_key() -> Option<&'static ring::hmac::Key> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    PLAN_KEY
+        .get_or_init(|| {
+            let mut bytes = [0u8; 32];
+            SystemRandom::new().fill(&mut bytes).ok()?;
+            Some(ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &bytes))
+        })
+        .as_ref()
+}
+
+struct BoundedMac {
+    ctx: ring::hmac::Context,
+    written: usize,
+}
+impl Write for BoundedMac {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.written = self
+            .written
+            .checked_add(data.len())
+            .filter(|n| *n <= MAX_FINGERPRINT)
+            .ok_or_else(|| io::Error::other("bounded plan fingerprint exceeded"))?;
+        self.ctx.update(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn fingerprint(
+    key: &ring::hmac::Key,
+    actor: &str,
+    body: &[DeployContainerRequest],
+    cfg: &Config,
+    store: &PersistedState,
+    conditions: (bool, bool, u64),
+) -> Option<String> {
+    let mut mac = BoundedMac {
+        ctx: ring::hmac::Context::with_key(key),
+        written: 0,
+    };
+    // Structured, bounded canonical typed input. Guest tokens are never
+    // copied into the planner snapshot. The HMAC prevents a public digest
+    // from becoming an offline oracle for environment or command values.
+    serde_json::to_writer(
+        &mut mac,
+        &(
+            "ironcell.checked-stack.v1",
+            actor,
+            body,
+            cfg,
+            store,
+            conditions,
+        ),
+    )
+    .ok()?;
+    Some(hex::encode(mac.ctx.sign().as_ref()))
+}
+
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+fn equal_digest(a: &str, b: &str) -> bool {
+    valid_digest(a)
+        && valid_digest(b)
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0u8, |diff, (x, y)| diff | (x ^ y))
+            == 0
+}
+
+fn valid_manifest(items: &[DeployContainerRequest]) -> bool {
+    if items.is_empty() || items.len() > MAX_ENTRIES {
+        return false;
+    }
+    let mut names = BTreeSet::new();
+    let mut ports = BTreeSet::new();
+    items.iter().all(|req| {
+        names.insert(&req.name)
+            && req
+                .ports
+                .iter()
+                .all(|p| ports.insert((p.host_port, &p.protocol)))
+    })
+}
+
+/// Reject unknown fields that typed serde would otherwise discard. Defaults
+/// may be omitted. This keeps preview/apply strict without changing legacy
+/// single-container or unguarded batch request compatibility.
+fn known_fields(raw: &serde_json::Value, typed: &serde_json::Value) -> bool {
+    match (raw, typed) {
+        (serde_json::Value::Object(a), serde_json::Value::Object(b)) => a
+            .iter()
+            .all(|(k, v)| b.get(k).is_some_and(|expected| known_fields(v, expected))),
+        (serde_json::Value::Array(a), serde_json::Value::Array(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(v, expected)| known_fields(v, expected))
+        }
+        (serde_json::Value::Array(_), _) | (serde_json::Value::Object(_), _) => false,
+        _ => true,
+    }
+}
+
+// serde's typed struct parsing rejects duplicate struct fields, but a
+// BTreeMap normally silently keeps the last value for duplicate JSON keys.
+// Reject duplicates at every depth to remove ambiguous manifest semantics.
+struct UniqueJson;
+impl<'de> serde::Deserialize<'de> for UniqueJson {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = UniqueJson;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("JSON without duplicate keys")
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(UniqueJson)
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(UniqueJson)
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(UniqueJson)
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(UniqueJson)
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(UniqueJson)
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(UniqueJson)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<UniqueJson>()?.is_some() {}
+                Ok(UniqueJson)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut keys = BTreeSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if !keys.insert(key) {
+                        return Err(serde::de::Error::custom("duplicate JSON key"));
+                    }
+                    map.next_value::<UniqueJson>()?;
+                }
+                Ok(UniqueJson)
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+fn parse_strict<T: serde::de::DeserializeOwned + serde::Serialize>(bytes: &[u8]) -> Option<T> {
+    serde_json::from_slice::<UniqueJson>(bytes).ok()?;
+    let value = serde_json::from_slice::<T>(bytes).ok()?;
+    let raw = serde_json::from_slice(bytes).ok()?;
+    let canonical = serde_json::to_value(&value).ok()?;
+    known_fields(&raw, &canonical).then_some(value)
+}
+
+async fn read_body(state: &AppState, req: Request) -> Option<axum::body::Bytes> {
+    tokio::time::timeout(
         Duration::from_secs(10),
         axum::body::to_bytes(req.into_body(), state.cfg.api.max_body_bytes.min(MAX_BODY)),
     )
     .await
-    {
-        Ok(Ok(bytes)) => bytes,
-        _ => {
-            return json_err(
-                StatusCode::BAD_REQUEST,
-                "could not read bounded stack plan request",
-                &meta.request_id,
-            )
-        }
-    };
-    let Ok(body) = serde_json::from_slice::<BatchDeployRequest>(&bytes) else {
-        return json_err(
-            StatusCode::BAD_REQUEST,
-            "invalid stack plan request; values omitted",
-            &meta.request_id,
-        );
-    };
-    if body.containers.is_empty() || body.containers.len() > MAX_ENTRIES {
-        return json_err(
-            StatusCode::BAD_REQUEST,
-            "stack plan requires 1 to 128 entries",
-            &meta.request_id,
-        );
-    }
-    let mut names = BTreeSet::new();
-    let mut ports = BTreeSet::new();
-    for req in &body.containers {
-        if !names.insert(&req.name)
-            || req
-                .ports
-                .iter()
-                .any(|p| !ports.insert((p.host_port, &p.protocol)))
-        {
-            return json_err(
-                StatusCode::BAD_REQUEST,
-                "duplicate workload name or published port/protocol in manifest",
-                &meta.request_id,
-            );
-        }
-    }
-    let maintenance_enabled = state.maintenance.read().await.enabled();
-    let persistence_healthy = !state.persistence_failed.load(Ordering::Acquire);
-    let Some(mut projected) = ({
-        let store = state.store.read().await;
-        snapshot(&store)
-    }) else {
-        return json_err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "registered inventory exceeds bounded stack preview",
-            &meta.request_id,
-        );
-    };
-    let entries = body
-        .containers
+    .ok()?
+    .ok()
+}
+
+fn projected_entries(
+    cfg: &Config,
+    projected: &mut PersistedState,
+    items: &[DeployContainerRequest],
+) -> Vec<PlanEntry> {
+    items
         .iter()
         .enumerate()
         .map(|(i, req)| {
-            let mut entry = entry_for(i + 1, req, &projected);
-            classify(&state.cfg, &mut projected, req, &mut entry);
+            let mut entry = entry_for(i + 1, req, projected);
+            classify(cfg, projected, req, &mut entry);
             entry
         })
-        .collect();
-    let mut response = Json(StackPlan {
+        .collect()
+}
+
+async fn current_plan(
+    state: &AppState,
+    actor: &str,
+    items: &[DeployContainerRequest],
+) -> Option<StackPlan> {
+    let maintenance_enabled = state.maintenance.read().await.enabled();
+    let persistence_healthy = !state.persistence_failed.load(Ordering::Acquire);
+    let mut projected = {
+        let store = state.store.read().await;
+        snapshot(&store)?
+    };
+    let plan_digest = plan_key().and_then(|key| {
+        fingerprint(
+            key,
+            actor,
+            items,
+            &state.cfg,
+            &projected,
+            (
+                maintenance_enabled,
+                persistence_healthy,
+                APPLY_EPOCH.load(Ordering::Acquire),
+            ),
+        )
+    });
+    let entries = projected_entries(&state.cfg, &mut projected, items);
+    Some(StackPlan {
         mode: "live_registered_preview".into(),
         maintenance_enabled,
         persistence_healthy,
         live_guest_checked: false,
         note: "Advisory registered-spec and logical-capacity projection in manifest order; no guest, VMM, host firewall or physical resource probe, reservation, or deployment. Earlier creates are assumed successful. Match compares the saved request digest, not live runtime state; actual admission may differ.".into(),
+        plan_digest,
         entries,
-    }).into_response();
+    })
+}
+
+fn private_json<T: serde::Serialize>(value: T) -> Response {
+    let mut response = Json(value).into_response();
     response.headers_mut().insert(
         axum::http::header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("no-store"),
@@ -114,7 +306,263 @@ pub(super) async fn preview(State(state): State<AppState>, req: Request) -> Resp
     response
 }
 
-/// Copy only planner-relevant records, not guest tokens or desired intent.
+pub(super) async fn preview(State(state): State<AppState>, req: Request) -> Response {
+    let meta = meta_of(req.extensions());
+    let Some(bytes) = read_body(&state, req).await else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "could not read bounded stack plan request",
+            &meta.request_id,
+        );
+    };
+    let Some(body) = parse_strict::<BatchDeployRequest>(&bytes) else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "invalid stack plan request; values omitted",
+            &meta.request_id,
+        );
+    };
+    if !valid_manifest(&body.containers) {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "stack requires 1 to 128 entries with unique names and port/protocol pairs",
+            &meta.request_id,
+        );
+    }
+    let Some(plan) = current_plan(&state, &meta.actor, &body.containers).await else {
+        return json_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "registered inventory exceeds bounded stack preview",
+            &meta.request_id,
+        );
+    };
+    private_json(plan)
+}
+
+fn same_decision(expected: &PlanEntry, actual: &PlanEntry) -> bool {
+    expected.action == actual.action
+        && expected.name == actual.name
+        && expected.registered_cell == actual.registered_cell
+        && expected.registered_state == actual.registered_state
+        && expected.pending_cell == actual.pending_cell
+        && expected.proposed_cell == actual.proposed_cell
+        && expected.creates_cell == actual.creates_cell
+}
+
+async fn outcome(
+    state: &AppState,
+    index: usize,
+    name: String,
+    action: ApplyAction,
+    reason: &str,
+    failure_status: Option<u16>,
+) -> ApplyEntry {
+    let store = state.store.read().await;
+    let registered = store.containers.get(&name);
+    ApplyEntry {
+        entry: index + 1,
+        name: name.clone(),
+        action,
+        reason: reason.into(),
+        registered_cell: registered
+            .map(|r| r.cell_name.clone())
+            .filter(|n| validate_cell_name(n).is_ok()),
+        registered_state: registered.map(|r| match r.state.as_str() {
+            "running" | "stopped" | "configured" | "exited" | "created" | "degraded" => {
+                r.state.clone()
+            }
+            _ => "unknown".into(),
+        }),
+        pending_cell: store
+            .pending_deployments
+            .get(&name)
+            .map(|p| p.cell_name.clone())
+            .filter(|n| validate_cell_name(n).is_ok()),
+        failure_status,
+    }
+}
+
+async fn execute_checked(
+    state: &AppState,
+    body: CheckedStackApplyRequest,
+    plan: StackPlan,
+    meta: &RequestMeta,
+) -> CheckedStackApply {
+    let mut entries = Vec::with_capacity(body.containers.len());
+    let mut halted = false;
+    for (index, (req, expected)) in body.containers.into_iter().zip(plan.entries).enumerate() {
+        let name = req.name.clone();
+        let (action, reason, status) = if halted {
+            (ApplyAction::Skipped, "earlier_entry_not_completed", None)
+        } else {
+            // Previous successful real creation may have changed registered
+            // allocations differently from the simulated projection. Check
+            // the next decision before any further side effect.
+            let actual = {
+                let store = state.store.read().await;
+                snapshot(&store).map(|mut projected| {
+                    let mut entry = entry_for(index + 1, &req, &projected);
+                    classify(&state.cfg, &mut projected, &req, &mut entry);
+                    entry
+                })
+            };
+            if state.persistence_failed.load(Ordering::Acquire)
+                || actual.as_ref().is_none_or(|a| !same_decision(&expected, a))
+            {
+                halted = true;
+                (ApplyAction::Drift, "registered_plan_changed", None)
+            } else if expected.action == PlanAction::Match {
+                // A match is deliberately a registry no-op, not the normal
+                // single-deploy reapply path, which can boot/resume a guest.
+                (ApplyAction::Matched, "registered_spec_matches_noop", None)
+            } else {
+                match deploy_checked(state, req, meta).await {
+                    Ok(info)
+                        if info.name == name
+                            && expected.proposed_cell.as_deref()
+                                == Some(info.cell_name.as_str())
+                            && info.state == "running"
+                            && info.last_error.is_none() =>
+                    {
+                        (ApplyAction::Created, "registered_deployment_created", None)
+                    }
+                    Ok(_) => {
+                        halted = true;
+                        (ApplyAction::Drift, "deployment_differed_from_plan", None)
+                    }
+                    Err((status, _)) => {
+                        // This may follow a durable reservation, started VM,
+                        // guest operation or failed publication. No rollback
+                        // or automatic retry is attempted.
+                        halted = true;
+                        (
+                            ApplyAction::Failed,
+                            "deployment_failed_or_uncertain",
+                            Some(status.as_u16()),
+                        )
+                    }
+                }
+            }
+        };
+        state
+            .audit
+            .record(&AuditEvent::new(
+                &meta.request_id,
+                &meta.actor,
+                &meta.source,
+                "stack.checked_apply.entry",
+                &name,
+                if matches!(action, ApplyAction::Created | ApplyAction::Matched) {
+                    AuditOutcome::Success
+                } else {
+                    AuditOutcome::Failure
+                },
+                Some(reason.into()),
+            ))
+            .await;
+        entries.push(outcome(state, index, name, action, reason, status).await);
+    }
+    let complete = !halted;
+    state
+        .audit
+        .record(&AuditEvent::new(
+            &meta.request_id,
+            &meta.actor,
+            &meta.source,
+            "stack.checked_apply",
+            "node",
+            if complete {
+                AuditOutcome::Success
+            } else {
+                AuditOutcome::Failure
+            },
+            Some(format!("entries={} complete={complete}", entries.len())),
+        ))
+        .await;
+    CheckedStackApply {
+        mode: "checked_registered_apply".into(),
+        complete,
+        live_guest_checked: false,
+        entries,
+    }
+}
+
+pub(super) async fn apply(State(state): State<AppState>, req: Request) -> Response {
+    // This is a mutating matched route. Middleware already holds the
+    // node-wide mutation lock and revalidated the queued credential.
+    let meta = meta_of(req.extensions());
+    let Some(bytes) = read_body(&state, req).await else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "could not read bounded checked apply request",
+            &meta.request_id,
+        );
+    };
+    let Some(body) = parse_strict::<CheckedStackApplyRequest>(&bytes) else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "invalid checked apply request; values omitted",
+            &meta.request_id,
+        );
+    };
+    if !valid_digest(&body.plan_digest) || !valid_manifest(&body.containers) {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "invalid plan digest or checked stack manifest",
+            &meta.request_id,
+        );
+    }
+    let Some(plan) = current_plan(&state, &meta.actor, &body.containers).await else {
+        return json_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "registered inventory exceeds bounded checked apply",
+            &meta.request_id,
+        );
+    };
+    let Some(digest) = plan.plan_digest.as_ref() else {
+        return json_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "checked plan fingerprint unavailable",
+            &meta.request_id,
+        );
+    };
+    if !equal_digest(digest, &body.plan_digest)
+        || plan.maintenance_enabled
+        || !plan.persistence_healthy
+        || plan
+            .entries
+            .iter()
+            .any(|entry| !matches!(entry.action, PlanAction::Create | PlanAction::Match))
+    {
+        state
+            .audit
+            .record(&AuditEvent::new(
+                &meta.request_id,
+                &meta.actor,
+                &meta.source,
+                "stack.checked_apply",
+                "node",
+                AuditOutcome::Denied,
+                Some("plan stale or not applicable".into()),
+            ))
+            .await;
+        return json_err(
+            StatusCode::CONFLICT,
+            "plan stale or not applicable; obtain a new preview; no entry attempted",
+            &meta.request_id,
+        );
+    }
+    let Some(_epoch) = ApplyEpochGuard::begin() else {
+        return json_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "checked plan epoch exhausted",
+            &meta.request_id,
+        );
+    };
+    private_json(execute_checked(&state, body, plan, &meta).await)
+}
+
+/// Copy only planner-relevant records and desired intent, never guest tokens.
 /// Bound even pending port claims before allocating a snapshot.
 fn snapshot(store: &PersistedState) -> Option<PersistedState> {
     let count = store
@@ -123,7 +571,9 @@ fn snapshot(store: &PersistedState) -> Option<PersistedState> {
         .checked_add(store.containers.len())?
         .checked_add(store.port_forwards.len())?
         .checked_add(store.spec_hashes.len())?
-        .checked_add(store.pending_deployments.len())?;
+        .checked_add(store.pending_deployments.len())?
+        .checked_add(store.desired_cells.len())?
+        .checked_add(store.desired_containers.len())?;
     if count > MAX_INVENTORY {
         return None;
     }
@@ -140,6 +590,8 @@ fn snapshot(store: &PersistedState) -> Option<PersistedState> {
         port_forwards: store.port_forwards.clone(),
         spec_hashes: store.spec_hashes.clone(),
         pending_deployments: store.pending_deployments.clone(),
+        desired_cells: store.desired_cells.clone(),
+        desired_containers: store.desired_containers.clone(),
         ..Default::default()
     })
 }
@@ -419,4 +871,121 @@ fn classify_checked(
         },
     );
     Ok((PlanAction::Create, "new workload fits projected registered logical capacity; guest and host readiness not checked".into()))
+}
+
+#[cfg(test)]
+mod checked_tests {
+    use super::*;
+    #[test]
+    fn keyed_fingerprint_changes_with_actor_epoch_request_and_restart_key() {
+        let first = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &[1; 32]);
+        let second = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &[2; 32]);
+        let cfg = Config::default();
+        let store = PersistedState::default();
+        let body: BatchDeployRequest = serde_json::from_str(r#"{"containers":[{"name":"app","image":"alpine","env":{"SECRET_KEY":"SECRET_VALUE"}}]}"#).unwrap();
+        let conditions = (false, true, 0);
+        let digest = fingerprint(
+            &first,
+            "operator",
+            &body.containers,
+            &cfg,
+            &store,
+            conditions,
+        )
+        .unwrap();
+        assert_eq!(
+            digest,
+            fingerprint(
+                &first,
+                "operator",
+                &body.containers,
+                &cfg,
+                &store,
+                conditions
+            )
+            .unwrap()
+        );
+        assert_ne!(
+            digest,
+            fingerprint(
+                &second,
+                "operator",
+                &body.containers,
+                &cfg,
+                &store,
+                conditions
+            )
+            .unwrap()
+        );
+        assert_ne!(
+            digest,
+            fingerprint(
+                &first,
+                "other-operator",
+                &body.containers,
+                &cfg,
+                &store,
+                conditions
+            )
+            .unwrap()
+        );
+        assert_ne!(
+            digest,
+            fingerprint(
+                &first,
+                "operator",
+                &body.containers,
+                &cfg,
+                &store,
+                (false, true, 1)
+            )
+            .unwrap()
+        );
+        let mut changed = body.clone();
+        changed.containers[0]
+            .env
+            .insert("SECRET_KEY".into(), "OTHER_SECRET".into());
+        assert_ne!(
+            digest,
+            fingerprint(
+                &first,
+                "operator",
+                &changed.containers,
+                &cfg,
+                &store,
+                conditions
+            )
+            .unwrap()
+        );
+        assert!(valid_digest(&digest));
+    }
+
+    #[test]
+    fn strict_manifests_reject_duplicate_and_unmodelled_fields() {
+        for bad in [
+            r#"{"containers":[{"name":"app","image":"alpine","env":{"SECRET":"a","SECRET":"b"}}]}"#,
+            r#"{"containers":[{"name":"app","image":"alpine","typo":true}]}"#,
+            r#"{"containers":[{"name":"app","image":"alpine","ports":[{"host_port":80,"container_port":80,"typo":true}]}]}"#,
+        ] {
+            assert!(parse_strict::<BatchDeployRequest>(bad.as_bytes()).is_none());
+        }
+        assert!(parse_strict::<BatchDeployRequest>(br#"{"containers":[{"name":"app","image":"alpine","env":{"SECRET":"a"},"ports":[{"host_port":80,"container_port":80}]}]}"#).is_some());
+    }
+
+    #[test]
+    fn next_decision_refuses_changed_cell_even_when_create_still_fits() {
+        let req: DeployContainerRequest =
+            serde_json::from_str(r#"{"name":"app","image":"alpine"}"#).unwrap();
+        let mut store = PersistedState::default();
+        let mut entry = entry_for(1, &req, &store);
+        classify(&Config::default(), &mut store, &req, &mut entry);
+        assert_eq!(entry.action, PlanAction::Create);
+        let mut changed = entry.clone();
+        changed.proposed_cell = Some("different-cell".into());
+        assert!(!same_decision(&entry, &changed));
+        changed = entry.clone();
+        changed.creates_cell = Some(false);
+        assert!(!same_decision(&entry, &changed));
+        assert!(same_decision(&entry, &entry));
+    }
 }

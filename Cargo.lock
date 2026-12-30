@@ -805,6 +805,7 @@ dependencies = [
  "ironcell-core",
  "libc",
  "rcgen",
+ "ring",
  "rustls",
  "rustls-pemfile",
  "serde",

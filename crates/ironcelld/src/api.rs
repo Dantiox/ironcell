@@ -243,6 +243,7 @@ pub fn build_router(state: AppState, is_unix: bool) -> Router {
         .route("/v1/containers", get(list_containers).post(deploy_container))
         .route("/v1/containers/batch", post(deploy_batch))
         .route("/v1/containers/plan", post(stack_plan::preview))
+        .route("/v1/containers/apply", post(stack_plan::apply))
         .route("/v1/containers/{name}/stop", post(stop_container))
         .route("/v1/containers/{name}", delete(delete_container))
         .route("/v1/containers/{name}/logs", get(container_logs))
@@ -1570,6 +1571,110 @@ mod persistence_tests {
         assert_eq!(call(app.clone(), "POST", "/v1/maintenance", Some("fixture"), r#"{"enabled":false}"#).await.status(), StatusCode::CONFLICT);
         assert!(state.maintenance.read().await.enabled());
         assert_eq!(call(app, "POST", "/v1/os-update/check", Some("fixture"), "{}").await.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn checked_stack_apply_is_actor_bound_stale_safe_noop_and_stops_after_failure() {
+        use ironcell_core::stack_plan::{ApplyAction, CheckedStackApply, StackPlan};
+        let dir = TestDir::new();
+        let mut state = fixture_state(&dir);
+        // Missing assets trigger the real spawn gate before any VM, disk,
+        // host interface or guest operation. Only isolated fixture state is written.
+        let cfg = Arc::make_mut(&mut state.cfg);
+        cfg.runtime.guest_kernel = dir.0.join("missing-kernel");
+        cfg.runtime.guest_rootfs = dir.0.join("missing-rootfs");
+        cfg.runtime.run_dir = dir.0.join("fixture-run");
+        let req: DeployContainerRequest = serde_json::from_str(
+            r#"{"name":"existing","image":"alpine","env":{"SECRET_KEY":"SECRET_VALUE"},"placement":{"named":"fixture-cell"}}"#).unwrap();
+        let mut decision = ironcell_core::placement::decide_placement(&req, &[], &state.cfg.placement);
+        decision.cell_kind = ironcell_core::CellKind::Shared;
+        {
+            let mut store = state.store.write().await;
+            store.cells.insert("fixture-cell".into(), CellInfo {
+                name: "fixture-cell".into(), kind: decision.cell_kind, state: CellState::Stopped,
+                vcpus: 2, memory_mib: 1024, reserved_memory_mib: 128, disk_gib: 8,
+                ip_address: Some("10.77.0.10".into()), socket_path: "unused".into(), pid: None, process_identity: None,
+                container_count: 1, pending_deployments: Vec::new(), created_at: Utc::now(), last_error: None,
+            });
+            store.containers.insert(req.name.clone(), ContainerInfo {
+                name: req.name.clone(), image: req.image.clone(), cell_name: "fixture-cell".into(),
+                state:"stopped".into(), ports:Vec::new(), stack:None, memory_mib:128, vcpus:Some(1),
+                placement:decision, created_at:Utc::now(), last_error:None,
+            });
+            store.spec_hashes.insert(req.name.clone(), recovery::spec_hash(&req).unwrap());
+        }
+        let app = build_router(state.clone(), true);
+        let (_, viewer) = issue_scoped(app.clone(), "fixture", "viewer", 3600).await;
+        let (_, operator) = issue_scoped(app.clone(), "fixture", "operator", 3600).await;
+        let path = "/v1/containers/apply";
+        let manifest = serde_json::json!({"containers":[req.clone()]});
+        async fn preview(app: Router, token: &str, body: &serde_json::Value) -> StackPlan {
+            let response = call(app, "POST", "/v1/containers/plan", Some(token), &body.to_string()).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+            assert!(!String::from_utf8_lossy(&bytes).contains("SECRET_"));
+            serde_json::from_slice(&bytes).unwrap()
+        }
+        let plan = preview(app.clone(), "fixture", &manifest).await;
+        let digest = plan.plan_digest.unwrap();
+        assert_eq!(digest.len(),64);
+        let apply_body = serde_json::json!({"containers":[req.clone()],"plan_digest":digest}).to_string();
+        let initial = serde_json::to_vec(&*state.store.read().await).unwrap();
+        assert_eq!(call(app.clone(), "POST", path, None, &apply_body).await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(call(app.clone(), "POST", path, Some(&viewer), &apply_body).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(call(app.clone(), "POST", path, Some(&operator), &apply_body).await.status(), StatusCode::CONFLICT);
+        let mut modified = req.clone();
+        modified.env.insert("SECRET_KEY".into(), "OTHER_SECRET".into());
+        let modified_body = serde_json::json!({"containers":[modified],"plan_digest":digest}).to_string();
+        assert_eq!(call(app.clone(), "POST", path, Some("fixture"), &modified_body).await.status(), StatusCode::CONFLICT);
+        state.store.write().await.desired_cells.insert("fixture-cell".into());
+        assert_eq!(call(app.clone(), "POST", path, Some("fixture"), &apply_body).await.status(), StatusCode::CONFLICT);
+        state.store.write().await.desired_cells.clear();
+        assert_eq!(serde_json::to_vec(&*state.store.read().await).unwrap(), initial);
+        assert!(!state.cfg.runtime.run_dir.exists());
+
+        // Obtain current preview; a matching stopped workload is a no-op,
+        // even though normal single deploy reapply would boot/resume it.
+        let plan = preview(app.clone(), "fixture", &manifest).await;
+        let apply_body = serde_json::json!({"containers":[req.clone()],"plan_digest":plan.plan_digest}).to_string();
+        let response = call(app.clone(), "POST", path, Some("fixture"), &apply_body).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response: CheckedStackApply = serde_json::from_slice(&axum::body::to_bytes(response.into_body(),8192).await.unwrap()).unwrap();
+        assert!(response.complete);
+        assert_eq!(response.entries[0].action, ApplyAction::Matched);
+        assert_eq!(response.entries[0].registered_state.as_deref(), Some("stopped"));
+        assert_eq!(serde_json::to_vec(&*state.store.read().await).unwrap(), initial);
+        assert_eq!(call(app.clone(), "POST", path, Some("fixture"), &apply_body).await.status(), StatusCode::CONFLICT);
+        assert!(!state.cfg.runtime.run_dir.exists());
+
+        // A whole-plan conflict prevents even the valid first entry.
+        let conflicting = serde_json::json!({"containers":[{"name":"new","image":"alpine","placement":"isolated"},{"name":"invalid","image":"alpine","privileged":true}]});
+        let conflict = preview(app.clone(), "fixture", &conflicting).await;
+        let body = serde_json::json!({"containers":conflicting["containers"],"plan_digest":conflict.plan_digest}).to_string();
+        assert_eq!(call(app.clone(), "POST", path, Some("fixture"), &body).await.status(), StatusCode::CONFLICT);
+        assert_eq!(serde_json::to_vec(&*state.store.read().await).unwrap(), initial);
+
+        // A real first creation failure persists its isolated fixture
+        // reservation and skips the remaining creates. No rollback or retry.
+        let partial = serde_json::json!({"containers":[req,
+            {"name":"failure","image":"alpine","placement":"isolated"},
+            {"name":"never-run","image":"alpine","placement":"isolated"}]});
+        let plan = preview(app.clone(), "fixture", &partial).await;
+        let body = serde_json::json!({"containers":partial["containers"],"plan_digest":plan.plan_digest}).to_string();
+        let response = call(app.clone(), "POST", path, Some("fixture"), &body).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(),8192).await.unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("SECRET_"));
+        assert!(!String::from_utf8_lossy(&bytes).contains("missing-kernel"));
+        let response: CheckedStackApply = serde_json::from_slice(&bytes).unwrap();
+        assert!(!response.complete);
+        assert_eq!(response.entries.iter().map(|r| r.action).collect::<Vec<_>>(), [ApplyAction::Matched, ApplyAction::Failed, ApplyAction::Skipped]);
+        assert!(state.store.read().await.cells.contains_key("iso-failure"));
+        assert!(!state.store.read().await.cells.contains_key("iso-never-run"));
+        assert!(!state.cfg.runtime.run_dir.exists());
+        assert_eq!(call(app, "POST", path, Some("fixture"), &body).await.status(), StatusCode::CONFLICT);
+        let audit = std::fs::read_to_string(&state.cfg.audit_log_path).unwrap();
+        assert!(!audit.contains("SECRET_") && !audit.contains("missing-kernel"));
     }
 
     #[tokio::test]

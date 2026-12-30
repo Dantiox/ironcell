@@ -17,6 +17,7 @@ libc.workspace = true
 ironcell-client = { path = "../ironcell-client" }
 ironcell-core = { path = "../ironcell-core" }
 rcgen.workspace = true
+ring = "0.17"
 rustls.workspace = true
 rustls-pemfile.workspace = true
 serde.workspace = true

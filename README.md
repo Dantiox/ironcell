@@ -15,10 +15,11 @@
   - Sensitive/high-memory/high-risk database workloads are automatically isolated into their own `iso-<name>` microVM.
   - Privileged mode, host networking, devices and volume claims are rejected until explicit policy/enforcement is available.
   - Every successfully published port is automatically mapped via `nftables` DNAT (`table inet ironcell`).
-- **API-first management (no web UI in beta):**
+- **API-first management:**
   - Local Unix socket: `unix:///run/ironcell/api.sock` (`0660`).
   - Remote HTTPS API (opt-in): non-standard port **`:9443`** with auto-generated TLS cert (SHA-256 fingerprint pinning supported), 256-bit CSPRNG Bearer token (stored as SHA-256 hash, verified in constant time), per-IP rate limiting, request body limits, and JSONL audit logs. The development branch adds individually scoped viewer/operator/admin credentials.
   - `ironcell-tui` and `ironcellctl` talk **strictly** to the REST API — the same TUI works inside the VM and remotely from your host.
+  - The development branch also includes a bundled, optional HTTPS web administration console at `/admin/`: cell and container lifecycle, published ports, snapshots, maintenance, scoped credentials, and audit. Disabled by default; see [web administration](docs/WEB-ADMIN.md).
 - **License:** [AGPL-3.0-only](LICENSE).
 
 ## Documentation

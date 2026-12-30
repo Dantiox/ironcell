@@ -6,6 +6,7 @@ import shutil
 import os
 from pathlib import Path
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -76,6 +77,32 @@ with tempfile.TemporaryDirectory() as tmp:
                 return json.loads(payload) if payload else None
             finally:
                 conn.close()
+
+        def https_request(method, route, secret=None, identity=None, body=None):
+            # Trust only the disposable daemon's actual certificate. Never
+            # switch off TLS verification for the HTTP acceptance test.
+            context = ssl.create_default_context(cafile=work / "etc/ironcell/tls/cert.pem")
+            if identity is not None:
+                context.load_cert_chain(*identity)
+            conn = http.client.HTTPSConnection("127.0.0.1", port, context=context, timeout=5)
+            try:
+                headers = {"Content-Type": "application/json"}
+                if secret is not None:
+                    headers["Authorization"] = f"Bearer {secret}"
+                conn.request(method, route, json.dumps(body) if body is not None else None, headers)
+                response = conn.getresponse()
+                return response.status, {key.lower(): value for key, value in response.getheaders()}, response.read()
+            finally:
+                conn.close()
+
+        # Default configuration must not serve a browser console.
+        assert https_request("GET", "/admin/")[0] == 404
+        conn = UnixHTTP("localhost", timeout=5)
+        try:
+            conn.request("GET", "/admin/")
+            assert conn.getresponse().status == 404
+        finally:
+            conn.close()
 
         issued = credential_request("POST", "/v1/auth/credentials",
                                     {"label": "smoke-viewer", "role": "viewer", "ttl_seconds": 300},
@@ -163,7 +190,9 @@ with tempfile.TemporaryDirectory() as tmp:
     good_client = make_client("good-client", trusted)
     bad_client = make_client("untrusted-client", untrusted)
     wrong_eku = make_client("wrong-server-usage", trusted, "serverAuth")
-    mtls_config = config.replace("[api]\n", f'[api]\nclient_ca_cert = "{trusted[0]}"\n', 1)
+    web_config = config.replace("web_ui_enabled = false", "web_ui_enabled = true")
+    assert web_config != config, "web panel must be opt-in"
+    mtls_config = web_config.replace("[api]\n", f'[api]\nclient_ca_cert = "{trusted[0]}"\n', 1)
     path.write_text(mtls_config)
     daemon = subprocess.Popen([bins / "ironcelld", "--config", path], env=os.environ.copy())
     try:
@@ -218,7 +247,68 @@ with tempfile.TemporaryDirectory() as tmp:
         assert json.loads(mtls_cli(url=local))["node_name"] == "ironcell-node"
         assert "401" in mtls_cli(url=local, secret="invalid", success=False)
         assert "requires HTTPS" in mtls_cli(url=local, identity=good_client, success=False)
+        for identity in (None, bad_client, wrong_eku):
+            try:
+                https_request("GET", "/admin/", identity=identity)
+            except (ssl.SSLError, ConnectionError):
+                pass
+            else:
+                raise AssertionError("web panel bypassed required client TLS certificate")
+        assert https_request("GET", "/admin/", identity=good_client)[0] == 200
+        assert https_request("GET", "/v1/status", identity=good_client)[0] == 401
         print("Mutual TLS and bearer authentication smoke test passed")
+    finally:
+        daemon.terminate()
+        daemon.wait(timeout=5)
+
+    # Enable the HTTPS browser UI on a separate disposable listener startup.
+    path.write_text(web_config)
+    daemon = subprocess.Popen([bins / "ironcelld", "--config", path], env=os.environ.copy())
+    try:
+        for _ in range(100):
+            assert daemon.poll() is None, "web admin daemon exited"
+            try:
+                if https_request("GET", "/admin/")[0] == 200:
+                    break
+            except (OSError, ssl.SSLError):
+                pass
+            time.sleep(.05)
+        else:
+            raise AssertionError("web admin did not become ready")
+        for route, mime in (("/admin", "text/html"), ("/admin/", "text/html"),
+                            ("/admin/style.css", "text/css"), ("/admin/app.js", "javascript"),
+                            ("/admin/workloads.js", "javascript"), ("/admin/settings.js", "javascript")):
+            code, headers, payload = https_request("GET", route)
+            assert code == 200 and mime in headers["content-type"] and payload
+            assert headers["x-content-type-options"].lower() == "nosniff"
+            assert "no-store" in headers["cache-control"].lower()
+            assert headers["referrer-policy"].lower() == "no-referrer"
+            assert "frame-ancestors 'none'" in headers["content-security-policy"]
+            assert "'unsafe-inline'" not in headers["content-security-policy"]
+            assert "'unsafe-eval'" not in headers["content-security-policy"]
+            assert "access-control-allow-origin" not in headers and "set-cookie" not in headers
+            assert replacement.encode() not in payload
+        assert https_request("GET", "/admin/missing.js")[0] == 404
+        assert https_request("GET", "/admin/../v1/status")[0] in (401, 404)
+        assert https_request("GET", "/v1/status")[0] == 401
+        assert https_request("GET", "/v1/status", replacement)[0] == 200
+        assert https_request("POST", "/v1/maintenance", body={"enabled": True})[0] == 401
+        conn = UnixHTTP("localhost", timeout=5)
+        try:
+            conn.request("GET", "/admin/")
+            assert conn.getresponse().status == 404
+        finally:
+            conn.close()
+        browser = os.environ.get("IRONCELL_WEB_BROWSER")
+        if browser:
+            from web_browser_smoke import browser_smoke
+            web_viewer = credential_request("POST", "/v1/auth/credentials",
+                                             {"label": "web-smoke-viewer", "role": "viewer", "ttl_seconds": 300},
+                                             secret=replacement, expected=201)
+            browser_smoke(browser, remote, replacement, web_viewer["token"], work)
+            credential_request("DELETE", f"/v1/auth/credentials/{web_viewer['credential']['id']}",
+                               secret=replacement, expected=204)
+        print("Opt-in HTTPS web panel, CSP, mTLS and API isolation smoke test passed")
     finally:
         daemon.terminate()
         daemon.wait(timeout=5)

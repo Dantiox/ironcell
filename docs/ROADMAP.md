@@ -110,6 +110,9 @@ These are release blockers. Prioritize a correct single node over multi-node or 
 - IC-10: Admin-only offline same-cell snapshots with sparse copy, SHA-256, atomic restore and retained previous disk; guards reject active workloads, changed identities, symlinks, interrupted recovery and corrupt copies. Full KVM PostgreSQL restore acceptance is scripted and pending; off-node encrypted backups and retention remain open. See [snapshots](SNAPSHOTS.md).
 - IC-12: Bounded durable local JSONL audit rotation (default 40 MiB), nofollow/ownership validation, fsync, minimized details and URL templates. Remote protected log collection, metrics and job history remain open; see [audit](AUDIT.md).
 
+- IC-10/11/12: [KVM run 52770078155](https://github.com/Dantiox/ironcell/actions/runs/52770078155) for commit `2c411b7` passed actual PostgreSQL snapshot/restore, networking, lifecycle, mTLS and API smoke tests. Installed-ISO and off-node recovery gates remain open.
+- IC-12 web administration: optional native HTTPS dashboard over the existing management API with actual lifecycle operations, published-port view, offline snapshots, maintenance, scoped credentials and filtered audit. The static bundle is embedded in the daemon, uses a strict same-origin CSP, stores no bearer credentials persistently and preserves server-side RBAC/mTLS. Disabled by default; see [web administration](WEB-ADMIN.md). No job API, charts or multi-node claims yet.
+
 **Alpha exit:** IC-00–06 accepted on a clean host. Document exact supported hardware, risk model and remaining limitations. The existing alpha may remain available as experimental; do not describe it as production-safe.
 
 ## Phase 1 — hardened single-node beta (P1; depends on Phase 0)

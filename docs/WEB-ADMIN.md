@@ -51,3 +51,29 @@ recovery. Credentials have finite lifetimes (1 second to 30 days), and
 revocation invalidates their bearer use. Audit filters apply only to the
 latest fetched events (up to 500), not to unbounded server history. The
 node's bounded local audit log is not independently tamper-proof.
+
+
+## Management views
+
+- **Overview:** node status, cell and workload counts, host checks, and management endpoint information.
+- **Cells:** list resources; create, start, stop and delete cells. The daemon enforces allocation limits and safe lifecycle state.
+- **Containers:** deploy using the existing placement policy, inspect workload state, view logs, stop and delete workloads; only supported request fields are shown.
+- **Ports:** inspect published mappings and their active state. Port publication is associated with workload deployment.
+- **Snapshots:** list and create offline snapshots of stopped cells, and restore an existing snapshot to the same cell after explicit confirmation. See [snapshot limitations](SNAPSHOTS.md).
+- **Maintenance, Credentials, Audit:** the management operations described above.
+
+The console is an additional client, not a new orchestration service. It does
+not implement interactive shells, live migrations, off-node backup, cluster
+management, or per-project authorization. Use the same operational limits as
+the API and keep valuable data backed up off-node.
+
+
+## Verification
+
+The CI smoke checks the bundled HTTPS assets with strict TLS validation,
+CSP and cache headers, role enforcement, disabled-by-default behavior, and
+mTLS denial without a valid certificate. It also starts a disposable Chromium
+instance in an isolated network namespace and exercises browser sign-in,
+viewer denial, maintenance changes, navigation, cell deletion/cancellation,
+one-time credentials, audit rendering, mobile layout and reload logout. The
+existing KVM workflow separately verifies actual VMM and workload operations.

@@ -50,9 +50,11 @@ jobs:
           python3 -B scripts/test-host-update.py
           python3 -B scripts/test-installed-update-acceptance.py
           python3 -B scripts/test-signed-update.py
+          python3 -B scripts/test-correlate-update-candidate.py
           python3 -B scripts/test-web-palette.py
           node --version
           node --test scripts/test-updater-ui.mjs
+          node scripts/test-checked-stack-ui.js
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo test --workspace --locked
           python3 -B scripts/test-api-benchmark.py

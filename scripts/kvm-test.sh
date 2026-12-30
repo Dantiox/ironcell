@@ -7,10 +7,12 @@ test ! -e /var/lib/ironcell
 # supplies the artifact path and exact CI identity. Publish only after every
 # existing real workload and cleanup assertion has passed.
 benchmark_log=""
+volume_fixture_dir=""
 daemon=""
 cleanup() {
   if [[ -n "$daemon" ]]; then kill "$daemon" 2>/dev/null || true; fi
   if [[ -n "$benchmark_log" ]]; then rm -f -- "$benchmark_log"; fi
+  if [[ -n "$volume_fixture_dir" ]]; then rm -rf -- "$volume_fixture_dir"; fi
 }
 trap cleanup EXIT
 if [[ -n "${IRONCELL_KVM_BENCHMARK_PATH:-}" ]]; then
@@ -33,7 +35,8 @@ mkdir -p /etc/ironcell /var/log/ironcell /run/ironcell
 sed -e "s|/usr/bin/cloud-hypervisor|$PWD/dist/bin/cloud-hypervisor|" \
     -e "s|/usr/bin/ch-remote|$PWD/dist/bin/ch-remote|" \
     -e "s|/usr/share/ironcell/guest|$PWD/dist/guest|g" \
-    -e 's/0.0.0.0:9443/127.0.0.1:9443/;s/listen_tcp = false/listen_tcp = true/' config/config.toml >/etc/ironcell/config.toml
+    -e 's/0.0.0.0:9443/127.0.0.1:9443/;s/listen_tcp = false/listen_tcp = true/;s/^host_update_enabled = true$/host_update_enabled = false/' config/config.toml >/etc/ironcell/config.toml
+grep -qx 'host_update_enabled = false' /etc/ironcell/config.toml
 # Use an intentionally small snapshot count cap to test real admission.
 sed -i 's/^max_snapshots_per_cell = 4$/max_snapshots_per_cell = 1/' /etc/ironcell/config.toml
 grep -qx 'max_snapshots_per_cell = 1' /etc/ironcell/config.toml
@@ -53,7 +56,37 @@ iptables -I FORWARD -o irbr0 -j ACCEPT
 target/debug/ironcelld >/tmp/ironcelld.log 2>&1 &
 daemon=$!
 ctl() { target/debug/ironcellctl --json "$@"; }
-for i in {1..50}; do test -S /run/ironcell/api.sock && break; sleep .2; done
+# Always obtain the actual actor-bound reviewed plan, never fall back to
+# the unguarded batch route. Plan prediction itself must not persist state.
+checked_plan() {
+  local file=$1 action=$2 count=$3 output=$4 before
+  before=$(sha256sum /var/lib/ironcell/state.json) || return 1
+  ctl stack "$file" --plan > "$output" || return 1
+  jq -e --arg action "$action" --argjson count "$count" '
+    .mode == "live_registered_preview" and .live_guest_checked == false
+    and .maintenance_enabled == false and .persistence_healthy == true
+    and (.plan_digest | type == "string" and test("^[0-9a-f]{64}$"))
+    and (.entries | length == $count and all(.action == $action))
+  ' "$output" >/dev/null || return 1
+  test "$(sha256sum /var/lib/ironcell/state.json)" = "$before" || return 1
+  jq -er '.plan_digest' "$output"
+}
+assert_consumed_plan() {
+  local file=$1 digest=$2 prefix=$3 before
+  before=$(sha256sum /var/lib/ironcell/state.json)
+  if ctl stack "$file" --apply-plan "$digest" >"$prefix.json" 2>"$prefix.err"; then
+    echo "Consumed checked plan unexpectedly applied" >&2
+    exit 1
+  fi
+  test ! -s "$prefix.json"
+  grep -Fq 'checked plan is stale or not applicable; no entry attempted' "$prefix.err"
+  test "$(sha256sum /var/lib/ironcell/state.json)" = "$before"
+}
+for i in {1..50}; do
+  if test -S /run/ironcell/api.sock && test -s /var/lib/ironcell/state.json; then break; fi
+  sleep .2
+done
+test -S /run/ironcell/api.sock && test -s /var/lib/ironcell/state.json
 ctl status | jq -e '.cells_total == 0 and .containers_total == 0 and .port_forwards_total == 0'
 export IRONCELL_TLS_PIN=$(jq -r .tls_fingerprint_sha256 /run/ironcell/api.info)
 IRONCELL_TOKEN=$(cat /etc/ironcell/auth/bootstrap-token) ctl --api-url https://127.0.0.1:9443 status
@@ -67,8 +100,13 @@ cat >>/tmp/stack.toml <<'TOML'
 host_port = 5432
 container_port = 5432
 TOML
+fresh_digest=$(checked_plan /tmp/stack.toml create 4 /tmp/ironcell-stack-fresh-plan.json)
 stack_fresh_started=$(benchmark_now)
-ctl stack /tmp/stack.toml || failed=1
+ctl stack /tmp/stack.toml --apply-plan "$fresh_digest" >/tmp/ironcell-stack-fresh-apply.json || failed=1
+cat /tmp/ironcell-stack-fresh-apply.json
+jq -e '.mode == "checked_registered_apply" and .complete and .live_guest_checked == false
+  and (.entries | length == 4 and all(.action == "created" and .reason == "registered_deployment_created" and .registered_state == "running"))' \
+  /tmp/ironcell-stack-fresh-apply.json || failed=1
 benchmark_finish stack_fresh_apply "$stack_fresh_started"
 ctl cell list
 ctl ports
@@ -111,6 +149,7 @@ done
 ip netns exec client pg_isready -h 192.0.2.1 -p 5432
 ip netns exec client env PGPASSWORD=change-me-in-lab psql -h 192.0.2.1 -U postgres -Atc "SELECT 42" | grep -x 42
 benchmark_finish stack_fresh_verified "$stack_fresh_started"
+assert_consumed_plan /tmp/stack.toml "$fresh_digest" /tmp/ironcell-fresh-consumed
 # Replay must preserve database contents and avoid multiplying DNAT rules.
 db_query() {
   ip netns exec client env PGPASSWORD=change-me-in-lab PGCONNECT_TIMEOUT=3 psql -X -v ON_ERROR_STOP=1 -h 192.0.2.1 -U postgres -Atc "$1"
@@ -168,13 +207,20 @@ test -f /var/lib/ironcell/vms/iso-db/recovery-*/rootfs.ext4
 db_query 'SELECT value FROM recovery_test' | grep -x 42
 ctl metrics | jq -e '.allocation.cells.used == 3 and .cells.running == 3 and .containers.running == 4 and .ports.active == 4'
 ctl diagnostics | jq -e '(.ready_for_workloads | type == "boolean") and (.checks | length > 0)'
+replay_digest=$(checked_plan /tmp/stack.toml match 4 /tmp/ironcell-stack-replay-plan.json)
+replay_before=$(sha256sum /var/lib/ironcell/state.json)
 stack_replay_started=$(benchmark_now)
-ctl stack /tmp/stack.toml
+ctl stack /tmp/stack.toml --apply-plan "$replay_digest" |
+  jq -e '.mode == "checked_registered_apply" and .complete and .live_guest_checked == false
+    and (.entries | length == 4 and all(.action == "matched" and .reason == "registered_spec_matches_noop" and .registered_state == "running"))'
 benchmark_finish stack_live_replay_apply "$stack_replay_started"
+test "$(sha256sum /var/lib/ironcell/state.json)" = "$replay_before"
 ctl ports | jq -e 'length == 4 and all(.active)'
 ctl container list | jq -e 'length == 4 and all(.state == "running")'
 db_query 'SELECT value FROM recovery_test' | grep -x 42
 benchmark_finish stack_live_replay_verified "$stack_replay_started"
+# Even a fully matched no-op consumes the opaque plan without mutating state.
+assert_consumed_plan /tmp/stack.toml "$replay_digest" /tmp/ironcell-replay-consumed
 # Podman may report a container ID before its entrypoint exits. Verify the
 # API rejects an immediate exit and leaves both inventory and DNAT unchanged.
 cat >/tmp/exit.toml <<'TOML'
@@ -185,17 +231,33 @@ stack = "frontend"
 command = ["/bin/sh", "-c", "exit 42"]
 ports = [{host_port=8082, container_port=80}]
 TOML
-if ctl stack /tmp/exit.toml >/tmp/exit.json; then
+exit_digest=$(checked_plan /tmp/exit.toml create 1 /tmp/ironcell-exit-plan.json)
+if ctl stack /tmp/exit.toml --apply-plan "$exit_digest" >/tmp/exit.json; then
   echo "Immediate exit reported as a successful deployment" >&2
   exit 1
 fi
-jq -e '.deployed == [] and (.errors[0].error | contains("failed startup"))' /tmp/exit.json
+# Checked receipts intentionally do not reflect raw guest startup errors.
+# Assert the equivalent failed deployment/502 and absent registration.
+jq -e '.mode == "checked_registered_apply" and .complete == false and .live_guest_checked == false
+  and (.entries | length == 1) and .entries[0].name == "exit-test"
+  and .entries[0].action == "failed" and .entries[0].reason == "deployment_failed_or_uncertain"
+  and .entries[0].failure_status == 502 and .entries[0].registered_state == null' /tmp/exit.json
 ctl container list | jq -e 'length == 4 and all(.name != "exit-test")'
 ctl ports | jq -e 'all(.host_port != 8082)'
 # Explicitly reconcile the failed startup's durable pending reservation.
 ctl container delete exit-test
 ctl cell list | jq -e 'all((.pending_deployments // []) | length == 0)'
 ctl container stop web-a
+# Checked match is a register-only no-op, not the legacy resume operation.
+# Prove a matching stopped workload stays stopped and its port stays inactive.
+stopped_digest=$(checked_plan /tmp/stack.toml match 4 /tmp/ironcell-stack-stopped-plan.json)
+stopped_before=$(sha256sum /var/lib/ironcell/state.json)
+ctl stack /tmp/stack.toml --apply-plan "$stopped_digest" |
+  jq -e '.complete and (.entries | length == 4 and all(.action == "matched"))
+    and any(.entries[]; .name == "web-a" and .registered_state == "stopped")'
+test "$(sha256sum /var/lib/ironcell/state.json)" = "$stopped_before"
+ctl container list | jq -e 'any(.[]; .name == "web-a" and .state == "stopped")'
+ctl ports | jq -e 'all(.[]; .host_port != 8080 or .active == false)'
 ctl container delete web-a
 ctl ports | jq -e 'all(.host_port != 8080)'
 if nft list chain inet ironcell prerouting | grep -q 'dport 8080 '; then exit 1; fi
@@ -254,6 +316,117 @@ if nft list chain inet ironcell prerouting | grep -q 'dport 18080 '; then
 fi
 benchmark_finish store_cleanup_verified "$store_cleanup_started"
 echo "NGINX unprivileged store plan, real microVM HTTP publication and cleanup verified"
+
+# Mandatory real named-volume acceptance. This exact linux/amd64 BusyBox
+# manifest was resolved from the official 1.36.1 repository and its raw
+# bytes independently SHA-256 checked. This is digest pinning, not signer
+# or vulnerability verification. All actual data lives on the guest's
+# managed volume; no host-path mount or arbitrary guest exec is requested.
+volume_image='docker.io/library/busybox@sha256:b7f3d86d6e84fc17718c48bcde1450807faa2d56704205c697b4bd5df7b9e29f'
+volume_fixture_dir=$(mktemp -d /tmp/ironcell-kvm-volume.XXXXXX)
+volume_marker="ironcell-volume-$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+printf '%s\n' "$volume_marker" > "$volume_fixture_dir/expected"
+volume_writer=$(python3 - "$volume_image" "$volume_marker" <<'PYVOL'
+import json,sys
+print(json.dumps({
+    "name": "volume-data", "image": sys.argv[1], "placement": "isolated",
+    "vcpus": 1, "memory_mib": 128, "volumes": ["data:/data"],
+    "ports": [{"host_port": 18081, "container_port": 8080, "protocol": "tcp"}],
+    "command": ["/bin/sh", "-ec",
+                r'test ! -e /data/index.html; printf "%s\n" "$1" > /data/index.html; sync; exec /bin/busybox httpd -f -p 8080 -h /data',
+                "ironcell-volume-writer", sys.argv[2]],
+}))
+PYVOL
+)
+# The reader does not receive the marker or any write command. It must
+# fail rather than initialize an empty/recreated volume; HTTP bytes are
+# compared exactly against the independently retained fixture marker.
+volume_reader=$(jq -c '.command = ["/bin/sh","-ec","test -s /data/index.html; exec /bin/busybox httpd -f -p 8080 -h /data"]' <<<"$volume_writer")
+volume_probe() {
+  ip netns exec client curl --noproxy '*' --retry 8 --retry-connrefused --max-time 10 \
+    --max-filesize 1024 -fsS -o "$volume_fixture_dir/observed" http://192.0.2.1:18081/
+  cmp "$volume_fixture_dir/expected" "$volume_fixture_dir/observed"
+}
+volume_unreachable() {
+  local rc
+  if ip netns exec client curl --noproxy '*' --connect-timeout 2 --max-time 3 \
+    --silent --show-error --output /dev/null http://192.0.2.1:18081/; then
+    echo "Stopped/removed volume service remained reachable" >&2
+    exit 1
+  else
+    rc=$?
+    [[ "$rc" == 7 || "$rc" == 28 ]]
+  fi
+}
+volume_denial() {
+  local request=$1 expected=$2 result
+  result=$(curl --unix-socket /run/ironcell/api.sock --max-time 30 --silent --show-error \
+    -o "$volume_fixture_dir/denial.json" -w '%{http_code}' \
+    -H "Authorization: Bearer $(cat /etc/ironcell/auth/bootstrap-token)" \
+    -H 'Content-Type: application/json' --request POST --data-binary "$request" \
+    http://localhost/v1/containers)
+  test "$result" = "$expected"
+}
+
+store_api /v1/containers "$volume_writer" 300 |
+  jq -e --arg image "$volume_image" '.name == "volume-data" and .image == $image
+    and .cell_name == "iso-volume-data" and .state == "running" and .last_error == null
+    and .volumes == ["data:/data"] and .placement.cell_kind == "isolated"'
+ctl cell list | jq -e 'length == 1 and .[0].name == "iso-volume-data" and .[0].state == "running"
+  and .[0].volume_owner == "volume-data" and .[0].container_count == 1'
+volume_identity=$(ctl cell list | jq -ce '.[0] | {created_at,pid,process_identity}')
+volume_probe
+ctl container delete volume-data
+ctl container list | jq -e 'length == 0'
+ctl ports | jq -e 'length == 0'
+ctl cell list | jq -e 'length == 1 and .[0].name == "iso-volume-data"
+  and .[0].volume_owner == "volume-data" and .[0].container_count == 0'
+test "$(ctl cell list | jq -ce '.[0] | {created_at,pid,process_identity}')" = "$volume_identity"
+test -f /var/lib/ironcell/vms/iso-volume-data/rootfs.ext4
+jq -e '.cells["iso-volume-data"].volume_owner == "volume-data" and (.containers | length == 0)' /var/lib/ironcell/state.json
+volume_unreachable
+
+# Target the retained volume cell with a different workload and no claims:
+# this must be the durable owner-pin conflict, not a generic mount error.
+volume_before=$(sha256sum /var/lib/ironcell/state.json)
+intruder=$(jq -cn --arg image "$volume_image" '{name:"volume-intruder",image:$image,placement:{named:"iso-volume-data"}}')
+store_api /v1/containers/plan "$(jq -cn --argjson workload "$intruder" '{containers:[$workload]}')" 30 |
+  jq -e '(.entries | length == 1) and .entries[0].action == "conflict"
+    and (.entries[0].reason | contains("retains named-volume data"))'
+volume_denial "$intruder" 409
+jq -e '.error | contains("retains named-volume data for a different or uncertain workload owner")' "$volume_fixture_dir/denial.json"
+# Explicit named and shared placement may not request a named volume.
+volume_denial "$(jq -c '.placement = {named:"iso-volume-data"}' <<<"$volume_reader")" 400
+volume_denial "$(jq -c '.placement = "shared"' <<<"$volume_reader")" 400
+test "$(sha256sum /var/lib/ironcell/state.json)" = "$volume_before"
+ctl container list | jq -e 'length == 0'
+ctl ports | jq -e 'length == 0'
+
+store_api /v1/containers "$volume_reader" 300 |
+  jq -e '.name == "volume-data" and .cell_name == "iso-volume-data" and .state == "running"
+    and .last_error == null and .volumes == ["data:/data"]'
+test "$(ctl cell list | jq -ce '.[0] | {created_at,pid,process_identity}')" = "$volume_identity"
+volume_probe
+# The reader is deliberately read-only with respect to the marker. Prove
+# existing disk/volume data survives a real cell stop/start as well.
+ctl cell stop iso-volume-data | jq -e '.state == "stopped" and .volume_owner == "volume-data"'
+ctl ports | jq -e 'length == 1 and .[0].host_port == 18081 and .[0].active == false'
+volume_unreachable
+ctl cell start iso-volume-data | jq -e '.state == "running" and .volume_owner == "volume-data"'
+ctl container list | jq -e 'length == 1 and .[0].name == "volume-data" and .[0].state == "running" and .[0].volumes == ["data:/data"]'
+ctl ports | jq -e 'length == 1 and .[0].container_name == "volume-data" and .[0].host_port == 18081 and .[0].active'
+volume_probe
+ctl container delete volume-data
+ctl cell delete iso-volume-data
+ctl status | jq -e '.cells_total == 0 and .containers_total == 0 and .port_forwards_total == 0'
+test ! -e /var/lib/ironcell/vms/iso-volume-data
+test ! -e /run/ironcell/vms/iso-volume-data.sock
+if nft list chain inet ironcell prerouting | grep -q 'dport 18081 '; then
+  echo "Named-volume acceptance left a stale DNAT rule" >&2
+  exit 1
+fi
+volume_unreachable
+echo "Named volume exact bytes retained after workload recreation and cell restart; owner pin, placement denial, and teardown verified on real KVM"
 if [[ -n "$benchmark_log" ]]; then
   python3 -B scripts/kvm-benchmark.py write --acceptance-passed \
     --source-commit "$IRONCELL_KVM_BENCHMARK_SOURCE_COMMIT" \

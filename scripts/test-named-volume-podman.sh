@@ -1,12 +1,26 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-only
 # Isolated offline Podman compatibility fixture. Requires Linux x86_64,
-# rootless Podman and cc/assembler; no external image, network or live state.
+# Podman and cc/assembler; no external image, network or live state.
+# Rootful execution is allowed only on the fresh GitHub-hosted CI runner
+# (which can restrict unprivileged user namespaces).
 set -euo pipefail
+if (( EUID == 0 )); then
+  test "${GITHUB_ACTIONS:-}" = true && test "${RUNNER_ENVIRONMENT:-}" = github-hosted || {
+    echo "Rootful fixture requires a disposable GitHub-hosted runner" >&2
+    exit 1
+  }
+fi
 tmp=$(mktemp -d)
-cleanup() { podman unshare rm -rf -- "$tmp"; }
-trap cleanup EXIT
 mkdir -p "$tmp/root" "$tmp/run" "$tmp/rootfs/data"
+pp() { podman --root "$tmp/root" --runroot "$tmp/run" --storage-driver vfs "$@"; }
+cleanup() {
+  # Only the isolated fixture store and exact fixture names are used.
+  pp rm -f writer reader >/dev/null 2>&1 || true
+  pp volume rm -f collision fixture-volume >/dev/null 2>&1 || true
+  if (( EUID == 0 )); then rm -rf -- "$tmp"; else podman unshare rm -rf -- "$tmp"; fi
+}
+trap cleanup EXIT
 cat > "$tmp/fixture.S" <<'ASM'
 .global _start
 .section .text
@@ -65,7 +79,6 @@ payload: .ascii "persist"
 buffer: .skip 8
 ASM
 cc -nostdlib -static -o "$tmp/rootfs/fixture" "$tmp/fixture.S"
-pp() { podman --root "$tmp/root" --runroot "$tmp/run" --storage-driver vfs "$@"; }
 # Prove --ignore cannot silently relabel a colliding unmanaged volume.
 pp volume create --label unrelated=yes collision
 pp volume create --ignore --driver local --label io.ironcell.volume.owner=fixture collision

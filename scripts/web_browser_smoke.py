@@ -248,6 +248,19 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     cdp.wait("document.querySelector('#notifications')?.innerText.includes('Permission denied')",
              "viewer denied cell creation")
     assert cdp.evaluate("IC.api('/v1/cells').then(cells=>!cells.some(cell=>cell.name==='web-denied'))")
+    navigate("containers", "#stack-plan-form")
+    preview = json.dumps({"containers": [{"name": "web-preview", "image": "docker.io/library/alpine:latest",
+                                          "command": ["SMOKE_SECRET_COMMAND"], "env": {"SECRET": "SMOKE_SECRET_VALUE"}}]})
+    def set_stack_manifest(value):
+        cdp.evaluate("(()=>{const t=document.querySelector('#stack-plan-manifest');t.value=" +
+                     json.dumps(value) + ";t.dispatchEvent(new Event('input',{bubbles:true}));})()")
+    set_stack_manifest(preview)
+    cdp.wait("!document.querySelector('[data-action=preview-stack-plan]')?.disabled", "valid stack plan input")
+    click("[data-action=preview-stack-plan]")
+    cdp.wait("document.querySelector('#stack-plan-status')?.textContent.includes('Permission denied')",
+             "viewer denied stack plan")
+    assert cdp.evaluate("document.querySelector('[data-action=preview-stack-plan]').disabled")
+    assert cdp.evaluate("document.querySelector('#stack-plan-result').textContent === ''")
     click("#logout")
     login(admin_token)
     cdp.wait(exists("#status-node"), "dashboard data")
@@ -272,6 +285,25 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     cdp.wait(exists("#pending-deployments"), "cell deployment recovery panel")
     navigate("containers", "#container-deploy-form")
     cdp.wait(exists("#pending-deployments"), "container deployment recovery panel")
+    cdp.wait(exists("#stack-plan-form"), "read-only stack preview form")
+    assert cdp.evaluate("document.querySelector('[data-action=preview-stack-plan]').disabled")
+    inventory = cdp.evaluate("Promise.all([IC.api('/v1/cells'),IC.api('/v1/containers')]).then(x=>x.map(v=>v.map(r=>r.name).sort()))")
+    set_stack_manifest(preview)
+    cdp.wait("!document.querySelector('[data-action=preview-stack-plan]')?.disabled", "stack preview ready")
+    click("[data-action=preview-stack-plan]")
+    cdp.wait("document.querySelector('#stack-plan-status')?.textContent === 'Preview complete.'",
+             "live registered preview complete")
+    result = cdp.evaluate("document.querySelector('#stack-plan-result').innerText")
+    assert "web-preview" in result and "create" in result and "SMOKE_SECRET_" not in result
+    assert "No resources were reserved or deployed" in result
+    assert inventory == cdp.evaluate("Promise.all([IC.api('/v1/cells'),IC.api('/v1/containers')]).then(x=>x.map(v=>v.map(r=>r.name).sort()))")
+    set_stack_manifest(json.dumps({"containers": [{"name": "duplicate", "image": "alpine"},
+                                                  {"name": "duplicate", "image": "alpine"}]}))
+    assert cdp.evaluate("document.querySelector('[data-action=preview-stack-plan]').disabled")
+    assert cdp.evaluate("document.querySelector('#stack-plan-result').textContent === ''")
+    assert cdp.evaluate("document.querySelector('#stack-plan-status').innerText.toLowerCase().includes('duplicate')")
+    click("[data-action=clear-stack-plan]")
+    assert cdp.evaluate("document.querySelector('#stack-plan-manifest').value === ''")
     navigate("ports", "#view-content")
     navigate("snapshots", "#snapshot-cell-select")
     navigate("cells", "#cell-create-form")

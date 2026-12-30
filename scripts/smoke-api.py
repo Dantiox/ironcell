@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 
 # The production daemon requires real nftables. Never test it in the
 # caller's network namespace or silently substitute fake networking.
@@ -29,6 +30,15 @@ with tempfile.TemporaryDirectory() as tmp:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     config = (root / "config/config.toml").read_text()
+    # The helper's fixed host Unix socket is not isolated by a network
+    # namespace. Explicitly keep all test daemon updater calls disabled,
+    # even if packaged defaults later enable the real installed service.
+    api_config = tomllib.loads(config)["api"]
+    if "host_update_enabled" not in api_config:
+        config = config.replace("[api]\n", "[api]\nhost_update_enabled = false\n", 1)
+    else:
+        config = config.replace("host_update_enabled = true", "host_update_enabled = false", 1)
+    assert tomllib.loads(config)["api"]["host_update_enabled"] is False
     for prefix in ("/etc/", "/run/", "/var/", "/usr/"):
         config = config.replace('"' + prefix, '"' + tmp + prefix)
     config = config.replace("listen_tcp = false", "listen_tcp = true")
@@ -78,6 +88,18 @@ with tempfile.TemporaryDirectory() as tmp:
             finally:
                 conn.close()
 
+        def unix_request(method, route, secret=None, body=None):
+            conn = UnixHTTP("localhost", timeout=5)
+            try:
+                headers = {"Content-Type": "application/json"}
+                if secret is not None:
+                    headers["Authorization"] = f"Bearer {secret}"
+                conn.request(method, route, json.dumps(body) if body is not None else None, headers)
+                response = conn.getresponse()
+                return response.status, {key.lower(): value for key, value in response.getheaders()}, response.read()
+            finally:
+                conn.close()
+
         def https_request(method, route, secret=None, identity=None, body=None):
             # Trust only the disposable daemon's actual certificate. Never
             # switch off TLS verification for the HTTP acceptance test.
@@ -117,6 +139,42 @@ with tempfile.TemporaryDirectory() as tmp:
         operator = credential_request("POST", "/v1/auth/credentials",
                                       {"label": "smoke-operator", "role": "operator", "ttl_seconds": 300},
                                       expected=201)["token"]
+        # Real Unix and HTTPS listeners, no bootc fixture or host helper is
+        # ever started. The opt-out above makes even a confirmed action a
+        # disabled 503 rather than allowing a live update on the caller.
+        update_routes = [
+            ("GET", "/v1/os-update", None),
+            ("POST", "/v1/os-update/check", {}),
+            ("POST", "/v1/os-update/stage", {"confirm": True}),
+            ("POST", "/v1/os-update/rollback", {"confirm": True}),
+        ]
+        for request in (unix_request, https_request):
+            for method, route, body in update_routes:
+                for secret, expected in ((None, 401), (viewer, 403), (operator, 403)):
+                    assert request(method, route, secret=secret, body=body)[0] == expected, (method, route, expected)
+            code, headers, raw = request("GET", "/v1/os-update", secret=token)
+            assert code == 200 and "no-store" in headers["cache-control"]
+            assert 0 < len(raw) <= 8192
+            assert all(value.encode() not in raw for value in (token, viewer, operator, tmp))
+            status = json.loads(raw)
+            assert status["state"] == "unavailable" and status["reason"] == "disabled"
+            assert all(status[field] is False for field in ("can_check", "can_stage", "can_rollback"))
+            assert status["reboot_required"] is None
+            assert all(status[field] is None for field in ("booted", "staged", "rollback", "update_candidate", "boot_order"))
+            for method, route, body in update_routes[1:]:
+                code, _, raw = request(method, route, secret=token, body=body)
+                assert code == 503, (method, route, code)
+                assert all(value.encode() not in raw for value in (token, viewer, operator, tmp))
+            for route, body in (
+                ("/v1/os-update/check", {"command": "upgrade"}),
+                ("/v1/os-update/stage", {"confirm": False}),
+                ("/v1/os-update/rollback", {"confirm": True, "target": "other"}),
+            ):
+                assert request("POST", route, secret=token, body=body)[0] == 400, route
+            assert request("POST", "/v1/os-update/reboot", secret=token, body={})[0] == 404
+        assert not json.loads(cli(remote, "maintenance", "status"))["enabled"]
+        assert not json.loads(cli(local, "cell", "list"))
+        print("Disabled OS update routes, admin-only roles and no reboot endpoint verified on Unix and HTTPS")
         stack = work / "preview.toml"
         stack.write_text("[[containers]]\nname='planned-app'\nimage='docker.io/library/alpine:latest'\n"
                          "command=['SMOKE_PREVIEW_COMMAND']\n[containers.env]\nSECRET='SMOKE_PREVIEW_VALUE'\n")

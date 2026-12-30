@@ -369,6 +369,29 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
             assert writes_since(start) == [], "cancelled stack apply issued a request"
             assert store_inventory() == baseline
 
+    def exercise_host_update(viewer):
+        start = mark()
+        navigate("host-update", "#host-update-status")
+        wait_http(start, "GET", "/v1/os-update", 403 if viewer else 200)
+        expected = "denied" if viewer else "unavailable"
+        cdp.wait(exists(f'#host-update-status[data-state="{expected}"]'), "unavailable or denied OS update")
+        localized("#host-update-status", "localized host update status")
+        assert cdp.evaluate("""['check','stage','rollback'].every(
+            action=>document.querySelector('#host-update-'+action)?.disabled === true)""")
+        if viewer:
+            assert cdp.evaluate("document.querySelector('#host-update-refresh').disabled")
+        else:
+            assert not cdp.evaluate("document.querySelector('#host-update-refresh').disabled")
+            assert cdp.evaluate(exists('#host-update-summary [data-update-state]'))
+            click("#host-update-refresh")
+            # When explicitly refreshing, expect a second read rather than
+            # any hidden update command or automatic action.
+            cdp.wait(f"window.__smokeHttp.slice({start}).filter(r=>r.method==='GET' && "
+                     "r.path==='/v1/os-update' && r.status===200).length===2",
+                     "explicit update status refresh")
+            cdp.wait(exists('#host-update-status[data-state="unavailable"]'), "refresh remains unavailable")
+        assert writes_since(start) == [], "reading OS update status triggered a mutation"
+
     login(viewer_token)
     assert cdp.evaluate("document.documentElement.lang === 'ru'")
     localized('[data-view="dashboard"]', "localized dashboard navigation")
@@ -452,6 +475,7 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     assert cdp.evaluate("document.querySelector('#stack-plan-result').textContent === ''")
     exercise_store(viewer=True)
     exercise_stacks(viewer=True)
+    exercise_host_update(viewer=True)
     click("#logout")
     login(admin_token)
     cdp.wait(exists("#status-node"), "dashboard data")
@@ -487,6 +511,7 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     assert cdp.evaluate("IC.api('/v1/maintenance').then(m=>m.enabled===false)")
     exercise_store(viewer=False)
     exercise_stacks(viewer=False)
+    exercise_host_update(viewer=False)
 
     # Actual UI routes and real API response rendering, without starting a
     # VMM: this smoke intentionally lacks guest assets. KVM exercises VMMs.

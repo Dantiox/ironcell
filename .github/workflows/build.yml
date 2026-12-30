@@ -47,6 +47,11 @@ jobs:
           python3 scripts/test-release-assets.py
           python3 -B scripts/test-host-build-evidence.py
           python3 -B scripts/test-cargo-lock-inventory.py
+          python3 -B scripts/test-host-update.py
+          python3 -B scripts/test-installed-update-acceptance.py
+          python3 -B scripts/test-web-palette.py
+          node --version
+          node --test scripts/test-updater-ui.mjs
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo test --workspace --locked
           python3 -B scripts/test-api-benchmark.py
@@ -205,6 +210,44 @@ jobs:
             --user 65534:65534 --env HOME=/tmp --env TERM=dumb \
             --entrypoint /bin/bash "${{ env.IMAGE_NAME }}:${{ env.CHANNEL }}" \
             --login -ic 'test "$EUID" != 0 && [[ "$PS1" == *"\u@\h"* ]]'
+
+      - name: Verify offline host updater packaging inside built image
+        timeout-minutes: 5
+        env:
+          HOST_IMAGE_ID: ${{ steps.host-build.outputs.image_id }}
+        run: |
+          set -euo pipefail
+          # Inspect only the exact built filesystem. No helper, systemd
+          # manager, bootc command, network, update or reboot is started.
+          sudo podman run --rm --network=none --pull=never --read-only \
+            --user 0:0 --entrypoint /bin/bash "$HOST_IMAGE_ID" -ceu '
+              helper=/usr/libexec/ironcell-host-update.py
+              socket=/usr/lib/systemd/system/ironcell-host-updater.socket
+              service=/usr/lib/systemd/system/ironcell-host-updater@.service
+              test -f "$helper" && test ! -L "$helper"
+              test "$(stat -c %a "$helper")" = 644
+              test -f "$socket" && test ! -L "$socket"
+              test -f "$service" && test ! -L "$service"
+              grep -Fxq "ListenStream=/run/ironcell-host-updater.sock" "$socket"
+              grep -Fxq "SocketMode=0600" "$socket"
+              grep -Fxq "SocketUser=root" "$socket"
+              grep -Fxq "SocketGroup=root" "$socket"
+              grep -Fxq "Accept=yes" "$socket"
+              grep -Fxq "ExecStart=/usr/bin/python3 -I /usr/libexec/ironcell-host-update.py" "$service"
+              grep -Fxq "StateDirectory=ironcell-host-updater" "$service"
+              grep -Fxq "StateDirectoryMode=0700" "$service"
+              grep -Fxq "TimeoutStartSec=25min" "$service"
+              test "$(systemctl --root=/ is-enabled ironcell-host-updater.socket)" = enabled
+              test "$(systemctl --root=/ is-enabled ironcell-host-updater@.service || true)" = static
+              for unit in bootc-fetch-apply-updates.timer bootc-fetch-apply-updates.service \
+                          bootc-upgrade.timer bootc-upgrade.service \
+                          rpm-ostreed-automatic.timer rpm-ostreed-automatic.service upgrade-on-boot.service; do
+                test "$(readlink "/etc/systemd/system/$unit")" = /dev/null
+                test "$(systemctl --root=/ is-enabled "$unit" || true)" = masked
+              done
+              python3 -I -c "import ast,tomllib; ast.parse(open(\"/usr/libexec/ironcell-host-update.py\", encoding=\"utf-8\").read()); assert tomllib.load(open(\"/etc/ironcell/config.toml\", \"rb\"))[\"api\"][\"host_update_enabled\"] is True"
+              echo "PASS: updater files, socket policy, configuration and native update masks are embedded."
+            '
 
       - name: Capture and verify observed host image build evidence
         timeout-minutes: 10

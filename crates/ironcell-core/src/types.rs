@@ -98,6 +98,10 @@ fn default_proto() -> String {
 /// Guest health protocol capability for the zero-capability default.
 pub const MINIMAL_CAPABILITIES_VERSION: u64 = 1;
 
+/// Fixed PID limit for newly created guest workloads. The authenticated
+/// guest health capability advertises this exact value; it is not a request option.
+pub const FIXED_WORKLOAD_PIDS_LIMIT: u64 = 512;
+
 /// Explicitly requested, allowlisted capabilities; none are granted by IronCell by default.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]

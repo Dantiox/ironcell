@@ -109,6 +109,9 @@ async fn inventory(client: &ApiClient, new_deploy: bool) -> Result<Vec<GuestCont
     if new_deploy && health["minimal_capabilities"] != ironcell_core::MINIMAL_CAPABILITIES_VERSION {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "guest does not support verified minimal capability defaults; update/recreate guest before new deployment".into()));
     }
+    if new_deploy && health["fixed_pids_limit"] != ironcell_core::FIXED_WORKLOAD_PIDS_LIMIT {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "guest does not support the fixed workload PID limit; update/recreate guest before new deployment".into()));
+    }
     let records = tokio::time::timeout(
         Duration::from_secs(10),
         client.request_with_response_limit::<(), Vec<GuestContainerSummary>>(
@@ -448,15 +451,22 @@ mod tests {
         fail_final_save: Arc<Mutex<Option<PathBuf>>>,
         named_volume_capability: Arc<AtomicU8>,
         minimal_capability_version: Arc<AtomicU8>,
+        fixed_pids_limit: Arc<std::sync::atomic::AtomicU16>,
         volume_requests: Arc<Mutex<Vec<Vec<String>>>>,
         observe_volume_fence: Arc<Mutex<Option<PathBuf>>>,
     }
     async fn guest_health(State(mock): State<MockGuest>) -> Json<serde_json::Value> {
         let version = mock.named_volume_capability.load(Ordering::SeqCst);
         let minimal = mock.minimal_capability_version.load(Ordering::SeqCst);
+        let pids = mock.fixed_pids_limit.load(Ordering::SeqCst);
         let mut report = serde_json::json!({"status":"ok","admission_inventory":1});
         if version != 0 { report["named_volume_mounts"] = serde_json::json!(version); }
         if minimal != 0 { report["minimal_capabilities"] = serde_json::json!(minimal); }
+        if pids == u16::MAX {
+            report["fixed_pids_limit"] = serde_json::json!("512");
+        } else if pids != 0 {
+            report["fixed_pids_limit"] = serde_json::json!(pids);
+        }
         Json(report)
     }
     async fn guest_list(State(mock): State<MockGuest>) -> Json<Vec<GuestContainerSummary>> {
@@ -534,6 +544,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let mock = MockGuest::default();
         mock.minimal_capability_version.store(1, Ordering::SeqCst);
+        mock.fixed_pids_limit.store(ironcell_core::FIXED_WORKLOAD_PIDS_LIMIT as u16, Ordering::SeqCst);
         let server = Router::new()
             .route("/guest/v1/health", get(guest_health))
             .route("/guest/v1/containers", get(guest_list).post(guest_run))
@@ -631,6 +642,39 @@ mod tests {
             assert_eq!(mock.runs.load(Ordering::SeqCst), 0);
             assert!(state.store.read().await.pending_deployments.is_empty());
         }
+        let result = request(app, "POST", "/v1/containers", body).await;
+        assert_eq!(result.status(), StatusCode::CREATED);
+        assert_eq!(mock.runs.load(Ordering::SeqCst), 1);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn fixed_pid_limit_requires_exact_guest_capability_only_for_new_admission() {
+        let dir = TestDir::new();
+        let (state, mock, task) = fixture(&dir).await;
+        let app = build_router(state.clone(), true);
+        let body = r#"{"name":"fixed-pids","image":"alpine","placement":{"named":"test-cell"}}"#;
+        let client = ApiClient::new(
+            &format!("http://127.0.0.1:{}", state.cfg.runtime.guest_agent_port),
+            Some("fixture-guest-token".into()), None, None,
+        ).unwrap();
+        for version in [0, 511, 513, u16::MAX] {
+            mock.fixed_pids_limit.store(version, Ordering::SeqCst);
+            let result = request(app.clone(), "POST", "/v1/containers", body).await;
+            assert_eq!(result.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(mock.runs.load(Ordering::SeqCst), 0);
+            let store = state.store.read().await;
+            assert!(store.pending_deployments.is_empty() && store.containers.is_empty());
+            drop(store);
+            // Old guests can still be inventoried for explicit recovery and
+            // cleanup; the new admission-only capability cannot block it.
+            assert!(inventory(&client, false).await.is_ok());
+        }
+        mock.fixed_pids_limit.store(ironcell_core::FIXED_WORKLOAD_PIDS_LIMIT as u16, Ordering::SeqCst);
+        let refused = request(app.clone(), "POST", "/v1/containers",
+            r#"{"name":"fixed-pids","image":"alpine","placement":{"named":"test-cell"},"pids_limit":-1}"#).await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(mock.runs.load(Ordering::SeqCst), 0);
         let result = request(app, "POST", "/v1/containers", body).await;
         assert_eq!(result.status(), StatusCode::CREATED);
         assert_eq!(mock.runs.load(Ordering::SeqCst), 1);

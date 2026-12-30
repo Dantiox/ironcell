@@ -21,9 +21,9 @@ use ironcell_core::volumes::{
 use ironcell_core::{GuestContainerSummary, GuestLogsResponse, GuestRunRequest};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::process::Command;
@@ -50,6 +50,10 @@ struct Args {
 struct AppState {
     token_hash: Arc<Option<String>>,
     listen_port: u16,
+    /// The guest init delegates cgroup v2 controllers before starting
+    /// the agent. Without pids, keep existing lifecycle/recovery available
+    /// but do not advertise or accept the new workload policy.
+    pids_controller_ready: bool,
     /// Serialize guest mutations with the inventory read used for admission
     /// and explicit reconciliation of uncertain host deployment requests.
     mutation_lock: Arc<tokio::sync::Mutex<()>>,
@@ -75,6 +79,7 @@ async fn main() -> Result<()> {
     let state = AppState {
         token_hash: Arc::new(token_hash),
         listen_port,
+        pids_controller_ready: pids_controller_ready(),
         mutation_lock: Default::default(),
     };
 
@@ -139,9 +144,49 @@ fn check_auth(headers: &HeaderMap, state: &AppState) -> std::result::Result<(), 
     }
 }
 
+const MAX_CGROUP_CONTROL_BYTES: usize = 4096;
+
+fn control_has_pids(bytes: &[u8]) -> bool {
+    bytes.len() <= MAX_CGROUP_CONTROL_BYTES
+        && bytes.is_ascii()
+        && bytes.split(|byte| byte.is_ascii_whitespace()).any(|name| name == b"pids")
+}
+
+fn read_cgroup_control(path: &std::path::Path) -> io::Result<Vec<u8>> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(io::Error::other("unexpected cgroup control file type"));
+    }
+    let mut bytes = Vec::new();
+    file.take((MAX_CGROUP_CONTROL_BYTES + 1) as u64).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn pids_controller_ready_at(root: &std::path::Path) -> bool {
+    // guest init mounts cgroup2 at this fixed root, moves PID 1 into
+    // /init, and enables all available root subtree controllers. The agent
+    // enters a private mount/user namespace, not a new cgroup namespace.
+    ["cgroup.controllers", "cgroup.subtree_control"].iter().all(|name| {
+        read_cgroup_control(&root.join(name)).is_ok_and(|bytes| control_has_pids(&bytes))
+    })
+}
+
+fn pids_controller_ready() -> bool {
+    pids_controller_ready_at(std::path::Path::new("/sys/fs/cgroup"))
+}
+
 async fn health(headers: HeaderMap, State(state): State<AppState>) -> Response {
     if let Err(response) = check_auth(&headers, &state) { return response; }
-    Json(serde_json::json!({"status": "ok", "agent": "ironcell-guestd", "admission_inventory": 1, "minimal_capabilities": ironcell_core::MINIMAL_CAPABILITIES_VERSION, "named_volume_mounts": ironcell_core::volumes::NAMED_VOLUME_CAPABILITY, "volume_observation": VOLUME_OBSERVATION_CAPABILITY})).into_response()
+    let mut report = serde_json::json!({"status": "ok", "agent": "ironcell-guestd", "admission_inventory": 1, "minimal_capabilities": ironcell_core::MINIMAL_CAPABILITIES_VERSION, "named_volume_mounts": ironcell_core::volumes::NAMED_VOLUME_CAPABILITY, "volume_observation": VOLUME_OBSERVATION_CAPABILITY});
+    // A code/initial-controller capability for prospective new runs, not
+    // evidence about the kernel cgroup of an already-created container.
+    if state.pids_controller_ready {
+        report["fixed_pids_limit"] = serde_json::json!(ironcell_core::FIXED_WORKLOAD_PIDS_LIMIT);
+    }
+    Json(report).into_response()
 }
 
 async fn observe_volumes(
@@ -244,6 +289,41 @@ fn command_failed(status: StatusCode, operation: &str, exit: std::process::ExitS
     err_resp(status, format!("{operation} failed: {exit}; subprocess output withheld"))
 }
 
+fn podman_run_command(
+    req: &GuestRunRequest,
+    env_file: Option<&EnvironmentFile>,
+    mounts: &[volumes::ManagedMount],
+) -> Command {
+    let mut cmd = Command::new("podman");
+    // No implicit replacement; preserve beta's pasta and log-driver.
+    cmd.arg("run").arg("-d").arg("--log-driver=k8s-file").arg("--network=pasta");
+    cmd.arg("--name").arg(&req.name);
+    cmd.arg("--security-opt=no-new-privileges");
+    cmd.arg("--cap-drop=ALL");
+    // Fixed policy, not caller-configurable. Only podman run creates a new
+    // container; stop/start/recovery of existing containers never recreate.
+    cmd.arg(format!("--pids-limit={}", ironcell_core::FIXED_WORKLOAD_PIDS_LIMIT));
+    for cap in &req.cap_add { cmd.arg(format!("--cap-add={}", cap.as_str())); }
+    if let Some(user) = &req.user { cmd.arg(format!("--user={user}")); }
+    cmd.arg(format!("--memory={}m", req.memory_mib.unwrap_or(128)));
+    cmd.arg(format!("--cpus={}", req.vcpus.unwrap_or(1)));
+    if let Some(file) = env_file {
+        cmd.arg("--env-file").arg(file.path());
+    }
+    for p in &req.ports {
+        // Two services in one VM may both listen on the same container port.
+        cmd.arg("-p")
+            .arg(format!("{}:{}/{}", p.host_port, p.container_port, p.protocol));
+    }
+    for mount in mounts { cmd.arg("--volume").arg(mount.arg()); }
+    cmd.arg(&req.image);
+    for arg in &req.command {
+        cmd.arg(arg);
+    }
+
+    cmd
+}
+
 async fn run_container(
     headers: HeaderMap,
     State(state): State<AppState>,
@@ -258,19 +338,14 @@ async fn run_container(
     let claims = ironcell_core::volumes::parse_volume_claims(&req.volumes)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
     let _guard = state.mutation_lock.lock().await;
+    // Refuse new runs without a delegated pids controller. Existing
+    // containers' start/stop/log/delete paths are deliberately unaffected.
+    if !state.pids_controller_ready || !pids_controller_ready() {
+        return Err(err_resp(StatusCode::SERVICE_UNAVAILABLE, "guest pids controller unavailable for new workload".into()));
+    }
     let mounts = volumes::prepare(&req.name, &claims).await
         .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "managed named volume preparation failed; local volume state requires reconciliation".into()))?;
 
-    let mut cmd = Command::new("podman");
-    // No implicit replacement; preserve beta's pasta and log-driver.
-    cmd.arg("run").arg("-d").arg("--log-driver=k8s-file").arg("--network=pasta");
-    cmd.arg("--name").arg(&req.name);
-    cmd.arg("--security-opt=no-new-privileges");
-    cmd.arg("--cap-drop=ALL");
-    for cap in &req.cap_add { cmd.arg(format!("--cap-add={}", cap.as_str())); }
-    if let Some(user) = &req.user { cmd.arg(format!("--user={user}")); }
-    cmd.arg(format!("--memory={}m", req.memory_mib.unwrap_or(128)));
-    cmd.arg(format!("--cpus={}", req.vcpus.unwrap_or(1)));
     let env_file = if req.env.is_empty() {
         None
     } else {
@@ -278,19 +353,7 @@ async fn run_container(
             err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("secure environment transport failed: {e}"))
         })?)
     };
-    if let Some(file) = &env_file {
-        cmd.arg("--env-file").arg(file.path());
-    }
-    for p in &req.ports {
-        // Two services in one VM may both listen on the same container port.
-        cmd.arg("-p")
-            .arg(format!("{}:{}/{}", p.host_port, p.container_port, p.protocol));
-    }
-    for mount in &mounts { cmd.arg("--volume").arg(mount.arg()); }
-    cmd.arg(&req.image);
-    for arg in &req.command {
-        cmd.arg(arg);
-    }
+    let mut cmd = podman_run_command(&req, env_file.as_ref(), &mounts);
 
     let output = cmd
         .kill_on_drop(true)
@@ -462,6 +525,74 @@ mod tests {
     use super::*;
     use ironcell_core::auth::hash_token;
 
+    #[test]
+    fn pids_controller_probe_is_bounded_and_requires_root_subtree_delegation() {
+        let root = std::env::temp_dir().join(format!("ironcell-pids-controls-{}", std::process::id()));
+        // Unique directory owned by this test, never the running host's /sys.
+        let root = root.with_extension(format!("{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&root).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let controllers = root.join("cgroup.controllers");
+        let delegated = root.join("cgroup.subtree_control");
+        std::fs::write(&controllers, b"cpu memory pids io\n").unwrap();
+        std::fs::write(&delegated, b"cpu memory pids\n").unwrap();
+        assert!(pids_controller_ready_at(&root));
+        for malformed in [b"cpu memory".as_slice(), b"cpu pids_extra", b"pids\xff"] {
+            std::fs::write(&delegated, malformed).unwrap();
+            assert!(!pids_controller_ready_at(&root));
+        }
+        std::fs::write(&delegated, [b'p'; MAX_CGROUP_CONTROL_BYTES + 1]).unwrap();
+        assert!(!pids_controller_ready_at(&root));
+        std::fs::remove_file(&delegated).unwrap();
+        assert!(!pids_controller_ready_at(&root));
+        std::os::unix::fs::symlink(&controllers, &delegated).unwrap();
+        assert!(!pids_controller_ready_at(&root));
+    }
+
+    #[test]
+    fn podman_new_workload_pid_limit_is_fixed_before_image_and_not_overridable() {
+        let request: GuestRunRequest = serde_json::from_value(serde_json::json!({
+            "name":"fixed-limit", "image":"alpine", "command":["echo", "--pids-limit=-1"],
+            "cap_add":["NET_BIND_SERVICE"], "memory_mib":128, "vcpus":1
+        })).unwrap();
+        let cmd = podman_run_command(&request, None, &[]);
+        let args: Vec<_> = cmd.as_std().get_args().map(|arg| arg.to_str().unwrap()).collect();
+        let image = args.iter().position(|arg| *arg == "alpine").unwrap();
+        assert_eq!(args[..image].iter().filter(|arg| arg.starts_with("--pids-limit=")).count(), 1);
+        assert!(args[..image].contains(&"--pids-limit=512"));
+        assert_eq!(&args[image + 1..], &["echo", "--pids-limit=-1"]);
+        assert!(serde_json::from_value::<GuestRunRequest>(serde_json::json!({
+            "name":"fixed-limit", "image":"alpine", "pids_limit": -1
+        })).is_err());
+    }
+
+    #[tokio::test]
+    async fn pid_capability_requires_guest_controller_and_refuses_new_run_before_podman() {
+        let mut state = AppState { token_hash: Arc::new(Some(hash_token("fixture"))), listen_port: 9444, pids_controller_ready: true, mutation_lock: Default::default() };
+        let mut headers = HeaderMap::new();
+        headers.insert(axum::http::header::AUTHORIZATION, "Bearer fixture".parse().unwrap());
+        let response = health(headers.clone(), State(state.clone())).await;
+        let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(report["fixed_pids_limit"], ironcell_core::FIXED_WORKLOAD_PIDS_LIMIT);
+        state.pids_controller_ready = false;
+        let response = health(headers.clone(), State(state.clone())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(report.get("fixed_pids_limit").is_none());
+        assert_eq!(report["admission_inventory"], 1); // existing recovery still available
+        let request: GuestRunRequest = serde_json::from_value(serde_json::json!({
+            "name":"fixed-limit", "image":"alpine"
+        })).unwrap();
+        let result = run_container(headers, State(state), Ok(Json(request))).await;
+        assert!(matches!(result, Err(response) if response.status() == StatusCode::SERVICE_UNAVAILABLE));
+    }
+
     #[tokio::test]
     async fn environment_file_is_private_sealed_and_readable_by_child() {
         let env = BTreeMap::from([
@@ -490,18 +621,18 @@ mod tests {
 
     #[tokio::test]
     async fn readiness_requires_provisioned_guest_identity() {
-        let state = AppState { token_hash: Arc::new(Some(hash_token("fixture"))), listen_port: 9444, mutation_lock: Default::default() };
+        let state = AppState { token_hash: Arc::new(Some(hash_token("fixture"))), listen_port: 9444, pids_controller_ready: true, mutation_lock: Default::default() };
         let mut headers = HeaderMap::new();
         assert_eq!(health(headers.clone(), State(state.clone())).await.status(), StatusCode::UNAUTHORIZED);
         headers.insert(axum::http::header::AUTHORIZATION, "Bearer fixture".parse().unwrap());
         assert_eq!(health(headers.clone(), State(state)).await.status(), StatusCode::OK);
-        let missing = AppState { token_hash: Arc::new(None), listen_port: 9444, mutation_lock: Default::default() };
+        let missing = AppState { token_hash: Arc::new(None), listen_port: 9444, pids_controller_ready: true, mutation_lock: Default::default() };
         assert_eq!(health(headers, State(missing)).await.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]
     async fn volume_observation_rejects_unauthorized_invalid_and_busy_before_podman() {
-        let state = AppState { token_hash: Arc::new(Some(hash_token("fixture"))), listen_port: 9444, mutation_lock: Default::default() };
+        let state = AppState { token_hash: Arc::new(Some(hash_token("fixture"))), listen_port: 9444, pids_controller_ready: true, mutation_lock: Default::default() };
         let mut headers = HeaderMap::new();
         let request = || Ok(Json(GuestVolumeObservationRequest { volumes: vec!["claim:/data".into()] }));
         let response = observe_volumes(headers.clone(), State(state.clone()), Path("owner".into()), request()).await;
@@ -520,7 +651,7 @@ mod tests {
 
     #[tokio::test]
     async fn privileged_workload_rejected_before_podman_invocation() {
-        let state = AppState { token_hash: Arc::new(Some(hash_token("fixture"))), listen_port: 9444, mutation_lock: Default::default() };
+        let state = AppState { token_hash: Arc::new(Some(hash_token("fixture"))), listen_port: 9444, pids_controller_ready: true, mutation_lock: Default::default() };
         let mut headers = HeaderMap::new();
         headers.insert(axum::http::header::AUTHORIZATION, "Bearer fixture".parse().unwrap());
         let request: GuestRunRequest = serde_json::from_value(serde_json::json!({

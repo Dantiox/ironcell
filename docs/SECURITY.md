@@ -89,3 +89,18 @@ passthrough, arbitrary host/socket mounts and unrecognized workload
 fields are rejected; named volumes remain distinct owner-scoped guest
 storage. Real KVM capability observation and application compatibility are
 separate acceptance gates from argv and admission tests.
+
+Newly created workloads additionally receive an explicit fixed
+`--pids-limit=512` on the guest Podman run argv. The API does not expose a
+PID limit field or an unlimited override. The guest advertises
+`fixed_pids_limit: 512` through authenticated health only after observing
+the cgroup-v2 pids controller in the guest root controllers and delegated
+subtree. The node requires this exact capability before new durable admission
+or guest POST and the guest rechecks controller availability before creating
+anything. The field describes support for the new-run policy, not observation
+of the actual kernel cgroup of every container. A dedicated KVM workload
+probe must validate `pids.max` on a real guest. Existing containers are never
+recreated or retroactively claimed as limited; start/stop, inventory,
+reconciliation and explicit deletion retain their existing paths even on
+older guests. PID cgroup limits bound tasks (including threads), not memory,
+CPU, disk usage or the guest agent itself.

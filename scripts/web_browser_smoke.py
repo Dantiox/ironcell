@@ -567,6 +567,8 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
              "(/[А-Яа-яЁё]/u).test(document.querySelector('#maintenance-toggle').innerText)",
              "admin maintenance disabled")
     assert cdp.evaluate("IC.api('/v1/maintenance').then(m=>m.enabled===false)")
+    from web_volume_browser_smoke import exercise_named_volume_panel
+    exercise_named_volume_panel(cdp, navigate, click, mark, writes_since, wait_http)
     exercise_store(viewer=False)
     exercise_stacks(viewer=False)
     exercise_host_update(viewer=False)

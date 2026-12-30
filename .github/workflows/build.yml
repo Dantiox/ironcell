@@ -57,6 +57,7 @@ jobs:
           node --test scripts/test-updater-ui.mjs
           node scripts/test-checked-stack-ui.js
           node scripts/test-store-checked-ui.js
+          node --test scripts/test-named-volume-ui.mjs
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo test --workspace --locked
           python3 -B scripts/test-api-benchmark.py
@@ -64,6 +65,7 @@ jobs:
       - name: Test daemon, CLI, TLS and unavailable VM handling
         run: |
           cargo build --workspace --locked
+          python3 -B scripts/test-stateful-catalog-candidate.py target/debug/ironcellctl
           sudo apt-get update && sudo apt-get install -y nftables iproute2
           sudo unshare -n env IRONCELL_OUTER_NETNS="$(readlink /proc/self/ns/net)" python3 scripts/smoke-api.py
 

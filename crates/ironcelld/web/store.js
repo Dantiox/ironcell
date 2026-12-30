@@ -992,23 +992,30 @@
     }
 
 
-    // Quay is a separate fixed, anonymous, copy-only resolver.
-    function quayPanel() {
+    // Fixed independent copy-only providers; never derive registry or route
+    // from user input or a provider response.
+    const copyOnlyProviders = [
+        {id: "quay", registry: "quay.io", name: "Quay.io", source: "quay_registry_manifest",
+            exampleRepo: "prometheus/prometheus", exampleTag: "v3.5.0"},
+        {id: "ghcr", registry: "ghcr.io", name: "GHCR (ghcr.io)", source: "ghcr_registry_manifest",
+            exampleRepo: "home-assistant/home-assistant", exampleTag: "stable"},
+    ];
+    function copyOnlyPanel(provider) {
         const scopeCurrent = IC.captureScope();
-        const repository = el("input", { id: "quay-repository", type: "text", maxlength: "193", placeholder: "prometheus/prometheus", autocomplete: "off" });
-        const tag = el("input", { id: "quay-tag", type: "text", maxlength: "128", placeholder: "v3.5.0", autocomplete: "off" });
-        const resolve = el("button", { id: "quay-resolve", className: "btn primary", type: "submit", disabled: true }, "Проверить manifest");
-        const cancel = el("button", { id: "quay-cancel", className: "btn", type: "button", disabled: true }, "Отменить ожидание");
-        const status = el("p", { id: "quay-status", role: "status", "aria-live": "polite", className: "muted", "data-state": "idle" }, "Укажите известные репозиторий и тег.");
-        const reference = el("input", { id: "quay-reference", type: "text", readonly: true, disabled: true, autocomplete: "off" });
-        const copy = el("button", { id: "quay-copy", type: "button", className: "btn", disabled: true }, "Копировать точную ссылку");
-        const copyStatus = el("p", { id: "quay-copy-status", role: "status", className: "muted" });
-        const form = el("form", { id: "quay-form", className: "stack", autocomplete: "off" },
+        const repository = el("input", { id: provider.id + "-repository", type: "text", maxlength: "193", placeholder: provider.exampleRepo, autocomplete: "off" });
+        const tag = el("input", { id: provider.id + "-tag", type: "text", maxlength: "128", placeholder: provider.exampleTag, autocomplete: "off" });
+        const resolve = el("button", { id: provider.id + "-resolve", className: "btn primary", type: "submit", disabled: true }, "Проверить manifest");
+        const cancel = el("button", { id: provider.id + "-cancel", className: "btn", type: "button", disabled: true }, "Отменить ожидание");
+        const status = el("p", { id: provider.id + "-status", role: "status", "aria-live": "polite", className: "muted", "data-state": "idle" }, "Укажите известные репозиторий и тег.");
+        const reference = el("input", { id: provider.id + "-reference", type: "text", readonly: true, disabled: true, autocomplete: "off" });
+        const copy = el("button", { id: provider.id + "-copy", type: "button", className: "btn", disabled: true }, "Копировать точную ссылку");
+        const copyStatus = el("p", { id: provider.id + "-copy-status", role: "status", className: "muted" });
+        const form = el("form", { id: provider.id + "-form", className: "stack", autocomplete: "off" },
             el("label", {}, "Репозиторий namespace/name", repository), el("label", {}, "Тег", tag),
             el("div", { className: "toolbar" }, resolve, cancel), status,
             el("label", {}, "Точная ссылка linux/amd64", reference), copy, copyStatus);
-        const panel = el("section", { id: "quay-panel", className: "card stack" },
-            el("h2", {}, "Публичные образы Quay.io"),
+        const panel = el("section", { id: provider.id + "-panel", className: "card stack" },
+            el("h2", {}, "Публичные образы " + provider.name),
             el("p", { className: "muted" }, "Только известные публичные репозиторий и тег. Узел проверяет SHA-256 полученных байтов manifest для единственного linux/amd64. Не вводите учётные или приватные данные."),
             el("p", { className: "error" }, "Издатель и подпись не проверены, безопасность, слои и совместимость образа не подтверждены. Поиска и установки из этого раздела нет: только проверка digest и копирование ссылки, без загрузки или запуска образа."), form);
         let busy = false, generation = 0, pinned = null;
@@ -1038,21 +1045,21 @@
             if (!live() || busy || !valid()) return;
             const requested = {repo: repository.value, tag: tag.value};
             const captured = ++generation;
-            busy = true; clear(); state("loading", "Проверяем байты manifest Quay…"); sync();
+            busy = true; clear(); state("loading", "Проверяем байты manifest " + provider.name + "…"); sync();
             try {
-                const payload = await api("/v1/catalog/quay/resolve?repository=" + encodeURIComponent(requested.repo) +
+                const payload = await api("/v1/catalog/" + provider.id + "/resolve?repository=" + encodeURIComponent(requested.repo) +
                     "&tag=" + encodeURIComponent(requested.tag), {method: "GET", responseLimit: 8192});
                 if (!live() || generation !== captured || !same(requested)) return;
                 const digest = value => typeof value === "string" && value.length === 71 && /^sha256:[0-9a-f]{64}$/.test(value);
                 if (!exactKeys(payload, ["registry", "source", "repository", "tag", "platform", "index_digest",
                     "manifest_digest", "manifest_bytes", "manifest_media_type", "image_reference", "verification", "observed_at"]) ||
-                    payload.registry !== "quay.io" || payload.source !== "quay_registry_manifest" ||
+                    payload.registry !== provider.registry || payload.source !== provider.source ||
                     payload.repository !== requested.repo || payload.tag !== requested.tag || payload.platform !== "linux/amd64" ||
                     payload.verification !== "manifest_bytes_verified_publisher_unverified" || !timestamp(payload.observed_at) ||
                     !digest(payload.index_digest) || !digest(payload.manifest_digest) || !whole(payload.manifest_bytes, 1, 131072) ||
                     !["application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json"].includes(payload.manifest_media_type) ||
-                    payload.image_reference !== "quay.io/" + requested.repo + "@" + payload.manifest_digest) {
-                    state("invalid-response", "Не удалось подтвердить формат ответа Quay или точную ссылку."); return;
+                    payload.image_reference !== provider.registry + "/" + requested.repo + "@" + payload.manifest_digest) {
+                    state("invalid-response", "Не удалось подтвердить формат ответа " + provider.name + " или точную ссылку."); return;
                 }
                 pinned = {...requested, image: payload.image_reference};
                 reference.value = pinned.image;
@@ -1060,10 +1067,10 @@
             } catch (error) {
                 if (!live() || generation !== captured || !same(requested) || error?.name === "AbortError") return;
                 if ([401,403].includes(error?.status)) state("denied", "Требуется авторизация с доступом к публичным метаданным.");
-                else if ([404,405,501].includes(error?.status)) state("unsupported", "Тег не найден или эта версия IronCell не поддерживает проверку Quay.");
+                else if ([404,405,501].includes(error?.status)) state("unsupported", "Тег не найден или эта версия IronCell не поддерживает проверку " + provider.name + ".");
                 else if (error?.status === 429) state("rate-limited", "Слишком много запросов. Повторите позже вручную.");
                 else if ([400,413,422].includes(error?.status)) state("invalid", "Узел отклонил параметры. Проверьте репозиторий и тег.");
-                else state("unavailable", "Quay недоступен либо не подтверждён единственный образ linux/amd64. Повторите вручную.");
+                else state("unavailable", provider.name + " недоступен либо не подтверждён единственный образ linux/amd64. Повторите вручную.");
             } finally { busy = false; sync(); }
         });
         copy.addEventListener("click", async () => {
@@ -1081,7 +1088,7 @@
         sync(); return panel;
     }
 
-    view("store", "Магазин приложений", "Публичные метаданные Docker Hub, проверка manifest Quay и отдельный каталог подготовленных шаблонов.", async container => {
+    view("store", "Магазин приложений", "Публичные метаданные Docker Hub, проверка manifest Quay/GHCR и отдельный каталог подготовленных шаблонов.", async container => {
         const list = el("div", { id: "store-catalog", className: "store-catalog" });
         const panel = el("section", { id: "store-config", className: "card stack" },
             el("h2", {}, "Настройка приложения"),
@@ -1119,7 +1126,7 @@
                 el("p", { className: "muted" }, template.cpu + " vCPU · " + template.memory + " МиБ · TCP " + template.port),
                 select));
         }
-        container.append(publicDiscoveryPanel(), quayPanel(), el("section", { className: "card stack" },
+        container.append(publicDiscoveryPanel(), ...copyOnlyProviders.map(copyOnlyPanel), el("section", { className: "card stack" },
             el("h2", {}, "Локальный каталог шаблонов"),
             el("p", {}, "Шаблоны со стандартными образами и параметрами из документации проектов. IronCell не проверяет их подписи, происхождение и уязвимости; теги могут измениться. Совместимость с конкретной версией гостя не гарантируется: эти образы не проверены на вашем узле."),
             el("p", { id: "store-persistence-notice", className: "muted" },

@@ -58,7 +58,7 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
                 if(path === "/v1/containers/apply") return applyReply(opts.body.containers[0]);
                 if(path === "/v1/catalog/uptime-kuma/plan") return planReply(opts.body);
                 if(path === "/v1/catalog/uptime-kuma/apply") return applyReply(opts.body);
-                if((path.startsWith("/v1/catalog/public/") || path.startsWith("/v1/catalog/quay/")) && publicReply) return publicReply(path,opts);
+                if((path.startsWith("/v1/catalog/public/") || path.startsWith("/v1/catalog/quay/") || path.startsWith("/v1/catalog/ghcr/")) && publicReply) return publicReply(path,opts);
                 throw Error("unexpected request");
             },
         };
@@ -419,6 +419,54 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
     f.change("quay-tag",quayTag);quayPending=quayRun(f);f.invalidateScope();finish(quayReceipt());await quayPending;
     assert.equal(f.byId("quay-reference").value,"");assert.ok(f.byId("quay-copy").disabled);
 
+
+    const ghcrRepo="home-assistant/home-assistant", ghcrTag="stable";
+    const ghcrImage="ghcr.io/"+ghcrRepo+"@sha256:"+D;
+    const ghcrReceipt=()=>({...quayReceipt(),registry:"ghcr.io",source:"ghcr_registry_manifest",
+        repository:ghcrRepo,tag:ghcrTag,image_reference:ghcrImage});
+    const ghcrRun=async x=>x.byId("ghcr-form").handlers.submit({preventDefault(){}});
+    let ghcrPayload=ghcrReceipt(), finishGhcr;
+    f=await fixture(plan,success,async(path,opts)=>{
+        assert.deepEqual(opts,{method:"GET",responseLimit:8192});
+        if(path==="/v1/catalog/quay/resolve?repository=prometheus%2Fprometheus&tag=v3.5.0") return quayReceipt();
+        assert.equal(path,"/v1/catalog/ghcr/resolve?repository=home-assistant%2Fhome-assistant&tag=stable");
+        if(ghcrPayload instanceof Error) throw ghcrPayload;
+        return ghcrPayload;
+    });
+    assert.equal(f.calls.length,0);
+    f.change("ghcr-tag",ghcrTag);f.change("ghcr-repository","https://ghcr.io/foo/bar");
+    assert.ok(f.byId("ghcr-resolve").disabled);await ghcrRun(f);assert.equal(f.calls.length,0);
+    f.change("quay-repository",quayRepo);f.change("quay-tag",quayTag);await quayRun(f);
+    f.change("ghcr-repository",ghcrRepo);await ghcrRun(f);
+    assert.equal(currentState(f,"ghcr-status"),"ready");
+    assert.equal(f.byId("ghcr-reference").value,ghcrImage);
+    assert.equal(f.byId("quay-reference").value,quayImage);
+    await f.byId("ghcr-copy").handlers.click();assert.deepEqual(f.clipboardWrites,[ghcrImage]);
+    for(const patch of [{registry:"quay.io"},{source:"quay_registry_manifest"},{image_reference:quayImage},
+        {manifest_bytes:131073},{verification:"verified"},{resolution_ticket:"PRIVATE_RAW_PROVIDER"}]){
+        ghcrPayload={...ghcrReceipt(),...patch};await ghcrRun(f);
+        assert.equal(currentState(f,"ghcr-status"),"invalid-response");
+        assert.ok(f.byId("ghcr-copy").disabled);assert.equal(f.byId("ghcr-reference").value,"");
+        assert.equal(f.byId("quay-reference").value,quayImage);
+        assert.ok(!visible(f.byId("ghcr-panel")).includes("PRIVATE_RAW_PROVIDER"));
+    }
+    for(const [code,state] of [[400,"invalid"],[403,"denied"],[404,"unsupported"],[429,"rate-limited"],[502,"unavailable"],[504,"unavailable"]]){
+        ghcrPayload=Object.assign(new Error("RAW_SECRET"),{status:code});await ghcrRun(f);
+        assert.equal(currentState(f,"ghcr-status"),state);assert.ok(!visible(f.host).includes("RAW_SECRET"));
+    }
+    f=await fixture(plan,success,path=>path.startsWith("/v1/catalog/quay/")?quayReceipt():
+        new Promise(resolve=>{finishGhcr=resolve;}));
+    f.change("ghcr-repository",ghcrRepo);f.change("ghcr-tag",ghcrTag);
+    let ghcrPending=ghcrRun(f);f.byId("ghcr-cancel").handlers.click();
+    assert.equal(currentState(f,"ghcr-status"),"cancelled");assert.ok(f.byId("ghcr-resolve").disabled);
+    await ghcrRun(f);assert.equal(f.calls.length,1);
+    f.change("quay-repository",quayRepo);f.change("quay-tag",quayTag);await quayRun(f);
+    assert.equal(currentState(f,"quay-status"),"ready");
+    finishGhcr(ghcrReceipt());await ghcrPending;assert.equal(f.byId("ghcr-reference").value,"");
+    ghcrPending=ghcrRun(f);f.change("ghcr-tag","other");finishGhcr(ghcrReceipt());await ghcrPending;
+    assert.equal(f.byId("ghcr-reference").value,"");
+    f.change("ghcr-tag",ghcrTag);ghcrPending=ghcrRun(f);f.invalidateScope();finishGhcr(ghcrReceipt());await ghcrPending;
+    assert.equal(f.byId("ghcr-reference").value,"");assert.ok(f.byId("ghcr-copy").disabled);
     // Separate guarded installer: exact ticket/body only in request memory,
     // default UID 1000, no implicit port/privilege and no generic fallback.
     const publicPlan="/v1/catalog/public/plan", publicApply="/v1/catalog/public/apply";

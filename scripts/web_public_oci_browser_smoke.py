@@ -25,6 +25,9 @@ def exercise_public_oci(cdp, navigate, click, mark, writes_since, wait_http):
     start = mark()
     assert cdp.evaluate("IC.api('/v1/catalog/quay/resolve?repository=bad&tag=x',{responseLimit:4096}).then(()=>false,e=>e.status===400)")
     wait_http(start, "GET", "/v1/catalog/quay/resolve", 400)
+    start = mark()
+    assert cdp.evaluate("IC.api('/v1/catalog/ghcr/resolve?repository=bad&tag=x',{responseLimit:4096}).then(()=>false,e=>e.status===400)")
+    wait_http(start, "GET", "/v1/catalog/ghcr/resolve", 400)
     assert cdp.evaluate("document.querySelector('#public-oci-search').disabled")
     cdp.evaluate("""(() => {
         const original=window.fetch;
@@ -51,6 +54,22 @@ def exercise_public_oci(cdp, navigate, click, mark, writes_since, wait_http):
                     image_reference:"quay.io/prometheus/prometheus@"+digest,verification:"manifest_bytes_verified_publisher_unverified",
                     observed_at:observed};
                 if(fixture.mode==="invalid") r.image_reference="https://evil.invalid";
+                return response(r);
+            }
+
+            if(url.pathname==="/v1/catalog/ghcr/resolve") {
+                if(options.method!=="GET" || options.body!==undefined || options.cache!=="no-store" ||
+                    url.searchParams.get("repository")!=="home-assistant/home-assistant" ||
+                    url.searchParams.get("tag")!=="stable") throw new Error("unexpected GHCR request");
+                fixture.requests.push({path:url.pathname,method:"GET"});
+                if(fixture.mode==="delay") await new Promise(resolve=>{fixture.release=resolve;});
+                if(fixture.mode==="throttle") return response({error:"PRIVATE_RAW_PROVIDER"},429);
+                const r={registry:"ghcr.io",source:"ghcr_registry_manifest",repository:"home-assistant/home-assistant",
+                    tag:"stable",platform:"linux/amd64",index_digest:"sha256:"+"b".repeat(64),manifest_digest:digest,
+                    manifest_bytes:123,manifest_media_type:"application/vnd.oci.image.manifest.v1+json",
+                    image_reference:"ghcr.io/home-assistant/home-assistant@"+digest,verification:"manifest_bytes_verified_publisher_unverified",
+                    observed_at:observed};
+                if(fixture.mode==="invalid") r.registry="quay.io";
                 return response(r);
             }
             if(!url.pathname.startsWith("/v1/catalog/public/")) return original(input,options);
@@ -211,6 +230,36 @@ def exercise_public_oci(cdp, navigate, click, mark, writes_since, wait_http):
         cdp.evaluate("window.__publicOciFixture.release()")
         cdp.wait("!document.querySelector('#quay-resolve').disabled", "Quay request drained")
         assert cdp.evaluate("document.querySelector('#quay-reference').value===''")
+
+        cdp.evaluate("window.__publicOciFixture.mode='ready'")
+        click("#quay-resolve")
+        state("#quay-status", "ready", "Quay independent reference restored")
+        change("#ghcr-tag", "stable")
+        change("#ghcr-repository", "https://evil.invalid")
+        assert cdp.evaluate("document.querySelector('#ghcr-resolve').disabled")
+        change("#ghcr-repository", "home-assistant/home-assistant")
+        click("#ghcr-resolve")
+        state("#ghcr-status", "ready", "GHCR manifest integrity result")
+        assert cdp.evaluate("document.querySelector('#ghcr-reference').value==='ghcr.io/home-assistant/home-assistant@sha256:'+'a'.repeat(64) && "
+                            "document.querySelector('#ghcr-status').innerText.includes('Издатель не проверен') && "
+                            "!document.querySelector('#ghcr-copy').disabled && "
+                            "document.querySelector('#quay-reference').value==='quay.io/prometheus/prometheus@sha256:'+'a'.repeat(64)")
+        for mode, expected in (("invalid","invalid-response"),("throttle","rate-limited")):
+            cdp.evaluate("window.__publicOciFixture.mode=" + json.dumps(mode))
+            click("#ghcr-resolve")
+            state("#ghcr-status", expected, "redacted GHCR failure")
+            assert cdp.evaluate("document.querySelector('#ghcr-reference').value==='' && "
+                                "document.querySelector('#ghcr-copy').disabled && "
+                                "document.querySelector('#quay-reference').value!=='' && "
+                                "!document.querySelector('#ghcr-panel').innerText.includes('PRIVATE_RAW_PROVIDER')")
+        cdp.evaluate("window.__publicOciFixture.mode='delay';window.__publicOciFixture.release=null")
+        click("#ghcr-resolve")
+        cdp.wait("typeof window.__publicOciFixture.release==='function'", "delayed GHCR pending")
+        click("#ghcr-cancel")
+        state("#ghcr-status", "cancelled", "GHCR wait cancelled")
+        cdp.evaluate("window.__publicOciFixture.release()")
+        cdp.wait("!document.querySelector('#ghcr-resolve').disabled", "GHCR request drained")
+        assert cdp.evaluate("document.querySelector('#ghcr-reference').value==='' && document.querySelector('#quay-reference').value!==''")
         assert writes_since(start) == [], "browser fixture sent a real write"
         assert cdp.evaluate("!window.__publicOciFixture.requests.some(r=>r.path==='/v1/catalog/public/apply')")
     finally:

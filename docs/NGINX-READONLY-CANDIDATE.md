@@ -88,17 +88,34 @@ available. No signing or trust changes follow from this candidate.
 Use the exact pinned stock image through an actor-bound checked plan in
 an isolated disposable KVM guest; assert profile in durable registry and
 actual HTTP demo from isolated peer. Recheck HTTP after stop/start of the
-same cell and confirm profile and image identity unchanged. A fixed
-**CI-only** guest observer (not an arbitrary exec API or production debug
-flag) should inspect bounded actual workload mountinfo: unique root
-mount ro; /tmp exactly tmpfs rw,nosuid,nodev,noexec and 16 MiB, mode 1777.
-No unexpected writable image-data mounts or anonymous volumes; distinguish
-runtime pseudo mounts. Verify actual UID 101; private /tmp marker
-write succeeds and disappears after restart. An actual write denial test
-must target a known writable-to-UID101 image directory (prove the mutable
-baseline DAC permissions), return EROFS rather than incidental EACCES, and
-run only in the disposable fixture. No general guest exec surface, host
-filesystem access or live installed node mutation is warranted.
+same cell and confirm profile and image identity unchanged. The future independent readonly_nginx_candidate workflow first completes
+ordinary KVM gates and timing with the default guest binary. It separately
+builds an instrumented guest with the explicit kvm-readonly-observer Cargo
+feature, records distinct guest build evidence, and starts the disposable
+daemon against that guest while preserving empty schema-2 state. No
+production build or ordinary run enables that feature; the observer is
+refused at compile time in a release profile. The fixed
+authenticated observer has no arguments, command execution or write path;
+an inert fixture-only marker on the exact named typed candidate plus
+selected digest/config/running process metadata guards the observation.
+It returns only bounded booleans/size/mode, with no raw PID, mount paths,
+logs or environment. It checks actual process UID 101 as seen in the guest
+namespace (not a rootless-runtime claim), mountinfo root ro, exact /tmp
+tmpfs rw,nosuid,nodev,noexec, 16 MiB and mode 1777 via statfs/stat, and no
+unapproved writable image-data mounts or anonymous volume mount metadata.
+Runtime pseudo mounts and exact generated runtime files are distinguished;
+unexpected or ambiguous mounts/identity fail closed. No process-root file
+contents are accessed. The candidate must pass again after real cell restart,
+then teardown and a legacy named-volume workload must retain schema 3.
+
+**Explicitly not performed by this first gate:** attempted-write/EROFS
+testing and a private /tmp marker persistence/evaporation test. Actual mount
+flags and metadata are not empirical write-denial proof. A later
+CI-only write test must prove the harmless target is writable in an
+otherwise equivalent non-root mutable baseline, distinguish EROFS from
+incidental DAC EACCES and clean up its own exclusive probe if a write
+unexpectedly succeeds. No general guest exec surface, host filesystem
+access or live installed node mutation is warranted.
 All mandatory seccomp/PID/masked-mount, legacy, store and stateful-runtime
 gates remain independent. Do not activate the profile in the curated UI
 before this gate passes.

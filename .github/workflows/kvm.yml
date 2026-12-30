@@ -19,15 +19,21 @@ on:
         required: false
         type: boolean
         default: false
+      readonly_nginx_candidate:
+        description: "Opt in to held exact read-only NGINX kernel observation (disposable runner only)"
+        required: false
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
   integration:
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate) && 45 || 25 }}
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate) && 45 || 25 }}
     env:
       IRONCELL_KVM_STATEFUL_ACCEPTANCE: ${{ github.event_name == 'workflow_dispatch' && inputs.stateful_candidate && 'uptime-kuma' || '' }}
       IRONCELL_KVM_PROVIDER_ACCEPTANCE: ${{ github.event_name == 'workflow_dispatch' && inputs.provider_catalog_candidate && 'nginx-dual' || '' }}
+      IRONCELL_KVM_READONLY_ACCEPTANCE: ${{ github.event_name == 'workflow_dispatch' && inputs.readonly_nginx_candidate && 'nginx-readonly' || '' }}
       IRONCELL_KVM_PUBLIC_ACCEPTANCE: ${{ github.event_name == 'workflow_dispatch' && inputs.public_catalog_candidate && 'http-echo' || '' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -38,6 +44,7 @@ jobs:
         run: |
           test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE" || test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE"
           test -z "$IRONCELL_KVM_PROVIDER_ACCEPTANCE" || { test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE" && test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE"; }
+          test -z "$IRONCELL_KVM_READONLY_ACCEPTANCE" || { test -z "$IRONCELL_KVM_PROVIDER_ACCEPTANCE" && test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE" && test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE"; }
       - name: Check hardware virtualization
         run: |
           ls -l /dev/kvm /dev/net/tun
@@ -155,6 +162,7 @@ jobs:
             IRONCELL_KVM_STATEFUL_ACCEPTANCE="$IRONCELL_KVM_STATEFUL_ACCEPTANCE" \
             IRONCELL_KVM_PUBLIC_ACCEPTANCE="$IRONCELL_KVM_PUBLIC_ACCEPTANCE" \
             IRONCELL_KVM_PROVIDER_ACCEPTANCE="$IRONCELL_KVM_PROVIDER_ACCEPTANCE" \
+            IRONCELL_KVM_READONLY_ACCEPTANCE="$IRONCELL_KVM_READONLY_ACCEPTANCE" \
             IRONCELL_KVM_CANDIDATE_PYTHON="$RUNNER_TEMP/ironcell-kuma-venv/bin/python" \
             IRONCELL_KVM_CANDIDATE_BROWSER=/usr/bin/google-chrome \
             IRONCELL_KVM_BENCHMARK_PATH="$benchmark_dir/report.json" \
@@ -199,6 +207,53 @@ jobs:
           The complete KVM timing artifact records one observation per verified command/probe window;
           cache/network conditions are uncontrolled. It is not a VMM-only benchmark or an SLO.
           EOF
+      - name: Build separate opt-in readonly guest instrumentation
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.readonly_nginx_candidate && steps.kvm.outcome == 'success' && steps.timing_evidence.outcome == 'success' }}
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          cargo test --locked -p ironcell-guestd --features kvm-readonly-observer --target-dir "$RUNNER_TEMP/ironcell-readonly-fixture-build"
+          cargo build --locked -p ironcell-guestd --features kvm-readonly-observer --target-dir "$RUNNER_TEMP/ironcell-readonly-fixture-build"
+          test "$(sha256sum target/debug/ironcell-guestd | cut -d' ' -f1)" != "$(sha256sum "$RUNNER_TEMP/ironcell-readonly-fixture-build/debug/ironcell-guestd" | cut -d' ' -f1)"
+          sudo env IRONCELL_BUILD_COMMIT="$GITHUB_SHA" bash scripts/build-guest.sh dist/guest-readonly-fixture "$RUNNER_TEMP/ironcell-readonly-fixture-build/debug/ironcell-guestd"
+          sudo chown -R "$(id -u):$(id -g)" dist/guest-readonly-fixture
+          python3 scripts/verify-guest-assets.py dist/guest-readonly-fixture
+      - name: Upload distinct readonly fixture guest evidence
+        if: github.event_name == 'workflow_dispatch' && inputs.readonly_nginx_candidate
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: kvm-readonly-instrumented-guest-build-evidence
+          path: |
+            dist/guest-readonly-fixture/GUEST-BUILD.txt
+            dist/guest-readonly-fixture/GUEST-RPMS.txt
+            dist/guest-readonly-fixture/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
+      - name: Run dedicated readonly candidate with kernel observation
+        id: readonly_fixture
+        if: github.event_name == 'workflow_dispatch' && inputs.readonly_nginx_candidate
+        run: |
+          if ! (
+            ulimit -c 0
+            sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+              GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" IRONCELL_KVM_READONLY_ACCEPTANCE=nginx-readonly \
+              timeout 900 bash scripts/kvm-readonly-candidate.sh
+          ) 2>/dev/null | grep -Ex 'Readonly profile dedicated KVM acceptance completed \(no write probe\)|Readonly profile KVM acceptance failed at (preflight|checked fresh typed deployment|actual HTTP and kernel mount observation|real cell restart and repeated observation|readonly cleanup and sticky schema|schema three legacy named volume coexistence)'; then
+            echo "Dedicated readonly profile fixture failed (raw diagnostics withheld)" >&2
+            exit 1
+          fi
+      - name: Summarize opted-in readonly profile acceptance
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.readonly_nginx_candidate && steps.readonly_fixture.outcome == 'success' }}
+        run: |
+          cat >>"$GITHUB_STEP_SUMMARY" <<'EOF'
+          ### Held read-only NGINX profile: instrumented KVM acceptance passed
+          - The exact pinned stock image served HTTP before and after the same cell restart. The fixed CI-only authenticated observer verified actual readonly root, constrained 16 MiB /tmp tmpfs, no unapproved writable mounts and UID 101.
+          - Cleanup and sticky schema 3 compatibility with a later legacy named-volume workload passed. The ordinary timing artifact used the default guest build; the observer guest evidence is separate.
+          - No attempted-write/EROFS probe was performed. No shipping observer, installed-node, or universal read-only app claim.
+          EOF
+      - name: Report opted-in readonly profile failure without raw logs
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.readonly_nginx_candidate && steps.readonly_fixture.outcome != 'success' }}
+        run: echo 'Dedicated readonly profile acceptance did not complete; no runtime claim.' >>"$GITHUB_STEP_SUMMARY"
       - name: Summarize opted-in candidate acceptance
         if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.stateful_candidate && steps.kvm.outcome == 'success' }}
         run: |
@@ -235,7 +290,7 @@ jobs:
         if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.provider_catalog_candidate && steps.kvm.outcome != 'success' }}
         run: echo 'Dedicated dual-provider catalog acceptance did not complete; no runtime claim.' >>"$GITHUB_STEP_SUMMARY"
       - name: Collect diagnostic logs
-        if: ${{ always() && !(github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate)) }}
+        if: ${{ always() && !(github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate)) }}
         run: |
           mkdir -p diagnostics
           sudo bash -c '
@@ -250,7 +305,7 @@ jobs:
             tail -30 "$f"
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: ${{ always() && !(github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate)) }}
+        if: ${{ always() && !(github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate)) }}
         with:
           name: kvm-diagnostics
           path: diagnostics/

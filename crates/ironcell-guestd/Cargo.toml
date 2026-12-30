@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Explicitly built only for the disposable fourth-wave KVM observer.
+kvm-readonly-observer = []
+
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true

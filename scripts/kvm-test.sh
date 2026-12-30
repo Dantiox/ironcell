@@ -6,6 +6,15 @@ test ! -e /var/lib/ironcell
 stateful_candidate="${IRONCELL_KVM_STATEFUL_ACCEPTANCE:-}"
 public_candidate="${IRONCELL_KVM_PUBLIC_ACCEPTANCE:-}"
 provider_candidate="${IRONCELL_KVM_PROVIDER_ACCEPTANCE:-}"
+readonly_candidate="${IRONCELL_KVM_READONLY_ACCEPTANCE:-}"
+if [[ -n "$readonly_candidate" ]]; then
+  test "$readonly_candidate" = nginx-readonly
+  test -z "$provider_candidate"
+  test -z "$public_candidate"
+  test -z "$stateful_candidate"
+  test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+  test "${GITHUB_EVENT_NAME:-}" = workflow_dispatch
+fi
 if [[ -n "$provider_candidate" ]]; then
   test "$provider_candidate" = nginx-dual
   test -z "$public_candidate"
@@ -652,4 +661,14 @@ if [[ "$provider_candidate" == nginx-dual ]]; then
     echo "Provider catalog fixture left a stale DNAT rule" >&2
     exit 1
   fi
+fi
+
+# The dedicated read-only observer runs in a later workflow step, using a
+# separate instrumented guest build and the preserved empty schema-2 state.
+# Finish the normal daemon shutdown before that opt-in step can start.
+if [[ "$readonly_candidate" == nginx-readonly ]]; then
+  ctl status | jq -e '.cells_total==0 and .containers_total==0 and .port_forwards_total==0' >/dev/null
+  kill "$daemon"
+  wait "$daemon" || true
+  daemon=""
 fi

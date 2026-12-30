@@ -31,6 +31,10 @@ use tower_http::limit::RequestBodyLimitLayer;
 use tracing::{info, warn};
 
 mod security;
+#[cfg(all(feature = "kvm-readonly-observer", not(debug_assertions)))]
+compile_error!("the disposable KVM readonly observer cannot be built in a release profile");
+#[cfg(feature = "kvm-readonly-observer")]
+mod kvm_readonly_observer;
 mod volumes;
 
 #[derive(Parser, Debug)]
@@ -88,6 +92,17 @@ async fn main() -> Result<()> {
         mutation_lock: Default::default(),
     };
 
+    let app = guest_router(state);
+
+    let listener = tokio::net::TcpListener::bind(&args.listen)
+        .await
+        .with_context(|| format!("bind guest agent on {}", args.listen))?;
+    info!(listen = %args.listen, "ironcell-guestd ready");
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+fn guest_router(state: AppState) -> Router {
     let app = Router::new()
         .route("/guest/v1/quiesce", post(quiesce))
         .route("/guest/v1/health", get(health))
@@ -96,16 +111,12 @@ async fn main() -> Result<()> {
         .route("/guest/v1/containers/{name}/stop", post(stop_container))
         .route("/guest/v1/containers/{name}", delete(remove_container))
         .route("/guest/v1/containers/{name}/logs", get(container_logs))
-        .route("/guest/v1/containers/{name}/volumes/observe", post(observe_volumes).layer(RequestBodyLimitLayer::new(4096)))
-        .layer(RequestBodyLimitLayer::new(512 * 1024))
-        .with_state(state);
-
-    let listener = tokio::net::TcpListener::bind(&args.listen)
-        .await
-        .with_context(|| format!("bind guest agent on {}", args.listen))?;
-    info!(listen = %args.listen, "ironcell-guestd ready");
-    axum::serve(listener, app).await?;
-    Ok(())
+        .route("/guest/v1/containers/{name}/volumes/observe", post(observe_volumes).layer(RequestBodyLimitLayer::new(4096)));
+    #[cfg(feature = "kvm-readonly-observer")]
+    let app = app.route(
+        "/guest/v1/kvm/readonly-observe", get(kvm_readonly_observer::observe),
+    );
+    app.layer(RequestBodyLimitLayer::new(512 * 1024)).with_state(state)
 }
 
 fn load_token_hash(file: &PathBuf, cmdline_file: &PathBuf) -> Option<String> {
@@ -326,6 +337,13 @@ fn podman_run_command(
         cmd.arg("--read-only-tmpfs=false");
         cmd.arg("--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777,notmpcopyup");
         cmd.arg("--image-volume=ignore");
+        // The separately built disposable observer needs a persistent typed
+        // identity across a cell reboot. The inert marker is absent from
+        // ordinary builds and never changes the fixed production policy.
+        #[cfg(feature = "kvm-readonly-observer")]
+        if req.name == kvm_readonly_observer::NAME {
+            cmd.arg(kvm_readonly_observer::LABEL_ARG);
+        }
     }
 
     cmd.arg("--cap-drop=ALL");
@@ -555,6 +573,23 @@ fn err_resp(status: StatusCode, msg: String) -> Response {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn kvm_observer_route_is_absent_by_default_and_requires_auth_when_built() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let state = AppState { token_hash: Arc::new(Some(hash_token("fixture"))), listen_port: 9444,
+            pids_controller_ready: true, vendor_seccomp_ready: true, mutation_lock: Default::default() };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, guest_router(state)).await.unwrap() });
+        let mut connection = tokio::net::TcpStream::connect(addr).await.unwrap();
+        connection.write_all(b"GET /guest/v1/kvm/readonly-observe HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
+        let mut result = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), connection.read_to_end(&mut result)).await.unwrap().unwrap();
+        let expected = if cfg!(feature = "kvm-readonly-observer") { "HTTP/1.1 401 " } else { "HTTP/1.1 404 " };
+        assert!(String::from_utf8_lossy(&result).starts_with(expected));
+        server.abort();
+    }
+
     #[test]
     fn guest_inventory_malformed_or_ambiguous_names_fail_closed() {
         let valid = parse_container_inventory(br#"[{"Names":["known"],"Image":"alpine","State":"running"}]"#).unwrap();
@@ -656,6 +691,23 @@ mod tests {
         let command=podman_run_command(&request,None,&[]);
         let args: Vec<_>=command.as_std().get_args().map(|arg|arg.to_str().unwrap()).collect();
         assert!(fixed.iter().all(|flag|!args.contains(flag)));
+    }
+
+    #[test]
+    fn observer_marker_only_exists_for_fixed_candidate_in_test_feature() {
+        let mut request: GuestRunRequest = serde_json::from_value(serde_json::json!({
+            "name":"readonly-demo","image":ironcell_core::NGINX_READONLY_IMAGE,
+            "runtime_profile":"nginx_readonly_v1"
+        })).unwrap();
+        let marker = "--label=io.ironcell.kvm.readonly=nginx_readonly_v1";
+        let command = podman_run_command(&request, None, &[]);
+        assert_eq!(command.as_std().get_args().any(|arg| arg == marker),
+            cfg!(feature = "kvm-readonly-observer"));
+        request.name = "different".into();
+        assert!(!podman_run_command(&request, None, &[]).as_std().get_args().any(|arg| arg == marker));
+        request.name = "readonly-demo".into();
+        request.runtime_profile = None;
+        assert!(!podman_run_command(&request, None, &[]).as_std().get_args().any(|arg| arg == marker));
     }
 
     #[test]

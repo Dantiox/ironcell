@@ -56,8 +56,15 @@ def rpm_inventory(raw):
         raise ValueError("invalid RPM inventory length")
     component = r"[A-Za-z0-9_.+~^%-]{1,256}"
     pattern = rf"{component}\t(?:0|[1-9][0-9]{{0,9}})\t{component}\t{component}\t{component}"
-    if any(not re.fullmatch(pattern, line) for line in lines):
-        raise ValueError("malformed RPM NEVRA inventory")
+    # rpm -qa includes imported OpenPGP public keys as pseudo-packages.
+    # RPM 4 records an 8-hex short key ID; RPM 6 records a 40-hex
+    # fingerprint. Both can report ARCH as the literal "(none)" because
+    # a key is not a native package. Keep the exact observed row, but
+    # never admit an absent architecture for an ordinary RPM package.
+    key_pattern = r"gpg-pubkey\t0\t(?:[0-9a-f]{8}|[0-9a-f]{40})\t[0-9a-f]{8}\t\(none\)"
+    for index, line in enumerate(lines, start=1):
+        if not (re.fullmatch(pattern, line) or re.fullmatch(key_pattern, line)):
+            raise ValueError(f"malformed RPM NEVRA inventory at row {index}")
     if len(set(lines)) != len(lines):
         raise ValueError("duplicate RPM NEVRA inventory entry")
     return "\n".join(sorted(lines)) + "\n"

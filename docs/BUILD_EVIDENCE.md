@@ -100,6 +100,10 @@ actual output image ID with networking disabled. It saves a separate
   actual output image ID, and eight installed payload SHA-256 digests.
 - `HOST-RPMS.txt`: complete sorted installed RPM name, numeric epoch, version,
   release and architecture, as tab-separated records from the final image.
+  Imported RPM OpenPGP keys may appear as `gpg-pubkey` pseudo-packages with
+  architecture `(none)`; their key ID/fingerprint and RPM release fields
+  are recorded without changing the configured trust roots. Ordinary packages
+  still require a nonempty architecture field.
 - `SHA256SUMS.txt`: exact checksums of the two evidence files.
 
 The four installed IronCell executables must match the downloaded CI-built

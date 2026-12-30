@@ -119,6 +119,34 @@ class HostEvidenceTest(unittest.TestCase):
         self.rpms.write_bytes(b"a" * (8 * 1024 * 1024 + 1))
         self.create(success=False)
 
+    def test_rpm_key_pseudopackages_preserve_none_architecture(self):
+        # Actual RPM 6.1 output has a full 40-hex fingerprint and no arch;
+        # older RPM uses an 8-hex key ID and the same missing-value marker.
+        keys = (
+            "gpg-pubkey\t0\t" + "a" * 40 + "\t6888bc98\t(none)\n",
+            "gpg-pubkey\t0\t1234abcd\t6888bc99\t(none)\n",
+        )
+        self.rpms.write_text(self.rpms.read_text() + "".join(keys))
+        self.create()
+        self.verify_inputs()
+        inventory = (self.out / "HOST-RPMS.txt").read_text()
+        for key in keys:
+            self.assertIn(key, inventory)
+
+    def test_none_architecture_is_not_accepted_for_malformed_or_ordinary_packages(self):
+        invalid = (
+            "podman\t0\t1\t1\t(none)\n",
+            "gpg-pubkey\t1\t1234abcd\t6888bc98\t(none)\n",
+            "gpg-pubkey\t0\tnot-a-key\t6888bc98\t(none)\n",
+            "gpg-pubkey\t0\t1234abcd\tnot-a-time\t(none)\n",
+            "gpg-pubkey\t0\t1234abcd\t6888bc98\t(none)\textra\n",
+        )
+        for row in invalid:
+            with self.subTest(row=row):
+                self.rpms.write_text(row)
+                result = self.create(success=False)
+                self.assertIn("malformed RPM NEVRA inventory at row 1", result.stderr)
+
     def test_symlink_evidence_and_rehashed_invalid_metadata(self):
         self.create()
         build = self.out / "HOST-BUILD.json"

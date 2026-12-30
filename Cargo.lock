@@ -740,12 +740,18 @@ name = "ironcell-ctl"
 version = "0.1.0-beta.1"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
+ "hex",
  "ironcell-client",
  "ironcell-core",
+ "libc",
+ "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "toml",
+ "uuid",
 ]
 
 [[package]]

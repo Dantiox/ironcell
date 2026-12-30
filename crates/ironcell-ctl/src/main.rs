@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! `ironcellctl` — thin CLI client strictly communicating over the IronCell REST API.
+//! `ironcellctl` — API-driven CLI, with explicit local offline check/export tools.
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -11,6 +11,7 @@ use ironcell_core::{
 };
 use std::path::PathBuf;
 
+mod backup;
 mod stack;
 
 #[derive(Parser, Debug)]
@@ -181,6 +182,34 @@ enum SnapshotCmd {
         #[arg(long)]
         confirm: bool,
     },
+    /// Root-only local export of an existing offline snapshot to private storage; never uses the API.
+    Export {
+        cell: String,
+        id: String,
+        /// Local daemon state tree, not a remote API path.
+        #[arg(long, default_value = "/var/lib/ironcell")]
+        state_dir: PathBuf,
+        /// Existing private, root-owned destination directory (absolute, without symlinks).
+        #[arg(long)]
+        destination: PathBuf,
+        /// Confirm writing a plaintext, sensitive workload disk copy.
+        #[arg(long)]
+        confirm: bool,
+        /// Maximum logical disk bytes to copy, default 32 GiB; hard maximum 1 TiB.
+        #[arg(long, default_value_t = backup::DEFAULT_MAX_BYTES)]
+        max_bytes: u64,
+    },
+    /// Verify a private exported bundle offline; does not read tokens or contact the API.
+    Verify {
+        /// Absolute path of the exported two-file bundle, without symlinks.
+        bundle: PathBuf,
+        /// Maximum logical disk bytes to hash, default 32 GiB; hard maximum 1 TiB.
+        #[arg(long, default_value_t = backup::DEFAULT_MAX_BYTES)]
+        max_bytes: u64,
+        /// Optional independently trusted SHA-256 digest recorded at export.
+        #[arg(long)]
+        expected_sha256: Option<String>,
+    },
     /// Permanently delete a named local snapshot only. Does not remove the cell disk.
     Delete {
         cell: String,
@@ -228,6 +257,24 @@ impl From<CliCredentialRole> for CredentialRole {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    // These explicitly local commands must not construct an API client,
+    // read a bootstrap token, or use remote connection credentials.
+    if let Cmd::Snapshot { action } = &cli.cmd {
+        match action {
+            SnapshotCmd::Export { cell, id, state_dir, destination, confirm, max_bytes } => {
+                anyhow::ensure!(*confirm, "export writes a plaintext sensitive snapshot copy; use protected storage and pass --confirm");
+                let report = backup::export(cell, id, state_dir, destination, *max_bytes)?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(());
+            }
+            SnapshotCmd::Verify { bundle, max_bytes, expected_sha256 } => {
+                let report = backup::verify(bundle, *max_bytes, expected_sha256.as_deref())?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
     if let Cmd::Stack { file, check: true, policy_config } = &cli.cmd {
         let request = stack::read(file)?;
         let (config, policy) = match policy_config {
@@ -518,6 +565,7 @@ async fn main() -> Result<()> {
                 }
                 println!("{}", serde_json::to_string_pretty(&client.restore_snapshot(&cell, &id).await?)?);
             }
+            SnapshotCmd::Export { .. } | SnapshotCmd::Verify { .. } => unreachable!("offline backup commands handled before API construction"),
             SnapshotCmd::Delete { cell, id, confirm } => {
                 if !confirm {
                     anyhow::bail!("deletion permanently removes this named snapshot; review the snapshot and pass --confirm");

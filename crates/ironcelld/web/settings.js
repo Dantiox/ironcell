@@ -44,8 +44,13 @@
     if (status === 400) return action + ": the server rejected the input.";
     return action + ": request failed. Check node connectivity and retry.";
   }
+  function uncertainMutation(error) {
+    return error?.status === 0 || error?.status >= 500 || (error?.status >= 200 && error?.status < 300);
+  }
   function errorCard(container, error, action, admin = false) {
-    container.replaceChildren(card(action, messageFor(error, action, admin)));
+    const unavailable = card(action, messageFor(error, action, admin));
+    unavailable.dataset.status = error?.status === 403 ? "denied" : "unavailable";
+    container.replaceChildren(unavailable);
   }
   function table(headers) {
     const wrapper = el("div", { className: "table-wrap" });
@@ -381,7 +386,7 @@
     const download = button("Download support JSON");
     download.id = "support-download";
     download.disabled = true;
-    const status = el("p", { className: "muted", "aria-live": "polite", id: "support-status" }, "No report prepared.");
+    const status = el("p", { className: "muted", "aria-live": "polite", id: "support-status", "data-status": "idle" }, "No report prepared.");
     let report = null;
     panel.append(el("div", { className: "toolbar" }, prepare, download), status);
     prepare.addEventListener("click", async () => {
@@ -389,6 +394,7 @@
       prepare.disabled = true;
       download.disabled = true;
       report = null;
+      status.dataset.status = "loading";
       status.textContent = "Reading node metrics and preflight…";
       try {
         const metrics = await api("/v1/metrics", { responseLimit: 32768 });
@@ -399,10 +405,14 @@
           throw new Error("support report too large");
         }
         report = candidate;
+        status.dataset.status = "ready";
         status.textContent = "Report prepared at " + report.captured_at_utc + ". Review before sharing.";
         download.disabled = false;
       } catch (error) {
-        if (panel.isConnected) status.textContent = messageFor(error, "Support report");
+        if (panel.isConnected) {
+          status.dataset.status = "error";
+          status.textContent = messageFor(error, "Support report");
+        }
       } finally {
         prepare.disabled = false;
       }
@@ -465,9 +475,14 @@
     if (loading.parentNode !== container) return;
     const panel = card("Admission freeze", "Maintenance prevents new workload admission; entering it does not stop healthy workloads.");
     panel.id = "maintenance-panel";
-    const enabled = status.enabled === true;
-    const healthy = status.persistence_healthy === true;
-    const deferred = status.recovery_deferred === true;
+    if (!status || typeof status.enabled !== "boolean" ||
+        typeof status.persistence_healthy !== "boolean" || typeof status.recovery_deferred !== "boolean") {
+      container.replaceChildren(card("Maintenance status unavailable", "The response did not establish whether admission is frozen. No change controls are available."));
+      return;
+    }
+    const enabled = status.enabled;
+    const healthy = status.persistence_healthy;
+    const deferred = status.recovery_deferred;
     panel.append(
       el("div", { className: "grid" },
         el("div", {}, el("h3", {}, "Admission"), badge(enabled ? "Frozen" : "Open")),
@@ -482,6 +497,7 @@
     }
     const change = button(enabled ? "Disable maintenance" : "Enable maintenance", !enabled);
     change.id = "maintenance-toggle";
+    change.dataset.enabled = String(enabled);
     change.disabled = !healthy;
     panel.append(el("div", { className: "toolbar" }, change,
       el("span", { className: "muted" }, "Changing maintenance requires an administrator credential.")));
@@ -495,12 +511,22 @@
         const accepted = await confirm(enabled
           ? "Disable maintenance? New workload admission will resume, and any deferred startup recovery may run."
           : "Enable maintenance? New cell/workload admission and start operations will be frozen until an administrator disables it. Running workloads are not stopped.");
-        if (!accepted) return;
+        if (!accepted || !panel.isConnected) return;
         attempted = true;
-        await api(maintenancePath, { method: "POST", body: { enabled: !enabled } });
-        notify(enabled ? "Maintenance disabled." : "Maintenance enabled.", "success");
+        const result = await api(maintenancePath, { method: "POST", body: { enabled: !enabled } });
+        if (!panel.isConnected) return;
+        if (result?.enabled !== !enabled || typeof result.persistence_healthy !== "boolean" ||
+            typeof result.recovery_deferred !== "boolean") {
+          notify("Maintenance change was not confirmed. Inspect the refreshed state before retrying.", "error");
+        } else {
+          notify(enabled ? "Maintenance disabled." : "Maintenance enabled.", "success");
+        }
       } catch (error) {
-        notify(messageFor(error, "Maintenance change", true), "error");
+        if (panel.isConnected && error?.name !== "AbortError") {
+          notify(uncertainMutation(error)
+            ? "Maintenance change may have taken effect. Inspect the refreshed state before retrying."
+            : messageFor(error, "Maintenance change", true), "error");
+        }
       } finally {
         if (attempted && panel.isConnected) {
           // A failed deferred recovery can leave maintenance disabled. Read
@@ -570,9 +596,26 @@
 
     let busy = false;
     let activeReveal = false;
+    let reconciliationRequired = false;
+    async function reconcileCredentials() {
+      if (!listPanel.isConnected) return;
+      try {
+        const updated = await api(credentialsPath);
+        if (!Array.isArray(updated)) throw new Error("invalid credential list");
+        if (!listPanel.isConnected) return;
+        records = updated.map(metadata);
+        reconciliationRequired = false;
+        renderList();
+      } catch (error) {
+        if (listPanel.isConnected && error?.name !== "AbortError") {
+          reconciliationRequired = true;
+          notify("Credential metadata could not be refreshed. Reload the view before retrying any change.", "error");
+        }
+      }
+    }
     let revokeButtons = [];
     function syncControls() {
-      const disabled = busy || activeReveal;
+      const disabled = busy || activeReveal || reconciliationRequired;
       issue.disabled = disabled;
       label.disabled = disabled;
       role.disabled = disabled;
@@ -600,17 +643,28 @@
         row.dataset.credentialId = id;
         body.append(row);
         revoke.addEventListener("click", async () => {
-          if (busy || activeReveal) return;
+          if (busy || activeReveal || reconciliationRequired) return;
           busy = true;
           syncControls();
           try {
             if (!await confirm("Revoke credential '" + labelText + "' (" + id + ")? It will stop authenticating immediately. If you are signed in with this credential, you will lose access.")) return;
+            if (!listPanel.isConnected) return;
             await api(credentialsPath + "/" + encodeURIComponent(id), { method: "DELETE" });
+            if (!listPanel.isConnected) return;
             records = records.filter((candidate) => candidate.id !== record.id);
             renderList();
             notify("Credential revoked.", "success");
+            // Revalidate the bearer immediately. Revoking the current
+            // credential must not leave the UI pretending it is signed in.
+            await reconcileCredentials();
           } catch (error) {
-            notify(messageFor(error, "Credential revocation", true), "error");
+            if (!listPanel.isConnected || error?.name === "AbortError") return;
+            if (uncertainMutation(error) || error?.status === 404) {
+              notify("Revocation outcome is not confirmed. Inspect the refreshed credential list before retrying.", "error");
+              await reconcileCredentials();
+            } else {
+              notify(messageFor(error, "Credential revocation", true), "error");
+            }
           } finally {
             busy = false;
             syncControls();
@@ -687,7 +741,7 @@
 
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
-      if (busy || activeReveal) return;
+      if (busy || activeReveal || reconciliationRequired) return;
       const name = label.value.trim();
       const selectedRole = role.value;
       const seconds = Number(ttl.value);
@@ -703,38 +757,37 @@
         if (!await confirm("Issue a " + selectedRole + " credential named '" + name + "' for " + seconds + " seconds? " +
           (selectedRole === "admin" ? "This grants node-wide administrative privileges. " : "") +
           "You will need to save the one-time token securely.")) return;
+        if (!issuePanel.isConnected) return;
         let response = await api(credentialsPath, { method: "POST", body: {
           label: name, role: selectedRole, ttl_seconds: seconds
         }});
-        if (!issuePanel.isConnected) {
-          notify("A credential was issued after you left the view; its token is no longer visible. Review and revoke it if needed.", "info");
-          return;
-        }
-        if (response && response.credential) {
-          // Keep the new credential metadata, never its secret.
-          records = records.filter((record) => record.id !== response.credential.id);
-          records.push(metadata(response.credential));
-        }
-        renderList();
-        let issuedToken = response && response.token;
+        if (!issuePanel.isConnected) return;
+        let issuedToken = response?.token;
+        const issued = metadata(response?.credential);
         response = null;
+        if (issued.label !== name || issued.role !== selectedRole ||
+            typeof issuedToken !== "string" || !/^ic_[0-9a-f]{64}$/.test(issuedToken)) {
+          issuedToken = "";
+          throw new Error("invalid issuance response");
+        }
+        records = records.filter((record) => record.id !== issued.id);
+        records.push(issued);
+        renderList();
         showIssuedToken(issuedToken);
         issuedToken = "";
         label.value = "";
         notify("Credential issued.", "success");
         // The server prunes expired credentials during issuance. Refresh just
         // the metadata while preserving the explicit one-time reveal.
-        try {
-          const updated = await api(credentialsPath);
-          if (Array.isArray(updated) && listPanel.isConnected) {
-            records = updated.map(metadata);
-            renderList();
-          }
-        } catch (_error) {
-          if (listPanel.isConnected) notify("Credential issued; metadata refresh failed. Refresh after saving the token.", "info");
-        }
+        await reconcileCredentials();
       } catch (error) {
-        notify(messageFor(error, "Credential issuance", true), "error");
+        if (!issuePanel.isConnected || error?.name === "AbortError") return;
+        if (uncertainMutation(error) || !error?.status) {
+          notify("Issuance outcome is not confirmed. Review the refreshed credential list and revoke any unusable credential before retrying.", "error");
+          await reconcileCredentials();
+        } else {
+          notify(messageFor(error, "Credential issuance", true), "error");
+        }
       } finally {
         busy = false;
         syncControls();
@@ -798,6 +851,10 @@
         return !needle || [entry.ts, entry.outcome, entry.actor, entry.source, entry.action, entry.target, entry.request_id, entry.detail]
           .some((value) => txt(value).toLowerCase().includes(needle));
       });
+      summary.dataset.status = "ready";
+      summary.dataset.page = String(page);
+      summary.dataset.count = String(events.length);
+      summary.dataset.filtered = String(filtered.length);
       summary.textContent = "Page " + page + ": showing " + filtered.length + " of " + events.length +
         " fetched events. Filters apply only to this page." + (cursor === null ? " No older retained events reported." : "");
       body.replaceChildren();
@@ -821,6 +878,10 @@
       cursor = null;
       body.replaceChildren();
       syncControls();
+      summary.dataset.status = "loading";
+      delete summary.dataset.page;
+      delete summary.dataset.count;
+      delete summary.dataset.filtered;
       summary.textContent = "Loading audit events…";
       try {
         const selected = Number(limit.value);
@@ -842,6 +903,7 @@
         applyFilters();
       } catch (error) {
         if (!panel.isConnected) return;
+        summary.dataset.status = error?.status === 403 ? "denied" : error?.status === 410 ? "expired" : "error";
         summary.textContent = error?.status === 410
           ? "This audit page has expired. Select Newest to restart from retained records."
           : messageFor(error, "Audit log", true);

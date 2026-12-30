@@ -55,6 +55,7 @@ jobs:
           python3 -B scripts/test-host-update.py
           python3 -B scripts/test-installed-update-acceptance.py
           python3 -B scripts/test-api-benchmark.py
+          python3 -B scripts/test-kvm-benchmark.py
           browser="$(command -v google-chrome || command -v chromium)"
           test -x "$browser"
           sudo unshare -n env IRONCELL_OUTER_NETNS="$(readlink /proc/self/ns/net)" IRONCELL_WEB_BROWSER="$browser" PYTHONDONTWRITEBYTECODE=1 python3 scripts/smoke-api.py
@@ -85,7 +86,29 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - name: Boot microVMs and test workloads
-        run: sudo env GITHUB_ACTIONS=true timeout 900 bash scripts/kvm-test.sh
+        run: |
+          benchmark_dir="$RUNNER_TEMP/ironcell-kvm-benchmark-$GITHUB_RUN_ATTEMPT"
+          mkdir -m 700 "$benchmark_dir"
+          sudo env GITHUB_ACTIONS=true \
+            IRONCELL_KVM_BENCHMARK_PATH="$benchmark_dir/report.json" \
+            IRONCELL_KVM_BENCHMARK_SOURCE_COMMIT="$GITHUB_SHA" \
+            IRONCELL_KVM_BENCHMARK_RUN_ID="$GITHUB_RUN_ID" \
+            IRONCELL_KVM_BENCHMARK_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+            timeout 900 bash scripts/kvm-test.sh
+      - name: Validate KVM timing evidence independently
+        run: |
+          python3 -B scripts/kvm-benchmark.py verify \
+            --source-commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" --guest-dir dist/guest \
+            --containerfile Containerfile \
+            --report "$RUNNER_TEMP/ironcell-kvm-benchmark-$GITHUB_RUN_ATTEMPT/report.json"
+      - name: Upload complete KVM timing evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: kvm-benchmark-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ironcell-kvm-benchmark-${{ github.run_attempt }}/report.json
+          if-no-files-found: error
+          retention-days: 30
       - name: Summarize verified behavior
         run: |
           cat >>"$GITHUB_STEP_SUMMARY" <<'EOF'
@@ -98,6 +121,8 @@ jobs:
           - Removing one web service preserved the other. Teardown cleared the inventory.
 
           The host was an Ubuntu runner. This test does not boot the Anaconda ISO.
+          The complete KVM timing artifact records one observation per verified command/probe window;
+          cache/network conditions are uncontrolled. It is not a VMM-only benchmark or an SLO.
           EOF
       - name: Collect diagnostic logs
         if: always()

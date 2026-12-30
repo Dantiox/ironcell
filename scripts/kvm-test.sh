@@ -163,3 +163,48 @@ if nft list chain inet ironcell prerouting | grep -q 'dport 8080 '; then exit 1;
 ip netns exec client curl -fsS --max-time 5 http://192.0.2.1:8081/ | grep -i nginx
 for cell in stack-frontend iso-cache iso-db; do ctl cell delete "$cell"; done
 ctl status | jq -e '.cells_total == 0 and .containers_total == 0 and .port_forwards_total == 0'
+
+# Mandatory catalog runtime acceptance on this disposable runner. This is
+# the exact NGINX store preset (isolated, 1 vCPU, 128 MiB, no added caps),
+# with an explicitly chosen published host port. Use the same typed payload
+# for a read-only plan and actual authenticated deployment; no pre-pull or
+# registry fallback that could hide a failed preset.
+store_request='{"name":"store-nginx","image":"docker.io/nginx/nginx-unprivileged:stable-alpine","placement":"isolated","vcpus":1,"memory_mib":128,"ports":[{"host_port":18080,"container_port":8080,"protocol":"tcp"}],"cap_add":[]}'
+store_api() {
+  local path=$1 body=$2 deadline=$3
+  curl --unix-socket /run/ironcell/api.sock --max-time "$deadline" -fsS \
+    -H "Authorization: Bearer $(cat /etc/ironcell/auth/bootstrap-token)" \
+    -H 'Content-Type: application/json' --request POST --data-binary "$body" \
+    "http://localhost$path"
+}
+store_state_before=$(sha256sum /var/lib/ironcell/state.json)
+store_plan=$(jq -cn --argjson workload "$store_request" '{containers:[$workload]}')
+store_api /v1/containers/plan "$store_plan" 30 |
+  jq -e '.mode == "live_registered_preview" and .live_guest_checked == false
+    and .maintenance_enabled == false and .persistence_healthy == true
+    and (.entries | length == 1) and .entries[0].name == "store-nginx"
+    and .entries[0].action == "create" and .entries[0].creates_cell == true
+    and .entries[0].proposed_cell == "iso-store-nginx"'
+test "$(sha256sum /var/lib/ironcell/state.json)" = "$store_state_before"
+ctl status | jq -e '.cells_total == 0 and .containers_total == 0 and .port_forwards_total == 0'
+
+store_api /v1/containers "$store_request" 300 |
+  jq -e '.name == "store-nginx" and .image == "docker.io/nginx/nginx-unprivileged:stable-alpine"
+    and .cell_name == "iso-store-nginx" and .state == "running" and .last_error == null
+    and .vcpus == 1 and .memory_mib == 128 and .placement.cell_kind == "isolated"
+    and .ports == [{"host_port":18080,"container_port":8080,"protocol":"tcp"}]'
+ctl ports | jq -e 'length == 1 and .[0].container_name == "store-nginx"
+  and .[0].cell_name == "iso-store-nginx" and .[0].host_port == 18080 and .[0].container_port == 8080
+  and .[0].protocol == "tcp" and .[0].active'
+# Check the actual default page through the same isolated peer DNAT used
+# above, not through a mock guest or direct container process.
+ip netns exec client curl --retry 5 --retry-connrefused --max-time 10 -fsS \
+  http://192.0.2.1:18080/ | grep -i 'Welcome to nginx'
+ctl container delete store-nginx
+ctl cell delete iso-store-nginx
+ctl status | jq -e '.cells_total == 0 and .containers_total == 0 and .port_forwards_total == 0'
+if nft list chain inet ironcell prerouting | grep -q 'dport 18080 '; then
+  echo "Store template left a stale DNAT rule" >&2
+  exit 1
+fi
+echo "NGINX unprivileged store plan, real microVM HTTP publication and cleanup verified"

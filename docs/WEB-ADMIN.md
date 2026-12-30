@@ -213,7 +213,8 @@ compatibility through this feature. A Docker Official Image marker and
 pull counts are upstream metadata, not an endorsement. Neither searching,
 selecting, resolving nor copying pulls or starts an image. Metadata alone never authorizes
 installation. There is a separate, explicit checked installation form
-for a successfully resolved image that has a fresh actor-bound permit.
+for a successfully resolved image after an additional explicit immutable
+config inspection has yielded a fresh actor-bound install permit.
 
 Invalid inputs, older daemons, unavailable/ambiguous results and request
 throttling are reported without raw provider errors. Editing the input,
@@ -221,15 +222,18 @@ changing selection/view/session or cancelling the wait discards any
 stale result; cancellation does not guarantee that the server's outbound
 metadata request was interrupted. New requests are not sent automatically.
 The separate **Установка непроверенного публичного образа** form
-requires a recent actor-bound resolver ticket (five-minute lifetime) and
-unique instance name. The node builds the fixed sensitive isolated
+requires an explicit OCI metadata check using the recent actor-bound
+resolver ticket (five-minute lifetime), a separate v2 install ticket, and
+a unique instance name. The node builds the fixed sensitive isolated
 workload (1 vCPU / 512 MiB) with no added capabilities, managed
 named-volume claims, environment or command overrides, or secrets.
-Docker Hub metadata does not inspect the image's `Config.Volumes`;
-Podman can create anonymous volumes for image-declared `VOLUME`
-paths by default. These are not IronCell-managed named volumes, and
-the catalog does not guarantee their retention or backup/recovery.
-Do not assume the workload is stateless or its data is protected.
+The tag lookup alone does not inspect OCI config. The separate explicit
+inspection verifies the exact manifest and referenced config bytes against
+their digests, requires linux/amd64, and refuses declarations in
+`Config.Volumes` or uninspectable config before installation. It fetches
+metadata only, not layers. This is not a mount-free or stateless guarantee,
+nor does it establish publisher identity, application compatibility, data
+retention, or backup/recovery. Do not assume the workload data is protected.
 UID/GID 1000:1000 is the default, with no automatic
 root or privilege fallback if the image cannot start. Preserving the
 OCI image's USER requires deliberately selecting and acknowledging that
@@ -239,17 +243,29 @@ access acknowledgement are required. This is not a network security
 configuration or a claim that the application is safe.
 
 The form sends only the resolved repository/tag/digest, ephemeral
-resolution ticket and these bounded options to the dedicated public
-plan/apply endpoints. The server verifies the actor-bound ticket and
+v2 install ticket (in the existing resolution_ticket field) and these
+bounded options to the dedicated public plan/apply endpoints. The server
+verifies the actor-bound install ticket and
 uses a create-only checked plan against the exact pinned digest; there
 is no generic deployment fallback or reuse. A separate affirmative
 confirmation is required. Editing the form discards the plan. A stale
-or expired ticket/plan requires a fresh explicit tag resolution; no
+or expired ticket/plan requires a fresh explicit tag resolution and config
+inspection; no
 automatic retry, re-resolution, capability escalation or rollback
 occurs. An uncertain result requires inspecting inventory. Ticket and
 plan digest remain in current page memory, never displayed, copied,
 stored or inserted into an image reference. A metadata-only older
 resolver can copy its digest reference but cannot install.
+
+Separate read-only [Quay](PUBLIC-QUAY.md) and [GHCR](PUBLIC-GHCR.md)
+sections copy digest references after verifying the exact index/manifest
+bytes; they furnish no install token or plan/apply endpoints. Quay also
+offers bounded provider-only repository candidate search; selecting a
+result only fills the known-repository field. The tag and resolve action
+remain explicit. GHCR supports only known repository/tag resolution, not
+search. Neither provider verifies publisher signatures, config or layer
+bytes, or runtime compatibility. No global cross-registry search,
+automatic install, or fallback to another registry is implied.
 
 The curated catalog below remains a separate checked installation flow.
 

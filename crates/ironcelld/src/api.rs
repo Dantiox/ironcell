@@ -51,6 +51,7 @@ mod workload_admission;
 mod volume_observation;
 mod stack_plan;
 mod public_hub;
+mod public_quay;
 pub use recovery::restore_on_startup;
 // Keep the legacy schema for nodes that have never admitted named volumes.
 // A v2 fence is sticky: older daemons reject this version rather than
@@ -428,6 +429,7 @@ pub fn build_router(state: AppState, is_unix: bool) -> Router {
         .route("/v1/catalog/uptime-kuma/apply", post(stack_plan::catalog_apply))
         .route("/v1/catalog/public/search", get(public_hub::search))
         .route("/v1/catalog/public/resolve", get(public_hub::resolve))
+        .route("/v1/catalog/quay/resolve", get(public_quay::resolve))
         .route("/v1/catalog/public/plan", post(stack_plan::public_preview))
         .route("/v1/catalog/public/apply", post(stack_plan::public_apply))
         .route("/v1/containers/{name}/stop", post(stop_container))
@@ -467,6 +469,7 @@ pub fn build_router(state: AppState, is_unix: bool) -> Router {
             request_metrics::observe,
         ))
         .layer(middleware::from_fn(public_hub::no_store))
+        .layer(middleware::from_fn(public_quay::no_store))
         .with_state(state)
 }
 
@@ -1880,6 +1883,43 @@ mod persistence_tests {
         assert_eq!(call(app.clone(), "POST", "/v1/maintenance", Some("fixture"), r#"{"enabled":false}"#).await.status(), StatusCode::CONFLICT);
         assert!(state.maintenance.read().await.enabled());
         assert_eq!(call(app, "POST", "/v1/os-update/check", Some("fixture"), "{}").await.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn public_quay_route_is_authenticated_copy_only_and_no_store() {
+        let dir = TestDir::new();
+        let state = fixture_state(&dir);
+        let app = build_router(state.clone(), false);
+        let (_, viewer) = issue_scoped(app.clone(), "fixture", "viewer", 3600).await;
+        let before = serde_json::to_vec(&*state.store.read().await).unwrap();
+        for path in [
+            "/v1/catalog/quay/resolve?repository=fixture%2F..%2Fbad&tag=test",
+            "/v1/catalog/quay/resolve?repository=fixture%2Fironcell-quay&tag=bad%2Ftag",
+            "/v1/catalog/quay/resolve?repository=fixture%2Fironcell-quay&tag=test&url=https%3A%2F%2Fexample.com",
+        ] {
+            let unauthorized = call(app.clone(), "GET", path, None, "").await;
+            assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(unauthorized.headers()[header::CACHE_CONTROL], "no-store");
+            let invalid = call(app.clone(), "GET", path, Some(&viewer), "").await;
+            assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(invalid.headers()[header::CACHE_CONTROL], "no-store");
+            let body: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(invalid.into_body(), 4096).await.unwrap()).unwrap();
+            assert_eq!(body["code"], "quay_registry_invalid");
+            assert!(!body.to_string().contains("example.com"));
+        }
+        public_quay::seed_test_cache();
+        let response = call(app.clone(), "GET", "/v1/catalog/quay/resolve?repository=fixture%2Fironcell-quay&tag=test", Some(&viewer), "").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["registry"], "quay.io");
+        assert_eq!(body["image_reference"],format!("quay.io/fixture/ironcell-quay@sha256:{}","a".repeat(64)));
+        assert!(body.get("resolution_ticket").is_none());
+        assert_eq!(call(app.clone(),"POST","/v1/catalog/quay/plan",Some("fixture"),"{}").await.status(),StatusCode::NOT_FOUND);
+        assert_eq!(call(app,"POST","/v1/catalog/quay/apply",Some("fixture"),"{}").await.status(),StatusCode::NOT_FOUND);
+        assert_eq!(serde_json::to_vec(&*state.store.read().await).unwrap(), before);
     }
 
     #[tokio::test]

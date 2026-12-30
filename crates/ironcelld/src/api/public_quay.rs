@@ -1,0 +1,563 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Known public Quay repository/tag resolution, read-only and copy-only.
+//! Manifest byte integrity is not publisher authenticity or runtime safety.
+use axum::{
+    extract::{rejection::QueryRejection, Query, Request},
+    http::{header, StatusCode},
+    middleware::Next,
+    response::{IntoResponse, Response},
+    Json,
+};
+use ironcell_client::public_quay::{
+    self, ManifestBytes, QuayHttpStatus, DOCKER_INDEX, DOCKER_MANIFEST, OCI_INDEX, OCI_MANIFEST,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::VecDeque,
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::sync::Semaphore;
+
+const MAX_MANIFEST_BYTES: usize = 128 * 1024;
+const MAX_DESCRIPTORS: usize = 64;
+const MAX_LAYERS: usize = 256;
+const TIMEOUT: Duration = Duration::from_secs(8);
+const WIN: Duration = Duration::from_secs(60);
+const TTL: Duration = Duration::from_secs(60);
+const MAX_LOOKUPS: usize = 15; // At most two outbound GETs each.
+const MAX_CACHE: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Failure {
+    Invalid,
+    RateLimited,
+    Missing,
+    Unavailable,
+    TimedOut,
+}
+impl Failure {
+    fn response(self, request_id: &str) -> Response {
+        let (status, code, error) = match self {
+            Self::Invalid => (
+                StatusCode::BAD_REQUEST,
+                "quay_registry_invalid",
+                "invalid public Quay repository or tag",
+            ),
+            Self::RateLimited => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "quay_registry_rate_limited",
+                "public Quay lookup rate limit; retry later",
+            ),
+            Self::Missing => (
+                StatusCode::NOT_FOUND,
+                "quay_registry_missing",
+                "public Quay manifest unavailable",
+            ),
+            Self::Unavailable => (
+                StatusCode::BAD_GATEWAY,
+                "quay_registry_unavailable",
+                "public Quay manifest unavailable or unsupported",
+            ),
+            Self::TimedOut => (
+                StatusCode::GATEWAY_TIMEOUT,
+                "quay_registry_timeout",
+                "public Quay lookup timed out",
+            ),
+        };
+        (
+            status,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({"error":error,"code":code,"request_id":request_id})),
+        )
+            .into_response()
+    }
+    fn upstream(error: anyhow::Error) -> Self {
+        match error.downcast_ref::<QuayHttpStatus>().map(|s| s.0) {
+            Some(404) => Self::Missing,
+            Some(429) => Self::RateLimited,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+struct Receipt {
+    registry: &'static str,
+    source: &'static str,
+    repository: String,
+    tag: String,
+    platform: &'static str,
+    index_digest: String,
+    manifest_digest: String,
+    manifest_bytes: usize,
+    manifest_media_type: String,
+    image_reference: String,
+    verification: &'static str,
+    observed_at: String,
+}
+#[derive(Default)]
+struct GateState {
+    cache: VecDeque<(String, Instant, Receipt)>,
+    requests: VecDeque<Instant>,
+}
+struct Gate {
+    state: Mutex<GateState>,
+    slots: Semaphore,
+}
+impl Gate {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(GateState::default()),
+            slots: Semaphore::new(2),
+        }
+    }
+    fn cached(&self, key: &str, now: Instant) -> Option<Receipt> {
+        let mut state = self.state.lock().ok()?;
+        state
+            .cache
+            .retain(|(_, at, _)| now.saturating_duration_since(*at) < TTL);
+        state
+            .cache
+            .iter()
+            .find(|(k, _, _)| k == key)
+            .map(|(_, _, r)| r.clone())
+    }
+    fn reserve(&self, now: Instant) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        state
+            .requests
+            .retain(|at| now.saturating_duration_since(*at) < WIN);
+        if state.requests.len() >= MAX_LOOKUPS {
+            return false;
+        }
+        state.requests.push_back(now);
+        true
+    }
+    fn store(&self, key: String, now: Instant, receipt: Receipt) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        state
+            .cache
+            .retain(|(k, at, _)| k != &key && now.saturating_duration_since(*at) < TTL);
+        while state.cache.len() >= MAX_CACHE {
+            state.cache.pop_front();
+        }
+        state.cache.push_back((key, now, receipt));
+    }
+}
+static GATE: LazyLock<Gate> = LazyLock::new(Gate::new);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ResolveQuery {
+    repository: String,
+    tag: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Index {
+    schema_version: u8,
+    media_type: String,
+    manifests: Vec<Descriptor>,
+    artifact_type: Option<String>,
+    subject: Option<serde_json::Value>,
+}
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Descriptor {
+    media_type: String,
+    digest: String,
+    size: u64,
+    platform: Option<Platform>,
+    artifact_type: Option<String>,
+    urls: Option<Vec<String>>,
+    data: Option<String>,
+}
+#[derive(Clone, Deserialize)]
+struct Platform {
+    os: String,
+    architecture: String,
+    variant: Option<String>,
+    #[serde(rename = "os.version")]
+    os_version: Option<String>,
+    #[serde(rename = "os.features")]
+    os_features: Option<Vec<String>>,
+    features: Option<Vec<String>>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImageManifest {
+    schema_version: u8,
+    media_type: String,
+    config: Descriptor,
+    layers: Vec<Descriptor>,
+    artifact_type: Option<String>,
+    subject: Option<serde_json::Value>,
+}
+
+fn body_verified(manifest: &ManifestBytes) -> bool {
+    !manifest.body.is_empty()
+        && manifest.body.len() <= MAX_MANIFEST_BYTES
+        && public_quay::valid_digest(&manifest.digest)
+        && manifest.digest == format!("sha256:{}", hex::encode(Sha256::digest(&manifest.body)))
+}
+fn image_descriptor(desc: &Descriptor) -> bool {
+    public_quay::valid_digest(&desc.digest)
+        && desc.size > 0
+        && desc.artifact_type.is_none()
+        && desc.data.is_none()
+        && desc.urls.as_ref().is_none_or(Vec::is_empty)
+}
+fn selected_child(parent: &ManifestBytes) -> Option<Descriptor> {
+    if !body_verified(parent) || !matches!(parent.media_type.as_str(), OCI_INDEX | DOCKER_INDEX) {
+        return None;
+    }
+    let index: Index = serde_json::from_slice(&parent.body).ok()?;
+    if index.schema_version != 2
+        || index.media_type != parent.media_type
+        || index.artifact_type.is_some()
+        || index.subject.is_some()
+        || index.manifests.is_empty()
+        || index.manifests.len() > MAX_DESCRIPTORS
+    {
+        return None;
+    }
+    let mut candidates = index.manifests.into_iter().filter(|d| {
+        d.platform
+            .as_ref()
+            .is_some_and(|p| p.os == "linux" && p.architecture == "amd64")
+    });
+    let desc = candidates.next()?;
+    // Multiple amd64 entries, even if one claims a more capable variant,
+    // are ambiguous on an arbitrary node. Never choose by order.
+    if candidates.next().is_some()
+        || !image_descriptor(&desc)
+        || !matches!(desc.media_type.as_str(), OCI_MANIFEST | DOCKER_MANIFEST)
+        || desc.size > MAX_MANIFEST_BYTES as u64
+    {
+        return None;
+    }
+    let platform = desc.platform.as_ref()?;
+    if platform.variant.as_deref().is_some_and(|s| !s.is_empty())
+        || platform
+            .os_version
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+        || platform.os_features.as_ref().is_some_and(|v| !v.is_empty())
+        || platform.features.as_ref().is_some_and(|v| !v.is_empty())
+    {
+        return None;
+    }
+    Some(desc)
+}
+fn child_verified(child: &ManifestBytes, desc: &Descriptor) -> bool {
+    if !body_verified(child)
+        || child.digest != desc.digest
+        || child.body.len() as u64 != desc.size
+        || child.media_type != desc.media_type
+        || !matches!(child.media_type.as_str(), OCI_MANIFEST | DOCKER_MANIFEST)
+    {
+        return false;
+    }
+    let Ok(manifest) = serde_json::from_slice::<ImageManifest>(&child.body) else {
+        return false;
+    };
+    if manifest.schema_version != 2
+        || manifest.media_type != child.media_type
+        || manifest.artifact_type.is_some()
+        || manifest.subject.is_some()
+        || manifest.layers.len() > MAX_LAYERS
+        || !image_descriptor(&manifest.config)
+        || manifest.config.platform.is_some()
+    {
+        return false;
+    }
+    let config_type = if child.media_type == OCI_MANIFEST {
+        "application/vnd.oci.image.config.v1+json"
+    } else {
+        "application/vnd.docker.container.image.v1+json"
+    };
+    if manifest.config.media_type != config_type {
+        return false;
+    }
+    manifest.layers.iter().all(|layer| {
+        image_descriptor(layer)
+            && layer.platform.is_none()
+            && matches!(
+                layer.media_type.as_str(),
+                "application/vnd.oci.image.layer.v1.tar"
+                    | "application/vnd.oci.image.layer.v1.tar+gzip"
+                    | "application/vnd.oci.image.layer.v1.tar+zstd"
+                    | "application/vnd.docker.image.rootfs.diff.tar"
+                    | "application/vnd.docker.image.rootfs.diff.tar.gzip"
+            )
+    })
+}
+fn project(
+    repo: &str,
+    tag: &str,
+    parent: &ManifestBytes,
+    child: &ManifestBytes,
+) -> Option<Receipt> {
+    let desc = selected_child(parent)?;
+    if !public_quay::valid_repository(repo)
+        || !public_quay::valid_tag(tag)
+        || !child_verified(child, &desc)
+    {
+        return None;
+    }
+    Some(Receipt {
+        registry: "quay.io",
+        source: "quay_registry_manifest",
+        repository: repo.to_owned(),
+        tag: tag.to_owned(),
+        platform: "linux/amd64",
+        index_digest: parent.digest.clone(),
+        manifest_digest: child.digest.clone(),
+        manifest_bytes: child.body.len(),
+        manifest_media_type: child.media_type.clone(),
+        image_reference: format!("quay.io/{repo}@{}", child.digest),
+        verification: "manifest_bytes_verified_publisher_unverified",
+        observed_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    })
+}
+async fn lookup(repo: &str, tag: &str) -> Result<Receipt, Failure> {
+    let parent = public_quay::get_manifest(repo, tag)
+        .await
+        .map_err(Failure::upstream)?;
+    let desc = selected_child(&parent).ok_or(Failure::Unavailable)?;
+    let child = public_quay::get_manifest(repo, &desc.digest)
+        .await
+        .map_err(Failure::upstream)?;
+    project(repo, tag, &parent, &child).ok_or(Failure::Unavailable)
+}
+async fn cached_lookup(repo: &str, tag: &str) -> Result<Receipt, Failure> {
+    let key = format!("{repo}:{tag}");
+    if let Some(result) = GATE.cached(&key, Instant::now()) {
+        return Ok(result);
+    }
+    let _slot = GATE.slots.try_acquire().map_err(|_| Failure::RateLimited)?;
+    if let Some(result) = GATE.cached(&key, Instant::now()) {
+        return Ok(result);
+    }
+    if !GATE.reserve(Instant::now()) {
+        return Err(Failure::RateLimited);
+    }
+    let result = tokio::time::timeout(TIMEOUT, lookup(repo, tag))
+        .await
+        .map_err(|_| Failure::TimedOut)??;
+    GATE.store(key, Instant::now(), result.clone());
+    Ok(result)
+}
+pub(super) async fn no_store(req: Request, next: Next) -> Response {
+    let own = req.uri().path() == "/v1/catalog/quay/resolve";
+    let mut response = next.run(req).await;
+    if own {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-store"),
+        );
+    }
+    response
+}
+pub(super) async fn resolve(
+    query: Result<Query<ResolveQuery>, QueryRejection>,
+    req: Request,
+) -> Response {
+    let request_id = super::meta_of(req.extensions()).request_id;
+    let Ok(Query(query)) = query else {
+        return Failure::Invalid.response(&request_id);
+    };
+    if !public_quay::valid_repository(&query.repository) || !public_quay::valid_tag(&query.tag) {
+        return Failure::Invalid.response(&request_id);
+    }
+    match cached_lookup(&query.repository, &query.tag).await {
+        Ok(receipt) => ([(header::CACHE_CONTROL, "no-store")], Json(receipt)).into_response(),
+        Err(err) => err.response(&request_id),
+    }
+}
+
+#[cfg(test)]
+pub(super) fn seed_test_cache() {
+    // Synthetic route wiring fixture only; actual parser and bytes tested
+    // independently below. No metadata request from router tests.
+    let digest = format!("sha256:{}", "a".repeat(64));
+    let receipt = Receipt {
+        registry: "quay.io",
+        source: "quay_registry_manifest",
+        repository: "fixture/ironcell-quay".into(),
+        tag: "test".into(),
+        platform: "linux/amd64",
+        index_digest: format!("sha256:{}", "b".repeat(64)),
+        manifest_digest: digest.clone(),
+        manifest_bytes: 123,
+        manifest_media_type: OCI_MANIFEST.into(),
+        image_reference: format!("quay.io/fixture/ironcell-quay@{digest}"),
+        verification: "manifest_bytes_verified_publisher_unverified",
+        observed_at: "2026-01-01T00:00:00Z".into(),
+    };
+    GATE.store("fixture/ironcell-quay:test".into(), Instant::now(), receipt);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+    fn bytes(doc: Value, media: &str) -> ManifestBytes {
+        let body = serde_json::to_vec(&doc).unwrap();
+        let digest = format!("sha256:{}", hex::encode(Sha256::digest(&body)));
+        ManifestBytes {
+            body,
+            media_type: media.into(),
+            digest,
+        }
+    }
+    fn child_doc() -> Value {
+        json!({"schemaVersion":2,"mediaType":OCI_MANIFEST,
+            "config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":format!("sha256:{}","a".repeat(64)),"size":150},
+            "layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar+gzip","digest":format!("sha256:{}","b".repeat(64)),"size":4096}]})
+    }
+    fn index_doc(child: &ManifestBytes) -> Value {
+        json!({"schemaVersion":2,"mediaType":OCI_INDEX,"manifests":[{"mediaType":child.media_type,
+            "digest":child.digest,"size":child.body.len(),"platform":{"os":"linux","architecture":"amd64"}}]})
+    }
+    #[test]
+    fn exact_parent_child_receipt_and_copy_only_projection() {
+        let child = bytes(child_doc(), OCI_MANIFEST);
+        let parent = bytes(index_doc(&child), OCI_INDEX);
+        let receipt = project("prometheus/prometheus", "v3.5.0", &parent, &child).unwrap();
+        assert_eq!(receipt.index_digest, parent.digest);
+        assert_eq!(receipt.manifest_digest, child.digest);
+        assert_eq!(
+            receipt.image_reference,
+            format!("quay.io/prometheus/prometheus@{}", child.digest)
+        );
+        assert_eq!(receipt.manifest_bytes, child.body.len());
+        let serialized = serde_json::to_value(receipt).unwrap();
+        assert!(serialized.get("resolution_ticket").is_none());
+        assert_eq!(
+            serialized["verification"],
+            "manifest_bytes_verified_publisher_unverified"
+        );
+    }
+    #[test]
+    fn refuses_ambiguous_platform_or_wrong_sizes_artifacts_and_schema() {
+        let child = bytes(child_doc(), OCI_MANIFEST);
+        let base = index_doc(&child);
+        for bad in [
+            {
+                let mut b = base.clone();
+                b["manifests"][0]["platform"]["variant"] = "v3".into();
+                b
+            },
+            {
+                let mut b = base.clone();
+                let dup = b["manifests"][0].clone();
+                b["manifests"].as_array_mut().unwrap().push(dup);
+                b
+            },
+            {
+                let mut b = base.clone();
+                b["manifests"][0]["mediaType"] = OCI_INDEX.into();
+                b
+            },
+            {
+                let mut b = base.clone();
+                b["manifests"][0]["urls"] = json!(["https://example.com"]);
+                b
+            },
+            {
+                let mut b = base.clone();
+                b["artifactType"] = "x".into();
+                b
+            },
+            {
+                let mut b = base.clone();
+                b["schemaVersion"] = 1.into();
+                b
+            },
+        ] {
+            assert!(selected_child(&bytes(bad, OCI_INDEX)).is_none());
+        }
+        assert!(selected_child(&child).is_none());
+        let mut wrong_size = base.clone();
+        wrong_size["manifests"][0]["size"] = 1.into();
+        let parent = bytes(wrong_size, OCI_INDEX);
+        let desc = selected_child(&parent).unwrap();
+        assert!(!child_verified(&child, &desc));
+        for bad in [
+            {
+                let mut b = child_doc();
+                b["config"]["mediaType"] = "application/json".into();
+                b
+            },
+            {
+                let mut b = child_doc();
+                b["layers"][0]["urls"] = json!(["https://example.com"]);
+                b
+            },
+            {
+                let mut b = child_doc();
+                b["subject"] = json!({});
+                b
+            },
+        ] {
+            let child = bytes(bad, OCI_MANIFEST);
+            let parent = bytes(index_doc(&child), OCI_INDEX);
+            assert!(!child_verified(&child, &selected_child(&parent).unwrap()));
+        }
+        let parent = bytes(base, OCI_INDEX);
+        let desc = selected_child(&parent).unwrap();
+        let mut altered = child;
+        altered.body.push(b' ');
+        assert!(!child_verified(&altered, &desc));
+    }
+    #[test]
+    fn cache_and_rate_are_bounded() {
+        let child = bytes(child_doc(), OCI_MANIFEST);
+        let parent = bytes(index_doc(&child), OCI_INDEX);
+        let receipt = project("prometheus/prometheus", "test", &parent, &child).unwrap();
+        let gate = Gate::new();
+        let now = Instant::now();
+        for n in 0..MAX_CACHE + 2 {
+            gate.store(n.to_string(), now, receipt.clone());
+        }
+        assert!(gate.cached("0", now).is_none());
+        assert!(gate.cached(&(MAX_CACHE + 1).to_string(), now).is_some());
+        assert!(gate
+            .cached(&(MAX_CACHE + 1).to_string(), now + TTL)
+            .is_none());
+        for _ in 0..MAX_LOOKUPS {
+            assert!(gate.reserve(now));
+        }
+        assert!(!gate.reserve(now));
+        assert!(gate.reserve(now + WIN));
+        let _one = gate.slots.try_acquire().unwrap();
+        let _two = gate.slots.try_acquire().unwrap();
+        assert!(gate.slots.try_acquire().is_err());
+    }
+    #[tokio::test]
+    #[ignore = "explicit anonymous Quay metadata-only network probe"]
+    async fn live_anonymous_quay_manifest_metadata() {
+        let result = tokio::time::timeout(TIMEOUT, lookup("prometheus/prometheus", "v3.5.0")).await;
+        let Ok(Ok(receipt)) = result else {
+            panic!("anonymous Quay manifest metadata probe unavailable");
+        };
+        assert_eq!(receipt.platform, "linux/amd64");
+        assert!(public_quay::valid_digest(&receipt.manifest_digest));
+        assert_eq!(
+            receipt.image_reference,
+            format!("quay.io/prometheus/prometheus@{}", receipt.manifest_digest)
+        );
+        assert_eq!(
+            receipt.verification,
+            "manifest_bytes_verified_publisher_unverified"
+        );
+    }
+}

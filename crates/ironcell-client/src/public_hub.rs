@@ -26,7 +26,7 @@ impl std::fmt::Display for HubHttpStatus {
 }
 impl std::error::Error for HubHttpStatus {}
 
-fn public_ipv4(ip: IpAddr) -> bool {
+pub(super) fn public_ipv4(ip: IpAddr) -> bool {
     let IpAddr::V4(ip) = ip else {
         return false;
     };
@@ -54,7 +54,7 @@ fn allowed_path(path: &str) -> bool {
                 && path.contains("/tags/")))
 }
 
-fn tls_connector() -> Result<TlsConnector> {
+pub(super) fn tls_connector() -> Result<TlsConnector> {
     // OS CA bundle only, fixed distro paths. No environment override or
     // user-provided management certificates, trust pin or TLS bypass.
     let ca = [
@@ -189,7 +189,7 @@ fn parse_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     Ok(serde_json::from_slice(&body)?)
 }
 
-fn chunks(mut bytes: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn chunks(mut bytes: &[u8]) -> Result<Vec<u8>> {
     let mut body = Vec::new();
     loop {
         let eol = bytes

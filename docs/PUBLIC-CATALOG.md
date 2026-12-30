@@ -134,3 +134,46 @@ the nginx:alpine tag); it starts no daemon, sends no account credentials,
 downloads no image layers, and deploys nothing. A provider outage, schema
 change or rate limit can make the opt-in test fail; it is deliberately not
 part of ordinary CI or installed-node readiness.
+
+### Optional real public installation acceptance
+
+The separate workflow_dispatch flag public_catalog_candidate=true runs
+only after normal disposable KVM verification and its independent timing
+artifact. Do not select it together with the Uptime Kuma candidate.
+It uses one fixed public image not part of the curated catalog:
+
+- repository: hashicorp/http-echo; tag: 1.0.0
+- Linux/amd64 child manifest: sha256:2c213d6c05a0f68adfe9c7fe1a78a314e5c4fee783e2ee8592d49f10d0c4513f
+- publisher's [Docker Hub layer metadata](https://hub.docker.com/layers/hashicorp/http-echo/1.0.0/images/sha256-2c213d6c05a0f68adfe9c7fe1a78a314e5c4fee783e2ee8592d49f10d0c4513f)
+  distinguishes that child from its multi-platform index.
+- the [tagged Dockerfile](https://github.com/hashicorp/http-echo/blob/v1.0.0/Dockerfile)
+  uses a distroless nonroot base, a fixed entrypoint, and an image-defined
+  default response text. The application-specific Dockerfile contains
+  no VOLUME declaration or host mount. This is upstream source evidence,
+  not a live check for inherited/anonymous image volumes.
+- the [tagged application source](https://github.com/hashicorp/http-echo/blob/v1.0.0/main.go)
+  documents the high TCP service port 5678 and deterministic root/health
+  responses. No command, secret, override or added capability is needed.
+
+The fixture uses an authenticated IronCell operator request to the actual
+public resolver; Docker Hub itself is accessed anonymously by the normal
+daemon. It requires the returned exact reviewed digest and registry-
+reported-unverified evidence, and fails closed if metadata is absent,
+different, ambiguous, or the provider is unavailable. It never substitutes
+a synthetic ticket, alternate image/tag, pre-pull or weakened policy.
+
+The fixture previews no publication, then a different explicitly approved
+private test TCP mapping on 23002:5678. It verifies foreign actor,
+different descriptor and consumed plan rejection without registry changes,
+applies the exact one checked creation, observes registered isolated state
+and real HTTP/health through the isolated peer, and removes only its own
+test workload/cell/port/temporary operator credential. The fixed default
+numeric UID/GID and zero capability request are validated by the policy
+entrypoint; the separate mandatory capability fixture measures actual
+process capability masks. Docker Hub bearer credentials are not used; the
+IronCell bootstrap and issued operator bearer/ticket remain only in
+fixture process memory. Raw candidate diagnostics are withheld on failure.
+A successful optional run would prove only this exact image and runtime
+fixture; it is not an installed ISO, signed image or general compatibility
+certificate. Ordinary CI executes offline contract tests and does not
+contact the public metadata API or deploy this candidate.

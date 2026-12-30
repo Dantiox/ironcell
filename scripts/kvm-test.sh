@@ -4,6 +4,14 @@ set -euo pipefail
 test "${GITHUB_ACTIONS:-}" = true
 test ! -e /var/lib/ironcell
 stateful_candidate="${IRONCELL_KVM_STATEFUL_ACCEPTANCE:-}"
+public_candidate="${IRONCELL_KVM_PUBLIC_ACCEPTANCE:-}"
+if [[ -n "$public_candidate" ]]; then
+  test "$public_candidate" = http-echo
+  test -z "$stateful_candidate"
+  test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+  test "${GITHUB_EVENT_NAME:-}" = workflow_dispatch
+  test -x /usr/bin/python3
+fi
 if [[ -n "$stateful_candidate" ]]; then
   test "$stateful_candidate" = uptime-kuma
   test "${RUNNER_ENVIRONMENT:-}" = github-hosted
@@ -580,6 +588,30 @@ if [[ "$stateful_candidate" == uptime-kuma ]]; then
   test ! -e /var/lib/ironcell/snapshots/iso-uptime-kuma/kuma-before
   if nft list chain inet ironcell prerouting | grep -q 'dport 23001 '; then
     echo "HOLD: Uptime Kuma left a stale DNAT rule" >&2
+    exit 1
+  fi
+fi
+
+# Independent optional public image resolution + install acceptance, never
+# executed on ordinary KVM runs and never included in the timing artifact.
+if [[ "$public_candidate" == http-echo ]]; then
+  ctl status | jq -e '.cells_total == 0 and .containers_total == 0 and .port_forwards_total == 0' >/dev/null
+  grep -qx 'trust_unix_socket = false' /etc/ironcell/config.toml
+  if ! (
+    ulimit -c 0
+    timeout 600 ip netns exec client env -i \
+      PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 LC_ALL=C.UTF-8 \
+      GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted GITHUB_EVENT_NAME=workflow_dispatch \
+      IRONCELL_KVM_PUBLIC_ACCEPTANCE=http-echo /usr/bin/python3 -B scripts/kvm-public-catalog-candidate.py
+  ) 2>/dev/null | grep -Ex 'Public catalog dedicated KVM acceptance completed|Public catalog KVM acceptance failed at (preflight|authenticated resolution and checked install|real HTTP and inventory|disposable teardown)'; then
+    echo "Dedicated public catalog fixture failed (raw diagnostics withheld)" >&2
+    exit 1
+  fi
+  ctl status 2>/dev/null | jq -e '.cells_total == 0 and .containers_total == 0 and .port_forwards_total == 0' >/dev/null 2>&1
+  test ! -e /var/lib/ironcell/vms/iso-public-http-echo
+  test ! -e /run/ironcell/vms/iso-public-http-echo.sock
+  if nft list chain inet ironcell prerouting | grep -q 'dport 23002 '; then
+    echo "Public catalog fixture left a stale DNAT rule" >&2
     exit 1
   fi
 fi

@@ -34,12 +34,19 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
+      - name: Provision offline backup and TLS test utilities
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y gnupg tar openssl
+          /usr/bin/gpg --version
+          /usr/bin/tar --version
       - name: Run tests
         run: |
           python3 scripts/test-guest-assets.py
           python3 scripts/test-release-assets.py
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo test --workspace --locked
+          python3 -B scripts/test-api-benchmark.py
 
       - name: Test daemon, CLI, TLS and unavailable VM handling
         run: |

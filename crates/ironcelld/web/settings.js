@@ -220,6 +220,7 @@
     cloud_hypervisor: "Cloud Hypervisor",
     guest_kernel: "Guest kernel",
     guest_rootfs: "Guest root filesystem",
+    guest_asset_policy: "Guest asset integrity",
     firmware: "Guest firmware",
     nftables: "nftables",
     qemu_absence: "Forbidden QEMU binaries absent",

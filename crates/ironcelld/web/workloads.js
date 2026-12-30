@@ -58,8 +58,40 @@
         return message;
     }
 
+    const stateLabels = Object.freeze({ running: "Running", stopped: "Stopped", starting: "Starting",
+        degraded: "Degraded", configured: "Configured", exited: "Exited", created: "Created",
+        shared: "Shared", isolated: "Isolated", stack: "Stack", active: "Active", inactive: "Inactive",
+        create: "Create", match: "Match", conflict: "Conflict", unknown: "Unknown" });
+    function stateLabel(value) { return Object.hasOwn(stateLabels, value) ? stateLabels[value] : "Unknown"; }
     function badge(value) {
-        return el("span", { className: "badge" }, String(value ?? "unknown"));
+        return el("span", { className: "badge", "data-state": String(value ?? "unknown") }, stateLabel(value));
+    }
+    function policy(status) {
+        const known = typeof status?.enabled === "boolean" && typeof status?.persistence_healthy === "boolean";
+        return { mutable: known && status.persistence_healthy, admission: known && status.persistence_healthy && !status.enabled,
+            frozen: known && status.enabled, deferred: known && status.recovery_deferred === true,
+            state: !known ? "unknown" : !status.persistence_healthy ? "unhealthy" : status.enabled ? "frozen" : "open" };
+    }
+    function admissionPanel(p) {
+        const text = { open: "Admission open. Server policy and role still apply.", frozen: "Maintenance: create, deploy and start are frozen. Explicit stop and recovery remain available.",
+            unhealthy: "Persistent state unhealthy: mutations are blocked.", unknown: "Admission status unknown: mutation controls are disabled." };
+        return el("p", { id: "workload-admission", "data-state": p.state, className: p.admission ? "muted" : "error" }, text[p.state]);
+    }
+    async function readPolicy() {
+        try { return policy(await api("/v1/maintenance")); }
+        catch (error) { if (error?.name === "AbortError" || error?.status === 401) throw error; return policy(null); }
+    }
+    function reportedState(name, expected, result, label) {
+        if (result?.name !== name || result?.state !== expected || (expected === "running" && result.last_error)) {
+            throw new Error("Operation not confirmed by node. Inspect refreshed inventory before retrying.");
+        }
+        return label;
+    }
+    function deleted(name, result, label, pending = false) {
+        if (result?.name !== name || result?.status !== "deleted" || (pending && result.pending !== true)) {
+            throw new Error("Deletion not confirmed by node. Inspect refreshed inventory before retrying.");
+        }
+        return label;
     }
 
     function table(headers, rows, noRows) {
@@ -118,9 +150,10 @@
             control.setAttribute("aria-busy", "true");
             try {
                 if (options.confirm && !(await IC.confirm(options.confirm))) return;
+                if (!control.isConnected) return;
                 await handler();
             } catch (error) {
-                IC.notify(errorText(error), "error");
+                if (control.isConnected && error?.name !== "AbortError") IC.notify(errorText(error), "error");
             } finally {
                 control.disabled = Boolean(options.disabled);
                 control.removeAttribute("aria-busy");
@@ -129,21 +162,32 @@
         return control;
     }
 
+    let mutationInFlight = false;
     async function mutate(path, method, body, success) {
-        let result;
+        if (mutationInFlight) throw new Error("Another operation is in progress.");
+        const host = document.querySelector("#view-content .view-render");
+        const mounted = () => !host || host.isConnected;
+        mutationInFlight = true;
         try {
-            result = await api(path, { method, body });
+            const result = await api(path, { method, body });
+            const message = typeof success === "function" ? success(result) : success;
+            if (mounted()) {
+                IC.notify(message, "success");
+                await IC.refresh();
+            }
+            return result;
         } catch (error) {
-            // Some server failures can follow a persisted but degraded
-            // operation. Re-read inventory rather than guessing its state.
-            if (error && error.status >= 500) {
+            // A disconnect, invalid success response, or 5xx can follow a
+            // persisted operation. Never retry automatically or trust stale UI.
+            if (mounted() && error?.name !== "AbortError" &&
+                (!error?.status || error.status >= 500 || (error.status >= 200 && error.status < 300))) {
+                IC.notify("Operation outcome uncertain. Inspect refreshed inventory before retrying.", "error");
                 try { await IC.refresh(); } catch (_) { /* preserve original error */ }
             }
             throw error;
+        } finally {
+            mutationInFlight = false;
         }
-        IC.notify(typeof success === "function" ? success(result) : success, "success");
-        await IC.refresh();
-        return result;
     }
 
     // Disable the whole form (not just its submit button) while an
@@ -161,7 +205,7 @@
             try {
                 await handler();
             } catch (error) {
-                IC.notify(errorText(error), "error");
+                if (form.isConnected && error?.name !== "AbortError") IC.notify(errorText(error), "error");
             } finally {
                 controls.forEach(([control, wasDisabled]) => { control.disabled = wasDisabled; });
                 form.removeAttribute("aria-busy");
@@ -170,7 +214,7 @@
         });
     }
 
-    function cellCreateForm() {
+    function cellCreateForm(p) {
         const name = slugInput("name", "example-cell");
         const kind = select("kind", [
             ["isolated", "Isolated"], ["shared", "Shared"], ["stack", "Stack"],
@@ -185,14 +229,16 @@
                 field("Cell name", name), field("Cell kind", kind),
                 field("vCPU", cpu), field("Memory (MiB)", memory), field("Disk (GiB)", disk)),
             el("div", { className: "toolbar" }, submit));
+        if (!p.admission) for (const control of form.elements) control.disabled = true;
         bindSubmit(form, async () => {
+            if (!p.admission) return;
             const body = {
                 name: identifier(name.value, "Cell name"), kind: kind.value,
                 vcpus: integer(cpu, "vCPU", 1, 4294967295),
                 memory_mib: integer(memory, "Memory", 256),
                 disk_gib: integer(disk, "Disk", 2),
             };
-            await mutate("/v1/cells", "POST", body, "Cell " + body.name + " created.");
+            await mutate("/v1/cells", "POST", body, result => reportedState(body.name, "running", result, "Cell " + body.name + " running (reported by node)."));
         });
         return form;
     }
@@ -203,13 +249,13 @@
             : [];
     }
 
-    function pendingPanel(cells) {
+    function pendingPanel(cells, p) {
         const rows = cells.flatMap(cell => pendingNames(cell).map(name => [
-            cell.name, name, badge("recovery required"),
+            cell.name, name, el("span", { className: "badge", "data-state": "pending" }, "Recovery required"),
             button("Delete pending workload", () => mutate(containerPath(name), "DELETE", undefined,
-                "Pending workload " + name + " reconciled."), {
+                result => deleted(name, result, "Pending workload " + name + " reconciled.", true)), {
                 danger: true, action: "delete-pending",
-                disabled: cell.state !== "running",
+                disabled: !p.mutable || cell.state !== "running" || !cell.ip_address,
                 title: "Requires administrator permission. The server verifies workload absence.",
                 confirm: "Delete the pending guest workload " + name + " in " + cell.name +
                     "? Any existing writable container data may be lost. This does not delete the whole cell.",
@@ -220,52 +266,53 @@
         return el("section", { className: "card", id: "pending-deployments" },
             el("h2", {}, "Deployment recovery"),
             el("p", { className: "muted" },
-                "An ambiguous guest operation blocks new admission into its cell. An administrator may explicitly delete the pending workload; if absence cannot be verified on the original VM, use a planned stop/start before retrying. Do not restart a valuable workload without preparing for downtime."),
+                "An ambiguous guest operation blocks new admission into its cell. An administrator may explicitly delete the pending workload; if the original VM is stopped, first start it under open admission, then reconcile. Start/stop may disrupt other workloads. Do not restart a valuable workload without preparing for downtime."),
             contents);
     }
 
-    function cellActions(cell) {
+    function cellActions(cell, p) {
         const name = cell.name;
-        const stopped = cell.state === "stopped" && cell.pid == null;
-        const bootable = ["stopped", "degraded"].includes(cell.state) && cell.pid == null;
+        const stopped = cell.state === "stopped" && cell.pid == null && cell.process_identity == null;
+        const bootable = ["stopped", "degraded"].includes(cell.state) && cell.pid == null && cell.process_identity == null;
         return el("div", { className: "toolbar", "data-cell-name": name },
             button("Start", () => mutate(cellPath(name) + "/start", "POST", undefined,
-                "Cell " + name + " started."), {
-                disabled: !bootable, title: "Requires operator permission", action: "start",
+                result => reportedState(name, "running", result, "Cell " + name + " running (reported by node).")), {
+                disabled: !p.admission || !bootable, title: "Requires operator permission", action: "start",
             }),
             button("Stop", () => mutate(cellPath(name) + "/stop", "POST", undefined,
-                "Cell " + name + " stopped."), {
-                disabled: stopped, action: "stop", confirm: "Stop " + name + " and its running workloads?",
+                result => reportedState(name, "stopped", result, "Cell " + name + " stopped.")), {
+                disabled: !p.mutable, action: "stop", confirm: "Stop " + name + " and clear its desired-cell restart intent? This also stops its running workloads.",
                 title: "Requires operator permission",
             }),
             button("Delete", () => mutate(cellPath(name), "DELETE", undefined,
-                "Cell " + name + " deleted."), {
-                danger: true, disabled: !stopped, action: "delete",
+                result => deleted(name, result, "Cell " + name + " deleted.")), {
+                danger: true, disabled: !p.mutable || !stopped, action: "delete",
                 confirm: "Permanently delete stopped cell " + name + ", its containers and disk? Named snapshot copies are not a full backup.",
                 title: stopped ? "Requires administrator permission" : "Stop this cell before deleting",
             }));
     }
 
     view("cells", "Cells", "Create, inspect and control Cloud Hypervisor cells.", async container => {
-        const cells = await api("/v1/cells");
+        const [cells, p] = await Promise.all([api("/v1/cells"), readPolicy()]);
         const rows = cells.map(cell => [
             el("div", {}, el("strong", {}, cell.name),
-                cell.last_error ? el("p", { className: "error" }, cell.last_error) : null,
+                cell.last_error ? el("p", { className: "error" }, "Node reports an error. Consult diagnostics or protected audit.") : null,
                 pendingNames(cell).length ? el("p", { className: "error", "data-pending-cell": cell.name },
                     "Deployment recovery required: " + pendingNames(cell).join(", ")) : null),
-            cell.kind, badge(cell.state), cell.ip_address,
+            stateLabel(cell.kind), badge(cell.state), cell.ip_address,
             String(cell.vcpus),
             cell.reserved_memory_mib + " / " + cell.memory_mib + " MiB",
             cell.disk_gib + " GiB", String(cell.container_count),
-            cellActions(cell),
+            cellActions(cell, p),
         ]);
         container.append(
-            card("Cell inventory", "Start and stop require operator access. Deletion requires administrator access and a stopped cell.",
+            admissionPanel(p),
+            card("Cell inventory", "Registered state, not a live process probe. Start/stop require operator access. For safety this panel only offers deletion for fully stopped cells; deletion requires administrator access.",
                 el("div", { id: "cell-list" }, table(["Name", "Kind", "State", "Guest IP", "vCPU", "Reserved / total RAM", "Disk", "Workloads", "Actions"],
                       rows, "No cells exist yet."))),
-            pendingPanel(cells),
+            pendingPanel(cells, p),
             card("Create cell", "Create and boot a cell. Node limits, KVM and guest storage are checked by the server.",
-                cellCreateForm()));
+                cellCreateForm(p)));
     });
 
     function parsePorts(value) {
@@ -323,7 +370,7 @@
         return args;
     }
 
-    function containerDeployForm(cells) {
+    function containerDeployForm(cells, p) {
         const name = slugInput("name", "web");
         const image = textInput("image", { placeholder: "docker.io/library/nginx:alpine", maxlength: "256" });
         image.required = true;
@@ -331,7 +378,7 @@
             ["auto", "Automatic"], ["shared", "Shared pool"], ["isolated", "Dedicated isolated cell"], ["named", "Existing named cell"],
         ]);
         const named = select("named_cell", [["", "Choose a cell"], ...cells
-            .filter(cell => ["running", "stopped"].includes(cell.state))
+            .filter(cell => ["running", "stopped"].includes(cell.state) && !pendingNames(cell).length)
             .map(cell => [cell.name, cell.name + " (" + cell.kind + ", " + cell.state +
                 (pendingNames(cell).length ? ", recovery required" : "") + ")"])]);
         const namedField = field("Named cell", named, "Only eligible existing cells are shown.");
@@ -340,7 +387,7 @@
         placement.addEventListener("change", () => {
             const useNamed = placement.value === "named";
             namedField.hidden = !useNamed;
-            named.disabled = !useNamed;
+            named.disabled = !useNamed || !p.admission;
         });
         const stack = textInput("stack", { placeholder: "Optional stack slug", maxlength: "48" });
         const cpu = numberInput("vcpus", 1, 1, 64);
@@ -375,7 +422,9 @@
                 el("p", { className: "muted" }, "Only these explicit capabilities are supported. Privileged, host-network, device and volume-claim modes are not exposed."),
                 capabilityChoices),
             el("div", { className: "toolbar" }, el("button", { type: "submit", className: "btn" }, "Deploy container")));
+        if (!p.admission) for (const control of form.elements) control.disabled = true;
         bindSubmit(form, async () => {
+            if (!p.admission) return;
             const body = {
                 name: identifier(name.value, "Container name"),
                 image: image.value,
@@ -397,7 +446,7 @@
                 if (user.value.includes("\u0000") || /[\r\n]/.test(user.value)) throw new Error("Invalid container user.");
                 body.user = user.value;
             }
-            await mutate("/v1/containers", "POST", body, "Container " + body.name + " deployed.");
+            await mutate("/v1/containers", "POST", body, result => reportedState(body.name, "running", result, "Container " + body.name + " running (reported by node)."));
             environment.value = "";
         });
         return form;
@@ -538,7 +587,7 @@
             type: "submit", className: "btn", "data-action": "preview-stack-plan", disabled: true,
         }, "Preview stack (read-only)");
         const clear = el("button", { type: "button", className: "btn", "data-action": "clear-stack-plan" }, "Clear");
-        const status = el("p", { id: "stack-plan-status", className: "muted", role: "status", "aria-live": "polite" },
+        const status = el("p", { id: "stack-plan-status", className: "muted", role: "status", "aria-live": "polite", "data-status": "idle" },
             "Paste a JSON stack manifest to preview.");
         const output = el("div", { id: "stack-plan-result", className: "stack", "aria-live": "polite" });
         const form = el("form", { id: "stack-plan-form", className: "stack", autocomplete: "off" },
@@ -558,9 +607,13 @@
             }
             try {
                 validateStackPlanInput(input.value);
+                status.dataset.status = "ready";
+                delete status.dataset.error;
                 status.textContent = "Input is ready. Node policy and registered-state checks run only when you preview.";
                 submit.disabled = busy;
             } catch (error) {
+                status.dataset.status = "invalid";
+                status.dataset.error = /duplicate/i.test(error.message) ? "duplicate" : "invalid";
                 status.textContent = error.message;
                 submit.disabled = true;
             }
@@ -590,6 +643,7 @@
             input.disabled = true;
             form.setAttribute("aria-busy", "true");
             output.replaceChildren();
+            status.dataset.status = "loading";
             status.textContent = "Reading registered state…";
             try {
                 const result = await api("/v1/containers/plan", {
@@ -605,10 +659,12 @@
                         el("p", { className: "muted" }, "No global maintenance or persistence blocker reported."),
                     table(["Entry", "Action", "Reason", "Registered cell", "Recorded state", "Pending cell", "Proposed cell", "Cell allocation"], rows, "No preview entries."),
                     el("p", { className: "muted" }, "Advisory registered-state preview only. Match compares the saved request, not the live guest. Guest inventory, actual host resources and runtime readiness are not checked. Results can change before apply. No resources were reserved or deployed."));
+                status.dataset.status = "complete";
                 status.textContent = "Preview complete.";
             } catch (error) {
                 if (!form.isConnected || captured !== generation || error?.name === "AbortError") return;
                 output.replaceChildren();
+                status.dataset.status = error?.status === 403 ? "denied" : "error";
                 if (error?.status === 403) {
                     denied = true;
                     status.textContent = "Permission denied. Operator or administrator access is required for stack preview.";
@@ -637,12 +693,16 @@
         return card("Read-only stack preview", "Compare a proposed batch to registered workloads and logical admission limits without applying it.", form);
     }
 
-    function containerActions(workload, logPanel) {
+    function containerActions(workload, logPanel, cell, p) {
         const name = workload.name;
+        const reachable = cell?.state === "running" && Boolean(cell.ip_address);
+        const offlineHold = p.frozen && cell?.state === "stopped" && cell.pid == null && cell.process_identity == null;
         return el("div", { className: "toolbar", "data-container-name": name },
-            button("Logs", async () => {
-                const result = await api(containerPath(name) + "/logs");
-                const logs = String(result.logs ?? "");
+            button("Logs / status", async () => {
+                const result = await api(containerPath(name) + "/logs", { responseLimit: 1024 * 1024 });
+                if (!logPanel.isConnected) return;
+                if (result?.name !== name || typeof result.logs !== "string") throw new Error("Invalid log response.");
+                const logs = result.logs;
                 const visible = logs.length > 200000 ? logs.slice(0, 200000) + "\n[Display truncated]" : logs;
                 logPanel.replaceChildren(
                     el("div", { className: "toolbar" },
@@ -654,26 +714,26 @@
                 logPanel.scrollIntoView({ block: "nearest" });
             }, { title: "Requires operator permission", action: "logs" }),
             button("Stop", () => mutate(containerPath(name) + "/stop", "POST", undefined,
-                "Container " + name + " stopped."), {
-                disabled: workload.state !== "running", action: "stop",
-                confirm: "Stop container " + name + "? Its published services may become unavailable.",
+                result => reportedState(name, "stopped", result, "Container " + name + " stopped.")), {
+                disabled: !p.mutable || !(reachable || offlineHold), action: "stop",
+                confirm: "Stop container " + name + " and clear its desired restart intent? Its published services may become unavailable.",
                 title: "Requires operator permission",
             }),
             button("Delete", () => mutate(containerPath(name), "DELETE", undefined,
-                "Container " + name + " deleted."), {
-                danger: true, action: "delete",
+                result => deleted(name, result, "Container " + name + " deleted.")), {
+                danger: true, disabled: !p.mutable || !reachable, action: "delete",
                 confirm: "Permanently delete container " + name + " and its writable container data?",
                 title: "Requires administrator permission",
             }));
     }
 
     view("containers", "Containers", "Deploy managed Podman workloads in automatically placed cells.", async container => {
-        const [workloads, cells] = await Promise.all([api("/v1/containers"), api("/v1/cells")]);
+        const [workloads, cells, p] = await Promise.all([api("/v1/containers"), api("/v1/cells"), readPolicy()]);
         const logPanel = el("section", { className: "card stack" });
         logPanel.hidden = true;
         const rows = workloads.map(workload => [
             el("div", {}, el("strong", {}, workload.name),
-                workload.last_error ? el("p", { className: "error" }, workload.last_error) : null),
+                workload.last_error ? el("p", { className: "error" }, "Node reports an error. Consult diagnostics or protected audit.") : null),
             workload.image, workload.cell_name, badge(workload.state),
             Number.isSafeInteger(workload.vcpus) && workload.vcpus > 0 ? String(workload.vcpus) : "Unknown (legacy)",
             workload.memory_mib + " MiB",
@@ -681,17 +741,18 @@
                 mapping.host_port + ":" + mapping.container_port + "/" + mapping.protocol).join(", ") || "—",
             workload.stack || "—",
             workload.placement && workload.placement.reason ? workload.placement.reason.replaceAll("_", " ") : "—",
-            containerActions(workload, logPanel),
+            containerActions(workload, logPanel, cells.find(cell => cell.name === workload.cell_name), p),
         ]);
         container.append(
-            card("Container inventory", "Logs and stop require operator permission; deletion requires administrator permission.",
+            admissionPanel(p),
+            card("Container inventory", "Registered workload state, not a live Podman probe. Logs and stop require operator permission; deletion requires administrator permission and a reachable guest.",
                 table(["Name", "Image", "Cell", "State", "Reserved vCPU", "Memory", "Port mappings", "Stack", "Placement reason", "Actions"],
                     rows, "No workloads have been deployed.")),
-            pendingPanel(cells),
+            pendingPanel(cells, p),
             logPanel,
             stackPlanPanel(),
             card("Deploy workload", "Existing names can be replayed only with matching deployment specifications. The API enforces admission, capacity and isolation.",
-                containerDeployForm(cells)));
+                containerDeployForm(cells, p)));
     });
 
     view("ports", "Published ports", "Inspect host-to-cell published port rules.", async container => {
@@ -699,7 +760,7 @@
         const rows = rules.map(rule => [
             String(rule.host_port), String(rule.container_port), rule.protocol,
             rule.container_name, rule.cell_name, rule.target_ip,
-            badge(rule.active ? "active" : "inactive"),
+            badge(rule.active === true ? "active" : rule.active === false ? "inactive" : "unknown"),
         ]);
         container.append(card("Port forwarding rules",
             "This is the daemon's publication inventory, not a standalone firewall editor. Mappings are requested when deploying workloads; inactive rules may represent stopped workloads.",
@@ -707,41 +768,63 @@
                 rows, "No published port rules.")));
     });
 
-    function snapshotAllowed(cell) {
+    function snapshotAllowed(cell, workloads, rules, p) {
         // The server also verifies process identity, socket/TAP absence,
-        // desired state and active port rules before touching any disk.
-        return cell.state === "stopped" && cell.pid == null && cell.process_identity == null;
+        // desired state and disk safety. The inventory cannot prove quiescence.
+        return p.mutable && cell?.state === "stopped" && cell.pid == null && cell.process_identity == null
+            && !pendingNames(cell).length && !rules.some(rule => rule.cell_name === cell.name && rule.active !== false)
+            && !workloads.some(item => item.cell_name === cell.name && item.state !== "stopped");
     }
 
     let selectedSnapshotCell = null;
     document.addEventListener("ironcell:session-ended", () => { selectedSnapshotCell = null; });
     view("snapshots", "Snapshots", "Create and restore verified offline copies of a stopped cell's disk.", async container => {
-        const cells = await api("/v1/cells");
-        if (!cells.length) {
-            container.append(card("Offline cell snapshots", "Administrator access is required.",
-                empty("Create a cell and stop it before taking a snapshot.")));
-            return;
-        }
-        const selector = select("cell", cells.map(cell => [cell.name, cell.name + " (" + cell.state + ")"]));
+        const [cells, workloads, rules, p] = await Promise.all([
+            api("/v1/cells"), api("/v1/containers"), api("/v1/ports"), readPolicy(),
+        ]);
+        const manual = "__known_name__";
+        const selector = select("cell", [...cells.map(cell => [cell.name, cell.name + " (" + stateLabel(cell.state) + ")"]),
+            [manual, "Find snapshots by known cell name"]]);
         selector.id = "snapshot-cell-select";
-        selector.value = (cells.find(cell => cell.name === selectedSnapshotCell) || cells.find(snapshotAllowed) || cells[0]).name;
+        const chosen = cells.find(cell => cell.name === selectedSnapshotCell)
+            || cells.find(cell => snapshotAllowed(cell, workloads, rules, p)) || cells[0];
+        selector.value = selectedSnapshotCell && !cells.some(cell => cell.name === selectedSnapshotCell) ? manual : chosen?.name ?? manual;
+        const lookup = slugInput("known_cell", "previous-cell");
+        lookup.id = "snapshot-known-cell";
+        if (selector.value === manual && selectedSnapshotCell) lookup.value = selectedSnapshotCell;
+        const find = button("Find", async () => renderCellSnapshots());
+        const lookupPanel = el("div", { className: "toolbar" }, field("Known cell name", lookup, "Snapshots for deleted cells remain accessible by exact name. The API does not enumerate orphan names."), find);
+        lookupPanel.hidden = selector.value !== manual;
         const contents = el("div", { className: "stack" });
         const panel = card("Offline cell snapshots",
             "Administrator access only. Local disk copies may contain credentials or workload data. They are not encrypted, off-node, live or full-appliance backups.",
-            field("Cell", selector), contents);
-        container.append(panel);
+            field("Cell", selector), lookupPanel, contents);
+        container.append(admissionPanel(p), panel);
         let sequence = 0;
         async function renderCellSnapshots() {
             const generation = ++sequence;
-            const cell = cells.find(item => item.name === selector.value);
-            if (!cell) return;
+            lookupPanel.hidden = selector.value !== manual;
+            const requested = selector.value === manual ? lookup.value : selector.value;
+            if (!validSlug(requested)) {
+                contents.replaceChildren(empty("Enter the known cell name to inspect its snapshots."));
+                return;
+            }
+            const registered = cells.find(item => item.name === requested);
+            const cell = registered || { name: requested };
             selectedSnapshotCell = cell.name;
             selector.disabled = true;
+            lookup.disabled = true;
+            find.disabled = true;
             contents.replaceChildren(empty("Loading snapshots…"));
             try {
                 const snapshots = await api(cellPath(cell.name) + "/snapshots");
-                if (generation !== sequence) return;
-                const allowable = snapshotAllowed(cell);
+                if (generation !== sequence || !panel.isConnected) return;
+                if (!Array.isArray(snapshots) || snapshots.some(snapshot => snapshot?.cell_name !== cell.name ||
+                    !validSlug(snapshot.snapshot_id) || typeof snapshot.sha256 !== "string" ||
+                    !/^[0-9a-f]{64}$/.test(snapshot.sha256) || !Array.isArray(snapshot.workloads))) {
+                    throw new Error("Invalid snapshot inventory response.");
+                }
+                const allowable = snapshotAllowed(registered, workloads, rules, p);
                 const name = slugInput("snapshot", "before-update");
                 name.disabled = !allowable;
                 const submit = el("button", { type: "submit", className: "btn" }, "Create snapshot");
@@ -750,20 +833,31 @@
                     field("New snapshot ID", name, "Existing snapshot names are never overwritten."),
                     el("div", { className: "toolbar" }, submit));
                 bindSubmit(form, async () => {
+                    if (!allowable) return;
                     const id = identifier(name.value, "Snapshot ID");
                     if (snapshots.some(snapshot => snapshot.snapshot_id === id)) throw new Error("Snapshot ID already exists.");
                     if (!(await IC.confirm("Create an offline copy of the stopped cell " + cell.name + " as " + id + "? It may take minutes and consume disk space."))) return;
-                    await mutate(snapshotPath(cell.name, id), "POST", undefined, "Snapshot " + id + " created and verified.");
+                    await mutate(snapshotPath(cell.name, id), "POST", undefined, result => {
+                        if (result?.cell_name !== cell.name || result?.snapshot_id !== id ||
+                            !/^[0-9a-f]{64}$/.test(result.sha256 || "")) throw new Error("Snapshot creation not confirmed.");
+                        return "Snapshot " + id + " created and verified.";
+                    });
                 });
                 const rows = snapshots.map(snapshot => {
-                    const sameIncarnation = !cell.created_at || snapshot.cell_created_at === cell.created_at;
+                    const sameIncarnation = Boolean(registered?.created_at) && snapshot.cell_created_at === registered.created_at;
                     return [
                         snapshot.snapshot_id, formatDate(snapshot.created_at), formatBytes(snapshot.disk_bytes),
                         el("code", {}, snapshot.sha256),
                         String((snapshot.workloads || []).length),
                         el("div", { className: "toolbar", "data-cell-name": cell.name, "data-snapshot-id": snapshot.snapshot_id },
                             button("Restore", () => mutate(snapshotPath(cell.name, snapshot.snapshot_id) + "/restore", "POST", undefined,
-                                result => "Restored " + snapshot.snapshot_id + ". Previous disk retained under recovery ID " + result.recovery_id + "."), {
+                                result => {
+                                    if (result?.cell_name !== cell.name || result?.snapshot_id !== snapshot.snapshot_id ||
+                                        result?.restored_sha256 !== snapshot.sha256 || typeof result.recovery_id !== "string") {
+                                        throw new Error("Snapshot restoration not confirmed.");
+                                    }
+                                    return "Restored " + snapshot.snapshot_id + ". Previous disk retained under recovery ID " + result.recovery_id + ".";
+                                }), {
                                 danger: true, disabled: !allowable || !sameIncarnation, action: "restore-snapshot",
                                 confirm: "Restore snapshot " + snapshot.snapshot_id + " to stopped cell " + cell.name + "? The cell's current disk will be replaced; data written after the snapshot is rolled back. A prior-disk recovery copy is retained.",
                                 title: !sameIncarnation ? "Snapshot belongs to another cell incarnation" :
@@ -771,7 +865,7 @@
                             }),
                             button("Delete snapshot", () => mutate(snapshotPath(cell.name, snapshot.snapshot_id), "DELETE", undefined,
                                 "Snapshot " + snapshot.snapshot_id + " deleted."), {
-                                danger: true, disabled: typeof snapshot.snapshot_id !== "string" || !slugPattern.test(snapshot.snapshot_id),
+                                danger: true, disabled: !p.mutable,
                                 action: "delete-snapshot",
                                 confirm: "Permanently delete offline snapshot " + snapshot.snapshot_id + " from cell " + cell.name +
                                     "? Its stored disk copy will be removed and can no longer be restored. This does not delete the cell's active disk, workloads, or any separate prior-disk recovery copy.",
@@ -780,8 +874,9 @@
                     ];
                 });
                 contents.replaceChildren(
-                    allowable ? el("p", { className: "muted" }, "The cell reports stopped. The daemon must still verify offline safety and integrity.") :
-                        el("p", { className: "muted" }, "Stop the cell and all its workloads before creating or restoring a snapshot."),
+                    !registered ? el("p", { className: "muted" }, "No registered cell with this name. Only snapshot inspection and deletion are available.") :
+                        allowable ? el("p", { className: "muted" }, "The cell reports stopped. The daemon must still verify offline safety and integrity.") :
+                        el("p", { className: "muted" }, "Creation and restore require healthy persistence, a fully stopped cell, stopped workloads, no pending deployments and no active publications."),
                     table(["Snapshot", "Created", "Logical disk size", "SHA-256", "Workloads", "Actions"],
                         rows, "No snapshots are recorded for this cell."),
                     el("h3", {}, "Create snapshot"), form);
@@ -789,7 +884,7 @@
                 if (generation !== sequence) return;
                 contents.replaceChildren(el("p", { className: "error", role: "alert" }, errorText(error)));
             } finally {
-                if (generation === sequence) selector.disabled = false;
+                if (generation === sequence) { selector.disabled = false; lookup.disabled = false; find.disabled = false; }
             }
         }
         selector.addEventListener("change", renderCellSnapshots);

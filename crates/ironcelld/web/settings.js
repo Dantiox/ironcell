@@ -15,10 +15,62 @@
   const maxTTL = 2592000;
 
   const txt = (value) => value === null || value === undefined || value === "" ? "—" : String(value);
+  // Translate only display values from the fixed wire schema. Raw values
+  // stay untouched for API requests, filtering and JSON exports.
+  const roleLabels = Object.freeze({ viewer: "Наблюдатель", operator: "Оператор", admin: "Администратор" });
+  const actorLabels = Object.freeze({
+    system: "Система", anonymous: "Анонимный пользователь", "local-unix": "Локальный Unix",
+    "bearer-admin": "Администратор по токену", unknown: "Неизвестно",
+  });
+  const sourceLabels = Object.freeze({ local: "Локальный", unix: "Unix", tcp: "TCP", unknown: "Неизвестно" });
+  const outcomeLabels = Object.freeze({ success: "Успех", denied: "Отказано", failure: "Ошибка" });
+  const detailLabels = Object.freeze({
+    "rate limit exceeded": "Превышено ограничение частоты запросов",
+    "insufficient role": "Недостаточно прав",
+    "missing or invalid bearer token": "Токен доступа отсутствует или недействителен",
+    "previous token invalidated": "Предыдущий токен аннулирован",
+    "maintenance admission freeze": "Допуск заблокирован режимом обслуживания",
+    "details omitted": "Подробности скрыты",
+  });
+  const actionLabels = Object.freeze({
+    "auth.rotate_token": "Смена токена доступа",
+    "auth.credential.issue": "Выпуск токена",
+    "auth.credential.revoke": "Отзыв токена",
+    "cell.create": "Создание ячейки",
+    "cell.delete": "Удаление ячейки",
+    "cell.restore": "Восстановление ячейки",
+    "cell.start": "Запуск ячейки",
+    "cell.stop": "Остановка ячейки",
+    "cell.snapshot.create": "Создание снимка",
+    "cell.snapshot.delete": "Удаление снимка",
+    "cell.snapshot.restore": "Восстановление снимка",
+    "container.delete": "Удаление контейнера",
+    "container.deploy": "Развёртывание контейнера",
+    "container.pending_delete": "Отмена незавершённого развёртывания",
+    "container.reapply": "Повторное применение конфигурации контейнера",
+    "container.stop": "Остановка контейнера",
+    "daemon.start": "Запуск службы",
+    "maintenance.defer_recovery": "Отложенное восстановление",
+    "maintenance.enter": "Включение режима обслуживания",
+    "maintenance.exit": "Выключение режима обслуживания",
+    unknown: "Неизвестное действие",
+  });
+  function localizedLabel(labels, value) {
+    return typeof value === "string" && Object.hasOwn(labels, value) ? labels[value] : txt(value);
+  }
+  function roleLabel(value) { return localizedLabel(roleLabels, value); }
+  function auditAction(value) {
+    // Preserve the original operation code for administrators, even when
+    // the operation has a known Russian display label.
+    return typeof value === "string" && Object.hasOwn(actionLabels, value)
+      ? actionLabels[value] + " (" + value + ")" : txt(value);
+  }
+
+
   function time(value) {
     if (!value) return "—";
     const date = new Date(value);
-    return Number.isNaN(date.getTime()) ? txt(value) : date.toLocaleString();
+    return Number.isNaN(date.getTime()) ? txt(value) : date.toLocaleString("ru-RU");
   }
   function button(label, danger = false) {
     return el("button", { type: "button", className: danger ? "btn danger" : "btn" }, label);
@@ -34,15 +86,15 @@
   function messageFor(error, action, admin = false) {
     if (error?.name === "AbortError") return error.message;
     const status = Number(error && error.status);
-    if (status === 401) return "Authentication expired or invalid. Sign in again.";
+    if (status === 401) return "Сеанс истёк или токен недействителен. Войдите снова.";
     if (status === 403) return admin
-      ? "This operation requires an administrator credential."
-      : "Your credential does not permit this operation.";
-    if (status === 404) return action + ": resource no longer exists. Refresh and retry.";
-    if (status === 409) return action + ": the server rejected the current state or limit. Refresh and retry.";
-    if (status === 503) return action + ": service unavailable or persistence/recovery needs attention.";
-    if (status === 400) return action + ": the server rejected the input.";
-    return action + ": request failed. Check node connectivity and retry.";
+      ? "Для этой операции нужен токен администратора."
+      : "Недостаточно прав для этой операции.";
+    if (status === 404) return action + ": ресурс больше не существует. Обновите данные и повторите попытку.";
+    if (status === 409) return action + ": операция отклонена из-за текущего состояния или ограничения. Обновите данные и повторите попытку.";
+    if (status === 503) return action + ": служба недоступна или требуется проверить сохранение и восстановление состояния.";
+    if (status === 400) return action + ": узел отклонил введённые данные.";
+    return action + ": запрос не выполнен. Проверьте подключение к узлу и повторите попытку.";
   }
   function uncertainMutation(error) {
     return error?.status === 0 || error?.status >= 500 || (error?.status >= 200 && error?.status < 300);
@@ -65,7 +117,7 @@
     if (!record || typeof record.id !== "string" ||
         !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(record.id) ||
         typeof record.label !== "string" || !["viewer", "operator", "admin"].includes(record.role)) {
-      throw new Error("invalid credential metadata");
+      throw new Error("недопустимые метаданные токена");
     }
     return {
       id: record.id, label: record.label, role: record.role,
@@ -82,7 +134,7 @@
   // Allocation is a logical persisted reservation, never a measurement of
   // physical CPU, memory, or disk utilization. Reject imprecise JS numbers
   // instead of displaying rounded u64 quota values as exact counts.
-  const operationalNumber = new Intl.NumberFormat();
+  const operationalNumber = new Intl.NumberFormat("ru-RU");
   const validCount = (value) => Number.isSafeInteger(value) && value >= 0;
   const count = (value) => validCount(value) ? operationalNumber.format(value) : "—";
 
@@ -90,28 +142,28 @@
     const used = pair?.used;
     const limit = pair?.limit;
     const valid = validCount(used) && validCount(limit);
-    let status = "unknown", labelText = "Unknown", kind = "warning";
-    let balance = "The node did not report an exact allocation and quota.";
+    let status = "unknown", labelText = "Неизвестно", kind = "warning";
+    let balance = "Узел не предоставил точные данные о резервировании и квоте.";
     const suffix = unit ? " " + unit : "";
     if (valid) {
       if (used > limit) {
         status = "over";
-        labelText = "Over limit";
+        labelText = "Квота превышена";
         kind = "danger";
-        balance = "Exceeds quota by " + count(used - limit) + suffix + ".";
+        balance = "Превышение квоты: " + count(used - limit) + suffix + ".";
       } else if (limit === 0) {
         status = "zero";
-        labelText = "Zero capacity";
-        balance = "Configuration permits no allocation in this dimension.";
+        labelText = "Нулевая квота";
+        balance = "Конфигурация не разрешает резервирование этого ресурса.";
       } else if (used === limit) {
         status = "full";
-        labelText = "At limit";
-        balance = "No reservation headroom remains.";
+        labelText = "Квота исчерпана";
+        balance = "Не осталось ресурсов, доступных для резервирования.";
       } else {
         status = "available";
-        labelText = "Within quota";
+        labelText = "В пределах квоты";
         kind = "success";
-        balance = count(limit - used) + suffix + " remaining under the configured quota.";
+        balance = count(limit - used) + suffix + " доступно в пределах установленной квоты.";
       }
     }
     const panel = el("article", {
@@ -120,9 +172,9 @@
       el("div", { className: "quota-heading" }, el("h3", {}, label),
         el("span", { className: "badge " + kind }, labelText)),
       el("div", { className: "quota-values" },
-        el("div", {}, el("span", { className: "muted mono quota-caption" }, "Reserved"),
+        el("div", {}, el("span", { className: "muted mono quota-caption" }, "Зарезервировано"),
           el("strong", { "data-value": "used" }, count(used) + (validCount(used) ? suffix : ""))),
-        el("div", {}, el("span", { className: "muted mono quota-caption" }, "Configured quota"),
+        el("div", {}, el("span", { className: "muted mono quota-caption" }, "Установленная квота"),
           el("strong", { "data-value": "limit" }, count(limit) + (validCount(limit) ? suffix : "")))),
       el("p", { className: "muted quota-balance" }, balance));
     return panel;
@@ -142,61 +194,62 @@
     const days = Math.floor(seconds / 86400);
     const hours = Math.floor(seconds / 3600) % 24;
     const minutes = Math.floor(seconds / 60) % 60;
-    if (days) return days + "d " + hours + "h " + minutes + "m";
-    if (hours) return hours + "h " + minutes + "m";
-    if (minutes) return minutes + "m " + seconds % 60 + "s";
-    return seconds + "s";
+    if (days) return days + " д " + hours + " ч " + minutes + " мин";
+    if (hours) return hours + " ч " + minutes + " мин";
+    if (minutes) return minutes + " мин " + seconds % 60 + " с";
+    return seconds + " с";
   }
 
   function runtimeState(id, label, value, yes, no, whenTrue, whenFalse) {
-    const state = value === true ? yes : value === false ? no : "Unknown";
+    const state = value === true ? yes : value === false ? no : "Неизвестно";
     const kind = value === true ? whenTrue : value === false ? whenFalse : "warning";
     return el("div", {}, el("dt", {}, label), el("dd", {},
       el("span", { id, className: "badge " + kind }, state)));
   }
 
+  const measuredNumber = new Intl.NumberFormat("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   function measuredValue(value, unit, scale = 1) {
     return typeof value === "number" && Number.isFinite(value) && value >= 0
       && (scale === 1 || Number.isSafeInteger(value))
-      ? (value / scale).toFixed(2) + (unit ? " " + unit : "") : "Unknown";
+      ? measuredNumber.format(value / scale) + (unit ? " " + unit : "") : "Неизвестно";
   }
 
   function measuredHost(host) {
-    const panel = card("Measured Linux host", "Kernel load averages and memory availability, plus the filesystem containing IronCell state. Values are host-wide, not per-cell measurements; unavailable samples are shown as Unknown.");
+    const panel = card("Измерения хоста Linux", "Средняя нагрузка ядра, доступная память и файловая система с состоянием IronCell. Это показатели всего хоста, а не отдельных ячеек. Недоступные данные помечены как неизвестные.");
     panel.id = "metrics-host";
     panel.append(el("dl", { className: "operation-counts" },
       ...[
-        ["load_1m", "Load (1 minute)", "", 1],
-        ["load_5m", "Load (5 minutes)", "", 1],
-        ["load_15m", "Load (15 minutes)", "", 1],
-        ["memory_total_bytes", "Memory total", "GiB", 1073741824],
-        ["memory_available_bytes", "Memory available", "GiB", 1073741824],
-        ["state_filesystem_total_bytes", "State filesystem total", "GiB", 1073741824],
-        ["state_filesystem_available_bytes", "State filesystem available", "GiB", 1073741824],
+        ["load_1m", "Нагрузка (1 минута)", "", 1],
+        ["load_5m", "Нагрузка (5 минут)", "", 1],
+        ["load_15m", "Нагрузка (15 минут)", "", 1],
+        ["memory_total_bytes", "Всего памяти", "ГиБ", 1073741824],
+        ["memory_available_bytes", "Доступно памяти", "ГиБ", 1073741824],
+        ["state_filesystem_total_bytes", "Всего места на ФС состояния", "ГиБ", 1073741824],
+        ["state_filesystem_available_bytes", "Доступно места на ФС состояния", "ГиБ", 1073741824],
       ].map(([key, label, unit, scale]) => el("div", {},
         el("dt", {}, label), el("dd", { "data-host-metric": key }, measuredValue(host?.[key], unit, scale))))));
     return panel;
   }
 
   function requestTelemetry(source) {
-    const panel = card("Management API requests",
-      "Aggregate completed responses, cancellations and latency since daemon start. Includes authenticated API denials and scrape traffic; not end-to-end VM boot/deploy timing.");
+    const panel = card("Запросы к API управления",
+      "Сводка ответов, отменённых запросов и задержек с момента запуска службы. Включает отказы API и запросы мониторинга; не отражает полное время запуска виртуальных машин или развёртывания.");
     panel.id = "metrics-api-requests";
     if (!source || typeof source !== "object" || Array.isArray(source)) {
-      panel.append(el("p", { className: "muted", id: "metrics-api-unavailable" }, "API request telemetry unavailable on this node."));
+      panel.append(el("p", { className: "muted", id: "metrics-api-unavailable" }, "На этом узле нет телеметрии запросов API."));
       return panel;
     }
     const fields = [
-      ["started", "Started", source.started],
-      ["completed", "Completed", source.completed],
-      ["aborted", "Aborted", source.aborted],
-      ["in_flight", "In flight", source.in_flight],
-      ["success", "2xx responses", source.responses?.success],
-      ["client_error", "4xx responses", source.responses?.client_error],
-      ["server_error", "5xx responses", source.responses?.server_error],
-      ["unauthorized", "401 responses", source.selected_status?.unauthorized],
-      ["forbidden", "403 responses", source.selected_status?.forbidden],
-      ["rate_limited", "429 responses", source.selected_status?.rate_limited],
+      ["started", "Начато", source.started],
+      ["completed", "Завершено", source.completed],
+      ["aborted", "Прервано", source.aborted],
+      ["in_flight", "В обработке", source.in_flight],
+      ["success", "Ответы 2xx", source.responses?.success],
+      ["client_error", "Ответы 4xx", source.responses?.client_error],
+      ["server_error", "Ответы 5xx", source.responses?.server_error],
+      ["unauthorized", "Ответы 401", source.selected_status?.unauthorized],
+      ["forbidden", "Ответы 403", source.selected_status?.forbidden],
+      ["rate_limited", "Ответы 429", source.selected_status?.rate_limited],
     ];
     panel.append(el("dl", { className: "operation-counts" },
       ...fields.map(([key, label, value]) => el("div", {},
@@ -215,85 +268,160 @@
       lastCount = bucket.count;
     }
     function bucketBound(fraction) {
-      if (!valid || latencyEmpty()) return "Unknown";
+      if (!valid || latencyEmpty()) return "Неизвестно";
       const rank = Math.ceil(latency.count * fraction);
       const bucket = latency.buckets.find(item => item.count >= rank);
-      return bucket ? "≤ " + (bucket.le_seconds * 1000).toLocaleString() + " ms"
-        : "> " + (previous * 1000).toLocaleString() + " ms";
+      return bucket ? "≤ " + (bucket.le_seconds * 1000).toLocaleString("ru-RU") + " мс"
+        : "> " + (previous * 1000).toLocaleString("ru-RU") + " мс";
     }
     function latencyEmpty() { return latency.count === 0; }
     const mean = valid && !latencyEmpty()
-      ? measuredValue((latency.sum_seconds / latency.count) * 1000, "ms") : "Unknown";
+      ? measuredValue((latency.sum_seconds / latency.count) * 1000, "мс") : "Неизвестно";
     panel.append(el("p", { className: "muted" },
-      "Percentile values are cumulative histogram bucket bounds, not exact measured quantiles."),
+      "Процентили показаны как границы интервалов накопительной гистограммы, а не точные измеренные квантили."),
       el("dl", { className: "operation-counts" },
-        el("div", {}, el("dt", {}, "Mean"), el("dd", { "data-api-latency": "mean" }, mean)),
-        el("div", {}, el("dt", {}, "p50 bound"), el("dd", { "data-api-latency": "p50" }, bucketBound(.50))),
-        el("div", {}, el("dt", {}, "p95 bound"), el("dd", { "data-api-latency": "p95" }, bucketBound(.95))),
-        el("div", {}, el("dt", {}, "p99 bound"), el("dd", { "data-api-latency": "p99" }, bucketBound(.99)))));
+        el("div", {}, el("dt", {}, "Среднее"), el("dd", { "data-api-latency": "mean" }, mean)),
+        el("div", {}, el("dt", {}, "Граница p50"), el("dd", { "data-api-latency": "p50" }, bucketBound(.50))),
+        el("div", {}, el("dt", {}, "Граница p95"), el("dd", { "data-api-latency": "p95" }, bucketBound(.95))),
+        el("div", {}, el("dt", {}, "Граница p99"), el("dd", { "data-api-latency": "p99" }, bucketBound(.99)))));
     return panel;
   }
 
-  view("metrics", "Capacity and metrics", "Inspect logical allocations, measured host resources, inventory states, and daemon health.", async (container) => {
+  view("metrics", "Ресурсы и метрики", "Логическое резервирование, измеряемые ресурсы хоста, состояние объектов и службы.", async (container) => {
     const metrics = await api("/v1/metrics");
     if (!metrics || typeof metrics !== "object" || Array.isArray(metrics)) {
-      container.replaceChildren(card("Capacity unavailable", "The node did not return a metrics object. Refresh and retry."));
+      container.replaceChildren(card("Данные о ресурсах недоступны", "Узел не вернул данные метрик. Обновите раздел и повторите попытку."));
       return;
     }
     const allocation = metrics.allocation;
     const allocationPanel = el("section", { className: "stack", id: "metrics-allocation" },
       el("section", { className: "card stack" },
-        el("h2", {}, "Logical allocation vs configured quotas"),
+        el("h2", {}, "Логическое резервирование и квоты"),
         el("p", { className: "muted" },
-          "Reservations include persisted stopped, degraded, and starting cells until confirmed deletion. These are admission-control limits, not measured physical CPU, RAM, or disk utilization.")),
+          "Резервирование учитывает сохранённые остановленные, неисправные и запускающиеся ячейки до подтверждённого удаления. Это квоты допуска, а не измерения физической загрузки CPU, ОЗУ или диска.")),
       el("div", { className: "grid cols-2" },
-        quota("cells", "MicroVM cells", "", allocation?.cells),
-        quota("vcpus", "Virtual CPUs", "vCPU", allocation?.vcpus),
-        quota("memory_mib", "Guest memory", "MiB", allocation?.memory_mib),
-        quota("disk_gib", "Logical virtual disk", "GiB", allocation?.disk_gib)));
-    const runtime = card("Admission and persistence", "State reported by the management API.");
+        quota("cells", "Ячейки microVM", "", allocation?.cells),
+        quota("vcpus", "Виртуальные CPU", "vCPU", allocation?.vcpus),
+        quota("memory_mib", "Память гостевых систем", "МиБ", allocation?.memory_mib),
+        quota("disk_gib", "Логический объём виртуальных дисков", "ГиБ", allocation?.disk_gib)));
+    const runtime = card("Допуск и сохранение состояния", "Состояние по данным API управления.");
     runtime.id = "metrics-runtime";
     runtime.append(el("dl", { className: "operation-counts" },
-      el("div", {}, el("dt", {}, "Daemon uptime"), el("dd", { id: "metrics-uptime" }, runtimeUptime(metrics.uptime_secs))),
-      runtimeState("metrics-persistence", "Persistent state", metrics.persistence_healthy, "Healthy", "Unhealthy", "success", "danger"),
-      runtimeState("metrics-maintenance", "Maintenance", metrics.maintenance_enabled, "Admission frozen", "Admission open", "warning", "success")));
-    const cells = countGroup("metrics-cells", "Cell inventory", metrics.cells, [
-      ["total", "Total"], ["running", "Running"], ["stopped", "Stopped"],
-      ["degraded", "Degraded"], ["starting", "Starting"], ["other", "Other"],
+      el("div", {}, el("dt", {}, "Время работы службы"), el("dd", { id: "metrics-uptime" }, runtimeUptime(metrics.uptime_secs))),
+      runtimeState("metrics-persistence", "Сохранённое состояние", metrics.persistence_healthy, "Исправно", "Неисправно", "success", "danger"),
+      runtimeState("metrics-maintenance", "Обслуживание", metrics.maintenance_enabled, "Допуск заморожен", "Допуск открыт", "warning", "success")));
+    const cells = countGroup("metrics-cells", "Ячейки", metrics.cells, [
+      ["total", "Всего"], ["running", "Запущено"], ["stopped", "Остановлено"],
+      ["degraded", "Неисправно"], ["starting", "Запускается"], ["other", "Другие"],
     ]);
-    const workloads = countGroup("metrics-containers", "Container inventory", metrics.containers, [
-      ["total", "Total"], ["running", "Running"], ["stopped", "Stopped"], ["other", "Other"],
+    const workloads = countGroup("metrics-containers", "Контейнеры", metrics.containers, [
+      ["total", "Всего"], ["running", "Запущено"], ["stopped", "Остановлено"], ["other", "Другие"],
     ]);
-    const ports = countGroup("metrics-ports", "Port publication", metrics.ports, [
-      ["total", "Recorded"], ["active", "Active"],
+    const ports = countGroup("metrics-ports", "Опубликованные порты", metrics.ports, [
+      ["total", "Зарегистрировано"], ["active", "Активно"],
     ]);
     container.replaceChildren(allocationPanel, measuredHost(metrics.host), requestTelemetry(metrics.api_requests), runtime, el("div", { className: "grid cols-3" }, cells, workloads, ports));
   });
 
   const diagnosticStates = Object.freeze({
-    pass: { label: "Pass", kind: "success", action: "No action reported by this check." },
-    warn: { label: "Warning", kind: "warning", action: "Review this condition before admitting workloads." },
-    fail: { label: "Fail", kind: "danger", action: "Resolve this condition, then refresh diagnostics." },
-    unknown: { label: "Unknown", kind: "warning", action: "The node could not verify this condition. Investigate before relying on it." },
+    pass: { label: "Пройдено", kind: "success", action: "Проверка не указала необходимых действий." },
+    warn: { label: "Предупреждение", kind: "warning", action: "Проверьте это состояние перед допуском нагрузок." },
+    fail: { label: "Ошибка", kind: "danger", action: "Устраните проблему и обновите диагностику." },
+    unknown: { label: "Неизвестно", kind: "warning", action: "Узел не смог проверить это состояние. Разберитесь в причине, прежде чем полагаться на него." },
   });
   const diagnosticLabels = Object.freeze({
     kvm: "KVM",
     cloud_hypervisor: "Cloud Hypervisor",
-    guest_kernel: "Guest kernel",
-    guest_rootfs: "Guest root filesystem",
-    guest_asset_policy: "Guest asset integrity",
-    firmware: "Guest firmware",
+    guest_kernel: "Ядро гостевой системы",
+    guest_rootfs: "Корневая ФС гостевой системы",
+    guest_asset_policy: "Целостность гостевых компонентов",
+    firmware: "Прошивка гостевой системы",
     nftables: "nftables",
-    qemu_absence: "Forbidden QEMU binaries absent",
-    default_disk: "Guest disk configuration",
-    state_filesystem: "State filesystem",
-    selinux: "SELinux enforcement",
+    qemu_absence: "Отсутствие запрещённых файлов QEMU",
+    default_disk: "Конфигурация гостевого диска",
+    state_filesystem: "Файловая система состояния",
+    selinux: "Принудительный режим SELinux",
     bootc: "Bootc",
-    artifact_signature: "Artifact signature",
-    logical_capacity: "Logical capacity",
-    persistence: "Persistence",
-    maintenance: "Maintenance",
+    artifact_signature: "Подпись артефакта",
+    logical_capacity: "Логические ресурсы",
+    persistence: "Сохранение состояния",
+    maintenance: "Обслуживание",
   });
+
+  // The daemon emits fixed explanatory English strings. Translate known
+  // messages and the two bounded numeric formats; preserve unknown future
+  // server text as data rather than guessing its meaning.
+  const diagnosticSummaries = Object.freeze({
+    "KVM device opened and API version 12 confirmed; no VM was created": "Устройство KVM открыто, подтверждена версия API 12. Виртуальная машина не создавалась.",
+    "KVM device not found": "Устройство KVM не найдено.",
+    "KVM device is unusable, inaccessible or has an unsupported API version": "Устройство KVM непригодно, недоступно или использует неподдерживаемую версию API.",
+    "KVM availability could not be established": "Не удалось определить доступность KVM.",
+    "Cloud Hypervisor executable is present; not executed": "Исполняемый файл Cloud Hypervisor присутствует; запуск не выполнялся.",
+    "Guest kernel is a nonempty readable file": "Ядро гостевой системы — непустой доступный для чтения файл.",
+    "Guest root filesystem is a nonempty readable file": "Корневая ФС гостевой системы — непустой доступный для чтения файл.",
+    "Current packaged guest bundle passed the VM spawn integrity and supported-build policy; not a signature check": "Текущий комплект гостевых компонентов прошёл проверку целостности и поддерживаемой сборки для запуска ВМ. Подпись не проверялась.",
+    "Packaged guest bundle is missing, invalid, or rejected by the integrity policy; restore and verify the supported guest bundle": "Комплект гостевых компонентов отсутствует, недействителен или отклонён политикой целостности. Восстановите и проверьте поддерживаемый комплект.",
+    "Guest evidence has not yet been fully verified for the current bundle; spawn performs bounded verification before boot": "Данные о текущем комплекте гостевых компонентов ещё не полностью проверены. Перед загрузкой выполняется ограниченная проверка.",
+    "Firmware file is readable; direct kernel boot does not require it": "Файл прошивки доступен для чтения. Для прямой загрузки ядра он не нужен.",
+    "nft executable is available; live firewall policy was not tested": "Исполняемый файл nft доступен; действующая политика межсетевого экрана не тестировалась.",
+    "A prohibited named QEMU artifact was found in the daemon PATH": "В PATH службы обнаружен запрещённый артефакт QEMU.",
+    "No named QEMU artifacts found in the inspected absolute PATH entries; not a full package audit": "В проверенных абсолютных путях PATH не обнаружены артефакты QEMU. Полный аудит пакетов не проводился.",
+    "QEMU absence could not be established from the bounded PATH scan": "Ограниченная проверка PATH не подтвердила отсутствие QEMU.",
+    "Default logical guest disk allocation is invalid": "Некорректный логический размер гостевого диска по умолчанию.",
+    "Default logical guest disk is smaller than the base filesystem image": "Логический размер гостевого диска по умолчанию меньше базового образа файловой системы.",
+    "Default logical guest disk can contain the base image; physical allocation is checked separately": "Логический размер гостевого диска по умолчанию достаточен для базового образа. Физическое резервирование проверяется отдельно.",
+    "Default disk compatibility with the base image is not established": "Совместимость диска по умолчанию с базовым образом не подтверждена.",
+    "State filesystem is read-only": "Файловая система состояния доступна только для чтения.",
+    "State filesystem location is not a directory": "Путь к файловой системе состояния не является каталогом.",
+    "Default disk plus headroom threshold cannot be established": "Не удалось определить требуемое место для диска по умолчанию с резервом.",
+    "Available state filesystem bytes could not be measured": "Не удалось измерить доступное место на файловой системе состояния.",
+    "SELinux reports enforcing; individual policy rules were not audited": "SELinux работает в принудительном режиме. Отдельные правила политики не проверялись.",
+    "SELinux reports permissive, not enforcing": "SELinux работает в разрешительном, а не принудительном режиме.",
+    "SELinux enforcement could not be confirmed": "Не удалось подтвердить принудительный режим SELinux.",
+    "bootc executable found; upgrade readiness was not tested": "Исполняемый файл bootc найден. Готовность к обновлению не тестировалась.",
+    "Image signatures, boot trust and guest asset integrity are not verified by this preflight": "Эта предпусковая проверка не подтверждает подписи образов, доверенную загрузку и целостность гостевых компонентов.",
+    "Logical capacity exceeds configured limits": "Логическое резервирование превышает установленные квоты",
+    "At a logical allocation limit; new-cell admission may be denied": "Достигнута квота логического резервирования; допуск новой ячейки может быть отклонён",
+    "Logical reservations are below configured limits": "Логическое резервирование ниже установленных квот",
+    "Persisted logical reservations are invalid or cannot be represented": "Сохранённые логические резервирования недействительны или не могут быть представлены.",
+    "Logical reservations could not be checked within the preflight bound": "Не удалось проверить логические резервирования в пределах предпусковой проверки.",
+    "Durable-state failure latched; mutations disabled until operator recovery": "Зафиксирован сбой сохранения состояния. Изменения заблокированы до восстановления оператором.",
+    "No durable-state failure latched; no test write performed": "Сбоев сохранения состояния не зафиксировано. Пробная запись не выполнялась.",
+    "Maintenance admission freeze enabled": "Допуск нагрузок заблокирован режимом обслуживания.",
+    "Maintenance admission freeze disabled": "Допуск нагрузок не заблокирован режимом обслуживания.",
+    "Maintenance status temporarily unavailable": "Состояние обслуживания временно недоступно.",
+  });
+  const diagnosticFiles = Object.freeze({
+    "Cloud Hypervisor executable": "исполняемый файл Cloud Hypervisor",
+    "Guest kernel": "ядро гостевой системы",
+    "Guest root filesystem": "корневая ФС гостевой системы",
+    "Optional firmware": "необязательная прошивка",
+    "nft executable": "исполняемый файл nft",
+    "bootc executable": "исполняемый файл bootc",
+  });
+  function localizedDiagnosticSummary(value) {
+    if (typeof value !== "string" || !value.trim()) return "Дополнительные сведения не предоставлены.";
+    const text = value.slice(0, 1000);
+    if (Object.hasOwn(diagnosticSummaries, text)) return diagnosticSummaries[text];
+    const file = text.match(/^(Cloud Hypervisor executable|Guest kernel|Guest root filesystem|Optional firmware|nft executable|bootc executable) (not found|is not usable by the daemon|could not be verified)$/);
+    if (file) {
+      const prefix = file[2] === "not found" ? "Не обнаружено" : file[2] === "is not usable by the daemon"
+        ? "Недоступно для службы" : "Не удалось проверить";
+      return prefix + ": " + diagnosticFiles[file[1]] + ".";
+    }
+    const space = text.match(/^(\d{1,20}) bytes available; conservative floor (\d{1,20}) bytes \(one default logical disk plus 1 GiB\)\. Not a reservation or write test\.$/);
+    if (space) {
+      return "Доступно " + space[1] + " байт; консервативный порог " + space[2] +
+        " байт (один логический диск по умолчанию и 1 ГиБ резерва). Это не резервирование и не пробная запись.";
+    }
+    const logical = text.match(/^(Logical capacity exceeds configured limits|At a logical allocation limit; new-cell admission may be denied|Logical reservations are below configured limits); (\d{1,20}) of (\d{1,20}) GiB reserved\. Includes stopped cells; not physical usage or a placement guarantee\.$/);
+    if (logical) {
+      return diagnosticSummaries[logical[1]] + "; зарезервировано " + logical[2] + " из " + logical[3] +
+        " ГиБ. Учитываются остановленные ячейки; это не физическое использование диска и не гарантия размещения.";
+    }
+    return text;
+  }
+
 
   function diagnosticRow(check, index) {
     const id = typeof check?.id === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,80}$/.test(check.id)
@@ -301,15 +429,15 @@
     const state = typeof check?.status === "string" && Object.hasOwn(diagnosticStates, check.status)
       ? check.status : "unknown";
     const appearance = diagnosticStates[state];
-    const label = Object.hasOwn(diagnosticLabels, id) ? diagnosticLabels[id] : id.replace(/[._-]/g, " ");
-    const summary = typeof check?.summary === "string" && check.summary.trim()
-      ? check.summary.slice(0, 1000) : "No additional summary was reported.";
+    const label = Object.hasOwn(diagnosticLabels, id) ? diagnosticLabels[id] : "Неизвестная проверка";
+    const summary = localizedDiagnosticSummary(check?.summary);
     return el("tr", { "data-check-id": id, "data-status": state },
       el("td", {}, el("strong", {}, label), el("div", { className: "muted mono" }, id)),
       el("td", {}, el("span", { className: "badge " + appearance.kind }, appearance.label)),
       el("td", {}, el("p", {}, summary), el("p", { className: "muted" }, appearance.action)));
   }
 
+  // Canonical exported schema values; do not localize JSON artifact fields.
   const supportOmissions = Object.freeze([
     "node and workload identifiers, addresses, ports and paths",
     "credentials, tokens, certificates and keys",
@@ -323,11 +451,11 @@
     // free-form diagnostics summaries, future fields, resource names or logs.
     // Reject malformed numeric values rather than encoding them as fake zeros.
     function integer(value) {
-      if (!validCount(value)) throw new Error("invalid support counter");
+      if (!validCount(value)) throw new Error("недопустимый счётчик отчёта");
       return value;
     }
     function boolean(value) {
-      if (typeof value !== "boolean") throw new Error("invalid support flag");
+      if (typeof value !== "boolean") throw new Error("недопустимый флаг отчёта");
       return value;
     }
     const group = (value, fields) => Object.fromEntries(fields.map(key => [key, integer(value?.[key])]));
@@ -336,10 +464,10 @@
     function telemetry(value, preciseInteger) {
       if (value === undefined || value === null) return null;
       if (preciseInteger) return integer(value);
-      if (typeof value !== "number" || !Number.isFinite(value) || value < 0) throw new Error("invalid support sample");
+      if (typeof value !== "number" || !Number.isFinite(value) || value < 0) throw new Error("недопустимое измерение отчёта");
       return value;
     }
-    if (metrics?.host !== undefined && (!metrics.host || typeof metrics.host !== "object" || Array.isArray(metrics.host))) throw new Error("invalid host telemetry");
+    if (metrics?.host !== undefined && (!metrics.host || typeof metrics.host !== "object" || Array.isArray(metrics.host))) throw new Error("недопустимая телеметрия хоста");
     const host = Object.fromEntries([
       ["load_1m", false], ["load_5m", false], ["load_15m", false],
       ["memory_total_bytes", true], ["memory_available_bytes", true],
@@ -348,12 +476,12 @@
     const known = Object.keys(diagnosticLabels);
     const statuses = new Map();
     if (!Array.isArray(diagnostics?.checks) || diagnostics.checks.length > 128) {
-      throw new Error("invalid diagnostics response");
+      throw new Error("недопустимый ответ диагностики");
     }
     for (const check of diagnostics.checks) {
       if (!check || !known.includes(check.id)) continue;
-      if (statuses.has(check.id)) throw new Error("duplicate known diagnostic");
-      if (!Object.hasOwn(diagnosticStates, check.status)) throw new Error("invalid diagnostic status");
+      if (statuses.has(check.id)) throw new Error("повторяющаяся проверка диагностики");
+      if (!Object.hasOwn(diagnosticStates, check.status)) throw new Error("недопустимый статус диагностики");
       statuses.set(check.id, check.status);
     }
     return {
@@ -378,15 +506,15 @@
   }
 
   function supportPanel() {
-    const panel = card("Redacted support report",
-      "Prepare a small JSON report containing only allowlisted aggregate metrics and preflight status codes. No logs, credentials, resource identities, addresses or configured paths are saved. Review the report before sharing it.");
+    const panel = card("Обезличенный отчёт поддержки",
+      "Подготовьте небольшой отчёт JSON только с разрешёнными сводными метриками и кодами предпусковых проверок. Журналы, токены, имена ресурсов, адреса и пути конфигурации не сохраняются. Проверьте отчёт перед передачей.");
     panel.id = "support-bundle";
-    const prepare = button("Prepare report");
+    const prepare = button("Подготовить отчёт");
     prepare.id = "support-prepare";
-    const download = button("Download support JSON");
+    const download = button("Скачать отчёт JSON");
     download.id = "support-download";
     download.disabled = true;
-    const status = el("p", { className: "muted", "aria-live": "polite", id: "support-status", "data-status": "idle" }, "No report prepared.");
+    const status = el("p", { className: "muted", "aria-live": "polite", id: "support-status", "data-status": "idle" }, "Отчёт ещё не подготовлен.");
     let report = null;
     panel.append(el("div", { className: "toolbar" }, prepare, download), status);
     prepare.addEventListener("click", async () => {
@@ -395,23 +523,23 @@
       download.disabled = true;
       report = null;
       status.dataset.status = "loading";
-      status.textContent = "Reading node metrics and preflight…";
+      status.textContent = "Получение метрик и предпусковых проверок…";
       try {
         const metrics = await api("/v1/metrics", { responseLimit: 32768 });
         const diagnostics = await api("/v1/diagnostics", { responseLimit: 32768 });
         if (!panel.isConnected) return;
         const candidate = supportReport(metrics, diagnostics);
         if (new TextEncoder().encode(JSON.stringify(candidate, null, 2) + "\n").byteLength > 16384) {
-          throw new Error("support report too large");
+          throw new Error("слишком большой отчёт поддержки");
         }
         report = candidate;
         status.dataset.status = "ready";
-        status.textContent = "Report prepared at " + report.captured_at_utc + ". Review before sharing.";
+        status.textContent = "Отчёт подготовлен: " + report.captured_at_utc + ". Проверьте его перед передачей.";
         download.disabled = false;
       } catch (error) {
         if (panel.isConnected) {
           status.dataset.status = "error";
-          status.textContent = messageFor(error, "Support report");
+          status.textContent = messageFor(error, "Отчёт поддержки");
         }
       } finally {
         prepare.disabled = false;
@@ -428,7 +556,7 @@
         panel.append(link);
         try { link.click(); } finally { link.remove(); }
       } catch (_error) {
-        notify("Download failed. Retry or use the authenticated CLI support-bundle command.", "error");
+        notify("Не удалось скачать отчёт. Повторите попытку или воспользуйтесь командой support-bundle в CLI с аутентификацией.", "error");
       } finally {
         if (url) setTimeout(() => URL.revokeObjectURL(url), 1000);
       }
@@ -436,48 +564,48 @@
     return panel;
   }
 
-  view("diagnostics", "Diagnostics", "Read node workload readiness and individual preflight checks.", async (container) => {
+  view("diagnostics", "Диагностика", "Готовность узла к запуску нагрузок и результаты отдельных проверок.", async (container) => {
     const diagnostic = await api("/v1/diagnostics");
     const checks = Array.isArray(diagnostic?.checks) ? diagnostic.checks : [];
     const readiness = diagnostic?.ready_for_workloads;
     const ready = readiness === true && checks.length > 0;
     const knownNotReady = readiness === false;
-    const title = ready ? "Reported ready for workloads" : knownNotReady ? "Not ready for workloads" : "Readiness unknown";
+    const title = ready ? "Готов к нагрузкам по отчёту" : knownNotReady ? "Не готов к нагрузкам" : "Готовность неизвестна";
     const kind = ready ? "success" : knownNotReady ? "danger" : "warning";
-    const summary = card("Node workload readiness",
-      "Read-only preflight results from this node. They are not an upgrade certification, a workload deployment test, or a substitute for server-side admission checks.");
+    const summary = card("Готовность узла к нагрузкам",
+      "Результаты предпусковых проверок узла в режиме чтения. Они не подтверждают готовность к обновлению или успешное развёртывание нагрузки и не заменяют проверки допуска на сервере.");
     summary.id = "diagnostics-readiness";
     summary.append(el("div", { className: "toolbar" }, el("span", {
       className: "badge " + kind, "data-ready": ready ? "true" : knownNotReady ? "false" : "unknown",
     }, title)));
-    const panel = card("Preflight checks", "Inspect each reported check. Fix failed conditions and review warnings before relying on the node.");
+    const panel = card("Предпусковые проверки", "Изучите результаты всех проверок. Устраните ошибки и проверьте предупреждения, прежде чем использовать узел.");
     panel.id = "diagnostics-checks";
     if (checks.length === 0) {
-      panel.append(el("p", { className: "empty" }, "No detailed preflight checks were returned."));
+      panel.append(el("p", { className: "empty" }, "Узел не вернул подробные результаты проверок."));
     } else {
-      const { wrapper, body } = table(["Check", "Status", "Summary and next step"]);
+      const { wrapper, body } = table(["Проверка", "Статус", "Результат и дальнейшие действия"]);
       body.append(...checks.map(diagnosticRow));
       panel.append(wrapper);
     }
     container.replaceChildren(summary, panel, supportPanel());
   });
 
-  view("maintenance", "Maintenance", "Inspect or control the durable node admission freeze.", async (container) => {
-    const loading = card("Maintenance", "Loading node maintenance status…");
+  view("maintenance", "Обслуживание", "Просмотр и управление сохраняемым режимом блокировки допуска нагрузок.", async (container) => {
+    const loading = card("Обслуживание", "Загрузка состояния обслуживания узла…");
     container.replaceChildren(loading);
     let status;
     try {
       status = await api(maintenancePath);
     } catch (error) {
-      if (loading.parentNode === container) errorCard(container, error, "Maintenance status");
+      if (loading.parentNode === container) errorCard(container, error, "Состояние обслуживания");
       return;
     }
     if (loading.parentNode !== container) return;
-    const panel = card("Admission freeze", "Maintenance prevents new workload admission; entering it does not stop healthy workloads.");
+    const panel = card("Блокировка допуска нагрузок", "Режим обслуживания блокирует допуск новых нагрузок, не останавливая исправные работающие нагрузки.");
     panel.id = "maintenance-panel";
     if (!status || typeof status.enabled !== "boolean" ||
         typeof status.persistence_healthy !== "boolean" || typeof status.recovery_deferred !== "boolean") {
-      container.replaceChildren(card("Maintenance status unavailable", "The response did not establish whether admission is frozen. No change controls are available."));
+      container.replaceChildren(card("Состояние обслуживания недоступно", "Ответ не позволяет определить, заблокирован ли допуск. Изменение режима недоступно."));
       return;
     }
     const enabled = status.enabled;
@@ -485,22 +613,22 @@
     const deferred = status.recovery_deferred;
     panel.append(
       el("div", { className: "grid" },
-        el("div", {}, el("h3", {}, "Admission"), badge(enabled ? "Frozen" : "Open")),
-        el("div", {}, el("h3", {}, "Persistence"), badge(healthy ? "Healthy" : "Unhealthy")),
-        el("div", {}, el("h3", {}, "Startup recovery"), badge(deferred ? "Deferred" : "Not deferred"))),
-      el("p", { className: "muted" }, "Last changed: " + time(status.changed_at) + " · " + txt(status.changed_by)));
+        el("div", {}, el("h3", {}, "Допуск нагрузок"), badge(enabled ? "Заморожен" : "Открыт")),
+        el("div", {}, el("h3", {}, "Сохранение состояния"), badge(healthy ? "Исправно" : "Неисправно")),
+        el("div", {}, el("h3", {}, "Восстановление при запуске"), badge(deferred ? "Отложено" : "Не отложено"))),
+      el("p", { className: "muted" }, "Последнее изменение: " + time(status.changed_at) + " · " + localizedLabel(actorLabels, status.changed_by)));
     if (!healthy) {
-      panel.append(el("p", {}, "Changes are disabled because persistent state is unhealthy. Reconcile the node before retrying."));
+      panel.append(el("p", {}, "Изменения заблокированы из-за неисправности хранилища состояния. Согласуйте состояние узла перед повторной попыткой."));
     }
     if (deferred) {
-      panel.append(el("p", {}, "Startup recovery was deferred by maintenance. Disabling maintenance can trigger restoration of desired workloads."));
+      panel.append(el("p", {}, "Восстановление при запуске было отложено из-за обслуживания. Выключение режима может запустить восстановление запланированных нагрузок."));
     }
-    const change = button(enabled ? "Disable maintenance" : "Enable maintenance", !enabled);
+    const change = button(enabled ? "Выключить режим обслуживания" : "Включить режим обслуживания", !enabled);
     change.id = "maintenance-toggle";
     change.dataset.enabled = String(enabled);
     change.disabled = !healthy;
     panel.append(el("div", { className: "toolbar" }, change,
-      el("span", { className: "muted" }, "Changing maintenance requires an administrator credential.")));
+      el("span", { className: "muted" }, "Для изменения режима обслуживания нужен токен администратора.")));
     container.replaceChildren(panel);
 
     change.addEventListener("click", async () => {
@@ -509,23 +637,23 @@
       let attempted = false;
       try {
         const accepted = await confirm(enabled
-          ? "Disable maintenance? New workload admission will resume, and any deferred startup recovery may run."
-          : "Enable maintenance? New cell/workload admission and start operations will be frozen until an administrator disables it. Running workloads are not stopped.");
+          ? "Выключить режим обслуживания? Допуск новых нагрузок возобновится; может запуститься отложенное восстановление."
+          : "Включить режим обслуживания? Допуск новых ячеек и нагрузок, а также операции запуска будут заблокированы, пока администратор не выключит режим. Работающие нагрузки не остановятся.");
         if (!accepted || !panel.isConnected) return;
         attempted = true;
         const result = await api(maintenancePath, { method: "POST", body: { enabled: !enabled } });
         if (!panel.isConnected) return;
         if (result?.enabled !== !enabled || typeof result.persistence_healthy !== "boolean" ||
             typeof result.recovery_deferred !== "boolean") {
-          notify("Maintenance change was not confirmed. Inspect the refreshed state before retrying.", "error");
+          notify("Изменение режима обслуживания не подтверждено. Проверьте обновлённое состояние перед повторной попыткой.", "error");
         } else {
-          notify(enabled ? "Maintenance disabled." : "Maintenance enabled.", "success");
+          notify(enabled ? "Режим обслуживания выключен." : "Режим обслуживания включён.", "success");
         }
       } catch (error) {
         if (panel.isConnected && error?.name !== "AbortError") {
           notify(uncertainMutation(error)
-            ? "Maintenance change may have taken effect. Inspect the refreshed state before retrying."
-            : messageFor(error, "Maintenance change", true), "error");
+            ? "Режим обслуживания мог измениться. Проверьте обновлённое состояние перед повторной попыткой."
+            : messageFor(error, "Изменение режима обслуживания", true), "error");
         }
       } finally {
         if (attempted && panel.isConnected) {
@@ -534,7 +662,7 @@
           try {
             await refresh();
           } catch (_error) {
-            notify("Could not reload maintenance status. Refresh the view before retrying.", "error");
+            notify("Не удалось обновить состояние обслуживания. Обновите раздел перед повторной попыткой.", "error");
           }
         }
         change.disabled = !healthy;
@@ -542,36 +670,36 @@
     });
   });
 
-  view("credentials", "Credentials", "Manage finite-lifetime, node-scoped bearer credentials.", async (container) => {
-    const loading = card("Scoped credentials", "Loading credential metadata…");
+  view("credentials", "Токены доступа", "Управление токенами доступа к узлу с ограниченным сроком действия.", async (container) => {
+    const loading = card("Токены с ограниченными правами", "Загрузка сведений о токенах…");
     container.replaceChildren(loading);
     let records;
     try {
       records = await api(credentialsPath);
-      if (!Array.isArray(records)) throw new Error("invalid credential list");
+      if (!Array.isArray(records)) throw new Error("недопустимый список токенов");
       records = records.map(metadata);
     } catch (error) {
-      if (loading.parentNode === container) errorCard(container, error, "Scoped credentials", true);
+      if (loading.parentNode === container) errorCard(container, error, "Токены с ограниченными правами", true);
       return;
     }
     if (loading.parentNode !== container) return;
 
-    const issuePanel = card("Issue a scoped credential", "Choose the least privilege needed. The token is returned once and cannot be retrieved from the credential list.");
-    const listPanel = card("Issued credentials", "Server metadata only. Expired entries may be pruned when new credentials are issued.");
+    const issuePanel = card("Выпустить токен доступа", "Выберите минимально необходимые права. Токен показывается один раз; его нельзя получить из списка выданных токенов.");
+    const listPanel = card("Выданные токены", "Только метаданные сервера. Просроченные записи могут быть удалены при выпуске новых токенов.");
     issuePanel.id = "credential-issue-panel";
     listPanel.id = "credential-list";
     const revealSlot = el("div", {});
     revealSlot.id = "credential-reveal-slot";
-    const label = el("input", { name: "label", type: "text", placeholder: "e.g. monitoring-readonly" });
+    const label = el("input", { name: "label", type: "text", placeholder: "Например: monitoring-readonly" });
     label.id = "credential-label";
     label.required = true;
     label.maxLength = 64;
     label.pattern = "[A-Za-z0-9._\\-]{1,64}";
     label.autocomplete = "off";
     const role = el("select", { name: "role" },
-      el("option", { value: "viewer" }, "Viewer — status and inventory"),
-      el("option", { value: "operator" }, "Operator — workload lifecycle"),
-      el("option", { value: "admin" }, "Admin — credential and node management"));
+      el("option", { value: "viewer" }, "Наблюдатель — состояние и ресурсы"),
+      el("option", { value: "operator" }, "Оператор — жизненный цикл нагрузок"),
+      el("option", { value: "admin" }, "Администратор — токены и управление узлом"));
     role.id = "credential-role";
     const ttl = el("input", { name: "ttl_seconds", type: "number" });
     ttl.id = "credential-ttl";
@@ -580,15 +708,15 @@
     ttl.step = "1";
     ttl.value = "3600";
     ttl.required = true;
-    const issue = el("button", { type: "submit", className: "btn" }, "Issue credential");
+    const issue = el("button", { type: "submit", className: "btn" }, "Выпустить токен");
     issue.id = "credential-issue";
     const form = el("form", { className: "form-grid" },
-      el("label", {}, "Label", label),
-      el("label", {}, "Role", role),
-      el("label", {}, "Lifetime in seconds (1–2,592,000)", ttl),
+      el("label", {}, "Метка", label),
+      el("label", {}, "Роль", role),
+      el("label", {}, "Срок действия, с (1–2 592 000)", ttl),
       el("div", { className: "toolbar" }, issue));
     form.id = "credential-issue-form";
-    const { wrapper, body } = table(["Label / ID", "Role", "Issued", "Expires", "State", "Action"]);
+    const { wrapper, body } = table(["Метка / ID", "Роль", "Выдан", "Истекает", "Состояние", "Действие"]);
     body.id = "credential-list-body";
     issuePanel.append(form, revealSlot);
     listPanel.append(wrapper);
@@ -601,7 +729,7 @@
       if (!listPanel.isConnected) return;
       try {
         const updated = await api(credentialsPath);
-        if (!Array.isArray(updated)) throw new Error("invalid credential list");
+        if (!Array.isArray(updated)) throw new Error("недопустимый список токенов");
         if (!listPanel.isConnected) return;
         records = updated.map(metadata);
         reconciliationRequired = false;
@@ -609,7 +737,7 @@
       } catch (error) {
         if (listPanel.isConnected && error?.name !== "AbortError") {
           reconciliationRequired = true;
-          notify("Credential metadata could not be refreshed. Reload the view before retrying any change.", "error");
+          notify("Не удалось обновить сведения о токенах. Обновите раздел перед повторной попыткой изменения.", "error");
         }
       }
     }
@@ -626,19 +754,19 @@
       body.replaceChildren();
       revokeButtons = [];
       if (records.length === 0) {
-        emptyRow(body, 6, "No scoped credentials returned.");
+        emptyRow(body, 6, "Узел не вернул токены с ограниченными правами.");
       }
       for (const record of records) {
         const expiry = Date.parse(record.expires_at);
-        const expiryState = Number.isNaN(expiry) ? "Unknown" : expiry <= Date.now() ? "Expired" : "Active";
-        const revoke = button("Revoke", true);
+        const expiryState = Number.isNaN(expiry) ? "Неизвестно" : expiry <= Date.now() ? "Просрочен" : "Активно";
+        const revoke = button("Отозвать", true);
         revokeButtons.push(revoke);
         const id = txt(record.id);
         revoke.dataset.credentialId = id;
         const labelText = txt(record.label);
         const row = el("tr", {},
           el("td", {}, el("strong", {}, labelText), el("div", { className: "muted" }, id)),
-          tableCell(record.role), tableCell(time(record.issued_at)), tableCell(time(record.expires_at)),
+          tableCell(roleLabel(record.role)), tableCell(time(record.issued_at)), tableCell(time(record.expires_at)),
           el("td", {}, badge(expiryState)), el("td", {}, revoke));
         row.dataset.credentialId = id;
         body.append(row);
@@ -647,23 +775,23 @@
           busy = true;
           syncControls();
           try {
-            if (!await confirm("Revoke credential '" + labelText + "' (" + id + ")? It will stop authenticating immediately. If you are signed in with this credential, you will lose access.")) return;
+            if (!await confirm("Отозвать токен «" + labelText + "» (" + id + ")? Он перестанет действовать немедленно. Если вы вошли с этим токеном, то потеряете доступ.")) return;
             if (!listPanel.isConnected) return;
             await api(credentialsPath + "/" + encodeURIComponent(id), { method: "DELETE" });
             if (!listPanel.isConnected) return;
             records = records.filter((candidate) => candidate.id !== record.id);
             renderList();
-            notify("Credential revoked.", "success");
+            notify("Токен отозван.", "success");
             // Revalidate the bearer immediately. Revoking the current
             // credential must not leave the UI pretending it is signed in.
             await reconcileCredentials();
           } catch (error) {
             if (!listPanel.isConnected || error?.name === "AbortError") return;
             if (uncertainMutation(error) || error?.status === 404) {
-              notify("Revocation outcome is not confirmed. Inspect the refreshed credential list before retrying.", "error");
+              notify("Результат отзыва не подтверждён. Проверьте обновлённый список токенов перед повторной попыткой.", "error");
               await reconcileCredentials();
             } else {
-              notify(messageFor(error, "Credential revocation", true), "error");
+              notify(messageFor(error, "Отзыв токена", true), "error");
             }
           } finally {
             busy = false;
@@ -676,17 +804,17 @@
 
     function showIssuedToken(tokenValue) {
       if (typeof tokenValue !== "string" || tokenValue.length === 0) {
-        notify("The issuance response did not contain a usable token. Review the credential list before trying again.", "error");
+        notify("Ответ на выпуск не содержит действительного токена. Проверьте список токенов перед повторной попыткой.", "error");
         return;
       }
-      const reveal = card("Save this token now", "This is the only time the token is returned. Copy it to an approved secure location, then dismiss this reveal. It is not stored by this page.");
+      const reveal = card("Сохраните токен сейчас", "Токен предоставляется только сейчас. Скопируйте его в защищённое хранилище, затем закройте окно. Страница не сохраняет токен.");
       reveal.id = "credential-reveal";
       const tokenText = el("code", {}, tokenValue);
       tokenValue = "";
       tokenText.id = "issued-token";
-      const copy = button("Copy token");
+      const copy = button("Скопировать токен");
       copy.id = "credential-copy";
-      const dismiss = button("Dismiss token");
+      const dismiss = button("Скрыть токен");
       dismiss.id = "credential-dismiss";
       reveal.append(el("p", {}, tokenText), el("div", { className: "toolbar" }, copy, dismiss));
       revealSlot.replaceChildren(reveal);
@@ -715,9 +843,9 @@
         copy.disabled = true;
         try {
           if (!tokenText.textContent) return;
-          if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") throw new Error("clipboard unavailable");
+          if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") throw new Error("буфер обмена недоступен");
           await navigator.clipboard.writeText(tokenText.textContent);
-          notify("Token copied. Keep your clipboard private.", "success");
+          notify("Токен скопирован. Не раскрывайте содержимое буфера обмена.", "success");
         } catch (_error) {
           // Explicit user copy action, never an automatic copy. If the
           // browser lacks clipboard access, select the token for manual copy.
@@ -729,7 +857,7 @@
               selection.removeAllRanges();
               selection.addRange(range);
             }
-            notify("Clipboard access unavailable. Copy the selected token manually.", "info");
+            notify("Буфер обмена недоступен. Скопируйте выделенный токен вручную.", "info");
           }
         } finally {
           copy.disabled = false;
@@ -748,15 +876,15 @@
       if (!/^[A-Za-z0-9._-]{1,64}$/.test(name) ||
           !["viewer", "operator", "admin"].includes(selectedRole) ||
           !Number.isSafeInteger(seconds) || seconds < 1 || seconds > maxTTL) {
-        notify("Use 1–64 letters, digits or ._- for the label, a valid role and a lifetime of 1–2,592,000 whole seconds.", "error");
+        notify("Для метки используйте 1–64 латинские буквы, цифры или ._-, выберите допустимую роль и срок от 1 до 2 592 000 целых секунд.", "error");
         return;
       }
       busy = true;
       syncControls();
       try {
-        if (!await confirm("Issue a " + selectedRole + " credential named '" + name + "' for " + seconds + " seconds? " +
-          (selectedRole === "admin" ? "This grants node-wide administrative privileges. " : "") +
-          "You will need to save the one-time token securely.")) return;
+        if (!await confirm("Выпустить токен «" + name + "» с ролью «" + roleLabel(selectedRole) + "» на " + seconds + " с? " +
+          (selectedRole === "admin" ? "Токен предоставляет административные права на весь узел. " : "") +
+          "Сохраните одноразово отображаемый токен в защищённом месте.")) return;
         if (!issuePanel.isConnected) return;
         let response = await api(credentialsPath, { method: "POST", body: {
           label: name, role: selectedRole, ttl_seconds: seconds
@@ -768,7 +896,7 @@
         if (issued.label !== name || issued.role !== selectedRole ||
             typeof issuedToken !== "string" || !/^ic_[0-9a-f]{64}$/.test(issuedToken)) {
           issuedToken = "";
-          throw new Error("invalid issuance response");
+          throw new Error("недопустимый ответ выпуска токена");
         }
         records = records.filter((record) => record.id !== issued.id);
         records.push(issued);
@@ -776,17 +904,17 @@
         showIssuedToken(issuedToken);
         issuedToken = "";
         label.value = "";
-        notify("Credential issued.", "success");
+        notify("Токен выпущен.", "success");
         // The server prunes expired credentials during issuance. Refresh just
         // the metadata while preserving the explicit one-time reveal.
         await reconcileCredentials();
       } catch (error) {
         if (!issuePanel.isConnected || error?.name === "AbortError") return;
         if (uncertainMutation(error) || !error?.status) {
-          notify("Issuance outcome is not confirmed. Review the refreshed credential list and revoke any unusable credential before retrying.", "error");
+          notify("Результат выпуска не подтверждён. Проверьте обновлённый список и отзовите непригодный токен перед повторной попыткой.", "error");
           await reconcileCredentials();
         } else {
-          notify(messageFor(error, "Credential issuance", true), "error");
+          notify(messageFor(error, "Выпуск токена", true), "error");
         }
       } finally {
         busy = false;
@@ -796,8 +924,8 @@
     renderList();
   });
 
-  view("audit", "Audit log", "Review and export bounded node audit events using the authenticated API.", async (container) => {
-    const panel = card("Audit events", "Newest retained events first. Each page is bounded; older pages can expire as logs rotate. This local audit log is not independently tamper-proof.");
+  view("audit", "Журнал аудита", "Просмотр и экспорт событий аудита узла через API с аутентификацией.", async (container) => {
+    const panel = card("События аудита", "Сначала последние сохранённые события. Размер каждой страницы ограничен; старые страницы могут стать недоступны при ротации журнала. Этот локальный журнал не имеет независимой защиты от подделки.");
     panel.id = "audit-panel";
     const pageSizes = [10, 50, 100, 200];
     const limit = el("select", { name: "limit" },
@@ -805,31 +933,31 @@
     limit.id = "audit-limit";
     limit.value = "100";
     const outcome = el("select", { name: "outcome" },
-      el("option", { value: "" }, "All outcomes"),
-      el("option", { value: "success" }, "Success"),
-      el("option", { value: "denied" }, "Denied"),
-      el("option", { value: "failure" }, "Failure"));
+      el("option", { value: "" }, "Все результаты"),
+      el("option", { value: "success" }, "Успех"),
+      el("option", { value: "denied" }, "Отказано"),
+      el("option", { value: "failure" }, "Ошибка"));
     outcome.id = "audit-outcome";
-    const search = el("input", { name: "search", type: "search", placeholder: "Actor, action, target, request ID…" });
+    const search = el("input", { name: "search", type: "search", placeholder: "Участник, действие, цель, ID запроса…" });
     search.id = "audit-search";
     search.autocomplete = "off";
-    const newest = button("Newest");
+    const newest = button("Последние");
     newest.id = "audit-reload";
-    const older = button("Older");
+    const older = button("Более ранние");
     older.id = "audit-older";
-    const download = button("Download page JSON");
+    const download = button("Скачать страницу JSON");
     download.id = "audit-download";
-    const summary = el("p", { className: "muted", "aria-live": "polite" }, "Loading audit events…");
+    const summary = el("p", { className: "muted", "aria-live": "polite" }, "Загрузка событий аудита…");
     summary.id = "audit-summary";
-    const { wrapper, body } = table(["Time", "Outcome", "Actor / source", "Action / target", "Request ID", "Detail"]);
+    const { wrapper, body } = table(["Время", "Результат", "Участник / источник", "Действие / цель", "ID запроса", "Подробности"]);
     body.id = "audit-events";
     panel.append(
       el("div", { className: "toolbar" },
-        el("label", {}, "Page size ", limit),
-        el("label", {}, "Filter ", outcome),
-        el("label", {}, "Search ", search), newest, older, download),
+        el("label", {}, "Размер страницы ", limit),
+        el("label", {}, "Фильтр ", outcome),
+        el("label", {}, "Поиск ", search), newest, older, download),
       summary, wrapper,
-      el("p", { className: "muted" }, "Download contains the entire fetched page, not just displayed matches. Audit events contain private operational information; store exports in an approved protected location."));
+      el("p", { className: "muted" }, "Скачивается вся полученная страница, а не только результаты фильтра. События аудита содержат конфиденциальную информацию об операциях; храните экспорт в защищённом месте."));
     container.replaceChildren(panel);
 
     let events = [];
@@ -848,26 +976,28 @@
       const needle = search.value.trim().toLowerCase();
       const filtered = events.filter((entry) => {
         if (outcome.value && entry.outcome !== outcome.value) return false;
-        return !needle || [entry.ts, entry.outcome, entry.actor, entry.source, entry.action, entry.target, entry.request_id, entry.detail]
+        return !needle || [entry.ts, entry.outcome, entry.actor, entry.source, entry.action, entry.target, entry.request_id, entry.detail,
+          localizedLabel(outcomeLabels, entry.outcome), localizedLabel(actorLabels, entry.actor),
+          localizedLabel(sourceLabels, entry.source), auditAction(entry.action), localizedLabel(detailLabels, entry.detail)]
           .some((value) => txt(value).toLowerCase().includes(needle));
       });
       summary.dataset.status = "ready";
       summary.dataset.page = String(page);
       summary.dataset.count = String(events.length);
       summary.dataset.filtered = String(filtered.length);
-      summary.textContent = "Page " + page + ": showing " + filtered.length + " of " + events.length +
-        " fetched events. Filters apply only to this page." + (cursor === null ? " No older retained events reported." : "");
+      summary.textContent = "Страница " + page + ": показано " + filtered.length + " из " + events.length +
+        " полученных событий. Фильтры действуют только на этой странице." + (cursor === null ? " Более ранних сохранённых событий нет." : "");
       body.replaceChildren();
       if (!filtered.length) {
-        emptyRow(body, 6, events.length ? "No events match these filters." : "No events were returned by the audit API.");
+        emptyRow(body, 6, events.length ? "Нет событий, соответствующих фильтрам." : "API аудита не вернул событий.");
       }
       for (const entry of filtered) {
         body.append(el("tr", {},
           tableCell(time(entry.ts)),
-          el("td", {}, badge(entry.outcome)),
-          el("td", {}, el("strong", {}, txt(entry.actor)), el("div", { className: "muted" }, txt(entry.source))),
-          el("td", {}, el("strong", {}, txt(entry.action)), el("div", { className: "muted" }, txt(entry.target))),
-          tableCell(entry.request_id), tableCell(entry.detail)));
+          el("td", {}, badge(localizedLabel(outcomeLabels, entry.outcome))),
+          el("td", {}, el("strong", {}, localizedLabel(actorLabels, entry.actor)), el("div", { className: "muted" }, localizedLabel(sourceLabels, entry.source))),
+          el("td", {}, el("strong", {}, auditAction(entry.action)), el("div", { className: "muted" }, txt(entry.target))),
+          tableCell(entry.request_id), tableCell(localizedLabel(detailLabels, entry.detail))));
       }
     }
     async function loadEvents(before = null, number = 1) {
@@ -882,7 +1012,7 @@
       delete summary.dataset.page;
       delete summary.dataset.count;
       delete summary.dataset.filtered;
-      summary.textContent = "Loading audit events…";
+      summary.textContent = "Загрузка событий аудита…";
       try {
         const selected = Number(limit.value);
         const count = pageSizes.includes(selected) ? selected : 100;
@@ -893,7 +1023,7 @@
             result.events.some((entry) => !entry || typeof entry !== "object" || Array.isArray(entry)) ||
             !(result.next_cursor === null || (typeof result.next_cursor === "string" &&
               result.next_cursor.length > 0 && result.next_cursor.length <= 2048))) {
-          throw new Error("invalid audit page");
+          throw new Error("недопустимая страница аудита");
         }
         if (!panel.isConnected) return;
         events = result.events;
@@ -905,8 +1035,8 @@
         if (!panel.isConnected) return;
         summary.dataset.status = error?.status === 403 ? "denied" : error?.status === 410 ? "expired" : "error";
         summary.textContent = error?.status === 410
-          ? "This audit page has expired. Select Newest to restart from retained records."
-          : messageFor(error, "Audit log", true);
+          ? "Эта страница журнала устарела. Нажмите «Последние», чтобы начать заново с сохранённых записей."
+          : messageFor(error, "Журнал аудита", true);
       } finally {
         pending = false;
         syncControls();
@@ -932,7 +1062,7 @@
         panel.append(link);
         try { link.click(); } finally { link.remove(); }
       } catch (_error) {
-        notify("Download failed. Retry or use the authenticated CLI export.", "error");
+        notify("Не удалось скачать страницу. Повторите попытку или воспользуйтесь экспортом через CLI с аутентификацией.", "error");
       } finally {
         if (url) setTimeout(() => URL.revokeObjectURL(url), 1000);
       }

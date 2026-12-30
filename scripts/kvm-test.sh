@@ -281,7 +281,7 @@ ctl status | jq -e '.cells_total == 0 and .containers_total == 0 and .port_forwa
 # Mandatory catalog runtime acceptance on this disposable runner. This is
 # the exact NGINX store preset (isolated, 1 vCPU, 128 MiB, no added caps),
 # with an explicitly chosen published host port. Use the same typed payload
-# for a read-only plan and actual authenticated deployment; no pre-pull or
+# for a read-only plan and actual actor-bound checked application; no pre-pull or
 # registry fallback that could hide a failed preset.
 store_request='{"name":"store-nginx","image":"docker.io/nginx/nginx-unprivileged:stable-alpine","placement":"isolated","vcpus":1,"memory_mib":128,"ports":[{"host_port":18080,"container_port":8080,"protocol":"tcp"}],"cap_add":[]}'
 store_api() {
@@ -294,23 +294,33 @@ store_api() {
 store_state_before=$(sha256sum /var/lib/ironcell/state.json)
 store_plan=$(jq -cn --argjson workload "$store_request" '{containers:[$workload]}')
 store_plan_started=$(benchmark_now)
-store_api /v1/containers/plan "$store_plan" 30 |
-  jq -e '.mode == "live_registered_preview" and .live_guest_checked == false
-    and .maintenance_enabled == false and .persistence_healthy == true
-    and (.entries | length == 1) and .entries[0].name == "store-nginx"
-    and .entries[0].action == "create" and .entries[0].creates_cell == true
-    and .entries[0].proposed_cell == "iso-store-nginx"'
+store_plan_response=$(store_api /v1/containers/plan "$store_plan" 30)
+jq -e '.mode == "live_registered_preview" and .live_guest_checked == false
+  and .maintenance_enabled == false and .persistence_healthy == true
+  and (.plan_digest | type == "string" and test("^[0-9a-f]{64}$"))
+  and (.entries | length == 1) and .entries[0].entry == 1 and .entries[0].name == "store-nginx"
+  and .entries[0].action == "create" and .entries[0].creates_cell == true
+  and .entries[0].registered_cell == null and .entries[0].registered_state == null
+  and .entries[0].pending_cell == null and .entries[0].proposed_cell == "iso-store-nginx"' <<<"$store_plan_response"
+store_digest=$(jq -er '.plan_digest' <<<"$store_plan_response")
 test "$(sha256sum /var/lib/ironcell/state.json)" = "$store_state_before"
 ctl status | jq -e '.cells_total == 0 and .containers_total == 0 and .port_forwards_total == 0'
 benchmark_finish store_empty_plan_verified "$store_plan_started"
 
 store_fresh_started=$(benchmark_now)
-store_api /v1/containers "$store_request" 300 |
-  jq -e '.name == "store-nginx" and .image == "docker.io/nginx/nginx-unprivileged:stable-alpine"
-    and .cell_name == "iso-store-nginx" and .state == "running" and .last_error == null
-    and .vcpus == 1 and .memory_mib == 128 and .placement.cell_kind == "isolated"
-    and .ports == [{"host_port":18080,"container_port":8080,"protocol":"tcp"}]'
+store_checked_request=$(jq -c --arg digest "$store_digest" '. + {plan_digest:$digest}' <<<"$store_plan")
+store_api /v1/containers/apply "$store_checked_request" 300 |
+  jq -e '.mode == "checked_registered_apply" and .complete == true and .live_guest_checked == false
+    and (.entries | length == 1) and .entries[0].entry == 1 and .entries[0].name == "store-nginx"
+    and .entries[0].action == "created" and .entries[0].reason == "registered_deployment_created"
+    and .entries[0].registered_cell == "iso-store-nginx" and .entries[0].registered_state == "running"
+    and .entries[0].pending_cell == null and .entries[0].failure_status == null'
 benchmark_finish store_fresh_apply "$store_fresh_started"
+ctl container list | jq -e 'length == 1 and (.[0] | .name == "store-nginx"
+  and .image == "docker.io/nginx/nginx-unprivileged:stable-alpine"
+  and .cell_name == "iso-store-nginx" and .state == "running" and .last_error == null
+  and .vcpus == 1 and .memory_mib == 128 and .placement.cell_kind == "isolated"
+  and .ports == [{"host_port":18080,"container_port":8080,"protocol":"tcp"}])'
 ctl ports | jq -e 'length == 1 and .[0].container_name == "store-nginx"
   and .[0].cell_name == "iso-store-nginx" and .[0].host_port == 18080 and .[0].container_port == 8080
   and .[0].protocol == "tcp" and .[0].active'
@@ -328,7 +338,7 @@ if nft list chain inet ironcell prerouting | grep -q 'dport 18080 '; then
   exit 1
 fi
 benchmark_finish store_cleanup_verified "$store_cleanup_started"
-echo "NGINX unprivileged store plan, real microVM HTTP publication and cleanup verified"
+echo "NGINX unprivileged store checked application, real microVM HTTP publication and cleanup verified"
 
 # Mandatory real named-volume acceptance. This exact linux/amd64 BusyBox
 # manifest was resolved from the official 1.36.1 repository and its raw

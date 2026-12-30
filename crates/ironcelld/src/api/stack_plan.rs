@@ -4,6 +4,7 @@ use super::{
     AppState, PersistedState, RequestMeta, checked_node_usage, deploy_checked, json_err, meta_of,
     workload_admission,
 };
+use ironcell_client::public_quay::PublicRegistry;
 use axum::{
     Json,
     extract::{Request, State},
@@ -97,6 +98,7 @@ enum PlanPurpose<'a> {
     Stack,
     Kuma,
     Public(&'a PublicCatalogRequest),
+    Provider(PublicRegistry, &'a PublicCatalogRequest),
 }
 impl PlanPurpose<'_> {
     fn is_catalog(self) -> bool { !matches!(self, Self::Stack) }
@@ -125,8 +127,10 @@ fn fingerprint(
                 PlanPurpose::Stack => "ironcell.checked-stack.v1",
                 PlanPurpose::Kuma => "ironcell.catalog.uptime-kuma.v1",
                 PlanPurpose::Public(_) => "ironcell.catalog.public.v1",
+                PlanPurpose::Provider(PublicRegistry::Quay,_) => "ironcell.catalog.quay.v1",
+                PlanPurpose::Provider(PublicRegistry::Ghcr,_) => "ironcell.catalog.ghcr.v1",
             },
-            match purpose { PlanPurpose::Public(descriptor) => Some(descriptor), _ => None },
+            match purpose { PlanPurpose::Public(descriptor) | PlanPurpose::Provider(_,descriptor) => Some(descriptor), _ => None },
             actor,
             body,
             cfg,
@@ -426,19 +430,38 @@ fn public_ticket_valid(actor: &str, body: &PublicCatalogRequest) -> bool {
     super::public_hub::verify_install_ticket(actor, &body.repository, &body.tag, &body.manifest_digest, &body.resolution_ticket)
 }
 
-pub(super) async fn public_preview(State(state): State<AppState>, req: Request) -> Response {
+fn provider_purpose(provider:Option<PublicRegistry>, body:&PublicCatalogRequest)->PlanPurpose<'_>{
+    match provider{Some(registry)=>PlanPurpose::Provider(registry,body),None=>PlanPurpose::Public(body)}
+}
+fn provider_ticket_valid(provider:Option<PublicRegistry>,actor:&str,body:&PublicCatalogRequest)->bool{
+    match provider{Some(registry)=>super::public_quay::verify_install(registry,actor,body),None=>public_ticket_valid(actor,body)}
+}
+fn provider_workload(provider:Option<PublicRegistry>,body:&PublicCatalogRequest)->Result<DeployContainerRequest,ironcell_core::validate::ValidationError>{
+    // Construct the exact same least-privilege descriptor as Docker. Only
+    // the closed route-selected registry host changes; never accept an image
+    // reference, registry string, tag fallback, or alternate privileges.
+    let mut workload=body.workload()?;
+    if let Some(registry)=provider {
+        workload.image=format!("{}/{}@{}",registry.host(),body.repository,body.manifest_digest);
+    }
+    Ok(workload)
+}
+pub(super) async fn public_preview(State(state):State<AppState>,req:Request)->Response{public_preview_for(None,state,req).await}
+pub(super) async fn quay_preview(State(state):State<AppState>,req:Request)->Response{public_preview_for(Some(PublicRegistry::Quay),state,req).await}
+pub(super) async fn ghcr_preview(State(state):State<AppState>,req:Request)->Response{public_preview_for(Some(PublicRegistry::Ghcr),state,req).await}
+async fn public_preview_for(provider:Option<PublicRegistry>,state:AppState,req:Request)->Response {
     let meta = meta_of(req.extensions());
     let Some(body) = read_catalog_body(&state, req).await
         .and_then(|b| parse_strict::<PublicCatalogRequest>(&b)) else {
         return json_err(StatusCode::BAD_REQUEST, "invalid public catalog request; values omitted", &meta.request_id);
     };
-    let Ok(workload) = body.workload() else {
+    let Ok(workload) = provider_workload(provider,&body) else {
         return json_err(StatusCode::BAD_REQUEST, "invalid public image or workload descriptor", &meta.request_id);
     };
-    if !public_ticket_valid(&meta.actor, &body) {
+    if !provider_ticket_valid(provider,&meta.actor, &body) {
         return json_err(StatusCode::CONFLICT, "public image inspection expired or mismatched; resolve and inspect again", &meta.request_id);
     }
-    let Some(plan) = current_plan(&state, &meta.actor, &[workload], PlanPurpose::Public(&body)).await else {
+    let Some(plan) = current_plan(&state, &meta.actor, &[workload], provider_purpose(provider,&body)).await else {
         return json_err(StatusCode::SERVICE_UNAVAILABLE, "registered inventory exceeds bounded catalog preview", &meta.request_id);
     };
     catalog_plan_response(&state, plan, &body.name)
@@ -627,22 +650,25 @@ pub(super) async fn catalog_apply(State(state): State<AppState>, req: Request) -
     }, PlanPurpose::Kuma).await
 }
 
-pub(super) async fn public_apply(State(state): State<AppState>, req: Request) -> Response {
+pub(super) async fn public_apply(State(state):State<AppState>,req:Request)->Response{public_apply_for(None,state,req).await}
+pub(super) async fn quay_apply(State(state):State<AppState>,req:Request)->Response{public_apply_for(Some(PublicRegistry::Quay),state,req).await}
+pub(super) async fn ghcr_apply(State(state):State<AppState>,req:Request)->Response{public_apply_for(Some(PublicRegistry::Ghcr),state,req).await}
+async fn public_apply_for(provider:Option<PublicRegistry>,state:AppState,req:Request)->Response {
     let meta = meta_of(req.extensions());
     let Some(body) = read_catalog_body(&state, req).await
         .and_then(|b| parse_strict::<PublicCatalogApply>(&b)) else {
         return json_err(StatusCode::BAD_REQUEST, "invalid public catalog apply request; values omitted", &meta.request_id);
     };
     let (body, plan_digest) = body.into_request();
-    let Ok(workload) = body.workload() else {
+    let Ok(workload) = provider_workload(provider,&body) else {
         return json_err(StatusCode::BAD_REQUEST, "invalid public image or workload descriptor", &meta.request_id);
     };
-    if !public_ticket_valid(&meta.actor, &body) {
+    if !provider_ticket_valid(provider,&meta.actor, &body) {
         return json_err(StatusCode::CONFLICT, "public image inspection expired or mismatched; resolve and inspect again", &meta.request_id);
     }
     apply_checked_request(&state, &meta, CheckedStackApplyRequest {
         plan_digest, containers: vec![workload],
-    }, PlanPurpose::Public(&body)).await
+    }, provider_purpose(provider,&body)).await
 }
 
 async fn apply_checked_request(state: &AppState, meta: &RequestMeta, body: CheckedStackApplyRequest, purpose: PlanPurpose<'_>) -> Response {
@@ -669,6 +695,7 @@ async fn apply_checked_request(state: &AppState, meta: &RequestMeta, body: Check
     };
     if !equal_digest(digest, &body.plan_digest)
         || matches!(purpose, PlanPurpose::Public(descriptor) if !public_ticket_valid(&meta.actor, descriptor))
+        || matches!(purpose, PlanPurpose::Provider(registry,descriptor) if !provider_ticket_valid(Some(registry),&meta.actor,descriptor))
         || plan.maintenance_enabled
         || !plan.persistence_healthy
         || purpose.is_catalog() && !catalog_fresh(state, &plan, &body.containers[0].name)
@@ -1020,6 +1047,18 @@ fn classify_checked(
 #[cfg(test)]
 mod checked_tests {
     use super::*;
+    #[test]
+    fn provider_workload_preserves_fixed_policy_and_exact_host() {
+        let body:PublicCatalogRequest=serde_json::from_value(serde_json::json!({"repository":"nginx/nginx-unprivileged","tag":"1.28.0-alpine","manifest_digest":format!("sha256:{}","a".repeat(64)),"resolution_ticket":"fixture","name":"provider-test","port":null,"publish_acknowledged":false})).unwrap();
+        let docker=provider_workload(None,&body).unwrap();
+        for registry in [PublicRegistry::Quay,PublicRegistry::Ghcr]{
+            let mut actual=provider_workload(Some(registry),&body).unwrap();
+            assert_eq!(actual.image,format!("{}/{}@{}",registry.host(),body.repository,body.manifest_digest));
+            actual.image=docker.image.clone();
+            assert_eq!(serde_json::to_value(actual).unwrap(),serde_json::to_value(&docker).unwrap());
+        }
+    }
+
     #[test]
     fn public_plan_domain_binds_ticket_tag_user_and_port() {
         use ironcell_core::catalog::{PublicUserMode, PublicCatalogPort, PublicPortProtocol};

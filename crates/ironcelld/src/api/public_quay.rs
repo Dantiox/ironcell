@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Known public Quay/GHCR repository/tag resolution, read-only and copy-only.
+//! Known public Quay/GHCR resolution and immutable config inspection only.
 //! Manifest byte integrity is not publisher authenticity or runtime safety.
 use axum::{
-    extract::{rejection::QueryRejection, Query, Request},
+    extract::{rejection::QueryRejection, Query, Request, State},
     http::{header, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -22,6 +22,8 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
+mod tickets;
+
 const MAX_MANIFEST_BYTES: usize = 128 * 1024;
 const MAX_DESCRIPTORS: usize = 64;
 const MAX_LAYERS: usize = 256;
@@ -40,6 +42,7 @@ enum Failure {
     Missing,
     Unavailable,
     TimedOut,
+    TicketUnavailable,
 }
 impl Failure {
     fn response(self, registry: PublicRegistry, request_id: &str) -> Response {
@@ -64,6 +67,11 @@ impl Failure {
                 "quay_registry_unavailable",
                 "public Quay manifest unavailable or unsupported",
             ),
+            Self::TicketUnavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "quay_registry_ticket_unavailable",
+                "public Quay ticket unavailable",
+            ),
             Self::TimedOut => (
                 StatusCode::GATEWAY_TIMEOUT,
                 "quay_registry_timeout",
@@ -84,6 +92,10 @@ impl Failure {
                 Self::Unavailable => (
                     "ghcr_registry_unavailable",
                     "public GHCR manifest unavailable or unsupported",
+                ),
+                Self::TicketUnavailable => (
+                    "ghcr_registry_ticket_unavailable",
+                    "public GHCR ticket unavailable",
                 ),
                 Self::TimedOut => ("ghcr_registry_timeout", "public GHCR lookup timed out"),
             }
@@ -155,16 +167,19 @@ impl Gate {
             .map(|(_, _, r)| r.clone())
     }
     fn reserve(&self, now: Instant) -> bool {
+        self.reserve_many(now, 1)
+    }
+    fn reserve_many(&self, now: Instant, count: usize) -> bool {
         let Ok(mut state) = self.state.lock() else {
             return false;
         };
         state
             .requests
             .retain(|at| now.saturating_duration_since(*at) < WIN);
-        if state.requests.len() >= self.max_lookups {
+        if count > self.max_lookups.saturating_sub(state.requests.len()) {
             return false;
         }
-        state.requests.push_back(now);
+        state.requests.extend(std::iter::repeat_n(now, count));
         true
     }
     fn store(&self, key: String, now: Instant, receipt: Receipt) {
@@ -417,7 +432,15 @@ async fn cached_lookup(
 pub(super) async fn no_store(req: Request, next: Next) -> Response {
     let own = matches!(
         req.uri().path(),
-        "/v1/catalog/quay/resolve" | "/v1/catalog/quay/search" | "/v1/catalog/ghcr/resolve"
+        "/v1/catalog/quay/resolve"
+            | "/v1/catalog/quay/search"
+            | "/v1/catalog/ghcr/resolve"
+            | "/v1/catalog/quay/inspect"
+            | "/v1/catalog/quay/plan"
+            | "/v1/catalog/quay/apply"
+            | "/v1/catalog/ghcr/inspect"
+            | "/v1/catalog/ghcr/plan"
+            | "/v1/catalog/ghcr/apply"
     );
     let mut response = next.run(req).await;
     if own {
@@ -445,7 +468,8 @@ async fn resolve_for(
     query: Result<Query<ResolveQuery>, QueryRejection>,
     req: Request,
 ) -> Response {
-    let request_id = super::meta_of(req.extensions()).request_id;
+    let meta = super::meta_of(req.extensions());
+    let request_id = meta.request_id;
     let Ok(Query(query)) = query else {
         return Failure::Invalid.response(registry, &request_id);
     };
@@ -453,9 +477,189 @@ async fn resolve_for(
         return Failure::Invalid.response(registry, &request_id);
     }
     match cached_lookup(registry, &query.repository, &query.tag).await {
-        Ok(receipt) => ([(header::CACHE_CONTROL, "no-store")], Json(receipt)).into_response(),
+        Ok(receipt) => {
+            let identity = tickets::Identity {
+                registry,
+                actor: &meta.actor,
+                repo: &receipt.repository,
+                tag: &receipt.tag,
+                manifest: &receipt.manifest_digest,
+            };
+            let Some(ticket) = tickets::issue_resolution(identity, &receipt.index_digest) else {
+                return Failure::TicketUnavailable.response(registry, &request_id);
+            };
+            #[derive(Serialize)]
+            struct TicketedReceipt {
+                #[serde(flatten)]
+                receipt: Receipt,
+                resolution_ticket: String,
+            }
+            (
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(TicketedReceipt {
+                    receipt,
+                    resolution_ticket: ticket,
+                }),
+            )
+                .into_response()
+        }
         Err(err) => err.response(registry, &request_id),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InspectRequest {
+    repository: String,
+    tag: String,
+    manifest_digest: String,
+    resolution_ticket: String,
+}
+
+fn inspection_identity<'a>(
+    registry: PublicRegistry,
+    actor: &'a str,
+    body: &'a InspectRequest,
+) -> tickets::Identity<'a> {
+    tickets::Identity {
+        registry,
+        actor,
+        repo: &body.repository,
+        tag: &body.tag,
+        manifest: &body.manifest_digest,
+    }
+}
+fn inspection_receipt(
+    registry: PublicRegistry,
+    actor: &str,
+    body: &InspectRequest,
+    verified: public_quay::VerifiedConfig,
+) -> Option<serde_json::Value> {
+    let id = inspection_identity(registry, actor, body);
+    let proof = tickets::verify_resolution(id, &body.resolution_ticket)?;
+    if !public_quay::valid_digest(&verified.digest) {
+        return None;
+    }
+    let (volumes, ticket) = if verified.declares_volumes {
+        ("declared", None)
+    } else {
+        (
+            "none_declared",
+            Some(tickets::issue_install(
+                id,
+                &body.resolution_ticket,
+                &verified.digest,
+            )?),
+        )
+    };
+    Some(
+        serde_json::json!({"registry":registry.host(),"repository":body.repository,"tag":body.tag,
+        "platform":"linux/amd64","index_digest":format!("sha256:{}",proof.index),"manifest_digest":body.manifest_digest,
+        "config_digest":verified.digest,"verification":"metadata_digest_verified","volumes":volumes,"install_ticket":ticket}),
+    )
+}
+pub(super) async fn inspect(State(state): State<super::AppState>, req: Request) -> Response {
+    inspect_for(PublicRegistry::Quay, state, req).await
+}
+pub(super) async fn inspect_ghcr(State(state): State<super::AppState>, req: Request) -> Response {
+    inspect_for(PublicRegistry::Ghcr, state, req).await
+}
+async fn inspect_for(registry: PublicRegistry, state: super::AppState, req: Request) -> Response {
+    let meta = super::meta_of(req.extensions());
+    let conflict = || {
+        super::json_err(
+            StatusCode::CONFLICT,
+            "public image lookup expired or mismatched; resolve again",
+            &meta.request_id,
+        )
+    };
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        axum::body::to_bytes(req.into_body(), state.cfg.api.max_body_bytes.min(4096)),
+    )
+    .await;
+    let Ok(Ok(bytes)) = result else {
+        return Failure::Invalid.response(registry, &meta.request_id);
+    };
+    let Ok(body) = serde_json::from_slice::<InspectRequest>(&bytes) else {
+        return Failure::Invalid.response(registry, &meta.request_id);
+    };
+    if tickets::verify_resolution(
+        inspection_identity(registry, &meta.actor, &body),
+        &body.resolution_ticket,
+    )
+    .is_none()
+    {
+        return conflict();
+    }
+    let gate = match registry {
+        PublicRegistry::Quay => &*GATE,
+        PublicRegistry::Ghcr => &*GHCR_GATE,
+    };
+    let Ok(_slot) = gate.slots.try_acquire() else {
+        return Failure::RateLimited.response(registry, &meta.request_id);
+    };
+    // Inspection may perform more fixed requests than tag resolution: charge
+    // two lookup units against the existing per-provider sliding window.
+    if !gate.reserve_many(Instant::now(), 2) {
+        return Failure::RateLimited.response(registry, &meta.request_id);
+    }
+    let result = tokio::time::timeout(Duration::from_secs(15), async {
+        match registry {
+            PublicRegistry::Quay => {
+                public_quay::inspect_exact(&body.repository, &body.manifest_digest).await
+            }
+            PublicRegistry::Ghcr => {
+                ironcell_client::public_ghcr::inspect_exact(&body.repository, &body.manifest_digest)
+                    .await
+            }
+        }
+    })
+    .await;
+    let verified = match result {
+        Ok(Ok(verified)) => verified,
+        Ok(Err(err)) => return Failure::upstream(err).response(registry, &meta.request_id),
+        Err(_) => return Failure::TimedOut.response(registry, &meta.request_id),
+    };
+    let Some(receipt) = inspection_receipt(registry, &meta.actor, &body, verified) else {
+        return conflict();
+    };
+    ([(header::CACHE_CONTROL, "no-store")], Json(receipt)).into_response()
+}
+
+pub(super) fn verify_install(
+    registry: PublicRegistry,
+    actor: &str,
+    body: &ironcell_core::catalog::PublicCatalogRequest,
+) -> bool {
+    tickets::verify_install(
+        tickets::Identity {
+            registry,
+            actor,
+            repo: &body.repository,
+            tag: &body.tag,
+            manifest: &body.manifest_digest,
+        },
+        &body.resolution_ticket,
+    )
+}
+#[cfg(test)]
+pub(super) fn fixture_install_ticket(
+    registry: PublicRegistry,
+    actor: &str,
+    repo: &str,
+    tag: &str,
+    manifest: &str,
+) -> String {
+    let id = tickets::Identity {
+        registry,
+        actor,
+        repo,
+        tag,
+        manifest,
+    };
+    let resolution = tickets::issue_resolution(id, &format!("sha256:{}", "b".repeat(64))).unwrap();
+    tickets::issue_install(id, &resolution, &format!("sha256:{}", "c".repeat(64))).unwrap()
 }
 
 #[cfg(test)]
@@ -620,6 +824,69 @@ mod tests {
         altered.body.push(b' ');
         assert!(!child_verified(&altered, &desc));
     }
+    #[test]
+    fn inspection_receipt_declared_never_issues_install_ticket() {
+        let repo = "nginx/nginx-unprivileged";
+        let tag = "1.28.0-alpine";
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let index = format!("sha256:{}", "b".repeat(64));
+        let config = format!("sha256:{}", "c".repeat(64));
+        for registry in [PublicRegistry::Quay, PublicRegistry::Ghcr] {
+            let id = tickets::Identity {
+                registry,
+                actor: "fixture",
+                repo,
+                tag,
+                manifest: &digest,
+            };
+            let body = InspectRequest {
+                repository: repo.into(),
+                tag: tag.into(),
+                manifest_digest: digest.clone(),
+                resolution_ticket: tickets::issue_resolution(id, &index).unwrap(),
+            };
+            let receipt = |declares_volumes| {
+                inspection_receipt(
+                    registry,
+                    "fixture",
+                    &body,
+                    public_quay::VerifiedConfig {
+                        digest: config.clone(),
+                        bytes: 123,
+                        declares_volumes,
+                    },
+                )
+                .unwrap()
+            };
+            let denied = receipt(true);
+            assert_eq!(denied["volumes"], "declared");
+            assert!(denied["install_ticket"].is_null());
+            let accepted = receipt(false);
+            assert_eq!(accepted["volumes"], "none_declared");
+            assert_eq!(accepted["index_digest"], index);
+            let ticket = accepted["install_ticket"].as_str().unwrap();
+            assert!(tickets::verify_install(id, ticket));
+            assert!(!tickets::verify_install(
+                tickets::Identity {
+                    actor: "other",
+                    ..id
+                },
+                ticket
+            ));
+            assert!(!tickets::verify_install(
+                tickets::Identity {
+                    registry: if registry == PublicRegistry::Quay {
+                        PublicRegistry::Ghcr
+                    } else {
+                        PublicRegistry::Quay
+                    },
+                    ..id
+                },
+                ticket
+            ));
+        }
+    }
+
     #[test]
     fn cache_and_rate_are_bounded() {
         let child = bytes(child_doc(), OCI_MANIFEST);

@@ -79,7 +79,7 @@ pub(super) fn required_role(method: &Method, matched_path: &str) -> Option<Role>
                 | "/v1/metrics" | "/v1/metrics/prometheus" | "/v1/diagnostics" | "/v1/auth/whoami",
         ) => Some(Viewer),
         (&Method::GET, "/v1/catalog/public/search" | "/v1/catalog/public/resolve" | "/v1/catalog/quay/resolve" | "/v1/catalog/quay/search" | "/v1/catalog/ghcr/resolve") => Some(Viewer),
-        (&Method::POST, "/v1/catalog/public/inspect") => Some(Viewer),
+        (&Method::POST, "/v1/catalog/public/inspect" | "/v1/catalog/quay/inspect" | "/v1/catalog/ghcr/inspect") => Some(Viewer),
         (&Method::GET | &Method::HEAD, "/v1/containers/{name}/logs" | "/v1/containers/{name}/volumes") => Some(Operator),
         (
             &Method::POST,
@@ -94,6 +94,10 @@ pub(super) fn required_role(method: &Method, matched_path: &str) -> Option<Role>
             | "/v1/catalog/uptime-kuma/apply"
             | "/v1/catalog/public/plan"
             | "/v1/catalog/public/apply"
+            | "/v1/catalog/quay/plan"
+            | "/v1/catalog/quay/apply"
+            | "/v1/catalog/ghcr/plan"
+            | "/v1/catalog/ghcr/apply"
             | "/v1/containers/{name}/stop",
         ) => Some(Operator),
         (

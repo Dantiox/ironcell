@@ -1,4 +1,4 @@
-# Public Quay image reference lookup (copy-only)
+# Public Quay image lookup and checked install
 
 The authenticated read-only endpoint
 
@@ -8,9 +8,9 @@ GET /v1/catalog/quay/resolve?repository=prometheus/prometheus&tag=v3.5.0
 
 accepts a known public Quay repository and explicit tag, not a URL or
 global search query. This provider is deliberately separate from Docker
-Hub search/install and the curated catalog. It provides only a copyable
-pinned reference; no resolution ticket, plan/apply route or implicit
-fallback is available. It cannot pull, deploy or reserve workloads.
+Hub search/install and the curated catalog. It provides a copyable pinned reference and a short-lived provider-specific
+resolution ticket for a separate explicit inspection. The lookup itself
+cannot pull, deploy or reserve workloads, and has no implicit fallback.
 
 The fixed `quay.io:443` HTTPS origin uses the OS CA bundle and verified
 hostname, resolves only public unicast IPv4 destinations and connects to
@@ -36,7 +36,7 @@ without retrieving its referenced config blob.
 The receipt contains `registry`, `source`, `repository`, `tag`,
 `platform`, `index_digest`, `manifest_digest`, `manifest_bytes`,
 `manifest_media_type`, `image_reference`, `verification` and
-`observed_at`. Verification value:
+`observed_at` and ephemeral `resolution_ticket`. Verification value:
 `manifest_bytes_verified_publisher_unverified`.
 
 That means the fetched manifest bytes match their content-addressed
@@ -112,7 +112,7 @@ This requests one fixed public Prometheus repository search page without
 starting a daemon, reading credentials, pulling a manifest or deploying
 anything.
 
-### Held exact config transport (no API or install activation)
+### Exact immutable config inspection
 
 The client includes separate `public_quay::inspect_exact(repository, digest)`
 and `public_ghcr::inspect_exact(repository, digest)` metadata-only operations.
@@ -120,8 +120,8 @@ They accept only canonical repository names and immutable manifest digests,
 not URLs, and return a small `VerifiedConfig` observation (config digest,
 byte count, declared-volume boolean). The caller must establish the parent
 index-to-child platform proof, actor and provider binding, install policy,
-and admission/rate limits separately. No routes or deployment behavior are
-changed by this transport.
+and admission/rate limits separately. The authenticated explicit inspection
+route described below supplies those constraints.
 
 The exact child manifest's config descriptor must be a supported Docker
 or OCI image config, bounded to 128 KiB, with no external URL or embedded
@@ -153,3 +153,58 @@ It reads only the exact manifest and config, no image layers; it requires
 public registry/CDN access and may later fail if the digest is removed.
 Matching digests across providers do not authorize a provider alias; they
 are not signature or runtime acceptance evidence.
+
+
+### Provider-specific checked installation
+
+Quay and GHCR have their own fixed, static route families:
+`POST /v1/catalog/quay/inspect`, `/plan`, `/apply` and
+`POST /v1/catalog/ghcr/inspect`, `/plan`, `/apply`.
+Existing Docker Hub routes remain separate. The resolve route returns a
+five-minute v1 actor/provider-bound ticket over the exact repository, tag,
+index digest and selected child digest, issued after reading public cache;
+never cache or copy the ticket itself.
+
+The explicit read-only Viewer-or-higher inspect accepts exactly
+`{repository,tag,manifest_digest,resolution_ticket}`. It verifies the local
+v1 lookup ticket, retrieves the exact child manifest and config by digest
+using that provider's fixed transport, applies the config policy above and
+returns `registry`, `repository`, `tag`, `platform: "linux/amd64"`,
+`index_digest`, `manifest_digest`, `config_digest`,
+`verification: "metadata_digest_verified"`, `volumes` and `install_ticket`.
+The original verified index is bound into the response and both ticket
+domains. A config declaring volumes returns `volumes: "declared"` and
+null install ticket. A supported absent/empty declaration returns
+`volumes: "none_declared"` and the v2 install ticket, expiring no later
+than the original v1. Uninspectable data or expired/mismatched tickets fail
+closed, with no plan or apply. Inspection is bounded to 15 seconds and
+charges two lookup units to the existing per-provider rate window.
+All responses are no-store, including denials.
+
+Operator/Admin plan and apply accept the same strict descriptor as the
+Docker public checked install in [PUBLIC-CATALOG.md](PUBLIC-CATALOG.md),
+but the `resolution_ticket` field must contain the same provider's v2
+install ticket. The server alone constructs the fixed provider's immutable
+image reference. The actor, provider, original index, child/config digests,
+policy, request descriptor, current registered state and one-use mutation
+epoch are bound. A Docker/Quay/GHCR ticket or checked plan cannot cross
+provider routes, even if the registry contents have exactly the same digest.
+No additional network lookup occurs during plan/apply. Existing workload,
+retained physical state or uncertain inventory is rejected before mutation.
+
+The default request remains a fresh isolated sensitive cell, 1 vCPU,
+512 MiB, UID:GID 1000:1000, zero added capabilities, no managed volumes,
+command/env/secret override, no devices or host sockets, and no default
+publication. One optional TCP port pair requires explicit acknowledgement;
+the explicit image USER mode may run UID 0. No automatic retry, mutable
+tag substitution, fallback provider, privilege escalation or rollback.
+Neither metadata hash verification nor absence of image-declared volumes
+proves a safe workload, a publisher signature, runtime compatibility or
+absence of runtime mounts.
+
+Ordinary tests check provider replay rejection and state invariance
+offline. Explicit extra read-only router probe:
+`cargo test --locked -p ironcelld live_provider_catalog_nginx_inspection_plan -- --ignored`
+checks both providers' pinned NGINX unprivileged 1.28.0-alpine index, child
+and config, obtains real local actor-bound receipts and produces only
+registered-state previews; no image layer or workload is deployed.

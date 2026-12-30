@@ -433,6 +433,12 @@ pub fn build_router(state: AppState, is_unix: bool) -> Router {
         .route("/v1/catalog/quay/resolve", get(public_quay::resolve))
         .route("/v1/catalog/quay/search", get(quay_search::search))
         .route("/v1/catalog/ghcr/resolve", get(public_quay::resolve_ghcr))
+        .route("/v1/catalog/quay/inspect", post(public_quay::inspect))
+        .route("/v1/catalog/ghcr/inspect", post(public_quay::inspect_ghcr))
+        .route("/v1/catalog/quay/plan", post(stack_plan::quay_preview))
+        .route("/v1/catalog/ghcr/plan", post(stack_plan::ghcr_preview))
+        .route("/v1/catalog/quay/apply", post(stack_plan::quay_apply))
+        .route("/v1/catalog/ghcr/apply", post(stack_plan::ghcr_apply))
         .route("/v1/catalog/public/inspect", post(public_hub::inspect))
         .route("/v1/catalog/public/plan", post(stack_plan::public_preview))
         .route("/v1/catalog/public/apply", post(stack_plan::public_apply))
@@ -564,7 +570,7 @@ async fn auth_and_ratelimit(
     // sensitive, so it is never put into the URL. It does not enter the
     // mutation lock or maintenance gate.
     let preview = *req.method() == axum::http::Method::POST &&
-        req.extensions().get::<MatchedPath>().is_some_and(|p| matches!(p.as_str(), "/v1/containers/plan" | "/v1/catalog/uptime-kuma/plan" | "/v1/catalog/public/plan" | "/v1/catalog/public/inspect"));
+        req.extensions().get::<MatchedPath>().is_some_and(|p| matches!(p.as_str(), "/v1/containers/plan" | "/v1/catalog/uptime-kuma/plan" | "/v1/catalog/public/plan" | "/v1/catalog/public/inspect" | "/v1/catalog/quay/plan" | "/v1/catalog/ghcr/plan" | "/v1/catalog/quay/inspect" | "/v1/catalog/ghcr/inspect"));
     let mutation = !preview && !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD);
     let required = req.extensions().get::<MatchedPath>()
         .and_then(|path| required_role(req.method(), path.as_str()));
@@ -1938,7 +1944,7 @@ mod persistence_tests {
     }
 
     #[tokio::test]
-    async fn public_quay_route_is_authenticated_copy_only_and_no_store() {
+    async fn public_quay_route_is_authenticated_and_no_store() {
         let dir = TestDir::new();
         let state = fixture_state(&dir);
         let app = build_router(state.clone(), false);
@@ -1968,14 +1974,14 @@ mod persistence_tests {
             &axum::body::to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(body["registry"], "quay.io");
         assert_eq!(body["image_reference"],format!("quay.io/fixture/ironcell-quay@sha256:{}","a".repeat(64)));
-        assert!(body.get("resolution_ticket").is_none());
-        assert_eq!(call(app.clone(),"POST","/v1/catalog/quay/plan",Some("fixture"),"{}").await.status(),StatusCode::NOT_FOUND);
-        assert_eq!(call(app,"POST","/v1/catalog/quay/apply",Some("fixture"),"{}").await.status(),StatusCode::NOT_FOUND);
+        assert!(body["resolution_ticket"].as_str().is_some_and(|ticket|ticket.starts_with("v1.")));
+        assert_eq!(call(app.clone(),"POST","/v1/catalog/quay/plan",Some("fixture"),"{}").await.status(),StatusCode::BAD_REQUEST);
+        assert_eq!(call(app,"POST","/v1/catalog/quay/apply",Some("fixture"),"{}").await.status(),StatusCode::BAD_REQUEST);
         assert_eq!(serde_json::to_vec(&*state.store.read().await).unwrap(), before);
     }
 
     #[tokio::test]
-    async fn public_ghcr_known_repo_copy_only_no_cross_registry_cache() {
+    async fn public_ghcr_known_repo_no_cross_registry_cache() {
         let dir = TestDir::new();
         let state = fixture_state(&dir);
         let app = build_router(state.clone(), false);
@@ -2008,11 +2014,130 @@ mod persistence_tests {
                 &axum::body::to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
             assert_eq!(body["registry"], registry);
             assert_eq!(body["image_reference"],format!("{registry}/fixture/ironcell-quay@sha256:{}",digest.repeat(64)));
-            assert!(body.get("resolution_ticket").is_none());
+            assert!(body["resolution_ticket"].as_str().is_some_and(|ticket|ticket.starts_with("v1.")));
         }
-        assert_eq!(call(app.clone(),"POST","/v1/catalog/ghcr/plan",Some("fixture"),"{}").await.status(),StatusCode::NOT_FOUND);
-        assert_eq!(call(app,"POST","/v1/catalog/ghcr/apply",Some("fixture"),"{}").await.status(),StatusCode::NOT_FOUND);
+        assert_eq!(call(app.clone(),"POST","/v1/catalog/ghcr/plan",Some("fixture"),"{}").await.status(),StatusCode::BAD_REQUEST);
+        assert_eq!(call(app,"POST","/v1/catalog/ghcr/apply",Some("fixture"),"{}").await.status(),StatusCode::BAD_REQUEST);
         assert_eq!(serde_json::to_vec(&*state.store.read().await).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn provider_catalog_cross_domain_same_digest_no_side_effects() {
+        use ironcell_client::public_quay::PublicRegistry::{Quay,Ghcr};
+        let dir=TestDir::new();
+        let state=fixture_state(&dir);
+        let app=build_router(state.clone(),false);
+        let (_,viewer)=issue_scoped(app.clone(),"fixture","viewer",3600).await;
+        let (_,operator)=issue_scoped(app.clone(),"fixture","operator",3600).await;
+        let repo="fixture/ironcell-quay";
+        let tag="test";
+        let manifest=format!("sha256:{}","a".repeat(64));
+        let paths=["public","quay","ghcr"];
+        let tickets=[
+            public_hub::fixture_install_ticket("bearer-admin",repo,tag,&manifest),
+            public_quay::fixture_install_ticket(Quay,"bearer-admin",repo,tag,&manifest),
+            public_quay::fixture_install_ticket(Ghcr,"bearer-admin",repo,tag,&manifest),
+        ];
+        let before=serde_json::to_vec(&*state.store.read().await).unwrap();
+        let descriptor=|ticket:&str|serde_json::json!({"repository":repo,"tag":tag,"manifest_digest":manifest,
+            "resolution_ticket":ticket,"name":"provider-test","user_mode":"non_root_default","port":null,"publish_acknowledged":false});
+        let mut plans=Vec::new();
+        for (i,p) in paths.iter().enumerate(){
+            let path=format!("/v1/catalog/{p}/plan");
+            let body=descriptor(&tickets[i]).to_string();
+            for (actor,status) in [(None,StatusCode::UNAUTHORIZED),(Some(viewer.as_str()),StatusCode::FORBIDDEN),(Some(operator.as_str()),StatusCode::CONFLICT)]{
+                let response=call(app.clone(),"POST",&path,actor,&body).await;
+                assert_eq!(response.status(),status);
+                assert_eq!(response.headers()[header::CACHE_CONTROL],"no-store");
+            }
+            // Preview is read-only and must not wait behind the mutation lock.
+            let lock=state.mutation_lock.lock().await;
+            let response=tokio::time::timeout(std::time::Duration::from_secs(2),call(app.clone(),"POST",&path,Some("fixture"),&body)).await.unwrap();
+            drop(lock);
+            assert_eq!(response.status(),StatusCode::OK);
+            let plan:serde_json::Value=serde_json::from_slice(&axum::body::to_bytes(response.into_body(),65536).await.unwrap()).unwrap();
+            assert_eq!(plan["entries"][0]["action"],"create");
+            assert_eq!(plan["entries"][0]["proposed_cell"],"iso-provider-test");
+            assert_eq!(plan["entries"][0]["creates_cell"],true);
+            assert!(!plan.to_string().contains(&tickets[i]));
+            plans.push(plan["plan_digest"].as_str().unwrap().to_owned());
+            for (j,foreign) in tickets.iter().enumerate(){if i!=j{
+                let response=call(app.clone(),"POST",&path,Some("fixture"),&descriptor(foreign).to_string()).await;
+                assert_eq!(response.status(),StatusCode::CONFLICT);
+                assert_eq!(response.headers()[header::CACHE_CONTROL],"no-store");
+            }}
+            let mut unknown=descriptor(&tickets[i]); unknown["registry"]="evil.invalid".into();
+            assert_eq!(call(app.clone(),"POST",&path,Some("fixture"),&unknown.to_string()).await.status(),StatusCode::BAD_REQUEST);
+        }
+        assert!(plans[0]!=plans[1]&&plans[1]!=plans[2]&&plans[2]!=plans[0]);
+        for (i,p) in paths.iter().enumerate(){
+            let path=format!("/v1/catalog/{p}/apply");
+            for (j,foreign) in tickets.iter().enumerate(){if i!=j{
+                let mut body=descriptor(foreign);body["plan_digest"]=plans[i].clone().into();
+                assert_eq!(call(app.clone(),"POST",&path,Some("fixture"),&body.to_string()).await.status(),StatusCode::CONFLICT);
+                let mut body=descriptor(&tickets[i]);body["plan_digest"]=plans[j].clone().into();
+                assert_eq!(call(app.clone(),"POST",&path,Some("fixture"),&body.to_string()).await.status(),StatusCode::CONFLICT);
+            }}
+            let mut body=descriptor(&tickets[i]); body["plan_digest"]=plans[i].clone().into(); body["name"]="changed".into();
+            assert_eq!(call(app.clone(),"POST",&path,Some("fixture"),&body.to_string()).await.status(),StatusCode::CONFLICT);
+        }
+        public_quay::seed_test_cache();
+        // A provider cache entry is not itself an authorization;
+        // the provider binding still rejects the other's v1 before network.
+        public_quay::seed_test_ghcr_cache();
+        for (p,foreign) in [("quay","ghcr"),("ghcr","quay")]{
+            let path=format!("/v1/catalog/{foreign}/resolve?repository=fixture%2Fironcell-quay&tag=test");
+            let response=call(app.clone(),"GET",&path,Some("fixture"),"").await;
+            let receipt:serde_json::Value=serde_json::from_slice(&axum::body::to_bytes(response.into_body(),4096).await.unwrap()).unwrap();
+            let body=serde_json::json!({"repository":repo,"tag":tag,"manifest_digest":receipt["manifest_digest"],"resolution_ticket":receipt["resolution_ticket"]});
+            let path=format!("/v1/catalog/{p}/inspect");
+            let lock=state.mutation_lock.lock().await;
+            let response=tokio::time::timeout(std::time::Duration::from_secs(2),call(app.clone(),"POST",&path,Some("fixture"),&body.to_string())).await.unwrap();
+            drop(lock);
+            assert_eq!(response.status(),StatusCode::CONFLICT);
+            assert_eq!(response.headers()[header::CACHE_CONTROL],"no-store");
+            let response=call(app.clone(),"POST",&path,None,&body.to_string()).await;
+            assert_eq!(response.status(),StatusCode::UNAUTHORIZED);
+            assert_eq!(response.headers()[header::CACHE_CONTROL],"no-store");
+        }
+        assert_eq!(serde_json::to_vec(&*state.store.read().await).unwrap(),before);
+        assert!(state.store.read().await.cells.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore="explicit anonymous provider exact metadata and read-only router plan; no layers or deployment"]
+    async fn live_provider_catalog_nginx_inspection_plan() {
+        let dir=TestDir::new();
+        let state=fixture_state(&dir);
+        let app=build_router(state.clone(),false);
+        let repo="nginx/nginx-unprivileged";
+        let tag="1.28.0-alpine";
+        let index="sha256:c97ff0bf7cbae369953c6da1232ec14ad9f971d66360c5698db0856a4cd657a0";
+        let child="sha256:a6bd0e0995ab4723fb65068665f8016decb67dc6a6a32eddc415c7d1229cada6";
+        let config="sha256:4a0915357175dbe21d4a8a05fd0438580f6dbb950011b8f3e6495551ab22408f";
+        let before=serde_json::to_vec(&*state.store.read().await).unwrap();
+        for provider in ["quay","ghcr"]{
+            let path=format!("/v1/catalog/{provider}/resolve?repository=nginx%2Fnginx-unprivileged&tag={tag}");
+            let result=call(app.clone(),"GET",&path,Some("fixture"),"").await;
+            assert_eq!(result.status(),StatusCode::OK);
+            let resolution:serde_json::Value=serde_json::from_slice(&axum::body::to_bytes(result.into_body(),4096).await.unwrap()).unwrap();
+            assert_eq!(resolution["index_digest"],index); assert_eq!(resolution["manifest_digest"],child);
+            let inspect=serde_json::json!({"repository":repo,"tag":tag,"manifest_digest":child,"resolution_ticket":resolution["resolution_ticket"]});
+            let path=format!("/v1/catalog/{provider}/inspect");
+            let result=call(app.clone(),"POST",&path,Some("fixture"),&inspect.to_string()).await;
+            assert_eq!(result.status(),StatusCode::OK);
+            let inspection:serde_json::Value=serde_json::from_slice(&axum::body::to_bytes(result.into_body(),4096).await.unwrap()).unwrap();
+            assert_eq!(inspection["index_digest"],index); assert_eq!(inspection["manifest_digest"],child);
+            assert_eq!(inspection["config_digest"],config); assert_eq!(inspection["volumes"],"none_declared");
+            let descriptor=serde_json::json!({"repository":repo,"tag":tag,"manifest_digest":child,"resolution_ticket":inspection["install_ticket"],"name":"provider-live-preview","port":null,"publish_acknowledged":false});
+            let path=format!("/v1/catalog/{provider}/plan");
+            let result=call(app.clone(),"POST",&path,Some("fixture"),&descriptor.to_string()).await;
+            assert_eq!(result.status(),StatusCode::OK);
+            let plan:serde_json::Value=serde_json::from_slice(&axum::body::to_bytes(result.into_body(),4096).await.unwrap()).unwrap();
+            assert_eq!(plan["entries"][0]["action"],"create");
+            assert!(plan["plan_digest"].as_str().is_some());
+        }
+        assert_eq!(serde_json::to_vec(&*state.store.read().await).unwrap(),before);
     }
 
     #[tokio::test]

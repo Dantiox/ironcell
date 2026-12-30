@@ -1,12 +1,12 @@
-# Public GHCR image reference lookup (copy-only)
+# Public GHCR image lookup and checked install
 
 `GET /v1/catalog/ghcr/resolve?repository=home-assistant/home-assistant&tag=stable`
 is an authenticated Viewer-or-higher read-only lookup of a known public
 GitHub Container Registry repository and exact tag. It has its own fixed
 provider route and cache, separate from Quay, Docker Hub search/install,
-and the reviewed curated catalog. It returns a copyable pinned reference
-only; no resolution ticket, install route, generic fallback or global
-GHCR search is provided.
+and the reviewed curated catalog. It returns a copyable pinned reference and an ephemeral actor/provider-bound
+resolution ticket for a separate explicit inspection. There is no generic
+fallback or global GHCR search.
 
 GitHub [documents anonymous access to public container images](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry).
 Its separate [Packages REST API](https://docs.github.com/en/rest/packages/packages)
@@ -47,8 +47,9 @@ Receipt fields are the same manifest-integrity shape as Quay, with
 `registry: ghcr.io`, `source: ghcr_registry_manifest`,
 `image_reference: ghcr.io/NAMESPACE/REPOSITORY@sha256:...`,
 and `verification: manifest_bytes_verified_publisher_unverified`.
-There is no ticket or install route. The checked bytes are only the
-registry manifests; this does not authenticate a publisher, verify the
+The resolve receipt also includes a v1 resolution ticket binding the exact
+index and child digests; only a separate inspection may issue a v2 install
+ticket. The checked bytes at resolve are only the registry manifests; this does not authenticate a publisher, verify the
 image config/layers/signature, or establish that a workload is safe,
 vulnerability-free, licensed or runnable under IronCell.
 
@@ -69,3 +70,12 @@ cargo test --locked -p ironcelld live_anonymous_ghcr_manifest_metadata -- --igno
 This probe requests only a fixed public Home Assistant stable index and
 its Linux/amd64 child plus the public-scope anonymous token handshake.
 It starts no daemon and downloads no image layers.
+
+The explicit GHCR `/v1/catalog/ghcr/inspect`, `/plan` and `/apply`
+routes follow the separate provider checked installation contract in
+[PUBLIC-QUAY.md](PUBLIC-QUAY.md#provider-specific-checked-installation).
+The immutable config metadata is fetched only from the fixed GHCR origin
+and its explicitly approved config CDN redirect, without forwarding the
+anonymous GHCR token to the CDN. Unknown metadata or declared image volumes
+deny install. GHCR tickets/plans are invalid for Quay or Docker Hub, even
+if the manifests are byte-identical.

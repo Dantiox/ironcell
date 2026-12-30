@@ -88,6 +88,13 @@ jobs:
           sudo apt-get install -y podman e2fsprogs uidmap slirp4netns curl
           sudo mkdir -p /etc/containers
           printf '[storage]\ndriver = "overlay"\nrunroot = "/run/containers/storage"\ngraphroot = "/var/lib/containers/storage"\n' | sudo tee /etc/containers/storage.conf
+          # Hosted Ubuntu can have an initialized libpod SQLite DB with an
+          # empty GraphDriver (Podman #21683). Repair only that exact record,
+          # preserving the standard storage path required by bootc-image-builder.
+          python3 -B scripts/test-ci-podman-storage.py
+          sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            python3 -B scripts/repair-ci-podman-storage.py
+          test "$(sudo podman info --format '{{.Store.GraphDriverName}}')" = overlay
 
       - name: Download Rust binaries
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4

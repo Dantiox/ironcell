@@ -369,18 +369,24 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
             assert writes_since(start) == [], "cancelled stack apply issued a request"
             assert store_inventory() == baseline
             # The earlier API smoke deliberately retained exactly the first
-            # failed checked-apply cell, then retried that same named cell.
-            # It is degraded with no guest disk/workload. Stop it through
-            # the real authenticated API while this reviewed plan is open.
-            # This changes the real registry, making the digest stale; the
-            # browser must send precisely one checked apply and no batch.
-            assert len(baseline["cells"]) == 1 and baseline["cells"][0][:2] == ["stack-frontend", "degraded"], baseline
+            # failed checked-apply cell. Startup recovery may normalize it
+            # to stopped. There is no guest disk/workload and fixture assets
+            # are absent, so a failed start of that same cell is a safe,
+            # real registered-state change without creating another cell.
+            assert len(baseline["cells"]) == 1 and baseline["cells"][0][0] == "stack-frontend", baseline
+            assert baseline["cells"][0][1] in ("stopped", "degraded")
             assert baseline["containers"] == [] and baseline["ports"] == []
             start = mark()
-            assert cdp.evaluate("IC.api('/v1/cells/stack-frontend/stop', {method:'POST'}).then(c=>c.name==='stack-frontend' && c.state==='stopped')")
-            wait_http(start, "POST", "/v1/cells/stack-frontend/stop", 200)
-            stopped = store_inventory()
-            assert stopped == {**baseline, "cells": [["stack-frontend", "stopped", *baseline["cells"][0][2:]]]}, stopped
+            if baseline["cells"][0][1] == "stopped":
+                assert cdp.evaluate("IC.api('/v1/cells/stack-frontend/start', {method:'POST'}).then(()=>false,e=>e.status===503)")
+                wait_http(start, "POST", "/v1/cells/stack-frontend/start", 503)
+                changed_state = "degraded"
+            else:
+                assert cdp.evaluate("IC.api('/v1/cells/stack-frontend/stop', {method:'POST'}).then(c=>c.name==='stack-frontend' && c.state==='stopped')")
+                wait_http(start, "POST", "/v1/cells/stack-frontend/stop", 200)
+                changed_state = "stopped"
+            changed = store_inventory()
+            assert changed == {**baseline, "cells": [["stack-frontend", changed_state, *baseline["cells"][0][2:]]]}, changed
             start = mark()
             click("#stack-batch-apply")
             accept()
@@ -390,7 +396,7 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
             assert writes_since(start) == [{"method":"POST", "path":"/v1/containers/apply", "status":409}], writes_since(start)
             assert cdp.evaluate("document.querySelector('#stack-batch-apply').disabled && "
                                 "!document.querySelector('#stack-batch-preview').disabled")
-            assert store_inventory() == stopped, "stale checked apply changed inventory"
+            assert store_inventory() == changed, "stale checked apply changed inventory"
 
     def exercise_host_update(viewer):
         start = mark()
@@ -572,12 +578,20 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     navigate("ports", "#view-content")
     navigate("snapshots", "#snapshot-cell-select")
     navigate("cells", "#cell-create-form")
-    # The earlier guarded-stack smoke retained only its first failed
-    # cell; exercise_stacks stopped that exact disposable cell above to
-    # invalidate a reviewed plan. No actual guest disk/workload exists.
+    # The earlier guarded-stack smoke retained its first failed cell;
+    # exercise_stacks changed that exact disposable cell above to invalidate
+    # a reviewed plan. No actual guest disk/workload exists. Stop the
+    # fixture via the real UI if that change left it degraded.
+    assert cdp.evaluate("IC.api('/v1/cells').then(cells=>cells.length===1 && cells[0].name==='stack-frontend')")
+    if cdp.evaluate("IC.api('/v1/cells').then(cells=>cells[0].state!=='stopped')"):
+        stop = '#cell-list [data-cell-name="stack-frontend"] button[data-action=stop]'
+        start = mark()
+        click(stop)
+        accept()
+        wait_http(start, "POST", "/v1/cells/stack-frontend/stop", 200)
+        cdp.wait("IC.api('/v1/cells').then(cells=>cells[0]?.state==='stopped')", "retained fixture cell stopped")
     delete = '#cell-list [data-cell-name="stack-frontend"] button[data-action=delete]'
-    assert cdp.evaluate("IC.api('/v1/cells').then(cells=>cells.length===1 && cells[0].name==='stack-frontend' && cells[0].state==='stopped')")
-    cdp.wait("!document.querySelector(" + json.dumps(delete) + ")?.disabled", "retained stopped cell delete available")
+    cdp.wait(exists(delete) + " && !document.querySelector(" + json.dumps(delete) + ")?.disabled", "retained stopped cell delete available")
     click(delete)
     cdp.wait("document.querySelector('#confirm-dialog')?.open === true", "cell deletion confirmation")
     click("#confirm-cancel")

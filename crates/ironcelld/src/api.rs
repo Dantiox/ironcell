@@ -27,19 +27,39 @@ use ironcell_core::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::time::Instant;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use tower_http::limit::RequestBodyLimitLayer;
 use tracing::{info, warn};
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+const STATE_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct PersistedState {
+    #[serde(default = "state_schema_version")]
+    pub schema_version: u32,
     pub cells: BTreeMap<String, CellInfo>,
     pub containers: BTreeMap<String, ContainerInfo>,
     pub port_forwards: Vec<PortForwardRule>,
     /// Per-VM CSPRNG tokens kept strictly in daemon memory/root-only state (0600).
     pub guest_tokens: BTreeMap<String, String>,
+}
+
+fn state_schema_version() -> u32 {
+    STATE_SCHEMA_VERSION
+}
+
+impl Default for PersistedState {
+    fn default() -> Self {
+        Self {
+            schema_version: STATE_SCHEMA_VERSION,
+            cells: BTreeMap::new(),
+            containers: BTreeMap::new(),
+            port_forwards: Vec::new(),
+            guest_tokens: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -51,34 +71,68 @@ pub struct AppState {
     pub audit: Arc<AuditLog>,
     pub store: Arc<RwLock<PersistedState>>,
     pub rate_limiter: Arc<RwLock<HashMap<String, (Instant, u32)>>>,
+    /// Serializes mutating API calls, including allocation and external side effects.
+    pub mutation_lock: Arc<Mutex<()>>,
+    /// Refuse further writes after durable storage failure; require operator recovery.
+    pub persistence_failed: Arc<AtomicBool>,
+}
+
+fn read_state(path: &std::path::Path) -> anyhow::Result<PersistedState> {
+    use anyhow::Context;
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(PersistedState::default()),
+        Err(e) => return Err(e).context("read persisted IronCell state"),
+    };
+    let state: PersistedState = serde_json::from_slice(&bytes)
+        .context("invalid persisted IronCell state; refusing to initialize empty state")?;
+    anyhow::ensure!(state.schema_version == STATE_SCHEMA_VERSION,
+        "unsupported persisted state schema {}", state.schema_version);
+    Ok(state)
+}
+
+fn write_state(path: &std::path::Path, state: &PersistedState) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let parent = path.parent().context("state path has no parent")?;
+    std::fs::create_dir_all(parent)?;
+    let bytes = serde_json::to_vec_pretty(state)?;
+    let tmp = parent.join(format!(".state-{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| -> anyhow::Result<()> {
+        // Set restrictive permissions before the first byte is written. Create
+        // exclusively to avoid collision, then publish via same-filesystem rename.
+        let mut file = std::fs::OpenOptions::new()
+            .write(true).create_new(true).mode(0o600).open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        std::fs::File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result.context("durably publish IronCell state")
 }
 
 impl AppState {
-    pub async fn save_state(&self) {
+    pub async fn save_state(&self) -> Result<(), String> {
         let state_path = self.cfg.state_dir.join("state.json");
-        if let Some(parent) = state_path.parent() {
-            let _ = tokio::fs::create_dir_all(parent).await;
-        }
+        // Mutations hold mutation_lock. Do not retain the store guard across
+        // asynchronous work or let another request publish stale state.
         let guard = self.store.read().await;
-        if let Ok(bytes) = serde_json::to_vec_pretty(&*guard) {
-            let tmp = state_path.with_extension("json.tmp");
-            if tokio::fs::write(&tmp, bytes).await.is_ok() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-                }
-                let _ = tokio::fs::rename(&tmp, &state_path).await;
-            }
+        let result = write_state(&state_path, &guard);
+        if let Err(e) = result {
+            self.persistence_failed.store(true, Ordering::Release);
+            tracing::error!(error = %e, "state persistence failed: mutations disabled");
+            return Err("state persistence failed; mutations disabled until operator recovery".to_string());
         }
+        Ok(())
     }
 
-    pub fn load_state(cfg: &Config) -> PersistedState {
-        let state_path = cfg.state_dir.join("state.json");
-        std::fs::read(&state_path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+    pub fn load_state(cfg: &Config) -> anyhow::Result<PersistedState> {
+        read_state(&cfg.state_dir.join("state.json"))
     }
 }
 
@@ -198,6 +252,24 @@ async fn auth_and_ratelimit(
         );
     }
 
+    let mutation = !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD);
+    let _mutation_guard = if mutation {
+        Some(state.mutation_lock.lock().await)
+    } else {
+        None
+    };
+
+    // A queued request must not retain an expired token after key rotation.
+    if mutation && !trusted_unix {
+        let hash = state.token_hash.read().await;
+        if !bearer.is_some_and(|tok| verify_token_hash(tok, &hash)) {
+            return json_err(StatusCode::UNAUTHORIZED, "bearer token no longer valid", &request_id);
+        }
+    }
+    if mutation && state.persistence_failed.load(Ordering::Acquire) {
+        return json_err(StatusCode::SERVICE_UNAVAILABLE, "persistent state unavailable; operator recovery required", &request_id);
+    }
+
     let actor = if trusted_unix {
         "local-unix".to_string()
     } else {
@@ -281,7 +353,7 @@ async fn create_cell(
                 &meta.request_id, &meta.actor, &meta.source, "cell.create", &body.name,
                 AuditOutcome::Failure, Some(e.clone()),
             )).await;
-            return json_err(StatusCode::CONFLICT, &e, &meta.request_id);
+            return json_err(if state.persistence_failed.load(Ordering::Acquire) { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::CONFLICT }, &e, &meta.request_id);
         }
     };
 
@@ -306,13 +378,27 @@ async fn start_cell(
         let Some(c) = store.cells.get(&name).cloned() else {
             return json_err(StatusCode::NOT_FOUND, "cell not found", &meta.request_id);
         };
-        let tok = store
-            .guest_tokens
-            .entry(name.clone())
-            .or_insert_with(|| generate_token().unwrap_or_else(|_| "ic_fallback".to_string()))
-            .clone();
+        if c.state == CellState::Running || c.state == CellState::Starting {
+            return Json(c).into_response();
+        }
+        if c.pid.is_some() {
+            return json_err(StatusCode::CONFLICT, "cell has an unresolved VMM process; reconcile it before starting", &meta.request_id);
+        }
+        let tok = match store.guest_tokens.get(&name) {
+            Some(tok) => tok.clone(),
+            None => match generate_token() {
+                Ok(tok) => {
+                    store.guest_tokens.insert(name.clone(), tok.clone());
+                    tok
+                }
+                Err(_) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, "secure token generation failed", &meta.request_id),
+            },
+        };
         (c, tok)
     };
+    if let Err(e) = state.save_state().await {
+        return json_err(StatusCode::SERVICE_UNAVAILABLE, &e, &meta.request_id);
+    }
     if let Err(e) = start_microvm(&state.cfg, &mut cell, &guest_token).await {
         cell.state = CellState::Degraded;
         cell.last_error = Some(e.to_string());
@@ -321,7 +407,9 @@ async fn start_cell(
         let mut store = state.store.write().await;
         store.cells.insert(name.clone(), cell.clone());
     }
-    state.save_state().await;
+    if let Err(e) = state.save_state().await {
+        return json_err(StatusCode::SERVICE_UNAVAILABLE, &e, &meta.request_id);
+    }
     state.audit.record(&AuditEvent::new(
         &meta.request_id, &meta.actor, &meta.source, "cell.start", &name,
         if cell.state == CellState::Running { AuditOutcome::Success } else { AuditOutcome::Failure },
@@ -351,7 +439,9 @@ async fn stop_cell(
         let mut store = state.store.write().await;
         store.cells.insert(name.clone(), cell.clone());
     }
-    state.save_state().await;
+    if let Err(e) = state.save_state().await {
+        return json_err(StatusCode::SERVICE_UNAVAILABLE, &e, &meta.request_id);
+    }
     state.audit.record(&AuditEvent::new(
         &meta.request_id, &meta.actor, &meta.source, "cell.stop", &name,
         AuditOutcome::Success, None,
@@ -393,7 +483,9 @@ async fn delete_cell(
         store.containers.retain(|_, c| c.cell_name != name);
         store.port_forwards.retain(|r| r.cell_name != name);
     }
-    state.save_state().await;
+    if let Err(e) = state.save_state().await {
+        return json_err(StatusCode::SERVICE_UNAVAILABLE, &e, &meta.request_id);
+    }
     state.audit.record(&AuditEvent::new(
         &meta.request_id, &meta.actor, &meta.source, "cell.delete", &name,
         AuditOutcome::Success, None,
@@ -453,6 +545,9 @@ async fn deploy_one(
     body: DeployContainerRequest,
     meta: &RequestMeta,
 ) -> std::result::Result<ContainerInfo, (StatusCode, String)> {
+    if state.persistence_failed.load(Ordering::Acquire) {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "persistent state unavailable; operator recovery required".to_string()));
+    }
     validate_container_name(&body.name).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     validate_container_image(&body.image).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     for k in body.env.keys() {
@@ -625,7 +720,7 @@ async fn deploy_one(
         store.port_forwards.retain(|r| r.container_name != body.name);
         store.port_forwards.extend(new_rules);
     }
-    state.save_state().await;
+    state.save_state().await.map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
 
     state
         .audit
@@ -683,7 +778,9 @@ async fn stop_container(
         let mut store = state.store.write().await;
         store.containers.insert(name.clone(), info.clone());
     }
-    state.save_state().await;
+    if let Err(e) = state.save_state().await {
+        return json_err(StatusCode::SERVICE_UNAVAILABLE, &e, &meta.request_id);
+    }
     state.audit.record(&AuditEvent::new(
         &meta.request_id, &meta.actor, &meta.source, "container.stop", &name,
         AuditOutcome::Success, None,
@@ -737,7 +834,9 @@ async fn delete_container(
             c.reserved_memory_mib = c.reserved_memory_mib.saturating_sub(info.memory_mib);
         }
     }
-    state.save_state().await;
+    if let Err(e) = state.save_state().await {
+        return json_err(StatusCode::SERVICE_UNAVAILABLE, &e, &meta.request_id);
+    }
     state.audit.record(&AuditEvent::new(
         &meta.request_id, &meta.actor, &meta.source, "container.delete", &name,
         AuditOutcome::Success, None,
@@ -874,6 +973,7 @@ async fn ensure_cell_exists_and_start(
         (cell, tok)
     };
 
+    state.save_state().await?;
     if let Err(e) = start_microvm(&state.cfg, &mut cell, &guest_token).await {
         cell.state = CellState::Degraded;
         cell.last_error = Some(e.to_string());
@@ -882,7 +982,7 @@ async fn ensure_cell_exists_and_start(
         let mut store = state.store.write().await;
         store.cells.insert(name.to_string(), cell.clone());
     }
-    state.save_state().await;
+    state.save_state().await?;
     Ok(cell)
 }
 
@@ -913,4 +1013,70 @@ fn json_err(status: StatusCode, msg: &str, request_id: &str) -> Response {
         }),
     )
         .into_response()
+}
+
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct TestDir(std::path::PathBuf);
+    impl TestDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("ironcell-state-test-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+
+    #[test]
+    fn missing_state_is_initial_but_corrupt_state_is_not() {
+        let dir = TestDir::new();
+        let path = dir.0.join("state.json");
+        assert_eq!(read_state(&path).unwrap().schema_version, STATE_SCHEMA_VERSION);
+        std::fs::write(&path, "not json").unwrap();
+        assert!(read_state(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
+    }
+
+    #[test]
+    fn legacy_state_migrates_and_unknown_schema_is_rejected() {
+        let dir = TestDir::new();
+        let path = dir.0.join("state.json");
+        std::fs::write(&path, r#"{"cells":{},"containers":{},"port_forwards":[],"guest_tokens":{}}"#).unwrap();
+        let mut state = read_state(&path).unwrap();
+        assert_eq!(state.schema_version, 1);
+        state.schema_version = 999;
+        write_state(&path, &state).unwrap();
+        assert!(read_state(&path).is_err());
+    }
+
+    #[test]
+    fn atomic_replacement_is_private_and_complete() {
+        let dir = TestDir::new();
+        let path = dir.0.join("state.json");
+        let mut state = PersistedState::default();
+        state.guest_tokens.insert("cell".into(), "fixture".into());
+        write_state(&path, &state).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(read_state(&path).unwrap().guest_tokens["cell"], "fixture");
+        state.guest_tokens.clear();
+        write_state(&path, &state).unwrap();
+        assert!(read_state(&path).unwrap().guest_tokens.is_empty());
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn impossible_destination_returns_error_and_cleans_temporary_file() {
+        let dir = TestDir::new();
+        let path = dir.0.join("state.json");
+        std::fs::create_dir(&path).unwrap();
+        assert!(write_state(&path, &PersistedState::default()).is_err());
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
 }

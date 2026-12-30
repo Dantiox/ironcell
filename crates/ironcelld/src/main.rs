@@ -49,6 +49,9 @@ async fn main() -> Result<()> {
     let cfg = Config::load_or_default(&args.config).map_err(anyhow::Error::msg)?;
     info!(node = %cfg.node_name, config = %args.config.display(), "starting ironcelld");
 
+    // Validate durable state before network or authentication side effects.
+    let persisted = AppState::load_state(&cfg)?;
+
     // Best-effort bridge + nftables bootstrap (logs warning if unprivileged or missing tools).
     if let Err(e) = ensure_bridge_and_nft(&cfg.network).await {
         warn!(error = %e, "bridge/nftables setup incomplete (continuing in degraded network mode)");
@@ -85,7 +88,6 @@ async fn main() -> Result<()> {
         ))
         .await;
 
-    let persisted = AppState::load_state(&cfg);
     let state = AppState {
         cfg: Arc::new(cfg.clone()),
         started_at: Instant::now(),
@@ -94,6 +96,8 @@ async fn main() -> Result<()> {
         audit,
         store: Arc::new(RwLock::new(persisted)),
         rate_limiter: Arc::new(RwLock::new(Default::default())),
+        mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
+        persistence_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
 
     // Unix socket listener (always on).

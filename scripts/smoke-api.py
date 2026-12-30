@@ -451,6 +451,14 @@ with tempfile.TemporaryDirectory() as tmp:
         daemon.wait(timeout=5)
 
     # Enable the HTTPS browser UI on a separate disposable listener startup.
+    # The full Chromium suite deliberately exercises many independent views
+    # and role-denial paths from one loopback source in seconds. Give only
+    # this disposable listener a bounded test budget; the production config
+    # and dedicated rate-limit regression tests retain their existing limits.
+    if os.environ.get("IRONCELL_WEB_BROWSER"):
+        assert tomllib.loads(web_config)["api"]["rate_limit_per_min"] == 180
+        web_config = web_config.replace("rate_limit_per_min = 180", "rate_limit_per_min = 300", 1)
+        assert tomllib.loads(web_config)["api"]["rate_limit_per_min"] == 300
     path.write_text(web_config)
     daemon = subprocess.Popen([bins / "ironcelld", "--config", path], env=os.environ.copy())
     try:

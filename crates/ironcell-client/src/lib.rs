@@ -30,6 +30,7 @@ use tokio_rustls::TlsConnector;
 pub mod tls_material;
 pub mod public_hub;
 pub mod public_quay;
+pub mod public_ghcr;
 
 /// HTTP status is available to callers without printing an untrusted
 /// response body. Existing error formatting remains compatible.

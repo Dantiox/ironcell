@@ -1,12 +1,24 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Anonymous metadata-only OCI manifest retrieval from the fixed Quay origin.
-//! No token exchange, redirect following, blob/config/layer request, or pull.
+//! Strict metadata-only OCI manifest retrieval for the fixed public Quay
+//! and GHCR origins. No user URLs, redirects, private credentials, blobs or pull.
 use anyhow::{ensure, Context, Result};
 use rustls::pki_types::ServerName;
 use sha2::{Digest, Sha256};
 use tokio::net::{lookup_host, TcpStream};
 
-const HOST: &str = "quay.io";
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PublicRegistry {
+    Quay,
+    Ghcr,
+}
+impl PublicRegistry {
+    pub fn host(self) -> &'static str {
+        match self {
+            Self::Quay => "quay.io",
+            Self::Ghcr => "ghcr.io",
+        }
+    }
+}
 const MAX_RESPONSE: usize = 128 * 1024;
 pub const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
 pub const DOCKER_INDEX: &str = "application/vnd.docker.distribution.manifest.list.v2+json";
@@ -14,13 +26,13 @@ pub const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 pub const DOCKER_MANIFEST: &str = "application/vnd.docker.distribution.manifest.v2+json";
 
 #[derive(Debug)]
-pub struct QuayHttpStatus(pub u16);
-impl std::fmt::Display for QuayHttpStatus {
+pub struct RegistryHttpStatus(pub u16);
+impl std::fmt::Display for RegistryHttpStatus {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(out, "public Quay HTTP status {}", self.0)
+        write!(out, "public registry HTTP status {}", self.0)
     }
 }
-impl std::error::Error for QuayHttpStatus {}
+impl std::error::Error for RegistryHttpStatus {}
 
 #[derive(Debug)]
 pub struct ManifestBytes {
@@ -65,16 +77,39 @@ pub fn valid_digest(digest: &str) -> bool {
     })
 }
 
-pub async fn get_manifest(repo: &str, reference: &str) -> Result<ManifestBytes> {
+// Credential-bearing requests can only be constructed here, with a fixed
+// provider enum and validated repository/ref. A Quay request never sends it.
+pub(super) fn bearer_token_valid(token: &str) -> bool {
+    if token.is_empty() || token.len() > 8192 {
+        return false;
+    }
+    let value = token.trim_end_matches('=');
+    !value.is_empty()
+        && value.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')
+        })
+}
+
+async fn request_bytes(
+    registry: PublicRegistry,
+    path: &str,
+    accept: &str,
+    token: Option<&str>,
+    bound: usize,
+) -> Result<Vec<u8>> {
     ensure!(
-        valid_repository(repo) && (valid_tag(reference) || valid_digest(reference)),
-        "invalid public Quay manifest selector"
+        token.is_none()
+            || (registry == PublicRegistry::Ghcr
+                && path.starts_with("/v2/")
+                && token.is_some_and(bearer_token_valid)),
+        "invalid public registry credential scope"
     );
+    let host = registry.host();
     let tls = super::public_hub::tls_connector()?;
-    // Resolve only the fixed public Quay origin and connect directly to
-    // a vetted address. The TLS SNI and hostname verification remain quay.io.
+    // Resolve only the fixed public origin; connect to a vetted address
+    // directly with the unchanged host used as the TLS SNI and Host.
     let mut tcp = None;
-    for addr in lookup_host((HOST, 443))
+    for addr in lookup_host((host, 443))
         .await?
         .take(32)
         .filter(|a| super::public_hub::public_ipv4(a.ip()))
@@ -87,26 +122,63 @@ pub async fn get_manifest(repo: &str, reference: &str) -> Result<ManifestBytes> 
             break;
         }
     }
-    let tcp = tcp.context("public Quay connection unavailable")?;
-    let mut stream = tls.connect(ServerName::try_from(HOST)?, tcp).await?;
-    let request = format!("GET /v2/{repo}/manifests/{reference} HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\nAccept: {OCI_INDEX}, {DOCKER_INDEX}, {OCI_MANIFEST}, {DOCKER_MANIFEST}\r\nUser-Agent: IronCell-public-discovery/1\r\n\r\n");
-    let bytes = super::exchange(&mut stream, request.as_bytes(), b"", Some(MAX_RESPONSE)).await?;
+    let tcp = tcp.context("public registry connection unavailable")?;
+    let mut stream = tls.connect(ServerName::try_from(host)?, tcp).await?;
+    let mut request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nAccept: {accept}\r\nUser-Agent: IronCell-public-discovery/1\r\n");
+    if let Some(token) = token {
+        request.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    request.push_str("\r\n");
+    super::exchange(&mut stream, request.as_bytes(), b"", Some(bound)).await
+}
+
+pub(super) async fn manifest_response(
+    registry: PublicRegistry,
+    repo: &str,
+    reference: &str,
+    token: Option<&str>,
+) -> Result<Vec<u8>> {
+    ensure!(
+        valid_repository(repo) && (valid_tag(reference) || valid_digest(reference)),
+        "invalid public registry manifest selector"
+    );
+    let path = format!("/v2/{repo}/manifests/{reference}");
+    let accept = format!("{OCI_INDEX}, {DOCKER_INDEX}, {OCI_MANIFEST}, {DOCKER_MANIFEST}");
+    request_bytes(registry, &path, &accept, token, MAX_RESPONSE).await
+}
+
+pub(super) async fn ghcr_token_response(repo: &str) -> Result<Vec<u8>> {
+    ensure!(valid_repository(repo), "invalid GHCR public repository");
+    let scope = repo.replace('/', "%2F");
+    let path = format!("/token?service=ghcr.io&scope=repository%3A{scope}%3Apull");
+    request_bytes(
+        PublicRegistry::Ghcr,
+        &path,
+        "application/json",
+        None,
+        16 * 1024,
+    )
+    .await
+}
+
+pub async fn get_manifest(repo: &str, reference: &str) -> Result<ManifestBytes> {
+    let bytes = manifest_response(PublicRegistry::Quay, repo, reference, None).await?;
     let manifest = parse_manifest(&bytes)?;
     if valid_digest(reference) {
         ensure!(
             manifest.digest == reference,
-            "Quay manifest differs from requested digest"
+            "registry manifest differs from requested digest"
         );
     }
     Ok(manifest)
 }
-fn parse_manifest(bytes: &[u8]) -> Result<ManifestBytes> {
-    ensure!(bytes.len() <= MAX_RESPONSE, "Quay response too large");
+pub(super) fn parse_manifest(bytes: &[u8]) -> Result<ManifestBytes> {
+    ensure!(bytes.len() <= MAX_RESPONSE, "registry response too large");
     let split = bytes
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .context("missing response headers")?;
-    ensure!(split <= 16 * 1024, "Quay response headers too large");
+    ensure!(split <= 16 * 1024, "registry response headers too large");
     let mut lines = std::str::from_utf8(&bytes[..split])?.split("\r\n");
     let mut status = lines
         .next()
@@ -125,14 +197,14 @@ fn parse_manifest(bytes: &[u8]) -> Result<ManifestBytes> {
     // No redirect or authentication fallback, even if a public repository
     // becomes private or a proxy returns a credential challenge.
     if code != 200 {
-        return Err(QuayHttpStatus(code).into());
+        return Err(RegistryHttpStatus(code).into());
     }
     let (mut length, mut chunked, mut media_type, mut digest) = (None, false, None, None);
     let mut content_encoding = false;
     for line in lines {
         let (name, value) = line
             .split_once(':')
-            .context("invalid Quay response header")?;
+            .context("invalid registry response header")?;
         ensure!(
             !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
             "invalid header name"
@@ -243,7 +315,7 @@ mod tests {
         assert_eq!(
             parse_manifest(redirect)
                 .unwrap_err()
-                .downcast::<QuayHttpStatus>()
+                .downcast::<RegistryHttpStatus>()
                 .unwrap()
                 .0,
             302

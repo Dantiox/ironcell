@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Known public Quay repository/tag resolution, read-only and copy-only.
+//! Known public Quay/GHCR repository/tag resolution, read-only and copy-only.
 //! Manifest byte integrity is not publisher authenticity or runtime safety.
 use axum::{
     extract::{rejection::QueryRejection, Query, Request},
@@ -9,8 +9,10 @@ use axum::{
     Json,
 };
 use ironcell_client::public_quay::{
-    self, ManifestBytes, QuayHttpStatus, DOCKER_INDEX, DOCKER_MANIFEST, OCI_INDEX, OCI_MANIFEST,
+    self, ManifestBytes, PublicRegistry, RegistryHttpStatus, DOCKER_INDEX, DOCKER_MANIFEST,
+    OCI_INDEX, OCI_MANIFEST,
 };
+use ironcell_client::{public_ghcr::GhcrResolution, public_hub::HubHttpStatus};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -26,7 +28,9 @@ const MAX_LAYERS: usize = 256;
 const TIMEOUT: Duration = Duration::from_secs(8);
 const WIN: Duration = Duration::from_secs(60);
 const TTL: Duration = Duration::from_secs(60);
-const MAX_LOOKUPS: usize = 15; // At most two outbound GETs each.
+const MAX_LOOKUPS: usize = 15; // Quay: at most two outbound GETs each.
+const GHCR_MAX_LOOKUPS: usize = 7; // at most four GETs including challenge and public token.
+const GHCR_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_CACHE: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,7 +42,7 @@ enum Failure {
     TimedOut,
 }
 impl Failure {
-    fn response(self, request_id: &str) -> Response {
+    fn response(self, registry: PublicRegistry, request_id: &str) -> Response {
         let (status, code, error) = match self {
             Self::Invalid => (
                 StatusCode::BAD_REQUEST,
@@ -66,6 +70,26 @@ impl Failure {
                 "public Quay lookup timed out",
             ),
         };
+        let (code, error) = if registry == PublicRegistry::Ghcr {
+            match self {
+                Self::Invalid => (
+                    "ghcr_registry_invalid",
+                    "invalid public GHCR repository or tag",
+                ),
+                Self::RateLimited => (
+                    "ghcr_registry_rate_limited",
+                    "public GHCR lookup rate limit; retry later",
+                ),
+                Self::Missing => ("ghcr_registry_missing", "public GHCR manifest unavailable"),
+                Self::Unavailable => (
+                    "ghcr_registry_unavailable",
+                    "public GHCR manifest unavailable or unsupported",
+                ),
+                Self::TimedOut => ("ghcr_registry_timeout", "public GHCR lookup timed out"),
+            }
+        } else {
+            (code, error)
+        };
         (
             status,
             [(header::CACHE_CONTROL, "no-store")],
@@ -74,7 +98,11 @@ impl Failure {
             .into_response()
     }
     fn upstream(error: anyhow::Error) -> Self {
-        match error.downcast_ref::<QuayHttpStatus>().map(|s| s.0) {
+        match error
+            .downcast_ref::<RegistryHttpStatus>()
+            .map(|s| s.0)
+            .or_else(|| error.downcast_ref::<HubHttpStatus>().map(|s| s.0))
+        {
             Some(404) => Self::Missing,
             Some(429) => Self::RateLimited,
             _ => Self::Unavailable,
@@ -105,12 +133,14 @@ struct GateState {
 struct Gate {
     state: Mutex<GateState>,
     slots: Semaphore,
+    max_lookups: usize,
 }
 impl Gate {
-    fn new() -> Self {
+    fn new(max_lookups: usize) -> Self {
         Self {
             state: Mutex::new(GateState::default()),
             slots: Semaphore::new(2),
+            max_lookups,
         }
     }
     fn cached(&self, key: &str, now: Instant) -> Option<Receipt> {
@@ -131,7 +161,7 @@ impl Gate {
         state
             .requests
             .retain(|at| now.saturating_duration_since(*at) < WIN);
-        if state.requests.len() >= MAX_LOOKUPS {
+        if state.requests.len() >= self.max_lookups {
             return false;
         }
         state.requests.push_back(now);
@@ -150,7 +180,8 @@ impl Gate {
         state.cache.push_back((key, now, receipt));
     }
 }
-static GATE: LazyLock<Gate> = LazyLock::new(Gate::new);
+static GATE: LazyLock<Gate> = LazyLock::new(|| Gate::new(MAX_LOOKUPS));
+static GHCR_GATE: LazyLock<Gate> = LazyLock::new(|| Gate::new(GHCR_MAX_LOOKUPS));
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -300,6 +331,7 @@ fn child_verified(child: &ManifestBytes, desc: &Descriptor) -> bool {
     })
 }
 fn project(
+    registry: PublicRegistry,
     repo: &str,
     tag: &str,
     parent: &ManifestBytes,
@@ -313,8 +345,11 @@ fn project(
         return None;
     }
     Some(Receipt {
-        registry: "quay.io",
-        source: "quay_registry_manifest",
+        registry: registry.host(),
+        source: match registry {
+            PublicRegistry::Quay => "quay_registry_manifest",
+            PublicRegistry::Ghcr => "ghcr_registry_manifest",
+        },
         repository: repo.to_owned(),
         tag: tag.to_owned(),
         platform: "linux/amd64",
@@ -322,41 +357,68 @@ fn project(
         manifest_digest: child.digest.clone(),
         manifest_bytes: child.body.len(),
         manifest_media_type: child.media_type.clone(),
-        image_reference: format!("quay.io/{repo}@{}", child.digest),
+        image_reference: format!("{}/{repo}@{}", registry.host(), child.digest),
         verification: "manifest_bytes_verified_publisher_unverified",
         observed_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
     })
 }
-async fn lookup(repo: &str, tag: &str) -> Result<Receipt, Failure> {
-    let parent = public_quay::get_manifest(repo, tag)
-        .await
-        .map_err(Failure::upstream)?;
-    let desc = selected_child(&parent).ok_or(Failure::Unavailable)?;
-    let child = public_quay::get_manifest(repo, &desc.digest)
-        .await
-        .map_err(Failure::upstream)?;
-    project(repo, tag, &parent, &child).ok_or(Failure::Unavailable)
+async fn lookup(registry: PublicRegistry, repo: &str, tag: &str) -> Result<Receipt, Failure> {
+    let (parent, child) = match registry {
+        PublicRegistry::Quay => {
+            let parent = public_quay::get_manifest(repo, tag)
+                .await
+                .map_err(Failure::upstream)?;
+            let desc = selected_child(&parent).ok_or(Failure::Unavailable)?;
+            let child = public_quay::get_manifest(repo, &desc.digest)
+                .await
+                .map_err(Failure::upstream)?;
+            (parent, child)
+        }
+        PublicRegistry::Ghcr => {
+            let (session, parent) = GhcrResolution::parent(repo, tag)
+                .await
+                .map_err(Failure::upstream)?;
+            let desc = selected_child(&parent).ok_or(Failure::Unavailable)?;
+            let child = session
+                .child(&desc.digest)
+                .await
+                .map_err(Failure::upstream)?;
+            (parent, child)
+        }
+    };
+    project(registry, repo, tag, &parent, &child).ok_or(Failure::Unavailable)
 }
-async fn cached_lookup(repo: &str, tag: &str) -> Result<Receipt, Failure> {
+async fn cached_lookup(
+    registry: PublicRegistry,
+    repo: &str,
+    tag: &str,
+) -> Result<Receipt, Failure> {
+    let (gate, timeout) = match registry {
+        PublicRegistry::Quay => (&*GATE, TIMEOUT),
+        PublicRegistry::Ghcr => (&*GHCR_GATE, GHCR_TIMEOUT),
+    };
     let key = format!("{repo}:{tag}");
-    if let Some(result) = GATE.cached(&key, Instant::now()) {
+    if let Some(result) = gate.cached(&key, Instant::now()) {
         return Ok(result);
     }
-    let _slot = GATE.slots.try_acquire().map_err(|_| Failure::RateLimited)?;
-    if let Some(result) = GATE.cached(&key, Instant::now()) {
+    let _slot = gate.slots.try_acquire().map_err(|_| Failure::RateLimited)?;
+    if let Some(result) = gate.cached(&key, Instant::now()) {
         return Ok(result);
     }
-    if !GATE.reserve(Instant::now()) {
+    if !gate.reserve(Instant::now()) {
         return Err(Failure::RateLimited);
     }
-    let result = tokio::time::timeout(TIMEOUT, lookup(repo, tag))
+    let result = tokio::time::timeout(timeout, lookup(registry, repo, tag))
         .await
         .map_err(|_| Failure::TimedOut)??;
-    GATE.store(key, Instant::now(), result.clone());
+    gate.store(key, Instant::now(), result.clone());
     Ok(result)
 }
 pub(super) async fn no_store(req: Request, next: Next) -> Response {
-    let own = req.uri().path() == "/v1/catalog/quay/resolve";
+    let own = matches!(
+        req.uri().path(),
+        "/v1/catalog/quay/resolve" | "/v1/catalog/ghcr/resolve"
+    );
     let mut response = next.run(req).await;
     if own {
         response.headers_mut().insert(
@@ -370,16 +432,29 @@ pub(super) async fn resolve(
     query: Result<Query<ResolveQuery>, QueryRejection>,
     req: Request,
 ) -> Response {
+    resolve_for(PublicRegistry::Quay, query, req).await
+}
+pub(super) async fn resolve_ghcr(
+    query: Result<Query<ResolveQuery>, QueryRejection>,
+    req: Request,
+) -> Response {
+    resolve_for(PublicRegistry::Ghcr, query, req).await
+}
+async fn resolve_for(
+    registry: PublicRegistry,
+    query: Result<Query<ResolveQuery>, QueryRejection>,
+    req: Request,
+) -> Response {
     let request_id = super::meta_of(req.extensions()).request_id;
     let Ok(Query(query)) = query else {
-        return Failure::Invalid.response(&request_id);
+        return Failure::Invalid.response(registry, &request_id);
     };
     if !public_quay::valid_repository(&query.repository) || !public_quay::valid_tag(&query.tag) {
-        return Failure::Invalid.response(&request_id);
+        return Failure::Invalid.response(registry, &request_id);
     }
-    match cached_lookup(&query.repository, &query.tag).await {
+    match cached_lookup(registry, &query.repository, &query.tag).await {
         Ok(receipt) => ([(header::CACHE_CONTROL, "no-store")], Json(receipt)).into_response(),
-        Err(err) => err.response(&request_id),
+        Err(err) => err.response(registry, &request_id),
     }
 }
 
@@ -403,6 +478,26 @@ pub(super) fn seed_test_cache() {
         observed_at: "2026-01-01T00:00:00Z".into(),
     };
     GATE.store("fixture/ironcell-quay:test".into(), Instant::now(), receipt);
+}
+
+#[cfg(test)]
+pub(super) fn seed_test_ghcr_cache() {
+    let digest = format!("sha256:{}", "c".repeat(64));
+    let receipt = Receipt {
+        registry: "ghcr.io",
+        source: "ghcr_registry_manifest",
+        repository: "fixture/ironcell-quay".into(),
+        tag: "test".into(),
+        platform: "linux/amd64",
+        index_digest: format!("sha256:{}", "d".repeat(64)),
+        manifest_digest: digest.clone(),
+        manifest_bytes: 123,
+        manifest_media_type: OCI_MANIFEST.into(),
+        image_reference: format!("ghcr.io/fixture/ironcell-quay@{digest}"),
+        verification: "manifest_bytes_verified_publisher_unverified",
+        observed_at: "2026-01-01T00:00:00Z".into(),
+    };
+    GHCR_GATE.store("fixture/ironcell-quay:test".into(), Instant::now(), receipt);
 }
 
 #[cfg(test)]
@@ -431,7 +526,14 @@ mod tests {
     fn exact_parent_child_receipt_and_copy_only_projection() {
         let child = bytes(child_doc(), OCI_MANIFEST);
         let parent = bytes(index_doc(&child), OCI_INDEX);
-        let receipt = project("prometheus/prometheus", "v3.5.0", &parent, &child).unwrap();
+        let receipt = project(
+            PublicRegistry::Quay,
+            "prometheus/prometheus",
+            "v3.5.0",
+            &parent,
+            &child,
+        )
+        .unwrap();
         assert_eq!(receipt.index_digest, parent.digest);
         assert_eq!(receipt.manifest_digest, child.digest);
         assert_eq!(
@@ -522,8 +624,15 @@ mod tests {
     fn cache_and_rate_are_bounded() {
         let child = bytes(child_doc(), OCI_MANIFEST);
         let parent = bytes(index_doc(&child), OCI_INDEX);
-        let receipt = project("prometheus/prometheus", "test", &parent, &child).unwrap();
-        let gate = Gate::new();
+        let receipt = project(
+            PublicRegistry::Quay,
+            "prometheus/prometheus",
+            "test",
+            &parent,
+            &child,
+        )
+        .unwrap();
+        let gate = Gate::new(MAX_LOOKUPS);
         let now = Instant::now();
         for n in 0..MAX_CACHE + 2 {
             gate.store(n.to_string(), now, receipt.clone());
@@ -542,10 +651,81 @@ mod tests {
         let _two = gate.slots.try_acquire().unwrap();
         assert!(gate.slots.try_acquire().is_err());
     }
+    #[test]
+    fn ghcr_projection_and_rate_bounded_separately() {
+        let child = bytes(child_doc(), OCI_MANIFEST);
+        let parent = bytes(index_doc(&child), OCI_INDEX);
+        let quay = project(
+            PublicRegistry::Quay,
+            "fixture/same",
+            "test",
+            &parent,
+            &child,
+        )
+        .unwrap();
+        let ghcr = project(
+            PublicRegistry::Ghcr,
+            "fixture/same",
+            "test",
+            &parent,
+            &child,
+        )
+        .unwrap();
+        assert_ne!(quay.image_reference, ghcr.image_reference);
+        assert_eq!(ghcr.registry, "ghcr.io");
+        assert_eq!(ghcr.source, "ghcr_registry_manifest");
+        assert!(serde_json::to_value(ghcr)
+            .unwrap()
+            .get("resolution_ticket")
+            .is_none());
+        let gate = Gate::new(GHCR_MAX_LOOKUPS);
+        let now = Instant::now();
+        for _ in 0..GHCR_MAX_LOOKUPS {
+            assert!(gate.reserve(now));
+        }
+        assert!(!gate.reserve(now));
+        assert!(gate.reserve(now + WIN));
+    }
+
+    #[tokio::test]
+    #[ignore = "explicit anonymous GHCR public metadata-only network probe"]
+    async fn live_anonymous_ghcr_manifest_metadata() {
+        let result = tokio::time::timeout(
+            GHCR_TIMEOUT,
+            lookup(
+                PublicRegistry::Ghcr,
+                "home-assistant/home-assistant",
+                "stable",
+            ),
+        )
+        .await;
+        let Ok(Ok(receipt)) = result else {
+            panic!("anonymous GHCR manifest metadata probe unavailable");
+        };
+        assert_eq!(receipt.registry, "ghcr.io");
+        assert_eq!(receipt.platform, "linux/amd64");
+        assert!(public_quay::valid_digest(&receipt.manifest_digest));
+        assert_eq!(
+            receipt.image_reference,
+            format!(
+                "ghcr.io/home-assistant/home-assistant@{}",
+                receipt.manifest_digest
+            )
+        );
+        assert_eq!(
+            receipt.verification,
+            "manifest_bytes_verified_publisher_unverified"
+        );
+    }
+
     #[tokio::test]
     #[ignore = "explicit anonymous Quay metadata-only network probe"]
     async fn live_anonymous_quay_manifest_metadata() {
-        let result = tokio::time::timeout(TIMEOUT, lookup("prometheus/prometheus", "v3.5.0")).await;
+        let result = tokio::time::timeout(
+            TIMEOUT,
+            lookup(PublicRegistry::Quay, "prometheus/prometheus", "v3.5.0"),
+        )
+        .await;
         let Ok(Ok(receipt)) = result else {
             panic!("anonymous Quay manifest metadata probe unavailable");
         };

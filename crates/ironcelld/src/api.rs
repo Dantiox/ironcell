@@ -430,6 +430,7 @@ pub fn build_router(state: AppState, is_unix: bool) -> Router {
         .route("/v1/catalog/public/search", get(public_hub::search))
         .route("/v1/catalog/public/resolve", get(public_hub::resolve))
         .route("/v1/catalog/quay/resolve", get(public_quay::resolve))
+        .route("/v1/catalog/ghcr/resolve", get(public_quay::resolve_ghcr))
         .route("/v1/catalog/public/plan", post(stack_plan::public_preview))
         .route("/v1/catalog/public/apply", post(stack_plan::public_apply))
         .route("/v1/containers/{name}/stop", post(stop_container))
@@ -1919,6 +1920,47 @@ mod persistence_tests {
         assert!(body.get("resolution_ticket").is_none());
         assert_eq!(call(app.clone(),"POST","/v1/catalog/quay/plan",Some("fixture"),"{}").await.status(),StatusCode::NOT_FOUND);
         assert_eq!(call(app,"POST","/v1/catalog/quay/apply",Some("fixture"),"{}").await.status(),StatusCode::NOT_FOUND);
+        assert_eq!(serde_json::to_vec(&*state.store.read().await).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn public_ghcr_known_repo_copy_only_no_cross_registry_cache() {
+        let dir = TestDir::new();
+        let state = fixture_state(&dir);
+        let app = build_router(state.clone(), false);
+        let (_, viewer) = issue_scoped(app.clone(), "fixture", "viewer", 3600).await;
+        let before = serde_json::to_vec(&*state.store.read().await).unwrap();
+        for path in [
+            "/v1/catalog/ghcr/resolve?repository=fixture%2F..%2Fbad&tag=test",
+            "/v1/catalog/ghcr/resolve?repository=fixture%2Fironcell-quay&tag=bad%2Ftag",
+            "/v1/catalog/ghcr/resolve?repository=fixture%2Fironcell-quay&tag=test&scope=repository%3Aother%2Fimage%3Apush",
+        ] {
+            let unauthorized = call(app.clone(), "GET", path, None, "").await;
+            assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(unauthorized.headers()[header::CACHE_CONTROL], "no-store");
+            let invalid = call(app.clone(), "GET", path, Some(&viewer), "").await;
+            assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(invalid.headers()[header::CACHE_CONTROL], "no-store");
+            let body: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(invalid.into_body(), 4096).await.unwrap()).unwrap();
+            assert_eq!(body["code"], "ghcr_registry_invalid");
+            assert!(!body.to_string().contains("other/image"));
+        }
+        public_quay::seed_test_cache();
+        public_quay::seed_test_ghcr_cache();
+        for (endpoint, registry, digest) in [("quay","quay.io","a"),("ghcr","ghcr.io","c")] {
+            let path=format!("/v1/catalog/{endpoint}/resolve?repository=fixture%2Fironcell-quay&tag=test");
+            let response = call(app.clone(), "GET", &path, Some(&viewer), "").await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            let body: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+            assert_eq!(body["registry"], registry);
+            assert_eq!(body["image_reference"],format!("{registry}/fixture/ironcell-quay@sha256:{}",digest.repeat(64)));
+            assert!(body.get("resolution_ticket").is_none());
+        }
+        assert_eq!(call(app.clone(),"POST","/v1/catalog/ghcr/plan",Some("fixture"),"{}").await.status(),StatusCode::NOT_FOUND);
+        assert_eq!(call(app,"POST","/v1/catalog/ghcr/apply",Some("fixture"),"{}").await.status(),StatusCode::NOT_FOUND);
         assert_eq!(serde_json::to_vec(&*state.store.read().await).unwrap(), before);
     }
 

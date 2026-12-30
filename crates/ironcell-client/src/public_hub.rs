@@ -113,7 +113,7 @@ pub async fn get_json<T: DeserializeOwned>(path: &str) -> Result<T> {
     parse_json(&bytes)
 }
 
-fn parse_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+pub(super) fn parse_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     ensure!(bytes.len() <= MAX_RESPONSE, "public response too large");
     let split = bytes
         .windows(4)

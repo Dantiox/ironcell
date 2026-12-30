@@ -348,6 +348,68 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
                      "mobile store fits viewport")
             cdp.call("Emulation.clearDeviceMetricsOverride")
 
+    def exercise_kuma_store(viewer):
+        baseline = store_inventory()
+        start = mark()
+        navigate("store", "#store-catalog")
+        click("[data-action='select-template'][data-template='uptime-kuma']")
+        cdp.wait(exists("#store-private-setup-warning"), "stateful catalog selected")
+        assert cdp.evaluate("document.querySelector('#store-vcpus').disabled && "
+                            "document.querySelector('#store-memory').disabled && "
+                            "document.querySelector('#store-vcpus').value==='1' && "
+                            "document.querySelector('#store-memory').value==='1024'")
+        assert cdp.evaluate("!document.querySelector('#store-publish').checked && "
+                            "document.querySelector('#store-private-setup-ack').disabled")
+        assert cdp.evaluate("document.querySelector('#store-config').innerText.includes("
+                            "'095cd15bbd8cb5dee65bdfa52456eabbe0e6b8985341250d6632769b08ba30b2')")
+        assert cdp.evaluate("document.querySelector('#store-stateful-retention').innerText.includes('удаление microVM уничтожает') && "
+                            "document.querySelector('#store-stateful-retention').innerText.includes('схему v2')")
+        assert cdp.evaluate("document.querySelector('#store-private-setup-warning').innerText.includes('открыта до создания первого администратора')")
+        assert writes_since(start) == [] and store_inventory() == baseline
+        start = mark()
+        click("[data-action=review-template]")
+        wait_http(start, "POST", "/v1/catalog/uptime-kuma/plan", 403 if viewer else 200)
+        cdp.wait(exists('#store-deploy-form[data-state="' + ("denied" if viewer else "ready") + '"]'),
+                 "stateful dedicated checked plan")
+        assert writes_since(start) == [{"method":"POST", "path":"/v1/catalog/uptime-kuma/plan",
+                                       "status":403 if viewer else 200}]
+        if viewer:
+            assert cdp.evaluate("document.querySelector('[data-action=deploy-template]').disabled")
+            assert store_inventory() == baseline
+            return
+        assert cdp.evaluate("document.querySelector('#store-review').innerText.includes('data:/app/data') && "
+                            "document.querySelector('#store-review').innerText.includes('1000:1000') && "
+                            "document.querySelector('#store-review').innerText.includes('Нет (не опубликован)')")
+        start = mark()
+        click("[data-action=deploy-template]")
+        cdp.wait("document.querySelector('#confirm-dialog')?.open === true", "stateful explicit deploy confirmation")
+        assert cdp.evaluate("document.querySelector('#confirm-message').innerText.includes('первого администратора') && "
+                            "document.querySelector('#confirm-message').innerText.includes('не восстанавливает удержанные данные')")
+        click("#confirm-cancel")
+        cdp.wait(exists('#store-deploy-form[data-state="ready"]'), "stateful deployment cancelled")
+        assert writes_since(start) == [] and store_inventory() == baseline
+        click("#store-publish")
+        assert cdp.evaluate("document.querySelector('[data-action=deploy-template]').disabled && "
+                            "document.querySelector('[data-action=review-template]').disabled && "
+                            "!document.querySelector('#store-private-setup-ack').disabled")
+        click("#store-private-setup-ack")
+        cdp.wait("!document.querySelector('[data-action=review-template]').disabled", "private setup acknowledged")
+        start = mark()
+        click("[data-action=review-template]")
+        wait_http(start, "POST", "/v1/catalog/uptime-kuma/plan", 200)
+        cdp.wait(exists('#store-deploy-form[data-state="ready"]'), "stateful published plan")
+        assert cdp.evaluate("document.querySelector('#store-review').innerText.includes('3001:3001/tcp')")
+        assert writes_since(start) == [{"method":"POST", "path":"/v1/catalog/uptime-kuma/plan", "status":200}]
+        start = mark()
+        click("[data-action=deploy-template]")
+        cdp.wait("document.querySelector('#confirm-dialog')?.open === true", "published stateful explicit confirmation")
+        click("#confirm-cancel")
+        cdp.wait(exists('#store-deploy-form[data-state="ready"]'), "published stateful deployment cancelled")
+        click("#store-private-setup-ack")
+        assert cdp.evaluate("document.querySelector('[data-action=review-template]').disabled && "
+                            "document.querySelector('[data-action=deploy-template]').disabled")
+        assert writes_since(start) == [] and store_inventory() == baseline
+
     def exercise_stacks(viewer):
         baseline = store_inventory()
         start = mark()
@@ -537,6 +599,7 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     assert cdp.evaluate("document.querySelector('[data-action=preview-stack-plan]').disabled")
     assert cdp.evaluate("document.querySelector('#stack-plan-result').textContent === ''")
     exercise_store(viewer=True)
+    exercise_kuma_store(viewer=True)
     exercise_stacks(viewer=True)
     exercise_host_update(viewer=True)
     click("#logout")
@@ -581,6 +644,7 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     from web_volume_browser_smoke import exercise_named_volume_panel
     exercise_named_volume_panel(cdp, navigate, click, mark, writes_since, wait_http)
     exercise_store(viewer=False)
+    exercise_kuma_store(viewer=False)
     exercise_stacks(viewer=False)
     exercise_host_update(viewer=False)
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Static local catalog. No registry calls, external assets, arbitrary image,
-// command, secret, device or volume input. The node remains authoritative.
+// command, secret, device or arbitrary volume input. The node remains authoritative.
 (() => {
     "use strict";
     const IC = window.IC;
@@ -24,8 +24,9 @@
         return normalized.slice(0, 35) + "-" + suffix;
     }
 
-    // Upstream documented image references/HTTP ports; compatibility is not
-    // asserted until actual guest deployment. Tags remain mutable.
+    // Upstream documented image references/HTTP ports for stateless presets;
+    // mutable tags and operator-node compatibility are not guaranteed. The
+    // separate pinned stateful preset has dedicated KVM acceptance.
     // https://github.com/nginx/docker-nginx-unprivileged
     // https://github.com/CorentinTh/it-tools/blob/main/Dockerfile
     // https://github.com/jgraph/docker-drawio
@@ -75,7 +76,21 @@
             description: "Инструменты обработки текста, кодировок, хешей и преобразований в браузере.",
             note: "Не используйте неподтверждённый образ для чувствительных данных или как гарантию криптографической защиты.",
         },
-    ].map(template => Object.freeze({ ...template, caps: Object.freeze(template.caps) }));
+        {
+            id: "uptime-kuma", name: "Uptime Kuma", category: "Мониторинг · постоянные данные", mark: "UK",
+            image: "docker.io/louislam/uptime-kuma:2.5.13-slim-rootless@sha256:095cd15bbd8cb5dee65bdfa52456eabbe0e6b8985341250d6632769b08ba30b2",
+            port: 3001, hostPort: 3001, cpu: 1, memory: 1024, caps: [], stateful: true,
+            description: "Мониторинг HTTP/TCP-сервисов домашней лаборатории с локальной базой SQLite. Закреплённый linux/amd64 образ 2.5.13-slim-rootless.",
+            note: "Проверен отдельный сценарий KVM этого образа, включая настройку и сохранение данных. Это не гарантия безопасности или готовности конкретного узла. Только разрешённые лабораторные цели: не направляйте монитор на службы управления IronCell.",
+            user: "1000:1000", sensitive: true, volumes: ["data:/app/data"],
+        },
+    ].map(template => Object.freeze({ ...template, caps: Object.freeze(template.caps),
+        ...(template.stateful ? { volumes: Object.freeze(template.volumes) } : {}) }));
+
+    const statefulRetention = "Том data:/app/data находится на диске изолированной microVM. Остановка и удаление контейнера сохраняют том и закрепление владельца в сохранившейся microVM; удаление microVM уничтожает её данные. Магазин создаёт только новый экземпляр и новую microVM, не восстанавливает удержанные данные. Восстановление того же владельца/тома в сохранившейся microVM — отдельная ручная операция; сделайте независимую резервную копию. Первая сохранённая заявка переводит реестр на схему v2: установка/откат ОС через API блокируются до подтверждения совместимости целевого образа; уже выбранная загрузка не отменяется автоматически. Не перезагружайтесь в неподтверждённый образ.";
+    const privateSetup = "Первичная настройка Uptime Kuma открыта до создания первого администратора приложения. Сначала обеспечьте доступ только из доверенной закрытой сети или через отдельно настроенный HTTPS-прокси; затем немедленно создайте собственную учётную запись в приложении. Магазин не создаёт пароли, не настраивает TLS или ограничения доступа.";
+    const kumaEndpoint = "/v1/catalog/uptime-kuma";
+
 
     const actionLabels = Object.freeze({
         create: "Создание", match: "Совпадение", conflict: "Конфликт", unknown: "Неизвестно",
@@ -115,7 +130,10 @@
             el("div", {}, el("dt", {}, "Запрос ресурсов"), el("dd", {}, body.vcpus + " vCPU · " + body.memory_mib + " МиБ")),
             el("div", {}, el("dt", {}, "Публикация порта"), el("dd", {}, requestedPorts(body))),
             el("div", {}, el("dt", {}, "Доп. capabilities"), el("dd", {}, body.cap_add.join(", ") || "Нет")),
-            el("div", {}, el("dt", {}, "Данные"), el("dd", {}, "Без постоянных томов и подключений к хосту")));
+            el("div", {}, el("dt", {}, "Данные"), el("dd", {}, body.volumes?.length ?
+                "Фиксированный локальный том гостя: " + body.volumes.join(", ") : "Без постоянных томов и подключений к хосту")),
+            body.volumes?.length ? el("div", {}, el("dt", {}, "Пользователь"), el("dd", {}, body.user)) : null,
+            body.volumes?.length ? el("div", {}, el("dt", {}, "Чувствительная нагрузка"), el("dd", {}, "Да; отдельная microVM")) : null);
     }
 
     function readPlan(result, body, expected) {
@@ -164,6 +182,8 @@
             return "В выбранной ячейке недостаточно свободных логических ресурсов или мест для приложений.";
         }
         if (reason.startsWith("recorded request differs")) return "Имя занято экземпляром с другой сохранённой спецификацией.";
+        if (reason === "catalog requires a fresh isolated cell; retained data recovery is manual")
+            return "Для установки нужна новая изолированная microVM. Восстановление удержанных данных того же владельца выполняется вручную.";
         if (reason.startsWith("selected cell has incompatible type") || reason.startsWith("invalid selected cell")) {
             return "Выбранная ячейка несовместима или не готова.";
         }
@@ -220,6 +240,10 @@
         const memory = num("store-memory", template.memory, 16, 1048576);
         const publish = el("input", { id: "store-publish", name: "publish", type: "checkbox" });
         publish.checked = false;
+        const privateAck = template.stateful ? el("input", { id: "store-private-setup-ack",
+            name: "private_setup_ack", type: "checkbox", disabled: true }) : null;
+        if (privateAck) privateAck.checked = false;
+        if (template.stateful) { cpu.disabled = true; memory.disabled = true; }
         const hostPort = num("store-host-port", template.hostPort, 1, 65535);
         hostPort.disabled = true;
         const review = el("button", { className: "btn primary", type: "submit", "data-action": "review-template" }, "Проверить и подготовить");
@@ -230,11 +254,16 @@
         const form = el("form", { id: "store-deploy-form", className: "stack", autocomplete: "off", "data-state": "idle" },
             el("div", { className: "form-grid" },
                 field("Имя экземпляра", name, "1–48 строчных латинских букв, цифр или дефисов."),
-                field("vCPU", cpu, "Запрос приложения, не полный размер microVM."),
-                field("Память приложения (МиБ)", memory, "Логический запрос; реальные требования образа могут быть выше."),
+                field("vCPU", cpu, template.stateful ? "Фиксированный запрос проверенного шаблона." : "Запрос приложения, не полный размер microVM."),
+                field("Память приложения (МиБ)", memory, template.stateful ? "Фиксированный запрос проверенного шаблона." : "Логический запрос; реальные требования образа могут быть выше."),
                 field("Порт узла (TCP)", hostPort, "Порт контейнера: " + template.port)),
             field("Публиковать HTTP-порт на узле", publish, "По умолчанию выключено. При публикации ограничьте доступ доверенной сетью; HTTPS и авторизация приложения не настраиваются."),
             el("p", { className: "muted" }, template.note),
+            template.stateful ? el("p", { className: "muted", id: "store-stateful-retention" }, statefulRetention) : null,
+            template.stateful ? el("p", { className: "error", id: "store-private-setup-warning" }, privateSetup +
+                " Без публикации порт приложения не открывается на узле; приватный доступ необходимо организовать отдельно.") : null,
+            privateAck ? field("Подтверждаю закрытый доступ до создания первого администратора", privateAck,
+                "Обязательно только при публикации порта; это ваше подтверждение, а не настройка сетевых ограничений.") : null,
             el("div", { className: "toolbar" }, review, deploy),
             status, output);
 
@@ -242,14 +271,17 @@
         let busy = false;
         let candidate = null;
         let denied = false;
-        const live = () => form.isConnected && isLive();
+        const scopeCurrent = IC.captureScope();
+        const live = () => form.isConnected && isLive() && scopeCurrent();
 
         function readInputs() {
             if (!slug(name.value)) throw new Error("Укажите допустимое имя экземпляра.");
             const vcpus = cpu.valueAsNumber, memoryMib = memory.valueAsNumber;
             if (!whole(vcpus, 1, 64) || !whole(memoryMib, 16, 1048576)) throw new Error("Укажите допустимые целые значения vCPU и памяти.");
+            if (template.stateful && (vcpus !== template.cpu || memoryMib !== template.memory)) throw new Error("Ресурсы этого шаблона фиксированы.");
             let ports = [];
             if (publish.checked) {
+                if (privateAck && !privateAck.checked) throw new Error("Подтвердите закрытый доступ до первичной настройки Uptime Kuma.");
                 const port = hostPort.valueAsNumber;
                 if (!whole(port, 1, 65535) || port === 9443 || port === 9444) {
                     throw new Error("Укажите допустимый TCP-порт, отличный от стандартных портов IronCell.");
@@ -259,7 +291,15 @@
             return {
                 name: name.value, image: template.image, placement: "isolated",
                 vcpus, memory_mib: memoryMib, ports, cap_add: [...template.caps],
+                ...(template.stateful ? { user: template.user, sensitive: template.sensitive, volumes: [...template.volumes] } : {}),
             };
+        }
+
+        function catalogInputs(body) {
+            // The dedicated server route constructs the fixed tested Kuma
+            // payload itself; the only operator inputs transmitted are name
+            // and optional host port. No generic fallback.
+            return { name: body.name, host_port: body.ports.length ? body.ports[0].host_port : null };
         }
 
         function state(value, message) {
@@ -279,8 +319,11 @@
         }
         function setBusy(value) {
             busy = value;
-            [name, cpu, memory, publish].forEach(input => { input.disabled = value; });
+            [name, publish].forEach(input => { input.disabled = value; });
+            cpu.disabled = value || Boolean(template.stateful);
+            memory.disabled = value || Boolean(template.stateful);
             hostPort.disabled = value || !publish.checked;
+            if (privateAck) privateAck.disabled = value || !publish.checked;
             setCatalogBusy(value);
             if (value) {
                 form.setAttribute("aria-busy", "true");
@@ -298,6 +341,10 @@
             deploy.disabled = true;
             output.replaceChildren();
             hostPort.disabled = busy || !publish.checked;
+            if (privateAck) {
+                privateAck.disabled = busy || !publish.checked;
+                if (!publish.checked) privateAck.checked = false;
+            }
             if (denied) {
                 state("denied", "Недостаточно прав: требуется оператор или администратор.");
             } else {
@@ -305,7 +352,7 @@
             }
             validate();
         }
-        for (const control of [name, cpu, memory, publish, hostPort]) {
+        for (const control of [name, cpu, memory, publish, hostPort, privateAck].filter(Boolean)) {
             control.addEventListener("input", changed);
             control.addEventListener("change", changed);
         }
@@ -324,8 +371,8 @@
             try {
                 const expected = await expectedCell(body.name);
                 if (!live() || captured !== generation) return;
-                const result = await api("/v1/containers/plan", {
-                    method: "POST", body: { containers: [body] }, responseLimit: 256 * 1024,
+                const result = await api(template.stateful ? kumaEndpoint + "/plan" : "/v1/containers/plan", {
+                    method: "POST", body: template.stateful ? catalogInputs(body) : { containers: [body] }, responseLimit: 256 * 1024,
                 });
                 if (!live() || captured !== generation) return;
                 const plan = readPlan(result, body, expected);
@@ -378,7 +425,9 @@
                     "Развернуть " + template.name + " как " + body.name + "?\n" +
                     body.image + "\nИзолированная microVM, " + body.vcpus + " vCPU, " + body.memory_mib + " МиБ.\n" +
                     "Публикация: " + requestedPorts(body) + ".\n" +
-                    "Образ не проверен IronCell, тег может измениться. Постоянные тома не поддерживаются. Сервер применит только точный проверенный план; существующие экземпляры не перезапускаются и не изменяются.");
+                    (template.stateful ? "Фиксированный образ linux/amd64 с digest; пользователь 1000:1000, чувствительная нагрузка. " + statefulRetention + " " + privateSetup :
+                        "Образ не проверен IronCell, тег может измениться. Постоянные тома не поддерживаются.") +
+                    " Сервер применит только точный проверенный план; существующие экземпляры не перезапускаются и не изменяются.");
                 if (!live()) return;
                 if (!accepted) {
                     state("ready", "Развёртывание отменено. Ничего не отправлено.");
@@ -389,8 +438,9 @@
                 candidate = null; // A confirmed attempt consumes its reviewed plan.
                 attempted = true;
                 state("deploying", "Применяем точный проверенный план. Загрузка образа и запуск могут занять время…");
-                const result = await api("/v1/containers/apply", {
-                    method: "POST", body: { plan_digest: selected.digest, containers: [body] }, responseLimit: 256 * 1024,
+                const result = await api(template.stateful ? kumaEndpoint + "/apply" : "/v1/containers/apply", {
+                    method: "POST", body: template.stateful ? { ...catalogInputs(body), plan_digest: selected.digest } :
+                        { plan_digest: selected.digest, containers: [body] }, responseLimit: 256 * 1024,
                 });
                 if (!live() || selected.generation !== generation) return;
                 const receipt = checkedReceipt(result, body, selected.cell);
@@ -407,7 +457,8 @@
                     el("p", {}, "Ячейка: " + receipt.cell),
                     el("p", { className: "muted" }, body.ports.length ?
                         "Порт запрошен. Проверьте активное правило в разделе портов; не открывайте приложение в Интернет без настройки безопасности." :
-                        "Публикация порта не запрашивалась."));
+                        "Публикация порта не запрашивалась."),
+                    template.stateful ? el("p", { className: "error" }, privateSetup) : null);
             } catch (error) {
                 if (!live() || selected.generation !== generation || error?.name === "AbortError") return;
                 candidate = null;
@@ -471,7 +522,7 @@
             el("h2", {}, "Локальный каталог шаблонов"),
             el("p", {}, "Шаблоны со стандартными образами и параметрами из документации проектов. IronCell не проверяет их подписи, происхождение и уязвимости; теги могут измениться. Совместимость с конкретной версией гостя не гарантируется: эти образы не проверены на вашем узле."),
             el("p", { id: "store-persistence-notice", className: "muted" },
-                "Постоянные тома, произвольные подключения к хосту, устройства и сокеты не поддерживаются. Для важных данных храните отдельную резервную копию. Каталог ничего не загружает и не запускает при просмотре. Создание требует точного проверенного плана, без переиспользования существующих ячеек."),
+                "Постоянные тома не поддерживаются в шести обычных шаблонах. Uptime Kuma использует один фиксированный именованный том гостя; его удаление вместе с microVM уничтожает данные. Произвольные подключения к хосту, устройства и сокеты не поддерживаются. Для важных данных храните отдельную резервную копию. Каталог ничего не загружает и не запускает при просмотре. Создание требует точного проверенного плана, без переиспользования существующих ячеек."),
             el("p", { className: "muted" }, "Все приложения запрашивают изолированную microVM. Для проверки и запуска нужны права оператора или администратора. Без публикации порт не открывается на узле.")),
             list, panel);
     });

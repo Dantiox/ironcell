@@ -43,15 +43,19 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
         }]};
     }
     async function fixture(planReply = plan, applyReply = success) {
-        const calls = [], confirms = [], views = new Map();
+        const calls = [], confirms = [], views = new Map(), confirmationText = [];
+        let scope = 0;
         const IC = {
             el:(tag,attrs,...children)=>new Element(tag,attrs,children),
             view:(id,_title,_desc,render)=>views.set(id,render),
-            confirm:async()=>confirms.length ? confirms.shift() : true,
+            confirm:async message=>{confirmationText.push(message);return confirms.length ? confirms.shift() : true;},
+            captureScope:()=>{const captured=scope;return ()=>captured===scope;},
             api:async(path,opts)=>{
                 calls.push({path,opts});
                 if(path === "/v1/containers/plan") return planReply(opts.body.containers[0]);
                 if(path === "/v1/containers/apply") return applyReply(opts.body.containers[0]);
+                if(path === "/v1/catalog/uptime-kuma/plan") return planReply(opts.body);
+                if(path === "/v1/catalog/uptime-kuma/apply") return applyReply(opts.body);
                 throw Error("unexpected request");
             },
         };
@@ -64,7 +68,7 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
         function change(id,value) { const field=byId(id); field.value=String(value); field.handlers.input(); }
         async function review() { await byId("store-deploy-form").handlers.submit({preventDefault(){}}); }
         async function deploy() { await byAction("deploy-template").handlers.click(); }
-        return {host,calls,confirms,byId,byAction,select,change,review,deploy,state:()=>byId("store-deploy-form").dataset.state};
+        return {host,calls,confirms,confirmationText,byId,byAction,select,change,review,deploy,invalidateScope:()=>scope++,state:()=>byId("store-deploy-form").dataset.state};
     }
 
     // Preserve all six fixed template inputs, including unpublished defaults
@@ -154,6 +158,71 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
     }
     f=await fixture(async()=>{throw Object.assign(Error("SECRET_ERROR"),{status:403})});
     f.select("nginx");await f.review();assert.equal(f.state(),"denied");assert.equal(f.byAction("deploy-template").disabled,true);
+
+    // Stateful preset has a dedicated typed contract and never falls back
+    // to the generic checked stack routes. No arbitrary mount UI or secret.
+    const kumaPlan="/v1/catalog/uptime-kuma/plan", kumaApply="/v1/catalog/uptime-kuma/apply";
+    const kumaImage="docker.io/louislam/uptime-kuma:2.5.13-slim-rootless@sha256:095cd15bbd8cb5dee65bdfa52456eabbe0e6b8985341250d6632769b08ba30b2";
+    f=await fixture();f.select("uptime-kuma");
+    assert.equal(f.calls.length,0);
+    assert.ok(f.byId("store-vcpus").disabled && f.byId("store-memory").disabled);
+    assert.equal(f.byId("store-vcpus").value,"1");
+    assert.equal(f.byId("store-memory").value,"1024");
+    assert.equal(f.byId("store-publish").checked,false);
+    assert.ok(f.byId("store-private-setup-ack").disabled);
+    assert.ok(visible(f.byId("store-private-setup-warning")).includes("открыта до создания первого администратора"));
+    assert.ok(visible(f.byId("store-stateful-retention")).includes("удаление microVM уничтожает"));
+    assert.ok(visible(f.byId("store-stateful-retention")).includes("схему v2"));
+    assert.ok(visible(f.host).includes(kumaImage));
+    await f.review();
+    assert.equal(f.state(),"ready");
+    assert.deepEqual(f.calls[0].opts.body,{name:"uptime-kuma",host_port:null});
+    assert.equal(f.calls[0].path,kumaPlan);
+    assert.ok(visible(f.byId("store-review")).includes("data:/app/data"));
+    assert.ok(visible(f.byId("store-review")).includes("1000:1000"));
+    f.confirms.push(false);await f.deploy();assert.equal(f.calls.length,1);
+    assert.ok(f.confirmationText.at(-1).includes("первого администратора"));
+    assert.ok(f.confirmationText.at(-1).includes("не восстанавливает удержанные данные"));
+    await f.deploy();assert.equal(f.state(),"complete");
+    assert.deepEqual(f.calls.map(c=>c.path),[kumaPlan,kumaApply]);
+    assert.deepEqual(f.calls[1].opts.body,{name:"uptime-kuma",host_port:null,plan_digest:D});
+
+    // Publishing requires a separate private-setup acknowledgement. Edits
+    // after preview, even direct programmatic changes, invalidate the digest.
+    f=await fixture();f.select("uptime-kuma");
+    const pub=f.byId("store-publish"), ack=f.byId("store-private-setup-ack");
+    pub.checked=true;pub.handlers.change();assert.equal(f.byAction("review-template").disabled,true);
+    await f.review();assert.equal(f.calls.length,0);
+    ack.checked=true;ack.handlers.change();await f.review();
+    assert.deepEqual(f.calls[0].opts.body,{name:"uptime-kuma",host_port:3001});
+    f.byId("store-host-port").value="3002";await f.deploy();assert.equal(f.calls.length,1);
+    await f.review();ack.checked=false;await f.deploy();assert.equal(f.calls.length,2);
+    assert.ok(f.byAction("deploy-template").disabled);
+    f=await fixture();f.select("uptime-kuma");f.byId("store-memory").value="512";await f.review();
+    assert.equal(f.calls.length,0);
+
+    for(const alter of [
+        p=>{p.entries[0].action="match"},p=>{p.entries[0].creates_cell=false},
+        p=>{p.entries[0].action="conflict";p.entries[0].reason="catalog requires a fresh isolated cell; retained data recovery is manual";p.plan_digest=null},
+        p=>{p.entries[0].pending_cell="pending-cell"},p=>{delete p.plan_digest},
+    ]){
+        f=await fixture(async body=>{const p=await plan(body);alter(p);return p;});
+        f.select("uptime-kuma");await f.review();assert.equal(f.state(),"blocked");
+        await f.deploy();assert.deepEqual(f.calls.map(c=>c.path),[kumaPlan]);
+    }
+    f=await fixture(async()=>{throw Object.assign(Error("SECRET_ERROR"),{status:404})});
+    f.select("uptime-kuma");await f.review();assert.equal(f.state(),"failed");
+    assert.deepEqual(f.calls.map(c=>c.path),[kumaPlan]);
+    f=await fixture(plan,async()=>{throw Object.assign(Error("SECRET_ERROR"),{status:409})});
+    f.select("uptime-kuma");await f.review();await f.deploy();assert.equal(f.state(),"stale");
+    await f.deploy();assert.deepEqual(f.calls.map(c=>c.path),[kumaPlan,kumaApply]);
+    let release;
+    f=await fixture(body=>new Promise(resolve=>{release=async()=>resolve(await plan(body));}));
+    f.select("uptime-kuma");
+    const pending=f.review();await Promise.resolve();await Promise.resolve();
+    f.invalidateScope();await release();await pending;
+    assert.equal(f.state(),"checking");assert.ok(f.byAction("deploy-template").disabled);
+    assert.deepEqual(f.calls.map(c=>c.path),[kumaPlan]);
 }
 
 // NODE_CLI
@@ -161,5 +230,5 @@ if (require.main === module) {
     const fs=require("node:fs"), path=require("node:path");
     testStore(fs.readFileSync(path.join(__dirname,"../crates/ironcelld/web/store.js"),"utf8"),
         require("node:assert/strict"),require("node:crypto").webcrypto,TextEncoder)
-        .then(()=>console.log("Checked stateless store UI fixtures passed"),e=>{console.error(e);process.exitCode=1;});
+        .then(()=>console.log("Checked stateless and stateful store UI fixtures passed"),e=>{console.error(e);process.exitCode=1;});
 }

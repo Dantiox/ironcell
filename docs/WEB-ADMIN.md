@@ -198,10 +198,12 @@ gate; see [candidate acceptance](STATEFUL-CATALOG-CANDIDATES.md).
 The bundled local catalog contains a curated set of single-workload OCI
 templates for quick homelab deployment. It lists settings supported by the
 real deployment API, not an external app store or an image registry. Select
-a template, choose a unique instance name, vCPU/memory and optionally
-publish its declared port, then review the authenticated read-only live
-stack plan. A separate affirmative confirmation submits its exact digest
-and single typed workload to the checked apply API. Only a new isolated
+a template and choose a unique instance name. For the six stateless
+templates, select vCPU/memory and optionally publish the declared port,
+then review the authenticated read-only live stack plan. A separate
+affirmative confirmation submits its exact digest and single typed workload
+to the checked apply API; Uptime Kuma uses the dedicated fixed-preset
+contract below. Only a new isolated
 cell and workload may be created: an existing workload or orphan cell is
 not reused, modified or restarted. An expired, consumed or stale plan does
 not authorize deployment. A partial or uncertain result requires inventory
@@ -209,13 +211,39 @@ inspection and a new review, with no automatic retry or rollback and no
 fallback to unchecked deployment. The API makes the actual placement,
 policy and resource decision; the plan is not a reservation or guarantee.
 
-Images are third-party references, not verified or endorsed by IronCell;
-a tag can change. Inspect the image reference and service exposure before
-deployment. No automatic external catalog downloads, host mounts, devices,
-registry credentials, persistent named volumes or secret injection are
-offered here. Applications that require durable state are not presented as
-safe persistent installations. The catalog does not claim that apps have
-started merely because their API request was accepted.
+Images are third-party references, not endorsed by IronCell; mutable tags
+may change. The six stateless templates keep their existing generic checked
+stack flow and do not request persistent named volumes. No automatic
+external catalog downloads, host mounts, devices, registry credentials
+or secret injection are offered. The catalog does not claim network
+availability merely because the node registered a running container.
+
+Uptime Kuma is the separate, stateful template. Its dedicated read-only
+preview and checked apply routes accept only a logical instance name and
+optionally one host TCP port (plus the reviewed digest on apply); the
+daemon constructs the fixed Linux/amd64 pinned 2.5.13-slim-rootless
+image, isolated 1 vCPU / 1024 MiB workload, UID/GID 1000, sensitive
+flag and named claim `data:/app/data`. No generic route fallback or
+reuse of retained microVM data is offered. The exact candidate passed
+[dedicated KVM run 52822454889](https://github.com/Dantiox/ironcell/actions/runs/52822454889);
+this does not certify trust, vulnerabilities, another architecture,
+or the application's readiness on an operator's own node.
+
+Port publication defaults off. If explicitly enabled, the UI requires a
+separate acknowledgement of private first-admin setup: restrict access
+to a trusted private network or independently configured HTTPS proxy,
+then create the initial app administrator. The UI does not create
+credentials, configure TLS, or enforce network restrictions through
+that acknowledgement. Without publication there is no host port.
+
+The volume remains tied to its surviving, owner-pinned microVM; deleting
+the container retains the volume, deleting the microVM destroys it. The
+catalog is for initial installations only: recovery of the same owner
+and claim in a retained microVM is a separate manual operation, never
+a store redeploy. The durable schema v2 fence and managed OS update
+limitations are explicitly warned before apply. Keep independent
+application backups; the volume is not portable or independently backed
+up by this template.
 
 ### Stack deployment (Стэки)
 

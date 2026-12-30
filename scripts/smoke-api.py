@@ -90,6 +90,14 @@ with tempfile.TemporaryDirectory() as tmp:
         credential_request("DELETE", f"/v1/auth/credentials/{issued['credential']['id']}", expected=204)
         assert "401" in cli(remote, "status", secret=viewer, success=False)
         assert "401" in cli(local, "status", secret=viewer, success=False)
+        cli_issued = json.loads(cli(remote, "token", "issue", "--label", "cli-viewer",
+                                    "--role", "viewer", "--ttl-seconds", "300"))
+        cli_viewer, cli_id = cli_issued["token"], cli_issued["credential"]["id"]
+        assert cli_viewer not in cli(local, "token", "list")
+        assert any(c["id"] == cli_id for c in json.loads(cli(local, "token", "list")))
+        assert json.loads(cli(remote, "status", secret=cli_viewer))["node_name"] == "ironcell-node"
+        assert json.loads(cli(local, "token", "revoke", cli_id))["revoked"]
+        assert "401" in cli(remote, "status", secret=cli_viewer, success=False)
         print("Scoped credential API and real CLI role checks passed")
         result = cli(local, "stack", root / "config/stack.example.toml", success=False)
         assert "4 stack entries failed" in result

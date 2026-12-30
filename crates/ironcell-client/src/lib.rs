@@ -6,6 +6,7 @@
 
 use anyhow::{bail, Context, Result};
 use ironcell_core::auth::normalize_fingerprint;
+use ironcell_core::credentials::{CredentialId, CredentialMetadata, IssueCredentialRequest, IssuedCredential};
 use ironcell_core::{
     AuditEvent, BatchDeployRequest, BatchDeployResponse, CellInfo, ContainerInfo,
     CreateCellRequest, DeployContainerRequest, GuestContainerSummary, GuestLogsResponse,
@@ -43,6 +44,9 @@ impl ApiClient {
         ca_cert: Option<&std::path::Path>,
         pin_sha256: Option<&str>,
     ) -> Result<Self> {
+        if token.as_ref().is_some_and(|token| token.is_empty() || token.bytes().any(|b| !(0x21..=0x7e).contains(&b))) {
+            bail!("invalid bearer token format");
+        }
         let endpoint = parse_endpoint(api_url)?;
         let tls_connector = match &endpoint {
             Endpoint::Tcp { tls: true, .. } => {
@@ -146,6 +150,18 @@ impl ApiClient {
             .await
     }
 
+    pub async fn issue_credential(&self, request: &IssueCredentialRequest) -> Result<IssuedCredential> {
+        self.request("POST", "/v1/auth/credentials", Some(request)).await
+    }
+
+    pub async fn list_credentials(&self) -> Result<Vec<CredentialMetadata>> {
+        self.request("GET", "/v1/auth/credentials", Option::<&()>::None).await
+    }
+
+    pub async fn revoke_credential(&self, id: CredentialId) -> Result<()> {
+        self.request("DELETE", &format!("/v1/auth/credentials/{id}"), Option::<&()>::None).await
+    }
+
     // Internal helpers for host daemon -> guest agent calls.
     pub async fn guest_run(&self, req: &GuestRunRequest) -> Result<GuestContainerSummary> {
         self.request("POST", "/guest/v1/containers", Some(req)).await
@@ -188,6 +204,10 @@ impl ApiClient {
         path: &str,
         body: Option<&B>,
     ) -> Result<R> {
+        if !matches!(method, "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE")
+            || !path.starts_with('/') || path.bytes().any(|b| !(0x21..=0x7e).contains(&b)) {
+            bail!("invalid HTTP request target");
+        }
         let payload = match body {
             Some(b) => serde_json::to_vec(b).context("serialize request body")?,
             None => Vec::new(),
@@ -254,7 +274,8 @@ impl ApiClient {
             let msg = String::from_utf8_lossy(&resp_body);
             bail!("API returned HTTP {status}: {msg}");
         }
-        serde_json::from_slice(&resp_body)
+        let body = if status == 204 && resp_body.is_empty() { b"null".as_slice() } else { &resp_body };
+        serde_json::from_slice(body)
             .with_context(|| format!("invalid JSON from {method} {path} (HTTP {status})"))
     }
 }

@@ -4,6 +4,7 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use ironcell_client::ApiClient;
+use ironcell_core::credentials::{CredentialId, CredentialRole, IssueCredentialRequest};
 use ironcell_core::{
     CellKind, CreateCellRequest, DeployContainerRequest, PlacementMode,
     PortMapping,
@@ -145,6 +146,32 @@ enum TokenCmd {
     Info,
     /// Rotate API bearer token and invalidate the previous one.
     Rotate,
+    /// Issue a finite-lived credential (the plaintext secret is returned once).
+    Issue {
+        #[arg(long)]
+        label: String,
+        #[arg(long, value_enum)]
+        role: CliCredentialRole,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=2592000))]
+        ttl_seconds: u64,
+    },
+    /// List metadata for scoped credentials (never their plaintext or hashes).
+    List,
+    /// Revoke exactly one scoped credential by its UUID.
+    Revoke { id: CredentialId },
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum CliCredentialRole { Viewer, Operator, Admin }
+
+impl From<CliCredentialRole> for CredentialRole {
+    fn from(role: CliCredentialRole) -> Self {
+        match role {
+            CliCredentialRole::Viewer => Self::Viewer,
+            CliCredentialRole::Operator => Self::Operator,
+            CliCredentialRole::Admin => Self::Admin,
+        }
+    }
 }
 
 #[tokio::main]
@@ -384,6 +411,36 @@ async fn main() -> Result<()> {
             TokenCmd::Rotate => {
                 let res = client.rotate_token().await?;
                 println!("New token: {}\n{}", res.token, res.note);
+            }
+            TokenCmd::Issue { label, role, ttl_seconds } => {
+                let res = client.issue_credential(&IssueCredentialRequest { label, role: role.into(), ttl_seconds }).await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!("Credential: {} ({})", res.credential.id, res.credential.role);
+                    println!("Expires: {}", res.credential.expires_at);
+                    println!("Token (shown only once): {}", res.token);
+                }
+            }
+            TokenCmd::List => {
+                let credentials = client.list_credentials().await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&credentials)?);
+                } else if credentials.is_empty() {
+                    println!("No scoped credentials.");
+                } else {
+                    for item in credentials {
+                        println!("{}  {}  {}  expires {}", item.id, item.label, item.role, item.expires_at);
+                    }
+                }
+            }
+            TokenCmd::Revoke { id } => {
+                client.revoke_credential(id).await?;
+                if cli.json {
+                    println!("{}", serde_json::json!({"id": id, "revoked": true}));
+                } else {
+                    println!("Revoked scoped credential {id}");
+                }
             }
         },
     }

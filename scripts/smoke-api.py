@@ -112,6 +112,20 @@ with tempfile.TemporaryDirectory() as tmp:
             assert json.loads(cli(url, "status", secret=viewer))["node_name"] == "ironcell-node"
             assert "403" in cli(url, "cell", "create", "denied", secret=viewer, success=False)
             assert "403" in cli(url, "audit", secret=viewer, success=False)
+            assert "403" in cli(url, "audit", "--export", "--limit", "1",
+                                secret=viewer, success=False)
+        audit_page = json.loads(cli(remote, "audit", "--export", "--limit", "1"))
+        assert set(audit_page) == {"events", "next_cursor"} and len(audit_page["events"]) == 1
+        assert isinstance(audit_page["next_cursor"], str)
+        older_page = json.loads(cli(remote, "audit", "--page", "--limit", "1",
+                                    "--before", audit_page["next_cursor"]))
+        assert len(older_page["events"]) == 1
+        assert audit_page["events"][0]["request_id"] != older_page["events"][0]["request_id"]
+        assert token not in json.dumps(audit_page) and viewer not in json.dumps(older_page)
+        code, audit_headers, audit_bytes = https_request("GET", "/v1/audit/page?limit=1", token)
+        assert code == 200 and "no-store" in audit_headers["cache-control"]
+        assert token.encode() not in audit_bytes and viewer.encode() not in audit_bytes
+        assert https_request("GET", "/v1/audit/page?limit=1", viewer)[0] == 403
         # Viewer may read logical quotas and health, never change storage or
         # bypass authentication. These are actual Unix and HTTPS listeners.
         for url in (local, remote):

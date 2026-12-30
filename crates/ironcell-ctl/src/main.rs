@@ -13,6 +13,7 @@ use std::path::PathBuf;
 
 mod backup;
 mod config_check;
+mod os_update;
 mod stack;
 mod support;
 
@@ -107,6 +108,11 @@ enum Cmd {
     Maintenance {
         #[command(subcommand)]
         action: MaintenanceCmd,
+    },
+    /// Manage signed host OS updates; no automatic reboot. Administrator only.
+    OsUpdate {
+        #[command(subcommand)]
+        action: os_update::OsUpdateCmd,
     },
     /// Manage private, local, offline snapshots of stopped cells.
     Snapshot {
@@ -694,6 +700,7 @@ async fn main() -> Result<()> {
             };
             println!("{}", serde_json::to_string_pretty(&status)?);
         }
+        Cmd::OsUpdate { action } => os_update::execute(&client, action).await?,
         Cmd::Snapshot { action } => match action {
             SnapshotCmd::List { cell } => {
                 println!("{}", serde_json::to_string_pretty(&client.list_snapshots(&cell).await?)?);

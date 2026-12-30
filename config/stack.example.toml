@@ -3,6 +3,8 @@
 #   ironcellctl stack /usr/share/doc/ironcell/stack.example.toml --apply-plan DIGEST
 # Replace DIGEST with the exact returned plan_digest; a bare stack command does not deploy.
 #
+# Legacy root-image nginx binds port 80; explicitly request NET_BIND_SERVICE only where needed.
+# Prefer a verified non-root, high-port image without added capabilities.
 # Auto-placement behavior:
 # - `web-a` and `web-b` share stack="frontend" -> auto-grouped into microVM `stack-frontend`.
 # - `cache` is low-risk without stack -> auto-packed into `shared-1`.
@@ -13,7 +15,7 @@ name = "web-a"
 image = "docker.io/library/nginx:alpine"
 stack = "frontend"
 placement = "auto"
-cap_add = ["CHOWN", "SETUID", "SETGID", "FOWNER"]
+cap_add = ["CHOWN", "SETUID", "SETGID", "FOWNER", "NET_BIND_SERVICE"]
 memory_mib = 128
 
 [[containers.ports]]
@@ -26,7 +28,7 @@ name = "web-b"
 image = "docker.io/library/nginx:alpine"
 stack = "frontend"
 placement = "auto"
-cap_add = ["CHOWN", "SETUID", "SETGID", "FOWNER"]
+cap_add = ["CHOWN", "SETUID", "SETGID", "FOWNER", "NET_BIND_SERVICE"]
 memory_mib = 128
 
 [[containers]]

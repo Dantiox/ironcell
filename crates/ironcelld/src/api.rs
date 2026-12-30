@@ -978,7 +978,7 @@ async fn deploy_container(
     };
     let body: DeployContainerRequest = match serde_json::from_slice(&bytes) {
         Ok(b) => b,
-        Err(e) => return json_err(StatusCode::BAD_REQUEST, &format!("invalid JSON: {e}"), &meta.request_id),
+        Err(_) => return json_err(StatusCode::BAD_REQUEST, "invalid workload JSON; values omitted", &meta.request_id),
     };
     match deploy_one(&state, body, &meta).await {
         Ok(info) => (StatusCode::CREATED, Json(info)).into_response(),
@@ -996,7 +996,7 @@ async fn deploy_batch(
     };
     let body: BatchDeployRequest = match serde_json::from_slice(&bytes) {
         Ok(b) => b,
-        Err(e) => return json_err(StatusCode::BAD_REQUEST, &format!("invalid JSON: {e}"), &meta.request_id),
+        Err(_) => return json_err(StatusCode::BAD_REQUEST, "invalid workload JSON; values omitted", &meta.request_id),
     };
     let mut deployed = Vec::new();
     let mut errors = Vec::new();

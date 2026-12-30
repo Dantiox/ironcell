@@ -196,16 +196,16 @@ enum ContainerCmd {
         /// Memory request in MiB.
         #[arg(long)]
         memory_mib: Option<u64>,
-        /// Run as this user inside the container.
+        /// Explicit USER[:GROUP] override. Omitted honors image USER, which may be root.
         #[arg(long)]
         user: Option<String>,
-        /// Allow a startup capability (CHOWN, SETUID, SETGID or FOWNER).
+        /// Explicitly allow CHOWN, SETUID, SETGID, FOWNER or NET_BIND_SERVICE (none by default).
         #[arg(long, value_delimiter = ',')]
         cap_add: Vec<String>,
         /// Mark workload sensitive to force isolation in auto mode.
         #[arg(long)]
         sensitive: bool,
-        /// Request privileged container (forces isolation in auto mode).
+        /// Unsupported: privileged execution is rejected.
         #[arg(long)]
         privileged: bool,
     },
@@ -659,6 +659,10 @@ async fn main() -> Result<()> {
                     sensitive,
                     devices: vec![],
                 };
+                ironcell_core::validate::validate_workload_identity(req.user.as_deref(), &req.cap_add)?;
+                if req.user.is_none() {
+                    eprintln!("Image-defined USER is used and may be root; no implicit capabilities are requested.");
+                }
                 let res = client.deploy_container(&req).await?;
                 println!("{}", serde_json::to_string_pretty(&res)?);
                 if let Some(error) = res.last_error {

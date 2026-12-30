@@ -629,7 +629,8 @@ else:
         for host_port in (8080, 8081):
             body = json.dumps(dict(name=f"web-{host_port}", image="nginx",
                                    env={"DEMO": "  sample-secret=with-spaces  ", "LD_PRELOAD": "#workload-only"},
-                                   ports=[dict(host_port=host_port, container_port=80)]))
+                                   ports=[dict(host_port=host_port, container_port=80)],
+                                   **({"cap_add": ["NET_BIND_SERVICE"], "user": "0:0"} if host_port == 8081 else {})))
             conn.request("POST", "/guest/v1/containers", body,
                          {"Content-Type": "application/json", "Authorization": "Bearer guest-test"})
             response = conn.getresponse()
@@ -638,6 +639,14 @@ else:
         args = trace.read_text().splitlines()
         assert "8080:80/tcp" in args and "8081:80/tcp" in args
         assert args.count("--network=pasta") == 2
+        assert args.count("--security-opt=no-new-privileges") == 2
+        assert args.count("--cap-drop=ALL") == 2
+        assert [arg for arg in args if arg.startswith("--cap-add=")] == ["--cap-add=NET_BIND_SERVICE"]
+        assert [arg for arg in args if arg.startswith("--user=")] == ["--user=0:0"]
+        # Explicit permissions belong only to the second actual guest child.
+        assert args.index("--cap-add=NET_BIND_SERVICE") > args.index("web-8081")
+        assert args.index("--user=0:0") > args.index("web-8081")
+
         assert args.count("--env-file") == 2
         assert all("sample-secret" not in arg and "LD_PRELOAD" not in arg for arg in args)
         before = trace.read_text()
@@ -649,6 +658,15 @@ else:
         assert response.status == 400
         assert b"sample-secret" not in response.read()
         assert trace.read_text() == before
+        for fields in ({"user":"private invalid"}, {"cap_add":["NET_BIND_SERVICE","NET_BIND_SERVICE"]},
+                       {"cap_add":["SYS_ADMIN"]}, {"security_opt":"private"}, {"host_network":True}):
+            body = json.dumps(dict(name="invalid", image="nginx", **fields))
+            conn.request("POST", "/guest/v1/containers", body,
+                         {"Content-Type": "application/json", "Authorization": "Bearer guest-test"})
+            response = conn.getresponse()
+            assert response.status == 400
+            assert b"private" not in response.read()
+            assert trace.read_text() == before
         # A subprocess can echo a secret on failure; never expose that output
         # to host API responses or audit logs.
         body = json.dumps(dict(name="broken", image="nginx",

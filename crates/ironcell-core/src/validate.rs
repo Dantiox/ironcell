@@ -3,7 +3,7 @@
 
 use crate::config::DEFAULT_API_PORT;
 use crate::placement::{compute_risk_score, PlacementMode};
-use crate::types::{DeployContainerRequest, GuestRunRequest, PortMapping};
+use crate::types::{ContainerCapability, DeployContainerRequest, GuestRunRequest, PortMapping};
 use crate::config::PlacementConfig;
 use std::collections::BTreeSet;
 use thiserror::Error;
@@ -103,6 +103,32 @@ pub fn validate_port_mapping(port: &PortMapping, reserved_api_port: u16) -> Resu
     Ok(())
 }
 
+/// Explicit identity override is a bounded OCI USER or USER:GROUP string.
+/// Omitted USER preserves the image's configured identity, which may be UID 0.
+pub fn validate_workload_identity(user: Option<&str>, cap_add: &[ContainerCapability]) -> Result<(), ValidationError> {
+    fn part(value: &str) -> bool {
+        !value.is_empty() && value.len() <= 64
+            && (value.as_bytes()[0].is_ascii_alphanumeric() || value.as_bytes()[0] == b'_')
+            && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+            && (!value.bytes().all(|b| b.is_ascii_digit())
+                || value.parse::<u32>().is_ok_and(|id| id != u32::MAX))
+    }
+    if let Some(user) = user {
+        let valid = match user.split_once(':') {
+            Some((name, group)) => part(name) && part(group),
+            None => part(user),
+        };
+        if !valid {
+            return Err(ValidationError::InvalidWorkload("user must be a bounded USER or USER:GROUP (name or numeric ID)"));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    if cap_add.iter().any(|cap| !seen.insert(cap.as_str())) {
+        return Err(ValidationError::InvalidWorkload("duplicate requested capability"));
+    }
+    Ok(())
+}
+
 /// Validate before planning or mutating any host resources. Unsupported
 /// security-sensitive fields must never silently become no-ops.
 pub fn validate_deploy_request(
@@ -113,6 +139,7 @@ pub fn validate_deploy_request(
 ) -> Result<(), ValidationError> {
     validate_container_name(&req.name)?;
     validate_container_image(&req.image)?;
+    validate_workload_identity(req.user.as_deref(), &req.cap_add)?;
     if let Some(stack) = &req.stack { validate_cell_name(stack)?; }
     if let PlacementMode::Named(name) = &req.placement { validate_cell_name(name)?; }
     if req.privileged { return Err(ValidationError::InvalidWorkload("privileged execution requires a future explicit policy profile")); }
@@ -136,6 +163,7 @@ pub fn validate_deploy_request(
 pub fn validate_guest_request(req: &GuestRunRequest, guest_port: u16) -> Result<(), ValidationError> {
     validate_container_name(&req.name)?;
     validate_container_image(&req.image)?;
+    validate_workload_identity(req.user.as_deref(), &req.cap_add)?;
     if req.privileged { return Err(ValidationError::InvalidWorkload("privileged execution is not supported")); }
     crate::volumes::parse_volume_claims(&req.volumes)?;
     validate_guest_fields(req.memory_mib, req.vcpus, &req.env, &req.ports, DEFAULT_API_PORT, guest_port)
@@ -184,6 +212,20 @@ fn validate_guest_fields(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_container_identity_and_unique_explicit_caps() {
+        for user in [None, Some("postgres"), Some("1000:1000"), Some("0:0"), Some("app-user:app_group"), Some("42")] {
+            assert!(validate_workload_identity(user, &[]).is_ok());
+        }
+        let long = "x".repeat(65);
+        for user in ["", "-root", "../etc", "user:", ":group", "a:b:c", "a\nb", "a b", "4294967295", "4294967296", &long] {
+            assert!(validate_workload_identity(Some(user), &[]).is_err());
+        }
+        use ContainerCapability::*;
+        assert!(validate_workload_identity(Some("1000:1000"), &[NetBindService, Chown]).is_ok());
+        assert!(validate_workload_identity(None, &[NetBindService, NetBindService]).is_err());
+    }
 
     fn workload() -> DeployContainerRequest {
         toml::from_str(r#"name = "example"

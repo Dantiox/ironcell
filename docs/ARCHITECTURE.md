@@ -31,7 +31,7 @@ Remote Host (ironcell-tui / ironcellctl / curl)
 1. **`ironcell-core`** — shared configuration schema, input validation (anti-traversal & anti-injection), token hashing/constant-time verification, NIST audit schema, and deterministic auto-placement engine.
 2. **`ironcell-client`** — minimal async HTTP/1.1 client supporting Unix sockets and `rustls` TLS with explicit CA or SHA-256 certificate pinning.
 3. **`ironcelld`** — host orchestrator managing TLS, auth, rate limiting, audit logging, bridge/TAP/`nftables` networking, and Cloud Hypervisor microVM lifecycles.
-4. **`ironcell-guestd`** — tiny Rust daemon inside every microVM that receives per-VM bearer-authenticated requests on the private bridge (`10.77.0.x:9444`) and runs `podman` strictly via argv (`--cap-drop=ALL`, `--security-opt=no-new-privileges` by default).
+4. **`ironcell-guestd`** — tiny Rust daemon inside every microVM that receives per-VM bearer-authenticated requests on the private bridge (`10.77.0.x:9444`) and runs `podman` strictly via argv (`--cap-drop=ALL`, `--security-opt=no-new-privileges`, no implicit capability grants; image USER may still be UID 0).
 5. **`ironcellctl`** & **`ironcell-tui`** — API-only administration tools (local or remote over `:9443`).
 6. **`ironcell-setup`** — guided first-boot setup wizard (`archinstall`-style) supporting both interactive prompts and `--import <config.toml>`.
 

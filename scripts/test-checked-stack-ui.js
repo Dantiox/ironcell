@@ -139,6 +139,18 @@ async function testCheckedStack(source, assert, Encoder) {
     assert.equal(f.preview.disabled, true);
     assert.equal(f.calls.length, 1);
 
+    // Explicit capability and bounded USER syntax mirror server validation.
+    f = await fixture(plan, complete);
+    f.enter(JSON.stringify({containers:[{name:"minimal",image:"alpine",user:"1000:1000",cap_add:["NET_BIND_SERVICE"]}]}));
+    assert.equal(f.preview.disabled, false);
+    for (const fields of [{user:"../root"}, {user:"4294967295"}, {user:"root:"},
+                          {cap_add:["NET_BIND_SERVICE","NET_BIND_SERVICE"]}, {cap_add:["SYS_ADMIN"]}]) {
+        f.enter(JSON.stringify({containers:[{name:"minimal",image:"alpine",...fields}]}));
+        assert.equal(f.status.attrs["data-state"], "invalid");
+        assert.equal(f.preview.disabled, true);
+    }
+    assert.equal(f.calls.length, 0);
+
     // Rejected or malformed digest never enables apply.
     f = await fixture({...plan, plan_digest: digest+"\n"}, complete);
     f.enter(); await f.doPreview();

@@ -7,7 +7,7 @@ IronCell inherits **`secureblue` IoT** hardening (SELinux enforcing, `hardened_m
 | Area | Control Reference | Current Implementation |
 |---|---|---|
 | Hardware isolation | NIST SP 800-190 (4.3, 4.5) | Container workloads run inside KVM microVMs via `cloud-hypervisor` instead of directly sharing the host kernel. |
-| Least privilege (containers) | NIST SP 800-53 AC-6 | `ironcell-guestd` runs non-privileged Podman containers with `--security-opt=no-new-privileges`, `--cap-drop=ALL`, `--cap-add=NET_BIND_SERVICE` by default. The example nginx and Redis entrypoints also request CHOWN, SETUID, SETGID and FOWNER inside the container. |
+| Least privilege (containers) | NIST SP 800-53 AC-6 | `ironcell-guestd` runs non-privileged Podman containers with `--security-opt=no-new-privileges` and `--cap-drop=ALL`; no implicit capability is added. Only explicit CHOWN, SETUID, SETGID, FOWNER or NET_BIND_SERVICE requests are accepted. Legacy low-port nginx examples explicitly request NET_BIND_SERVICE; unprivileged-image nginx and pinned Uptime Kuma request none. |
 | Least privilege (daemon) | NIST SP 800-53 AC-6 | `ironcelld.service` applies `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, restricted address families, and minimal capabilities. |
 | Transport protection | NIST SP 800-53 SC-8 / SC-13 | Remote API listens strictly over TLS 1.2/1.3 (`rustls` + `aws-lc-rs`) on non-standard port `9443` with SHA-256 cert pinning support. |
 | Authentication / authorization | NIST SP 800-53 IA-2 / IA-5 / AC-3 | 256-bit CSPRNG bearer credentials (`ic_...`), stored as SHA-256 hashes (`0600`) and verified with constant-time comparison. Explicit node-wide Viewer, Operator and Admin permissions and finite-lived, individually revocable credentials. |
@@ -53,3 +53,39 @@ The disposable Linux network-namespace fixture exercises actual nftables, isolat
 - **Private guest bridge uses HTTP + per-VM token:** `10.77.0.0/24` is internal to the host bridge; upgrading host↔guest to `vsock` + TLS is planned.
 - **Bootstrap token plaintext file:** created once at `/etc/ironcell/auth/bootstrap-token` (`0600`) for first login; delete or rotate via `ironcellctl token rotate` immediately after onboarding.
 - **Guest rootfs/kernel updates:** built as a single bootc OS artifact; separate signed guest image channel planned.
+
+
+### New workload least-privilege defaults
+
+Every new guest container has no added Linux capabilities unless the
+operator explicitly requests a supported one. The guest advertises
+`minimal_capabilities: 1` on its authenticated health RPC; the node refuses
+new guest admissions when that exact capability is missing or unknown.
+Older existing containers are not recreated or silently migrated: stopping
+and restarting an existing container preserves its prior Podman
+configuration, which may have inherited the older NET_BIND_SERVICE default.
+Check or deliberately recreate legacy workloads before claiming the new
+default applies to them.
+
+An omitted `user` respects the OCI image USER, which may mean UID 0.
+Choosing a known unprivileged identity explicitly is recommended when the
+image supports it. An explicit `USER[:GROUP]` accepts bounded names or
+numeric IDs; no host paths, options or control characters are accepted.
+This is not true rootless Podman: the agent runs in its guest's user
+namespace with guest root mapped to UID 0. Container root filesystems
+remain writable by default, and the Podman distribution's ordinary
+seccomp/mask/label defaults are used rather than a separately verified
+custom policy. The outer Cloud Hypervisor guest boundary and host security
+policy remain distinct. Arbitrary workload images are not automatically
+signature-verified by IronCell; the host OS signing policy is not proof
+of workload image authenticity.
+
+Older images whose entrypoints require low ports or privilege transitions
+may need explicit NET_BIND_SERVICE, CHOWN, SETUID, SETGID or FOWNER.
+Use only capabilities actually required, or prefer a maintained non-root
+image listening above port 1023. No automatic retry with broader
+privileges occurs. Unsupported privileged mode, host networking, device
+passthrough, arbitrary host/socket mounts and unrecognized workload
+fields are rejected; named volumes remain distinct owner-scoped guest
+storage. Real KVM capability observation and application compatibility are
+separate acceptance gates from argv and admission tests.

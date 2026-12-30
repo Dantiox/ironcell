@@ -3,6 +3,14 @@
 // raw API errors, command/env values or manifest copies outside this view.
 (() => {
     "use strict";
+    const validContainerUser = value => {
+        if (typeof value !== "string") return false;
+        const parts = value.split(":");
+        return parts.length <= 2 && parts.every(part =>
+            /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/.test(part) && !/[\r\n]/.test(part) &&
+            (!/^\d+$/.test(part) || (Number.isSafeInteger(Number(part)) && Number(part) < 4294967295)));
+    };
+
     const { el, api, view } = window.IC;
     const LIMIT = 256 * 1024;
     const encoder = new TextEncoder();
@@ -112,13 +120,13 @@
                 }
             }
             if (item.stack != null && !slug(item.stack)) invalid();
-            if (item.user != null && (typeof item.user !== "string" || item.user.length > 256 || /[\u0000\r\n]/.test(item.user))) invalid();
+            if (item.user != null && !validContainerUser(item.user)) invalid();
             if (item.vcpus != null && !whole(item.vcpus, 1, 64)) invalid();
             if (item.memory_mib != null && !whole(item.memory_mib, 16, 1048576)) invalid();
             if (Object.hasOwn(item, "command") && (!Array.isArray(item.command) ||
                 item.command.some(value => typeof value !== "string" || value.includes("\u0000")))) invalid();
             if (Object.hasOwn(item, "cap_add") && (!Array.isArray(item.cap_add) ||
-                item.cap_add.some(value => !["CHOWN", "SETUID", "SETGID", "FOWNER"].includes(value)))) invalid();
+                item.cap_add.some(value => !["CHOWN", "SETUID", "SETGID", "FOWNER", "NET_BIND_SERVICE"].includes(value)) || new Set(item.cap_add).size !== item.cap_add.length)) invalid();
             if (Object.hasOwn(item, "env")) {
                 if (!record(item.env)) invalid();
                 for (const [key, value] of Object.entries(item.env)) {
@@ -242,7 +250,7 @@
         const output = el("div", { id: "stack-batch-result", className: "stack", "aria-live": "polite" });
         const panel = el("section", { className: "card stack" },
             el("h2", {}, "Проверяемое развёртывание группы"),
-            el("p", { className: "muted" }, "1–128 нагрузок. До 256 КиБ JSON. Для плана и развёртывания требуется согласие на отправку всего манифеста, включая env и command, в этот узел по HTTPS. Значения не сохраняются панелью. Для проверки без передачи используйте offline CLI."),
+            el("p", { className: "muted" }, "1–128 нагрузок. До 256 КиБ JSON. Для плана и развёртывания требуется согласие на отправку всего манифеста, включая env и command, в этот узел по HTTPS. Значения не сохраняются панелью. Для проверки без передачи используйте offline CLI. По умолчанию нет дополнительных capabilities; USER образа может быть root. Указывайте только необходимые полномочия, включая NET_BIND_SERVICE для старых образов с низкими портами."),
             el("p", { className: "muted", id: "stack-volume-warning" }, window.ICVolumeClaims ?
                 "Тома: volumes — массив NAME:/абсолютный/путь, до 8 на нагрузку, только placement: isolated. " + window.ICVolumeClaims.retentionNotice :
                 "Проверка именованных томов недоступна; манифесты с томами заблокированы."),

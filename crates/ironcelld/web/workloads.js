@@ -3,6 +3,14 @@
 // backend-derived content in text nodes and never persist request inputs.
 (() => {
     "use strict";
+    const validContainerUser = value => {
+        if (typeof value !== "string") return false;
+        const parts = value.split(":");
+        return parts.length <= 2 && parts.every(part =>
+            /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/.test(part) && !/[\r\n]/.test(part) &&
+            (!/^\d+$/.test(part) || (Number.isSafeInteger(Number(part)) && Number(part) < 4294967295)));
+    };
+
     const { el, api, view } = window.IC;
     const slugPattern = /^[a-z0-9][a-z0-9-]{0,47}$/;
     const imagePattern = /^(?!-)[a-zA-Z0-9._/:@-]{1,256}$/;
@@ -536,7 +544,7 @@
         const stack = textInput("stack", { placeholder: "Необязательное имя стека", maxlength: "48" });
         const cpu = numberInput("vcpus", 1, 1, 64);
         const memory = numberInput("memory_mib", 128, 16, 1048576);
-        const user = textInput("user", { placeholder: "Необязательный UID или пользователь" });
+        const user = textInput("user", { placeholder: "USER[:GROUP] или числовые UID:GID", maxlength: "129" });
         const ports = el("textarea", { name: "ports", rows: "3", placeholder: "8080:80/tcp\n5353:53/udp", autocomplete: "off" });
         ports.spellcheck = false;
         const volumes = el("textarea", { id: "container-volume-claims", name: "volumes", rows: "3",
@@ -547,7 +555,7 @@
         const command = el("textarea", { name: "command", rows: "2", placeholder: '["/bin/sh", "-c", "echo hello"]', autocomplete: "off" });
         command.spellcheck = false;
         const sensitive = el("input", { type: "checkbox", name: "sensitive" });
-        const capabilities = ["CHOWN", "SETUID", "SETGID", "FOWNER"].map(cap => {
+        const capabilities = ["CHOWN", "SETUID", "SETGID", "FOWNER", "NET_BIND_SERVICE"].map(cap => {
             const input = el("input", { type: "checkbox", name: "capability", value: cap });
             return [cap, input];
         });
@@ -559,7 +567,7 @@
                 field("Размещение", placement), namedField,
                 field("Стек", stack, "Необязательное логическое имя стека."),
                 field("vCPU", cpu), field("Память (МиБ)", memory),
-                field("Пользователь контейнера", user, "Необязательно, передаётся среде выполнения."),
+                field("Пользователь контейнера", user, "Если не указан, используется USER образа, возможно root. Это не rootless. Предпочтителен проверенный непривилегированный UID."),
                 field("Опубликованные порты", ports, "По одной записи HOST:CONTAINER[/tcp|udp] на строку. Управляющие порты и конфликты отклоняются."),
                 field("Именованные тома гостя", volumes, "Необязательно, до 8 записей NAME:/абсолютный/путь по одной на строку. Требуется явное размещение в отдельной изолированной микроВМ. Без путей хоста или опций."),
                 field("Переменные окружения", environment, "Необязательно: по одной записи KEY=VALUE на строку. Панель не хранит значения, но диски и журналы нагрузок могут содержать секреты."),
@@ -568,7 +576,7 @@
             el("label", {}, sensitive, " Требовать изоляцию чувствительной нагрузки"),
             el("fieldset", {},
                 el("legend", {}, "Необязательные ограниченные полномочия"),
-                el("p", { className: "muted" }, "Поддерживаются только перечисленные полномочия. Привилегированный режим, сеть хоста, проброс устройств и произвольные монтирования не предоставляются."),
+                el("p", { className: "muted" }, "По умолчанию ни одного полномочия; добавляйте только нужные образу. NET_BIND_SERVICE — явное разрешение низких портов при необходимости. Привилегированный режим, сеть хоста, проброс устройств и произвольные монтирования не предоставляются."),
                 capabilityChoices),
             el("div", { className: "toolbar" }, el("button", { type: "submit", className: "btn" }, "Развернуть контейнер")));
         if (!p.admission) for (const control of form.elements) control.disabled = true;
@@ -593,7 +601,7 @@
             }
             if (stack.value) body.stack = identifier(stack.value, "Стек");
             if (user.value) {
-                if (user.value.includes("\u0000") || /[\r\n]/.test(user.value)) throw new Error("Недопустимый пользователь контейнера.");
+                if (!validContainerUser(user.value)) throw new Error("Недопустимый пользователь контейнера.");
                 body.user = user.value;
             }
             if (body.volumes.length && !(await IC.confirm("Развернуть нагрузку с именованными томами? " + retentionNotice))) return;
@@ -660,7 +668,7 @@
             }
             if (item.stack !== undefined && item.stack !== null && !validSlug(item.stack)) invalid("недопустимое имя стека.");
             if (item.user !== undefined && item.user !== null &&
-                (typeof item.user !== "string" || /[\u0000\r\n]/.test(item.user))) invalid("недопустимое поле пользователя.");
+                !validContainerUser(item.user)) invalid("недопустимое поле пользователя.");
             if (item.vcpus !== undefined && item.vcpus !== null && !whole(item.vcpus, 1, 64)) invalid("недопустимое число vCPU.");
             if (item.memory_mib !== undefined && item.memory_mib !== null && !whole(item.memory_mib, 16, 1048576)) {
                 invalid("недопустимый объём памяти.");
@@ -674,7 +682,7 @@
             if (Object.hasOwn(item, "volumes")) {
                 try { validateVolumeClaims(item.volumes, item.placement); } catch (error) { invalid(error.message); }
             }
-            if (item.cap_add?.some(value => !["CHOWN", "SETUID", "SETGID", "FOWNER"].includes(value))) {
+            if (item.cap_add?.some(value => !["CHOWN", "SETUID", "SETGID", "FOWNER", "NET_BIND_SERVICE"].includes(value)) || (item.cap_add && new Set(item.cap_add).size !== item.cap_add.length)) {
                 invalid("недопустимое полномочие.");
             }
             if (Object.hasOwn(item, "env")) {

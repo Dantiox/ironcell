@@ -141,7 +141,7 @@ fn check_auth(headers: &HeaderMap, state: &AppState) -> std::result::Result<(), 
 
 async fn health(headers: HeaderMap, State(state): State<AppState>) -> Response {
     if let Err(response) = check_auth(&headers, &state) { return response; }
-    Json(serde_json::json!({"status": "ok", "agent": "ironcell-guestd", "admission_inventory": 1, "named_volume_mounts": ironcell_core::volumes::NAMED_VOLUME_CAPABILITY, "volume_observation": VOLUME_OBSERVATION_CAPABILITY})).into_response()
+    Json(serde_json::json!({"status": "ok", "agent": "ironcell-guestd", "admission_inventory": 1, "minimal_capabilities": ironcell_core::MINIMAL_CAPABILITIES_VERSION, "named_volume_mounts": ironcell_core::volumes::NAMED_VOLUME_CAPABILITY, "volume_observation": VOLUME_OBSERVATION_CAPABILITY})).into_response()
 }
 
 async fn observe_volumes(
@@ -247,9 +247,12 @@ fn command_failed(status: StatusCode, operation: &str, exit: std::process::ExitS
 async fn run_container(
     headers: HeaderMap,
     State(state): State<AppState>,
-    Json(req): Json<GuestRunRequest>,
+    request: std::result::Result<Json<GuestRunRequest>, axum::extract::rejection::JsonRejection>,
 ) -> std::result::Result<(StatusCode, Json<GuestContainerSummary>), Response> {
     check_auth(&headers, &state)?;
+    let Ok(Json(req)) = request else {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "invalid workload JSON; values omitted".into()));
+    };
     validate_guest_request(&req, state.listen_port)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
     let claims = ironcell_core::volumes::parse_volume_claims(&req.volumes)
@@ -264,7 +267,6 @@ async fn run_container(
     cmd.arg("--name").arg(&req.name);
     cmd.arg("--security-opt=no-new-privileges");
     cmd.arg("--cap-drop=ALL");
-    cmd.arg("--cap-add=NET_BIND_SERVICE");
     for cap in &req.cap_add { cmd.arg(format!("--cap-add={}", cap.as_str())); }
     if let Some(user) = &req.user { cmd.arg(format!("--user={user}")); }
     cmd.arg(format!("--memory={}m", req.memory_mib.unwrap_or(128)));
@@ -524,7 +526,7 @@ mod tests {
         let request: GuestRunRequest = serde_json::from_value(serde_json::json!({
             "name":"test", "image":"alpine", "privileged": true
         })).unwrap();
-        let result = run_container(headers, State(state), Json(request)).await;
+        let result = run_container(headers, State(state), Ok(Json(request))).await;
         assert!(matches!(result, Err(response) if response.status() == StatusCode::BAD_REQUEST));
     }
 }

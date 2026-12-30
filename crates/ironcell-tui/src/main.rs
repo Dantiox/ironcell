@@ -143,7 +143,7 @@ async fn main() -> Result<()> {
             }
 
             let status_text = if confirm_demo {
-                "Deploy demo nginx into auto-placed demo stack? y: confirm | any other key: cancel".to_owned()
+                "Deploy unprivileged-image nginx demo (no added capabilities) into auto-placed stack? y: confirm | any other key: cancel".to_owned()
             } else if let Some(err) = &snap.error {
                 format!("API ERROR: {err}  |  {notice}")
             } else {
@@ -195,7 +195,7 @@ async fn main() -> Result<()> {
                     KeyCode::Char('y') if confirmed && active_tab == CONTAINERS_TAB => {
                         let req = DeployContainerRequest {
                             name: format!("demo-{}", chrono::Utc::now().timestamp() % 10000),
-                            image: "docker.io/library/nginx:alpine".to_string(),
+                            image: "docker.io/nginx/nginx-unprivileged:stable-alpine".to_string(),
                             command: vec![],
                             env: Default::default(),
                             ports: vec![],
@@ -205,12 +205,7 @@ async fn main() -> Result<()> {
                             memory_mib: Some(128),
                             vcpus: Some(1),
                             user: None,
-                            cap_add: vec![
-                                ironcell_core::ContainerCapability::Chown,
-                                ironcell_core::ContainerCapability::Setuid,
-                                ironcell_core::ContainerCapability::Setgid,
-                                ironcell_core::ContainerCapability::Fowner,
-                            ],
+                            cap_add: vec![],
                             privileged: false,
                             host_network: false,
                             sensitive: false,

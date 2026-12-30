@@ -95,7 +95,10 @@ fn default_proto() -> String {
     "tcp".to_string()
 }
 
-/// Optional capabilities for entrypoints that prepare data directories and drop privileges.
+/// Guest health protocol capability for the zero-capability default.
+pub const MINIMAL_CAPABILITIES_VERSION: u64 = 1;
+
+/// Explicitly requested, allowlisted capabilities; none are granted by IronCell by default.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum ContainerCapability {
@@ -103,6 +106,8 @@ pub enum ContainerCapability {
     Setuid,
     Setgid,
     Fowner,
+    #[serde(rename = "NET_BIND_SERVICE")]
+    NetBindService,
 }
 
 impl ContainerCapability {
@@ -112,11 +117,13 @@ impl ContainerCapability {
             Self::Setuid => "SETUID",
             Self::Setgid => "SETGID",
             Self::Fowner => "FOWNER",
+            Self::NetBindService => "NET_BIND_SERVICE",
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeployContainerRequest {
     pub name: String,
     pub image: String,
@@ -246,6 +253,7 @@ pub struct ApiErrorBody {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GuestRunRequest {
     pub name: String,
     pub image: String,

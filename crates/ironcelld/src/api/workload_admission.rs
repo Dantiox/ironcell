@@ -84,7 +84,7 @@ pub(super) async fn require_named_volumes(client: &ApiClient) -> Result<(), (Sta
     Ok(())
 }
 
-async fn inventory(client: &ApiClient) -> Result<Vec<GuestContainerSummary>, (StatusCode, String)> {
+async fn inventory(client: &ApiClient, new_deploy: bool) -> Result<Vec<GuestContainerSummary>, (StatusCode, String)> {
     // Older guests may silently turn malformed Podman output into an empty
     // array. Require the admission-inventory capability before trusting it.
     let health = tokio::time::timeout(
@@ -105,6 +105,9 @@ async fn inventory(client: &ApiClient) -> Result<Vec<GuestContainerSummary>, (St
     ))?;
     if health["admission_inventory"] != 1 {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "guest does not support verified admission inventory; update/recreate guest before new deployment".into()));
+    }
+    if new_deploy && health["minimal_capabilities"] != ironcell_core::MINIMAL_CAPABILITIES_VERSION {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "guest does not support verified minimal capability defaults; update/recreate guest before new deployment".into()));
     }
     let records = tokio::time::timeout(
         Duration::from_secs(10),
@@ -220,7 +223,7 @@ pub(super) async fn reserve(
     if port_intents.len() > MAX_PENDING_PORT_INTENTS {
         return Err((StatusCode::BAD_REQUEST, "too many port publication intents".into()));
     }
-    let records = inventory(client).await?;
+    let records = inventory(client, true).await?;
     let projected = {
         let mut store = state.store.write().await;
         let current_cell = store.cells.get(&cell.name).ok_or((StatusCode::CONFLICT, "selected cell no longer exists".into()))?;
@@ -361,7 +364,7 @@ async fn cleanup_pending_checked(state: &AppState, name: &str) -> Result<(), (St
         )
     })?;
     // Verify the strict, serialized inventory capability before removal.
-    let before = inventory(&client).await?;
+    let before = inventory(&client, false).await?;
     if before.iter().any(|record| record.name == name) {
         let removed = tokio::time::timeout(
             Duration::from_secs(30),
@@ -380,7 +383,7 @@ async fn cleanup_pending_checked(state: &AppState, name: &str) -> Result<(), (St
                 "pending workload removal not confirmed; reservation retained".into(),
             ));
         }
-        let after = inventory(&client).await?;
+        let after = inventory(&client, false).await?;
         if after.iter().any(|record| record.name == name) {
             return Err((
                 StatusCode::CONFLICT,
@@ -444,13 +447,17 @@ mod tests {
         runs: Arc<AtomicUsize>,
         fail_final_save: Arc<Mutex<Option<PathBuf>>>,
         named_volume_capability: Arc<AtomicU8>,
+        minimal_capability_version: Arc<AtomicU8>,
         volume_requests: Arc<Mutex<Vec<Vec<String>>>>,
         observe_volume_fence: Arc<Mutex<Option<PathBuf>>>,
     }
     async fn guest_health(State(mock): State<MockGuest>) -> Json<serde_json::Value> {
         let version = mock.named_volume_capability.load(Ordering::SeqCst);
-        if version == 0 { Json(serde_json::json!({"status":"ok","admission_inventory":1})) }
-        else { Json(serde_json::json!({"status":"ok","admission_inventory":1,"named_volume_mounts": version})) }
+        let minimal = mock.minimal_capability_version.load(Ordering::SeqCst);
+        let mut report = serde_json::json!({"status":"ok","admission_inventory":1});
+        if version != 0 { report["named_volume_mounts"] = serde_json::json!(version); }
+        if minimal != 0 { report["minimal_capabilities"] = serde_json::json!(minimal); }
+        Json(report)
     }
     async fn guest_list(State(mock): State<MockGuest>) -> Json<Vec<GuestContainerSummary>> {
         Json(mock.records.lock().await.clone())
@@ -526,6 +533,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let mock = MockGuest::default();
+        mock.minimal_capability_version.store(1, Ordering::SeqCst);
         let server = Router::new()
             .route("/guest/v1/health", get(guest_health))
             .route("/guest/v1/containers", get(guest_list).post(guest_run))
@@ -597,6 +605,38 @@ mod tests {
         .await
         .unwrap()
     }
+    #[tokio::test]
+    async fn minimal_capabilities_requires_exact_guest_version_and_rejects_bad_wire() {
+        let dir = TestDir::new();
+        let (state, mock, task) = fixture(&dir).await;
+        let app = build_router(state.clone(), true);
+        let body = r#"{"name":"minimal","image":"alpine","placement":{"named":"test-cell"}}"#;
+        for version in [0, 2] {
+            mock.minimal_capability_version.store(version, Ordering::SeqCst);
+            let result = request(app.clone(), "POST", "/v1/containers", body).await;
+            assert_eq!(result.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(mock.runs.load(Ordering::SeqCst), 0);
+            assert!(state.store.read().await.pending_deployments.is_empty());
+        }
+        mock.minimal_capability_version.store(1, Ordering::SeqCst);
+        for bad in [
+            r#"{"name":"minimal","image":"alpine","placement":{"named":"test-cell"},"user":"private invalid"}"#,
+            r#"{"name":"minimal","image":"alpine","placement":{"named":"test-cell"},"cap_add":["NET_BIND_SERVICE","NET_BIND_SERVICE"]}"#,
+            r#"{"name":"minimal","image":"alpine","placement":{"named":"test-cell"},"cap_add":["SYS_ADMIN"]}"#,
+            r#"{"name":"minimal","image":"alpine","placement":{"named":"test-cell"},"security_opt":"private"}"#,
+        ] {
+            let result = request(app.clone(), "POST", "/v1/containers", bad).await;
+            assert_eq!(result.status(), StatusCode::BAD_REQUEST);
+            assert!(!String::from_utf8_lossy(&to_bytes(result.into_body(), 4096).await.unwrap()).contains("private"));
+            assert_eq!(mock.runs.load(Ordering::SeqCst), 0);
+            assert!(state.store.read().await.pending_deployments.is_empty());
+        }
+        let result = request(app, "POST", "/v1/containers", body).await;
+        assert_eq!(result.status(), StatusCode::CREATED);
+        assert_eq!(mock.runs.load(Ordering::SeqCst), 1);
+        task.abort();
+    }
+
     #[tokio::test]
     async fn named_volumes_require_exact_guest_capability_before_post_and_persist_inventory() {
         let dir = TestDir::new();

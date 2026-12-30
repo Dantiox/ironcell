@@ -241,7 +241,13 @@ policy and resource decision; the plan is not a reservation or guarantee.
 
 Images are third-party references, not endorsed by IronCell; mutable tags
 may change. The six stateless templates keep their existing generic checked
-stack flow and do not request persistent named volumes. No automatic
+stack flow and do not request persistent named volumes. Their OCI image
+USER is preserved and may be UID 0 inside the container; absence of
+added capabilities is not proof of a non-root identity. The two
+port-80 presets explicitly request `NET_BIND_SERVICE`; IT-Tools also
+retains its reviewed CHOWN/SETUID/SETGID startup requirements. Other
+high-port presets and the non-root pinned Uptime Kuma preset request
+no added capabilities. No automatic
 external catalog downloads, host mounts, devices, registry credentials
 or secret injection are offered. The catalog does not claim network
 availability merely because the node registered a running container.

@@ -79,9 +79,9 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
     // and exact opt-in port mapping. No catalog browse invokes an API.
     const templates = [
         ["nginx","docker.io/nginx/nginx-unprivileged:stable-alpine",1,128,8080,8080,[]],
-        ["it-tools","docker.io/corentinth/it-tools:latest",1,128,80,8081,["CHOWN","SETUID","SETGID"]],
+        ["it-tools","docker.io/corentinth/it-tools:latest",1,128,80,8081,["CHOWN","SETUID","SETGID","NET_BIND_SERVICE"]],
         ["drawio","docker.io/jgraph/drawio:latest",2,1024,8080,8082,[]],
-        ["whoami","ghcr.io/traefik/whoami:v1.11",1,64,80,8083,[]],
+        ["whoami","ghcr.io/traefik/whoami:v1.11",1,64,80,8083,["NET_BIND_SERVICE"]],
         ["openspeedtest","docker.io/openspeedtest/latest:latest",1,256,3000,3000,[]],
         ["cyberchef","ghcr.io/gchq/cyberchef:latest",1,128,8080,8084,[]],
     ];
@@ -91,6 +91,8 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
         await f.review();
         assert.equal(f.state(),"ready");
         assert.deepEqual(f.calls[0].opts.body,{containers:[{name:id,image,placement:"isolated",vcpus:cpu,memory_mib:memory,ports:[],cap_add:caps}]});
+        assert.ok(visible(f.byId("store-review")).includes("USER образа (может быть UID 0"));
+        assert.ok(!Object.hasOwn(f.calls[0].opts.body.containers[0],"user"));
         const publish=f.byId("store-publish");
         publish.checked=true; publish.handlers.change();
         // Validate the fixed default from the UI rather than rewriting it.

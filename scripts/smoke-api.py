@@ -59,6 +59,38 @@ with tempfile.TemporaryDirectory() as tmp:
         for url in (local, remote):
             assert json.loads(cli(url, "status"))["node_name"] == "ironcell-node"
         assert "pin mismatch" in cli(remote, "status", fingerprint="0"*64, success=False)
+        class UnixHTTP(http.client.HTTPConnection):
+            def connect(self):
+                self.sock = socket.socket(socket.AF_UNIX)
+                self.sock.settimeout(5)
+                self.sock.connect(str(work / "run/ironcell/api.sock"))
+
+        def credential_request(method, path, body=None, secret=token, expected=200):
+            conn = UnixHTTP("localhost", timeout=5)
+            try:
+                conn.request(method, path, json.dumps(body) if body is not None else None,
+                             {"Authorization": f"Bearer {secret}", "Content-Type": "application/json"})
+                response = conn.getresponse()
+                code, payload = response.status, response.read()
+                assert code == expected, f"credential API returned {code}, expected {expected}"
+                return json.loads(payload) if payload else None
+            finally:
+                conn.close()
+
+        issued = credential_request("POST", "/v1/auth/credentials",
+                                    {"label": "smoke-viewer", "role": "viewer", "ttl_seconds": 300},
+                                    expected=201)
+        viewer = issued["token"]
+        for url in (local, remote):
+            assert json.loads(cli(url, "status", secret=viewer))["node_name"] == "ironcell-node"
+            assert "403" in cli(url, "cell", "create", "denied", secret=viewer, success=False)
+            assert "403" in cli(url, "audit", secret=viewer, success=False)
+        metadata = credential_request("GET", "/v1/auth/credentials")
+        assert viewer not in json.dumps(metadata)
+        credential_request("DELETE", f"/v1/auth/credentials/{issued['credential']['id']}", expected=204)
+        assert "401" in cli(remote, "status", secret=viewer, success=False)
+        assert "401" in cli(local, "status", secret=viewer, success=False)
+        print("Scoped credential API and real CLI role checks passed")
         result = cli(local, "stack", root / "config/stack.example.toml", success=False)
         assert "4 stack entries failed" in result
         assert "503" in cli(local, "cell", "start", "shared-1", success=False)

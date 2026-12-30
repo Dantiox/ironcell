@@ -98,6 +98,8 @@ These are release blockers. Prioritize a correct single node over multi-node or 
 - IC-07: Fedora guest build resolves and records actual base digest, package inventory, kernel/agent checksums and a strict four-file asset/evidence manifest. CI and OCI build verify integrity before use; tamper tests pass. Mutable upstream inputs, independently signed provenance and runtime verification remain open.
 - IC-09: `ironcellctl stack FILE --check` validates offline and gives a redacted policy/risk/resource preview; normal apply rejects malformed/unknown structure and duplicate resource declarations before API contact. Live reservation/diff/drift/transactional rollout remain open; see [stack preflight](STACK-PREFLIGHT.md).
 
+- Combined local acceptance: 40 Rust tests, 7 guest artifact verification tests, 8 real isolated packet paths, and actual API/CLI smoke tests (including viewer scope on Unix and HTTPS, credential revocation and secret redaction) passed from an independent integrated build target.
+
 **Alpha exit:** IC-00–06 accepted on a clean host. Document exact supported hardware, risk model and remaining limitations. The existing alpha may remain available as experimental; do not describe it as production-safe.
 
 ## Phase 1 — hardened single-node beta (P1; depends on Phase 0)

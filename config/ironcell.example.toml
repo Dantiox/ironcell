@@ -12,6 +12,8 @@ unix_socket = "/run/ironcell/api.sock"
 listen_tcp = false
 # Serve the bundled admin UI on HTTPS only; requires listen_tcp = true.
 web_ui_enabled = false
+# Opt in only on the installed appliance; helper must be installed and trusted.
+host_update_enabled = false
 # Non-standard HTTPS port for remote TUI / API access.
 tcp_addr = "127.0.0.1:9443"
 tls_cert = "/etc/ironcell/tls/cert.pem"

@@ -43,3 +43,27 @@ pub struct SnapshotRestore {
     pub restored_sha256: String,
     pub recovery_id: String,
 }
+// SPDX-License-Identifier: AGPL-3.0-only
+/// Host OS upgrade/rollback status. Digests identify observed deployments;
+/// the optional human version is not a trust or provenance assertion.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+pub struct HostUpdateDeployment {
+    pub digest: Option<String>,
+    pub version: Option<String>,
+}
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+pub struct HostUpdateStatus {
+    pub state: String,
+    pub reason: String,
+    pub booted: Option<HostUpdateDeployment>,
+    pub staged: Option<HostUpdateDeployment>,
+    pub rollback: Option<HostUpdateDeployment>,
+    pub update_candidate: Option<HostUpdateDeployment>,
+    pub boot_order: Option<String>,
+    pub can_check: bool,
+    pub can_stage: bool,
+    pub can_rollback: bool,
+    pub maintenance_enabled: bool,
+    pub reboot_required: Option<bool>,
+}

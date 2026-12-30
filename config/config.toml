@@ -9,6 +9,8 @@ unix_socket = "/run/ironcell/api.sock"
 listen_tcp = false
 # Serve the bundled admin UI on HTTPS only; requires listen_tcp = true.
 web_ui_enabled = false
+# Allow administrator-only signed OS updates via the dedicated root helper.
+host_update_enabled = true
 tcp_addr = "127.0.0.1:9443"
 tls_cert = "/etc/ironcell/tls/cert.pem"
 tls_key = "/etc/ironcell/tls/key.pem"

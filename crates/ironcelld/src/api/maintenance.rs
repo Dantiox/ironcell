@@ -134,6 +134,9 @@ pub(super) fn allows_while_frozen(method: &Method, matched_path: &str) -> bool {
             | (
                 &Method::POST,
                 "/v1/maintenance"
+                    | "/v1/os-update/check"
+                    | "/v1/os-update/stage"
+                    | "/v1/os-update/rollback"
                     | "/v1/auth/rotate"
                     | "/v1/auth/credentials"
                     | "/v1/cells/{name}/stop"
@@ -174,6 +177,9 @@ pub(super) async fn change(State(state): State<AppState>, req: Request) -> Respo
         }
     };
     let mut store = state.maintenance.write().await;
+    if !request.enabled && super::os_update::recovery_blocked(&state) {
+        return json_err(StatusCode::CONFLICT, "host update reconciliation required before leaving maintenance", &meta.request_id);
+    }
     if request.enabled != store.enabled {
         let candidate = MaintenanceStore {
             enabled: request.enabled,

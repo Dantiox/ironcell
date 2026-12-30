@@ -60,6 +60,8 @@ pub struct ApiConfig {
     /// Opt in to the static admin UI on the existing HTTPS listener.
     /// Never installs any web routes on the Unix socket.
     pub web_ui_enabled: bool,
+    /// Allow the authenticated admin API to contact the fixed root host OS updater socket.
+    pub host_update_enabled: bool,
     /// Bind address for TCP HTTPS listener (non-standard port 9443 by default).
     pub tcp_addr: String,
     /// Path to PEM certificate (auto-generated on first boot if missing).
@@ -85,6 +87,7 @@ impl Default for ApiConfig {
             unix_socket: PathBuf::from("/run/ironcell/api.sock"),
             listen_tcp: false,
             web_ui_enabled: false,
+            host_update_enabled: false,
             tcp_addr: format!("127.0.0.1:{DEFAULT_API_PORT}"),
             tls_cert: PathBuf::from("/etc/ironcell/tls/cert.pem"),
             tls_key: PathBuf::from("/etc/ironcell/tls/key.pem"),

@@ -39,6 +39,7 @@ mod web;
 pub use credentials::CredentialStore;
 use credentials::{authenticate_bearer, required_role, Identity, Role};
 mod maintenance;
+mod os_update;
 mod metrics;
 mod request_metrics;
 pub use request_metrics::RequestMetrics;
@@ -205,6 +206,10 @@ pub fn build_router(state: AppState, is_unix: bool) -> Router {
         .route("/v1/metrics/prometheus", get(metrics::prometheus))
         .route("/v1/diagnostics", get(diagnostics::get))
         .route("/v1/maintenance", get(maintenance::status).post(maintenance::change))
+        .route("/v1/os-update", get(os_update::status))
+        .route("/v1/os-update/check", post(os_update::check))
+        .route("/v1/os-update/stage", post(os_update::stage))
+        .route("/v1/os-update/rollback", post(os_update::rollback))
         .route("/v1/cells", get(list_cells).post(create_cell))
         .route("/v1/cells/{name}/start", post(start_cell))
         .route("/v1/cells/{name}/stop", post(stop_cell))
@@ -1493,6 +1498,49 @@ mod persistence_tests {
             &axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap()
         ).unwrap();
         (body["credential"]["id"].as_str().unwrap().to_string(), body["token"].as_str().unwrap().to_string())
+    }
+
+    #[tokio::test]
+    async fn host_update_router_is_admin_only_disabled_and_recovery_blocks_exit() {
+        let dir = TestDir::new();
+        let state = fixture_state(&dir);
+        assert!(!state.cfg.api.host_update_enabled);
+        let app = build_router(state.clone(), true);
+        let (_, viewer) = issue_scoped(app.clone(), "fixture", "viewer", 3600).await;
+        let (_, operator) = issue_scoped(app.clone(), "fixture", "operator", 3600).await;
+        for (method, path, body) in [
+            ("GET", "/v1/os-update", ""),
+            ("POST", "/v1/os-update/check", "{}"),
+            ("POST", "/v1/os-update/stage", r#"{"confirm":true}"#),
+            ("POST", "/v1/os-update/rollback", r#"{"confirm":true}"#),
+        ] {
+            assert_eq!(call(app.clone(), method, path, None, body).await.status(), StatusCode::UNAUTHORIZED);
+            for token in [&viewer, &operator] {
+                assert_eq!(call(app.clone(), method, path, Some(token), body).await.status(), StatusCode::FORBIDDEN);
+            }
+            let response = call(app.clone(), method, path, Some("fixture"), body).await;
+            if method == "GET" {
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                let report: ironcell_core::management::HostUpdateStatus = serde_json::from_slice(
+                    &axum::body::to_bytes(response.into_body(), 16 * 1024).await.unwrap()).unwrap();
+                assert_eq!(report.state, "unavailable");
+                assert_eq!(report.reason, "disabled");
+                assert!(!report.can_check && !report.can_stage && !report.can_rollback);
+                assert!(report.booted.is_none() && report.reboot_required.is_none());
+            } else {
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            }
+        }
+        for body in ["{}", r#"{"confirm":false}"#, r#"{"confirm":true,"image":"bad"}"#] {
+            assert_eq!(call(app.clone(), "POST", "/v1/os-update/stage", Some("fixture"), body).await.status(), StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(call(app.clone(), "POST", "/v1/maintenance", Some("fixture"), r#"{"enabled":true}"#).await.status(), StatusCode::OK);
+        // Durable marker is independent of the current config opt-in.
+        write_private_file(&state.cfg.state_dir.join("os-update-request.pending"), b"stage").unwrap();
+        assert_eq!(call(app.clone(), "POST", "/v1/maintenance", Some("fixture"), r#"{"enabled":false}"#).await.status(), StatusCode::CONFLICT);
+        assert!(state.maintenance.read().await.enabled());
+        assert_eq!(call(app, "POST", "/v1/os-update/check", Some("fixture"), "{}").await.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]

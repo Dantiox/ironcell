@@ -77,6 +77,21 @@ there is no arbitrary host-side chown or UID-mapping control.
   fingerprint binds this pin; snapshots made before pinning or under
   another owner cannot be restored into a pinned cell. No sharing,
   migration, host access or cross-cell resolution is provided.
+* The first durable named-volume reservation upgrades node inventory
+  to state schema **v2**, atomically with the owner pin and before any
+  guest volume creation. The fence is sticky even after the last cell
+  is deleted. This prevents a volume-unaware daemon (schema v1 only)
+  from silently reading and rewriting the inventory without the new
+  ownership metadata. Valid v1 volume-bearing development state is
+  durably fenced during startup before guest recovery; a failed write
+  aborts startup. This cannot reconstruct ownership already stripped
+  by an earlier downgrade. Do not manually lower the schema version.
+  A rollback to a volume-unaware OS can boot but its daemon will
+  intentionally refuse startup; verify target daemon schema compatibility
+  before OS updates/rollbacks and keep independent application backups.
+  The node inventory schema fence does not change the separate snapshot
+  or backup manifest format; those still bind the stopped cell and
+  recorded owner and do not authorize a portable state/disk import.
 * Admin deletion of the entire cell deletes its guest disk and all data
   volumes in it. There is no separate per-volume delete/list/prune API;
   retained orphan data consumes the existing cell disk allocation and

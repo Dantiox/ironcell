@@ -253,6 +253,10 @@ pub(super) async fn reserve(
         // Persist ownership before any guest volume creation, even when
         // the subsequent HTTP operation fails or is ambiguous.
         if named_volumes {
+            // Old daemons deserialize v1 and discard these new fields.
+            // Persist v2 in the very same pre-POST transaction as the
+            // owner pin; the fence survives deletion and reconciliation.
+            store.schema_version = super::VOLUME_STATE_SCHEMA_VERSION;
             store.cells.get_mut(&cell.name).expect("checked above").volume_owner = Some(name.into());
         }
         store.pending_deployments.insert(
@@ -441,6 +445,7 @@ mod tests {
         fail_final_save: Arc<Mutex<Option<PathBuf>>>,
         named_volume_capability: Arc<AtomicU8>,
         volume_requests: Arc<Mutex<Vec<Vec<String>>>>,
+        observe_volume_fence: Arc<Mutex<Option<PathBuf>>>,
     }
     async fn guest_health(State(mock): State<MockGuest>) -> Json<serde_json::Value> {
         let version = mock.named_volume_capability.load(Ordering::SeqCst);
@@ -456,6 +461,18 @@ mod tests {
     ) -> Response {
         mock.runs.fetch_add(1, Ordering::SeqCst);
         mock.volume_requests.lock().await.push(req.volumes.clone());
+        if !req.volumes.is_empty() {
+            if let Some(path) = mock.observe_volume_fence.lock().await.as_ref() {
+                let durable: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                // Observe the actual fsynced state from the guest POST
+                // handler, not from the controller after the guest reply.
+                assert_eq!(durable["schema_version"], 2);
+                let pending = &durable["pending_deployments"][&req.name];
+                assert_eq!(pending["named_volumes"], true);
+                let cell = pending["cell_name"].as_str().unwrap();
+                assert_eq!(durable["cells"][cell]["volume_owner"], req.name);
+            }
+        }
         let mode = mock.mode.load(Ordering::SeqCst);
         if mode == 1 {
             return (
@@ -602,6 +619,8 @@ mod tests {
             assert_eq!(mock.runs.load(Ordering::SeqCst), 0);
             assert!(state.store.read().await.pending_deployments.is_empty());
         }
+        assert_eq!(state.store.read().await.schema_version, 1);
+        *mock.observe_volume_fence.lock().await = Some(state.cfg.state_dir.join("state.json"));
         mock.named_volume_capability.store(1, Ordering::SeqCst);
         let result = request(app.clone(), "POST", "/v1/containers", body).await;
         assert_eq!(result.status(), StatusCode::CREATED);
@@ -616,6 +635,10 @@ mod tests {
         let info: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(info["volumes"], serde_json::json!(["claim:/data"]));
         let durable = AppState::load_state(&state.cfg).unwrap();
+        assert_eq!(durable.schema_version, 2);
+        // Pre-volume read_state checks exact equality to schema 1 before
+        // startup; the on-disk v2 marker therefore prevents field loss.
+        assert_ne!(durable.schema_version, 1);
         assert_eq!(durable.cells["iso-volume-test"].volume_owner.as_deref(), Some("volume-test"));
         let mut malformed = serde_json::to_value(&durable).unwrap();
         malformed["cells"]["iso-volume-test"].as_object_mut().unwrap().remove("volume_owner");
@@ -658,6 +681,40 @@ mod tests {
         mock.mode.store(0, Ordering::SeqCst);
         assert_eq!(request(app, "POST", "/v1/containers", body).await.status(), StatusCode::CREATED);
         assert_eq!(mock.runs.load(Ordering::SeqCst), 3);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn legacy_volume_owner_migrates_durably_and_fence_remains_after_last_cell_removal() {
+        let dir = TestDir::new();
+        let (state, _mock, task) = fixture(&dir).await;
+        let path = state.cfg.state_dir.join("state.json");
+        std::fs::create_dir_all(&state.cfg.state_dir).unwrap();
+        let mut store = state.store.write().await;
+        let cell = store.cells.get_mut("test-cell").unwrap();
+        cell.kind = CellKind::Isolated;
+        cell.volume_owner = Some("retained-owner".into());
+        assert_eq!(store.schema_version, 1);
+        // Production must never write new volume ownership as v1.
+        assert!(super::super::write_state(&path, &store).is_err());
+        assert!(!path.exists());
+        // Emulate an earlier development build that wrote a valid retained
+        // v1 pin, even with no registered container or pending operation.
+        std::fs::write(&path, serde_json::to_vec(&*store).unwrap()).unwrap();
+        drop(store);
+        let mut migrated = AppState::load_state(&state.cfg).unwrap();
+        assert_eq!(migrated.schema_version, 2);
+        assert_eq!(migrated.cells["test-cell"].volume_owner.as_deref(), Some("retained-owner"));
+        let disk: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(disk["schema_version"], 2);
+        // If a later administrator removes every cell, keep the fence
+        // rather than reopen the state to a volume-unaware daemon.
+        migrated.cells.clear();
+        migrated.guest_tokens.clear();
+        super::super::write_state(&path, &migrated).unwrap();
+        let reloaded = AppState::load_state(&state.cfg).unwrap();
+        assert_eq!(reloaded.schema_version, 2);
+        assert!(reloaded.cells.is_empty());
         task.abort();
     }
 

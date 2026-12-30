@@ -50,7 +50,11 @@ mod recovery;
 mod workload_admission;
 mod stack_plan;
 pub use recovery::restore_on_startup;
+// Keep the legacy schema for nodes that have never admitted named volumes.
+// A v2 fence is sticky: older daemons reject this version rather than
+// deserialize away ownership metadata while the data survives on disk.
 const STATE_SCHEMA_VERSION: u32 = 1;
+const VOLUME_STATE_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PersistedState {
@@ -96,6 +100,14 @@ impl Default for PersistedState {
     }
 }
 
+impl PersistedState {
+    fn has_named_volume_state(&self) -> bool {
+        self.cells.values().any(|cell| cell.volume_owner.is_some())
+            || self.containers.values().any(|item| !item.volumes.is_empty())
+            || self.pending_deployments.values().any(|pending| pending.named_volumes)
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub cfg: Arc<Config>,
@@ -123,7 +135,7 @@ fn read_state(path: &std::path::Path) -> anyhow::Result<PersistedState> {
     };
     let state: PersistedState = serde_json::from_slice(&bytes)
         .context("invalid persisted IronCell state; refusing to initialize empty state")?;
-    anyhow::ensure!(state.schema_version == STATE_SCHEMA_VERSION,
+    anyhow::ensure!(matches!(state.schema_version, STATE_SCHEMA_VERSION | VOLUME_STATE_SCHEMA_VERSION),
         "unsupported persisted state schema {}", state.schema_version);
     for cell in state.cells.values() {
         if let Some(owner) = &cell.volume_owner {
@@ -178,6 +190,8 @@ fn read_state(path: &std::path::Path) -> anyhow::Result<PersistedState> {
 }
 
 fn write_state(path: &std::path::Path, state: &PersistedState) -> anyhow::Result<()> {
+    anyhow::ensure!(!state.has_named_volume_state() || state.schema_version == VOLUME_STATE_SCHEMA_VERSION,
+        "named volume state requires the durable v2 downgrade fence");
     write_private_file(path, &serde_json::to_vec_pretty(state)?)
 }
 
@@ -217,7 +231,18 @@ impl AppState {
     }
 
     pub fn load_state(cfg: &Config) -> anyhow::Result<PersistedState> {
-        read_state(&cfg.state_dir.join("state.json"))
+        let path = cfg.state_dir.join("state.json");
+        let mut state = read_state(&path)?;
+        // Development builds could persist valid named-volume fields as
+        // schema v1. Upgrade the fence durably before any guest recovery or
+        // network/API initialization. Never silently initialize empty state
+        // or proceed after a failed migration write.
+        if state.schema_version == STATE_SCHEMA_VERSION && state.has_named_volume_state() {
+            use anyhow::Context;
+            state.schema_version = VOLUME_STATE_SCHEMA_VERSION;
+            write_state(&path, &state).context("persist named-volume downgrade fence before startup")?;
+        }
+        Ok(state)
     }
 }
 

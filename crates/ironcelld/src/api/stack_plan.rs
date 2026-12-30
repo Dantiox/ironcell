@@ -585,6 +585,7 @@ fn snapshot(store: &PersistedState) -> Option<PersistedState> {
         return None;
     }
     Some(PersistedState {
+        schema_version: store.schema_version,
         cells: store.cells.clone(),
         containers: store.containers.clone(),
         port_forwards: store.port_forwards.clone(),

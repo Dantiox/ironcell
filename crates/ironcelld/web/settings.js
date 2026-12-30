@@ -32,6 +32,7 @@
       description ? el("p", { className: "muted" }, description) : "");
   }
   function messageFor(error, action, admin = false) {
+    if (error?.name === "AbortError") return error.message;
     const status = Number(error && error.status);
     if (status === 401) return "Authentication expired or invalid. Sign in again.";
     if (status === 403) return admin
@@ -72,6 +73,177 @@
     cell.colSpan = columns;
     tbody.replaceChildren(el("tr", {}, cell));
   }
+
+  // Allocation is a logical persisted reservation, never a measurement of
+  // physical CPU, memory, or disk utilization. Reject imprecise JS numbers
+  // instead of displaying rounded u64 quota values as exact counts.
+  const operationalNumber = new Intl.NumberFormat();
+  const validCount = (value) => Number.isSafeInteger(value) && value >= 0;
+  const count = (value) => validCount(value) ? operationalNumber.format(value) : "—";
+
+  function quota(resource, label, unit, pair) {
+    const used = pair?.used;
+    const limit = pair?.limit;
+    const valid = validCount(used) && validCount(limit);
+    let status = "unknown", labelText = "Unknown", kind = "warning";
+    let balance = "The node did not report an exact allocation and quota.";
+    const suffix = unit ? " " + unit : "";
+    if (valid) {
+      if (used > limit) {
+        status = "over";
+        labelText = "Over limit";
+        kind = "danger";
+        balance = "Exceeds quota by " + count(used - limit) + suffix + ".";
+      } else if (limit === 0) {
+        status = "zero";
+        labelText = "Zero capacity";
+        balance = "Configuration permits no allocation in this dimension.";
+      } else if (used === limit) {
+        status = "full";
+        labelText = "At limit";
+        balance = "No reservation headroom remains.";
+      } else {
+        status = "available";
+        labelText = "Within quota";
+        kind = "success";
+        balance = count(limit - used) + suffix + " remaining under the configured quota.";
+      }
+    }
+    const panel = el("article", {
+      className: "card quota-card", "data-resource": resource, "data-quota-state": status,
+    },
+      el("div", { className: "quota-heading" }, el("h3", {}, label),
+        el("span", { className: "badge " + kind }, labelText)),
+      el("div", { className: "quota-values" },
+        el("div", {}, el("span", { className: "muted mono quota-caption" }, "Reserved"),
+          el("strong", { "data-value": "used" }, count(used) + (validCount(used) ? suffix : ""))),
+        el("div", {}, el("span", { className: "muted mono quota-caption" }, "Configured quota"),
+          el("strong", { "data-value": "limit" }, count(limit) + (validCount(limit) ? suffix : "")))),
+      el("p", { className: "muted quota-balance" }, balance));
+    return panel;
+  }
+
+  function countGroup(id, title, source, fields) {
+    const panel = card(title, "");
+    panel.id = id;
+    panel.append(el("dl", { className: "operation-counts" },
+      fields.map(([field, label]) => el("div", {},
+        el("dt", {}, label), el("dd", { "data-counter": field }, count(source?.[field]))))));
+    return panel;
+  }
+
+  function runtimeUptime(seconds) {
+    if (!validCount(seconds)) return "—";
+    const days = Math.floor(seconds / 86400);
+    const hours = Math.floor(seconds / 3600) % 24;
+    const minutes = Math.floor(seconds / 60) % 60;
+    if (days) return days + "d " + hours + "h " + minutes + "m";
+    if (hours) return hours + "h " + minutes + "m";
+    if (minutes) return minutes + "m " + seconds % 60 + "s";
+    return seconds + "s";
+  }
+
+  function runtimeState(id, label, value, yes, no, whenTrue, whenFalse) {
+    const state = value === true ? yes : value === false ? no : "Unknown";
+    const kind = value === true ? whenTrue : value === false ? whenFalse : "warning";
+    return el("div", {}, el("dt", {}, label), el("dd", {},
+      el("span", { id, className: "badge " + kind }, state)));
+  }
+
+  view("metrics", "Capacity and metrics", "Inspect logical allocations, configured quotas, inventory states, and daemon health.", async (container) => {
+    const metrics = await api("/v1/metrics");
+    if (!metrics || typeof metrics !== "object" || Array.isArray(metrics)) {
+      container.replaceChildren(card("Capacity unavailable", "The node did not return a metrics object. Refresh and retry."));
+      return;
+    }
+    const allocation = metrics.allocation;
+    const allocationPanel = el("section", { className: "stack", id: "metrics-allocation" },
+      el("section", { className: "card stack" },
+        el("h2", {}, "Logical allocation vs configured quotas"),
+        el("p", { className: "muted" },
+          "Reservations include persisted stopped, degraded, and starting cells until confirmed deletion. These are admission-control limits, not measured physical CPU, RAM, or disk utilization.")),
+      el("div", { className: "grid cols-2" },
+        quota("cells", "MicroVM cells", "", allocation?.cells),
+        quota("vcpus", "Virtual CPUs", "vCPU", allocation?.vcpus),
+        quota("memory_mib", "Guest memory", "MiB", allocation?.memory_mib),
+        quota("disk_gib", "Logical virtual disk", "GiB", allocation?.disk_gib)));
+    const runtime = card("Admission and persistence", "State reported by the management API.");
+    runtime.id = "metrics-runtime";
+    runtime.append(el("dl", { className: "operation-counts" },
+      el("div", {}, el("dt", {}, "Daemon uptime"), el("dd", { id: "metrics-uptime" }, runtimeUptime(metrics.uptime_secs))),
+      runtimeState("metrics-persistence", "Persistent state", metrics.persistence_healthy, "Healthy", "Unhealthy", "success", "danger"),
+      runtimeState("metrics-maintenance", "Maintenance", metrics.maintenance_enabled, "Admission frozen", "Admission open", "warning", "success")));
+    const cells = countGroup("metrics-cells", "Cell inventory", metrics.cells, [
+      ["total", "Total"], ["running", "Running"], ["stopped", "Stopped"],
+      ["degraded", "Degraded"], ["starting", "Starting"], ["other", "Other"],
+    ]);
+    const workloads = countGroup("metrics-containers", "Container inventory", metrics.containers, [
+      ["total", "Total"], ["running", "Running"], ["stopped", "Stopped"], ["other", "Other"],
+    ]);
+    const ports = countGroup("metrics-ports", "Port publication", metrics.ports, [
+      ["total", "Recorded"], ["active", "Active"],
+    ]);
+    container.replaceChildren(allocationPanel, runtime, el("div", { className: "grid cols-3" }, cells, workloads, ports));
+  });
+
+  const diagnosticStates = Object.freeze({
+    pass: { label: "Pass", kind: "success", action: "No action reported by this check." },
+    warn: { label: "Warning", kind: "warning", action: "Review this condition before admitting workloads." },
+    fail: { label: "Fail", kind: "danger", action: "Resolve this condition, then refresh diagnostics." },
+    unknown: { label: "Unknown", kind: "warning", action: "The node could not verify this condition. Investigate before relying on it." },
+  });
+  const diagnosticLabels = Object.freeze({
+    kvm: "KVM",
+    cloud_hypervisor: "Cloud Hypervisor",
+    guest_kernel: "Guest kernel",
+    guest_rootfs: "Guest root filesystem",
+    firmware: "Guest firmware",
+    nftables: "nftables",
+    qemu_absent: "Forbidden QEMU binaries absent",
+    persistence: "Persistence",
+    maintenance: "Maintenance",
+  });
+
+  function diagnosticRow(check, index) {
+    const id = typeof check?.id === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,80}$/.test(check.id)
+      ? check.id : "unknown-" + index;
+    const state = typeof check?.status === "string" && Object.hasOwn(diagnosticStates, check.status)
+      ? check.status : "unknown";
+    const appearance = diagnosticStates[state];
+    const label = Object.hasOwn(diagnosticLabels, id) ? diagnosticLabels[id] : id.replace(/[._-]/g, " ");
+    const summary = typeof check?.summary === "string" && check.summary.trim()
+      ? check.summary.slice(0, 1000) : "No additional summary was reported.";
+    return el("tr", { "data-check-id": id, "data-status": state },
+      el("td", {}, el("strong", {}, label), el("div", { className: "muted mono" }, id)),
+      el("td", {}, el("span", { className: "badge " + appearance.kind }, appearance.label)),
+      el("td", {}, el("p", {}, summary), el("p", { className: "muted" }, appearance.action)));
+  }
+
+  view("diagnostics", "Diagnostics", "Read node workload readiness and individual preflight checks.", async (container) => {
+    const diagnostic = await api("/v1/diagnostics");
+    const checks = Array.isArray(diagnostic?.checks) ? diagnostic.checks : [];
+    const readiness = diagnostic?.ready_for_workloads;
+    const ready = readiness === true && checks.length > 0;
+    const knownNotReady = readiness === false;
+    const title = ready ? "Reported ready for workloads" : knownNotReady ? "Not ready for workloads" : "Readiness unknown";
+    const kind = ready ? "success" : knownNotReady ? "danger" : "warning";
+    const summary = card("Node workload readiness",
+      "Read-only preflight results from this node. They are not an upgrade certification, a workload deployment test, or a substitute for server-side admission checks.");
+    summary.id = "diagnostics-readiness";
+    summary.append(el("div", { className: "toolbar" }, el("span", {
+      className: "badge " + kind, "data-ready": ready ? "true" : knownNotReady ? "false" : "unknown",
+    }, title)));
+    const panel = card("Preflight checks", "Inspect each reported check. Fix failed conditions and review warnings before relying on the node.");
+    panel.id = "diagnostics-checks";
+    if (checks.length === 0) {
+      panel.append(el("p", { className: "empty" }, "No detailed preflight checks were returned."));
+    } else {
+      const { wrapper, body } = table(["Check", "Status", "Summary and next step"]);
+      body.append(...checks.map(diagnosticRow));
+      panel.append(wrapper);
+    }
+    container.replaceChildren(summary, panel);
+  });
 
   view("maintenance", "Maintenance", "Inspect or control the durable node admission freeze.", async (container) => {
     const loading = card("Maintenance", "Loading node maintenance status…");

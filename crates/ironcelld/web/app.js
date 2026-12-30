@@ -212,13 +212,15 @@
   }
 
   function routeGroup(id) {
-    if (id === "dashboard" || id === "status") return "Overview";
+    if (id === "dashboard" || id === "status" || id === "metrics") return "Overview";
     if (/^(cell|container|workload|port|network|snapshot)/.test(id)) return "Compute";
     return "Administration";
   }
 
   function routeIcon(id) {
     if (id === "dashboard" || id === "status") return "◫";
+    if (id === "metrics") return "▥";
+    if (id === "diagnostics") return "◉";
     if (id.startsWith("cell")) return "▦";
     if (id.startsWith("container") || id.startsWith("workload")) return "◇";
     if (id.startsWith("port") || id.startsWith("network")) return "↔";
@@ -398,6 +400,7 @@
     loginBusy = false;
     activeView = "dashboard";
     clearNotifications();
+    document.dispatchEvent(new Event("ironcell:session-ended"));
     if (!dom) return;
     dom.shell.hidden = true;
     clearView();
@@ -490,7 +493,12 @@
       ["Forbidden QEMU binaries absent", checks.qemu_absent],
     ];
     const readyCount = readiness.filter(([,state]) => state === true).length;
-    const quickViews = [...views.values()].filter(entry => entry.id !== "dashboard").slice(0, 4);
+    const preferred = ["metrics", "diagnostics", "cells", "containers"];
+    const quickViews = preferred.map(id => views.get(id)).filter(Boolean);
+    for (const entry of views.values()) {
+      if (quickViews.length >= 4) break;
+      if (entry.id !== "dashboard" && !quickViews.includes(entry)) quickViews.push(entry);
+    }
     container.replaceChildren(...[
       el("section", { className: "grid metrics-grid", "aria-label": "Node resource counts" },
         metric("MicroVM cells", "▦", status.cells_total, "All registered cells"),

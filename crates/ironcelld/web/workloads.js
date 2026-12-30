@@ -446,6 +446,7 @@
     }
 
     let selectedSnapshotCell = null;
+    document.addEventListener("ironcell:session-ended", () => { selectedSnapshotCell = null; });
     view("snapshots", "Snapshots", "Create and restore verified offline copies of a stopped cell's disk.", async container => {
         const cells = await api("/v1/cells");
         if (!cells.length) {
@@ -492,13 +493,22 @@
                         snapshot.snapshot_id, formatDate(snapshot.created_at), formatBytes(snapshot.disk_bytes),
                         el("code", {}, snapshot.sha256),
                         String((snapshot.workloads || []).length),
-                        button("Restore", () => mutate(snapshotPath(cell.name, snapshot.snapshot_id) + "/restore", "POST", undefined,
-                            result => "Restored " + snapshot.snapshot_id + ". Previous disk retained under recovery ID " + result.recovery_id + "."), {
-                            danger: true, disabled: !allowable || !sameIncarnation,
-                            confirm: "Restore snapshot " + snapshot.snapshot_id + " to stopped cell " + cell.name + "? The cell's current disk will be replaced; data written after the snapshot is rolled back. A prior-disk recovery copy is retained.",
-                            title: !sameIncarnation ? "Snapshot belongs to another cell incarnation" :
-                                !allowable ? "Stop the cell fully before restoring" : "Requires administrator access",
-                        }),
+                        el("div", { className: "toolbar", "data-cell-name": cell.name, "data-snapshot-id": snapshot.snapshot_id },
+                            button("Restore", () => mutate(snapshotPath(cell.name, snapshot.snapshot_id) + "/restore", "POST", undefined,
+                                result => "Restored " + snapshot.snapshot_id + ". Previous disk retained under recovery ID " + result.recovery_id + "."), {
+                                danger: true, disabled: !allowable || !sameIncarnation, action: "restore-snapshot",
+                                confirm: "Restore snapshot " + snapshot.snapshot_id + " to stopped cell " + cell.name + "? The cell's current disk will be replaced; data written after the snapshot is rolled back. A prior-disk recovery copy is retained.",
+                                title: !sameIncarnation ? "Snapshot belongs to another cell incarnation" :
+                                    !allowable ? "Stop the cell fully before restoring" : "Requires administrator access",
+                            }),
+                            button("Delete snapshot", () => mutate(snapshotPath(cell.name, snapshot.snapshot_id), "DELETE", undefined,
+                                "Snapshot " + snapshot.snapshot_id + " deleted."), {
+                                danger: true, disabled: typeof snapshot.snapshot_id !== "string" || !slugPattern.test(snapshot.snapshot_id),
+                                action: "delete-snapshot",
+                                confirm: "Permanently delete offline snapshot " + snapshot.snapshot_id + " from cell " + cell.name +
+                                    "? Its stored disk copy will be removed and can no longer be restored. This does not delete the cell's active disk, workloads, or any separate prior-disk recovery copy.",
+                                title: "Requires administrator access. Deletes only this offline snapshot.",
+                            })),
                     ];
                 });
                 contents.replaceChildren(

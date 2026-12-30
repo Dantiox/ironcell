@@ -140,8 +140,13 @@ def browser_smoke(browser, remote, admin_token, viewer_token, work):
             cdp.call("Page.navigate", url=remote + "/admin/")
             downloads = Path(work) / "browser-downloads"
             downloads.mkdir(mode=0o700)
-            cdp.call("Page.setDownloadBehavior", behavior="allow", downloadPath=str(downloads))
-            exercise_panel(cdp, admin_token, viewer_token, downloads)
+            browser_info = json.load(urlopen(f"http://127.0.0.1:{port}/json/version", timeout=5))
+            browser_cdp = DevTools(browser_info["webSocketDebuggerUrl"])
+            try:
+                browser_cdp.call("Browser.setDownloadBehavior", behavior="allow", downloadPath=str(downloads), eventsEnabled=True)
+                exercise_panel(cdp, admin_token, viewer_token, downloads)
+            finally:
+                browser_cdp.close()
             print("Real Chromium web panel interactions passed")
         finally:
             if cdp is not None:
@@ -288,12 +293,21 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
                  "document.querySelector('#audit-search').dispatchEvent(new Event('input'))")
     cdp.wait("document.querySelector('#audit-summary')?.textContent.includes('showing 0 of ')",
              "page-local filter")
-    click("#audit-download")
+    # Chromium treats initiated downloads differently from script-generated
+    # clicks; send a real DevTools pointer interaction for user activation.
+    cdp.evaluate("document.querySelector('#audit-download').scrollIntoView({block:'center'})")
+    position = cdp.evaluate("(()=>{const r=document.querySelector('#audit-download').getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2]})()")
+    assert cdp.evaluate(f"document.elementFromPoint({position[0]},{position[1]})?.id === 'audit-download'"), "download click obstructed"
+    cdp.call("Input.dispatchMouseEvent", type="mousePressed", x=position[0], y=position[1],
+             button="left", clickCount=1)
+    cdp.call("Input.dispatchMouseEvent", type="mouseReleased", x=position[0], y=position[1],
+             button="left", clickCount=1)
     exported = downloads / "ironcell-audit-page.json"
     deadline = time.monotonic() + 15
     while not exported.is_file() and time.monotonic() < deadline:
         time.sleep(.15)
-    assert exported.is_file(), "browser audit JSON download absent"
+    assert exported.is_file(), ("browser audit JSON download absent", sorted(p.name for p in downloads.iterdir()),
+                                cdp.evaluate("document.querySelector('#notifications')?.innerText"))
     raw = exported.read_text()
     assert admin_token not in raw and viewer_token not in raw
     envelope = json.loads(raw)

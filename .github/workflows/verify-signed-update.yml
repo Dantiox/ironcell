@@ -1,0 +1,50 @@
+name: Verify signed IronCell update candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      manifest_digest:
+        description: Immutable public GHCR manifest digest (sha256:...)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install system verification tool
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y skopeo openssl util-linux
+          /usr/bin/skopeo --version
+
+      - name: Verify offline failure cases
+        run: |
+          python3 -B scripts/test-signed-update.py
+          python3 -B scripts/test-signed-update-crypto.py
+
+      - name: Verify exact signed registry image without publishing
+        env:
+          MANIFEST_DIGEST: ${{ inputs.manifest_digest }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/update-verification
+          python3 -B scripts/verify-signed-update.py -- "$MANIFEST_DIGEST" \
+            >dist/update-verification/SIGNED-UPDATE-VERIFICATION.json
+          cat dist/update-verification/SIGNED-UPDATE-VERIFICATION.json
+
+      - name: Upload verification evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: signed-update-verification
+          path: dist/update-verification/SIGNED-UPDATE-VERIFICATION.json
+          if-no-files-found: error
+          retention-days: 14

@@ -913,9 +913,7 @@ async fn deploy_checked(
         cap_add: body.cap_add,
         privileged: body.privileged,
     };
-    let observed: ironcell_core::GuestContainerSummary = client.request_with_response_limit(
-        "POST", "/guest/v1/containers", Some(&guest_req), 1024 * 1024,
-    ).await.map_err(|e| (StatusCode::BAD_GATEWAY, format!("{e}; pending admission retained, explicitly delete this workload to reconcile")))?;
+    let observed = workload_admission::create_guest_workload(&client, &guest_req).await?;
     if observed.name != body.name || observed.status != "running" {
         return Err((StatusCode::BAD_GATEWAY, "guest did not confirm the requested running workload; pending admission retained".into()));
     }

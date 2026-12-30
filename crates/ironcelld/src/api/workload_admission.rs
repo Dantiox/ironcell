@@ -10,7 +10,7 @@ use axum::{
 use ironcell_client::ApiClient;
 use ironcell_core::{
     validate_container_name, workload_capacity::WorkloadUsage, AuditEvent, AuditOutcome, CellInfo,
-    CellState, GuestContainerSummary, ProcessIdentity,
+    CellState, GuestContainerSummary, GuestRunRequest, ProcessIdentity,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -98,6 +98,41 @@ async fn inventory(client: &ApiClient) -> Result<Vec<GuestContainerSummary>, (St
         ));
     }
     Ok(records)
+}
+
+const GUEST_DEPLOY_TIMEOUT: Duration = Duration::from_secs(180);
+#[cfg(test)]
+tokio::task_local! { static TEST_GUEST_DEPLOY_TIMEOUT: Duration; }
+
+pub(super) async fn create_guest_workload(
+    client: &ApiClient,
+    request: &GuestRunRequest,
+) -> Result<GuestContainerSummary, (StatusCode, String)> {
+    let deadline = GUEST_DEPLOY_TIMEOUT;
+    #[cfg(test)]
+    let deadline = TEST_GUEST_DEPLOY_TIMEOUT
+        .try_with(|v| *v)
+        .unwrap_or(deadline);
+    // Expiration cancels the HTTP wait, not necessarily the guest's Podman
+    // operation; keep the already durable reservation in either case.
+    tokio::time::timeout(
+        deadline,
+        client.request_with_response_limit(
+            "POST",
+            "/guest/v1/containers",
+            Some(request),
+            1024 * 1024,
+        ),
+    )
+    .await
+    .map_err(|_| (
+        StatusCode::GATEWAY_TIMEOUT,
+        "guest deployment timed out; pending admission retained, explicitly delete this workload to reconcile".into(),
+    ))?
+    .map_err(|e| (
+        StatusCode::BAD_GATEWAY,
+        format!("{e}; pending admission retained, explicitly delete this workload to reconcile"),
+    ))
 }
 
 fn validate_inventory<'a>(
@@ -309,7 +344,7 @@ mod tests {
         Router,
     };
     use chrono::Utc;
-    use ironcell_core::{auth::hash_token, CellKind, Config, GuestRunRequest};
+    use ironcell_core::{auth::hash_token, CellKind, Config};
     use std::{
         path::PathBuf,
         sync::{
@@ -368,6 +403,9 @@ mod tests {
             status: "running".into(),
         };
         mock.records.lock().await.push(summary.clone());
+        if mode == 3 {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
         if mode == 2 {
             return (
                 StatusCode::BAD_GATEWAY,
@@ -487,6 +525,34 @@ mod tests {
     }
     async fn error_message(response: Response) -> String {
         String::from_utf8_lossy(&to_bytes(response.into_body(), 8192).await.unwrap()).to_string()
+    }
+
+    #[tokio::test]
+    async fn delayed_guest_creation_times_out_but_retains_durable_admission_and_releases_lock() {
+        let dir = TestDir::new();
+        let (state, mock, task) = fixture(&dir).await;
+        mock.mode.store(3, Ordering::SeqCst);
+        let app = build_router(state.clone(), true);
+        let failed = TEST_GUEST_DEPLOY_TIMEOUT
+            .scope(Duration::from_secs(1), deploy(app.clone(), "delayed"))
+            .await;
+        assert_eq!(failed.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert!(error_message(failed)
+            .await
+            .contains("pending admission retained"));
+        assert_eq!(mock.runs.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.records.lock().await[0].name, "delayed");
+        let durable = AppState::load_state(&state.cfg).unwrap();
+        assert!(durable.pending_deployments.contains_key("delayed"));
+        assert!(durable.containers.is_empty());
+        // A later mutator can take the lock and gets a concrete pending
+        // conflict rather than waiting on the abandoned guest HTTP call.
+        let denied = tokio::time::timeout(Duration::from_secs(2), deploy(app, "another"))
+            .await
+            .expect("mutation lock must be released");
+        assert_eq!(denied.status(), StatusCode::CONFLICT);
+        assert_eq!(mock.runs.load(Ordering::SeqCst), 1);
+        task.abort();
     }
 
     #[tokio::test]

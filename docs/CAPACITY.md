@@ -99,8 +99,9 @@ compromised guest root that directly launches unmanaged processes.
 The daemon persists a private pending-deployment reservation **before**
 sending the guest creation request and clears it only when the successful
 guest identity is confirmed and the reservation is converted to the durable
-workload inventory. If the guest call fails (including an immediate
-entrypoint exit), the marker remains, even if the workload appears absent:
+workload inventory. The guest creation request has a 180-second deadline;
+expiration returns HTTP 504, but does not imply Podman stopped. If the
+guest call fails (including an immediate entrypoint exit), the marker remains, even if the workload appears absent:
 a previous request may still complete. New admission into that cell, and
 reuse of the pending workload name anywhere on the node, are blocked.
 Existing workload reservations and their normal reapply/stop behavior are

@@ -25,6 +25,7 @@
   let activeView = "dashboard";
   let scope = new AbortController();
   let pendingConfirm = null;
+  let sessionIdentity = null;
   let dom = null;
   const notificationTimers = new Set();
 
@@ -128,6 +129,7 @@
 
   function replaceToken(value) {
     token = value;
+    displayIdentity(null);
     sessionVersion++;
     resetScope();
   }
@@ -301,6 +303,56 @@
     );
   }
 
+  const roleLabels = Object.freeze({ viewer: "Наблюдатель", operator: "Оператор", admin: "Администратор" });
+  function readIdentity(value) {
+    if (!value || typeof value !== "object" || Array.isArray(value) ||
+        !Object.hasOwn(roleLabels, value.role) ||
+        !["scoped", "bootstrap", "local_unix"].includes(value.kind)) return null;
+    if (value.kind === "scoped") {
+      if (typeof value.expires_at !== "string" || value.expires_at.length > 40 ||
+          !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|\+00:00)$/.test(value.expires_at) ||
+          !Number.isFinite(Date.parse(value.expires_at))) return null;
+    } else if (value.role !== "admin" || value.expires_at !== null) return null;
+    return { role: value.role, kind: value.kind, expires_at: value.expires_at };
+  }
+
+  function identityExpiry(identity) {
+    return identity?.expires_at ? new Date(identity.expires_at).toISOString() : identity ? "Без указанного срока" : "Неизвестен";
+  }
+
+  function displayIdentity(identity) {
+    sessionIdentity = identity;
+    if (!dom?.role) return;
+    dom.role.dataset.role = identity?.role || "unknown";
+    dom.role.textContent = signedIn ? "Роль: " + (identity ? roleLabels[identity.role] : "неизвестна") : "";
+    dom.role.title = identity ? "Роль получена от узла; права проверяются для каждого запроса." : "";
+    const role = dom.content?.querySelector("#session-role");
+    const expiry = dom.content?.querySelector("#session-expiry");
+    if (role) {
+      role.dataset.role = identity?.role || "unknown";
+      role.textContent = identity ? roleLabels[identity.role] : "Неизвестна";
+    }
+    if (expiry) {
+      expiry.dataset.kind = identity?.kind || "unknown";
+      expiry.textContent = identityExpiry(identity);
+    }
+  }
+
+  async function refreshIdentity() {
+    const session = sessionVersion, version = viewVersion;
+    try {
+      const identity = readIdentity(await api("/v1/auth/whoami", { responseLimit: 4096 }));
+      if (signedIn && session === sessionVersion && version === viewVersion) displayIdentity(identity);
+    } catch (error) {
+      // Older nodes may not provide the endpoint. The API remains authoritative
+      // and its normal 401 handler clears the session. Never infer a role.
+      if (signedIn && session === sessionVersion && version === viewVersion && error?.name !== "AbortError") {
+        displayIdentity(null);
+      }
+    }
+    return session === sessionVersion && version === viewVersion && signedIn ? sessionIdentity : null;
+  }
+
   function showNode(status) {
     if (!dom || !signedIn) return;
     dom.node.textContent = format(status?.node_name);
@@ -428,6 +480,7 @@
     replaceToken("");
     ++viewVersion;
     signedIn = false;
+    displayIdentity(null);
     loginBusy = false;
     activeView = "dashboard";
     clearNotifications();
@@ -470,6 +523,7 @@
       if (session !== sessionVersion) return;
       if (!status || typeof status.node_name !== "string") throw new ApiError(0, "Узел вернул неожиданный ответ о состоянии.");
       signedIn = true;
+      displayIdentity(null);
       dom.login.hidden = true;
       dom.shell.hidden = false;
       showNode(status);
@@ -513,6 +567,8 @@
     const status = await api("/v1/status");
     if (!status || typeof status.node_name !== "string") throw new ApiError(0, "Узел вернул неожиданный ответ о состоянии.");
     showNode(status);
+    const identity = await refreshIdentity();
+    if (!signedIn || !container.isConnected) return;
     const checks = status.checks || {};
     const readiness = [
       ["Доступность KVM", checks.kvm_available],
@@ -547,6 +603,8 @@
           el("dl", { className: "definition-list" },
             definition("Имя узла", status.node_name, { id: "status-node" }),
             definition("Версия IronCell", status.version),
+            definition("Роль (получена от узла)", identity ? roleLabels[identity.role] : "Неизвестна", { id: "session-role", "data-role": identity?.role || "unknown" }),
+            definition("Срок действия токена (UTC)", identityExpiry(identity), { id: "session-expiry", "data-kind": identity?.kind || "unknown" }),
             definition("Время работы службы", uptime(status.uptime_secs)),
             definition("Адрес TCP API управления", status.api_tcp_addr || "Отключён", { className: "mono" }),
             definition("Сокет Unix", status.api_unix_socket, { className: "mono" }),
@@ -569,6 +627,7 @@
       navigation: document.getElementById("view-navigation"),
       node: document.getElementById("sidebar-node"),
       version: document.getElementById("sidebar-version"),
+      role: document.getElementById("sidebar-role"),
       connection: document.getElementById("connection-status"),
       content: document.getElementById("view-content"),
       title: document.getElementById("page-title"),
@@ -601,6 +660,7 @@
       if (!signedIn || !validBearer(value)) throw new ApiError(0, "Недопустимый новый токен доступа.");
       closeConfirm(false);
       replaceToken(value);
+      void refreshIdentity();
     },
   });
   view("dashboard", "Обзор", "Состояние узла, список microVM и готовность к работе.", dashboard);

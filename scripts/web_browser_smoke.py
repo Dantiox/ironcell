@@ -451,6 +451,11 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
         assert writes_since(start) == [], "reading OS update status triggered a mutation"
 
     login(viewer_token)
+    cdp.wait(exists('#session-role[data-role="viewer"]'), "authenticated viewer role")
+    cdp.wait(exists('#sidebar-role[data-role="viewer"]'), "viewer role in shell")
+    assert cdp.evaluate("document.querySelector('#session-expiry').dataset.kind === 'scoped' && "
+                        "Number.isFinite(Date.parse(document.querySelector('#session-expiry').textContent))")
+    localized("#session-role", "localized viewer role")
     assert cdp.evaluate("document.documentElement.lang === 'ru'")
     localized('[data-view="dashboard"]', "localized dashboard navigation")
     observe_fetches()
@@ -535,7 +540,13 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     exercise_stacks(viewer=True)
     exercise_host_update(viewer=True)
     click("#logout")
+    cdp.wait("document.querySelector('#sidebar-role').dataset.role === 'unknown' && "
+             "document.querySelector('#sidebar-role').textContent === '' && "
+             "!document.querySelector('#session-expiry')", "viewer identity cleared on logout")
     login(admin_token)
+    cdp.wait(exists('#session-role[data-role="admin"]'), "authenticated administrator role")
+    cdp.wait(exists('#sidebar-role[data-role="admin"]'), "admin role in shell")
+    assert cdp.evaluate("document.querySelector('#session-expiry').dataset.kind === 'bootstrap'")
     cdp.wait(exists("#status-node"), "dashboard data")
     screenshot("dashboard")
     cdp.call("Emulation.setDeviceMetricsOverride", width=390, height=844,

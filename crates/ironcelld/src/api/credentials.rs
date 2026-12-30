@@ -35,6 +35,36 @@ pub(super) enum Role {
 pub(super) struct Identity {
     pub actor: String,
     pub role: Role,
+    pub kind: IdentityKind,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum IdentityKind {
+    Scoped,
+    Bootstrap,
+    LocalUnix,
+}
+
+/// A self-only projection of authentication context, never a credential
+/// lookup or a record containing a token, hash, actor ID or label.
+#[derive(Clone, Serialize)]
+pub(super) struct WhoAmI {
+    pub role: Role,
+    pub kind: IdentityKind,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+pub(super) async fn whoami(req: Request) -> Response {
+    let Some(identity) = req.extensions().get::<WhoAmI>() else {
+        return json_err(
+            StatusCode::UNAUTHORIZED,
+            "authenticated identity unavailable",
+            &meta_of(req.extensions()).request_id,
+        );
+    };
+    ([(header::CACHE_CONTROL, "no-store")], Json(identity.clone())).into_response()
 }
 
 /// Enumerate every protected route and method. A new endpoint has no
@@ -46,7 +76,7 @@ pub(super) fn required_role(method: &Method, matched_path: &str) -> Option<Role>
         (
             &Method::GET | &Method::HEAD,
             "/v1/status" | "/v1/cells" | "/v1/containers" | "/v1/ports" | "/v1/maintenance"
-                | "/v1/metrics" | "/v1/metrics/prometheus" | "/v1/diagnostics",
+                | "/v1/metrics" | "/v1/metrics/prometheus" | "/v1/diagnostics" | "/v1/auth/whoami",
         ) => Some(Viewer),
         (&Method::GET | &Method::HEAD, "/v1/containers/{name}/logs") => Some(Operator),
         (
@@ -188,6 +218,8 @@ impl CredentialStore {
             .map(|record| Identity {
                 actor: format!("credential:{}", record.metadata.id),
                 role: record.metadata.role,
+                kind: IdentityKind::Scoped,
+                expires_at: Some(record.metadata.expires_at),
             })
     }
 
@@ -210,6 +242,8 @@ pub(super) async fn authenticate_bearer(state: &AppState, token: &str) -> Option
         return Some(Identity {
             actor: "bearer-admin".into(),
             role: Role::Admin,
+            kind: IdentityKind::Bootstrap,
+            expires_at: None,
         });
     }
     state

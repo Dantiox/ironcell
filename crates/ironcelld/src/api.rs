@@ -37,7 +37,7 @@ mod credentials;
 mod diagnostics;
 mod web;
 pub use credentials::CredentialStore;
-use credentials::{authenticate_bearer, required_role, Identity, Role};
+use credentials::{authenticate_bearer, required_role, Identity, IdentityKind, Role, WhoAmI};
 mod maintenance;
 mod os_update;
 mod metrics;
@@ -428,6 +428,7 @@ pub fn build_router(state: AppState, is_unix: bool) -> Router {
         .route("/v1/ports", get(list_ports))
         .route("/v1/audit", get(get_audit))
         .route("/v1/audit/page", get(get_audit_page))
+        .route("/v1/auth/whoami", get(credentials::whoami))
         .route("/v1/auth/rotate", post(rotate_token))
         .route("/v1/auth/credentials", get(credentials::list).post(credentials::issue))
         .route("/v1/auth/credentials/{id}", delete(credentials::revoke))
@@ -535,7 +536,7 @@ async fn auth_and_ratelimit(
         .and_then(|s| s.strip_prefix("Bearer "));
 
     let mut identity = if trusted_unix {
-        Some(Identity { actor: "local-unix".into(), role: Role::Admin })
+        Some(Identity { actor: "local-unix".into(), role: Role::Admin, kind: IdentityKind::LocalUnix, expires_at: None })
     } else if let Some(tok) = bearer {
         authenticate_bearer(&state, tok).await
     } else {
@@ -605,6 +606,11 @@ async fn auth_and_ratelimit(
         return json_err(StatusCode::SERVICE_UNAVAILABLE, "maintenance mode: workload admission frozen", &request_id);
     }
 
+    req.extensions_mut().insert(WhoAmI {
+        role: identity.role,
+        kind: identity.kind,
+        expires_at: identity.expires_at,
+    });
     let actor = identity.actor;
     req.extensions_mut().insert(RequestMeta {
         request_id,
@@ -1778,6 +1784,49 @@ mod persistence_tests {
             &axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap()
         ).unwrap();
         (body["credential"]["id"].as_str().unwrap().to_string(), body["token"].as_str().unwrap().to_string())
+    }
+
+    #[tokio::test]
+    async fn whoami_projects_only_authenticated_role_kind_and_own_expiry() {
+        let dir = TestDir::new();
+        let mut state = fixture_state(&dir);
+        Arc::make_mut(&mut state.cfg).auth.trust_unix_socket = true;
+        let local = build_router(state.clone(), true);
+        let remote = build_router(state, false);
+        let path = "/v1/auth/whoami";
+        async fn read(app: Router, token: Option<&str>) -> serde_json::Value {
+            let response = call(app, "GET", "/v1/auth/whoami", token, "").await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 4096).await.unwrap()).unwrap()
+        }
+        assert_eq!(read(local.clone(), None).await, serde_json::json!({"role":"admin","kind":"local_unix","expires_at":null}));
+        assert_eq!(read(remote.clone(), Some("fixture")).await, serde_json::json!({"role":"admin","kind":"bootstrap","expires_at":null}));
+        for token in [None, Some("invalid")] {
+            assert_eq!(call(remote.clone(), "GET", path, token, "").await.status(), StatusCode::UNAUTHORIZED);
+        }
+        assert_eq!(call(local.clone(), "GET", path, Some("invalid"), "").await.status(), StatusCode::UNAUTHORIZED);
+        for (role, ttl) in [("viewer", 3600), ("operator", 7200), ("admin", 10800)] {
+            let response = call(remote.clone(), "POST", "/v1/auth/credentials", Some("fixture"),
+                &serde_json::json!({"label":"private-label","role":role,"ttl_seconds":ttl}).to_string()).await;
+            assert_eq!(response.status(), StatusCode::CREATED);
+            let issued: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+            let token = issued["token"].as_str().unwrap();
+            let id = issued["credential"]["id"].as_str().unwrap();
+            let expected = serde_json::json!({"role":role,"kind":"scoped","expires_at":issued["credential"]["expires_at"]});
+            assert_eq!(read(remote.clone(), Some(token)).await, expected);
+            assert_eq!(read(local.clone(), Some(token)).await, expected);
+            let head = call(remote.clone(), "HEAD", path, Some(token), "").await;
+            assert_eq!(head.status(), StatusCode::OK);
+            assert_eq!(head.headers()[header::CACHE_CONTROL], "no-store");
+            assert!(axum::body::to_bytes(head.into_body(), 4096).await.unwrap().is_empty());
+            assert_eq!(call(remote.clone(), "DELETE", &format!("/v1/auth/credentials/{id}"), Some("fixture"), "").await.status(), StatusCode::NO_CONTENT);
+            assert_eq!(call(remote.clone(), "GET", path, Some(token), "").await.status(), StatusCode::UNAUTHORIZED);
+        }
+        let (_, short) = issue_scoped(remote.clone(), "fixture", "viewer", 1).await;
+        assert_eq!(read(remote.clone(), Some(&short)).await["role"], "viewer");
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        assert_eq!(call(remote, "GET", path, Some(&short), "").await.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

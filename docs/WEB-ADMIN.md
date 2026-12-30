@@ -46,6 +46,12 @@ deployment's independent management-network protections.
   refresh or leaving the view removes the reveal. Save it to an approved
   secure location before dismissing. Remember that your operating system
   clipboard is separate from application memory.
+- The overview and sidebar display the current authenticated role from
+  `GET /v1/auth/whoami`; the overview shows the scoped credential's absolute
+  expiry in UTC. The endpoint returns only the caller's role, authentication
+  kind and expiry (if applicable), never a token, credential ID or label.
+  A legacy or unavailable identity endpoint shows an unknown role; actual
+  permissions remain enforced by the API on every request.
 - Use the least privileged role required. Viewing maintenance status is a
   viewer operation; changing maintenance mode, viewing/revoking/issuing
   credentials, reading and exporting audit pages, and host OS update status,

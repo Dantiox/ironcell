@@ -61,3 +61,11 @@ max_cells = 32
 max_vcpus = 64
 max_memory_mib = 32768
 max_disk_gib = 256
+
+
+# Named offline snapshots are never removed automatically. Limits use logical
+# disk bytes per cell name (including old incarnations); either zero disables
+# new snapshot creation while keeping existing snapshots accessible.
+[snapshots]
+max_snapshots_per_cell = 4
+max_logical_bytes_per_cell = 34359738368 # 32 GiB

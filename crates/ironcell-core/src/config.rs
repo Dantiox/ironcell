@@ -22,6 +22,7 @@ pub struct Config {
     pub network: NetworkConfig,
     pub placement: PlacementConfig,
     pub capacity: CapacityConfig,
+    pub snapshots: SnapshotConfig,
     pub audit_log_path: PathBuf,
     /// Maximum bytes per active/rotated audit file, 256..=64 MiB.
     pub audit_max_file_bytes: u64,
@@ -40,6 +41,7 @@ impl Default for Config {
             network: NetworkConfig::default(),
             placement: PlacementConfig::default(),
             capacity: CapacityConfig::default(),
+            snapshots: SnapshotConfig::default(),
             audit_log_path: PathBuf::from("/var/log/ironcell/audit.jsonl"),
             audit_max_file_bytes: DEFAULT_AUDIT_MAX_FILE_BYTES,
             audit_rotated_files: DEFAULT_AUDIT_ROTATED_FILES,
@@ -248,6 +250,26 @@ impl Default for CapacityConfig {
     }
 }
 
+/// Per-cell limits on newly published named offline snapshots. Counts use
+/// all existing snapshots in the cell's directory (including older cell
+/// incarnations) and logical disk bytes, not sparse physical allocation.
+/// Zero in either dimension disables new creation without deleting anything.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SnapshotConfig {
+    pub max_snapshots_per_cell: u64,
+    pub max_logical_bytes_per_cell: u64,
+}
+
+impl Default for SnapshotConfig {
+    fn default() -> Self {
+        Self {
+            max_snapshots_per_cell: 4,
+            max_logical_bytes_per_cell: 32 * (1 << 30),
+        }
+    }
+}
+
 impl Config {
     pub fn load_from_path(path: &std::path::Path) -> Result<Self, String> {
         let content = std::fs::read_to_string(path)
@@ -296,6 +318,18 @@ mod tests {
         assert!(shipped.api.client_ca_cert.is_none());
         let client_ca: Config = toml::from_str("[api]\nclient_ca_cert = \"/etc/ironcell/client-ca.pem\"").unwrap();
         assert_eq!(client_ca.api.client_ca_cert, Some(PathBuf::from("/etc/ironcell/client-ca.pem")));
+    }
+
+    #[test]
+    fn snapshot_limits_default_and_explicit_zero() {
+        let old: Config = toml::from_str("node_name = \"old\"").unwrap();
+        assert_eq!(old.snapshots, SnapshotConfig::default());
+        let shipped: Config = toml::from_str(include_str!("../../../config/config.toml")).unwrap();
+        let example: Config = toml::from_str(include_str!("../../../config/ironcell.example.toml")).unwrap();
+        assert_eq!(shipped.snapshots, SnapshotConfig::default());
+        assert_eq!(example.snapshots, SnapshotConfig::default());
+        let custom: Config = toml::from_str("[snapshots]\nmax_snapshots_per_cell = 0\nmax_logical_bytes_per_cell = 123").unwrap();
+        assert_eq!(custom.snapshots, SnapshotConfig { max_snapshots_per_cell: 0, max_logical_bytes_per_cell: 123 });
     }
 
     #[test]

@@ -143,7 +143,7 @@ pub(super) fn allows_while_frozen(method: &Method, matched_path: &str) -> bool {
             )
             | (
                 &Method::DELETE,
-                "/v1/auth/credentials/{id}" | "/v1/cells/{name}" | "/v1/containers/{name}"
+                "/v1/auth/credentials/{id}" | "/v1/cells/{name}" | "/v1/containers/{name}" | "/v1/cells/{name}/snapshots/{snapshot}"
             )
     )
 }

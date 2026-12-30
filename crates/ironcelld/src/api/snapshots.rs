@@ -185,16 +185,23 @@ impl Directory {
         self.0.sync_all().context("sync managed directory")
     }
 
-    fn unlink_best_effort(&self, name: &str, directory: bool) {
-        if let Ok(c) = name_c(OsStr::new(name)) {
-            unsafe {
-                libc::unlinkat(
-                    self.0.as_raw_fd(),
-                    c.as_ptr(),
-                    if directory { libc::AT_REMOVEDIR } else { 0 },
-                )
-            };
+    fn unlink(&self, name: &str, directory: bool) -> Result<()> {
+        let c = name_c(OsStr::new(name))?;
+        let rc = unsafe {
+            libc::unlinkat(
+                self.0.as_raw_fd(),
+                c.as_ptr(),
+                if directory { libc::AT_REMOVEDIR } else { 0 },
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error().into());
         }
+        Ok(())
+    }
+
+    fn unlink_best_effort(&self, name: &str, directory: bool) {
+        let _ = self.unlink(name, directory);
     }
 
     fn rename(&self, from: &str, target: &Directory, to: &str, flags: libc::c_uint) -> Result<()> {
@@ -217,7 +224,7 @@ impl Directory {
         Ok(())
     }
 
-    fn entries(&self) -> Result<Vec<String>> {
+    fn all_entries(&self) -> Result<Vec<String>> {
         let mut names = Vec::new();
         // procfd resolves to the already-open directory, not a mutable
         // pathname. Child entries are opened via nofollow openat later.
@@ -226,12 +233,18 @@ impl Directory {
                 .file_name()
                 .into_string()
                 .map_err(|_| anyhow!("invalid snapshot filename"))?;
-            if !name.starts_with('.') {
-                names.push(name);
-            }
+            names.push(name);
         }
         names.sort();
         Ok(names)
+    }
+
+    fn entries(&self) -> Result<Vec<String>> {
+        Ok(self
+            .all_entries()?
+            .into_iter()
+            .filter(|name| !name.starts_with('.'))
+            .collect())
     }
 }
 
@@ -491,15 +504,21 @@ async fn stopped_identity(
 
 fn read_manifest(dir: &Directory, name: &str, snapshot: &str) -> Result<SnapshotMetadata> {
     let file = dir.regular(MANIFEST, true)?;
-    ensure!(
-        file.metadata()?.len() <= MAX_MANIFEST,
-        "snapshot manifest too large"
-    );
+    read_manifest_file(&file, name, snapshot)
+}
+
+fn read_manifest_file(file: &File, name: &str, snapshot: &str) -> Result<SnapshotMetadata> {
+    let before = file.metadata()?;
+    ensure!(before.len() <= MAX_MANIFEST, "snapshot manifest too large");
     let mut bytes = Vec::new();
     file.take(MAX_MANIFEST + 1).read_to_end(&mut bytes)?;
     ensure!(
         bytes.len() as u64 <= MAX_MANIFEST,
         "snapshot manifest too large"
+    );
+    ensure!(
+        metadata_unchanged(&before, &file.metadata()?),
+        "snapshot manifest changed during inspection"
     );
     let metadata: SnapshotMetadata =
         serde_json::from_slice(&bytes).context("invalid snapshot manifest")?;
@@ -534,6 +553,139 @@ fn read_manifest(dir: &Directory, name: &str, snapshot: &str) -> Result<Snapshot
     Ok(metadata)
 }
 
+/// Only the two files created by the snapshot publisher are valid. Never
+/// recursively delete an unknown child, even if it is in a private directory.
+struct SnapshotFiles {
+    metadata: SnapshotMetadata,
+    manifest_stat: Metadata,
+    disk_stat: Metadata,
+}
+
+fn inspect_snapshot_files(dir: &Directory, name: &str, snapshot: &str) -> Result<SnapshotFiles> {
+    let entries = dir.all_entries()?;
+    ensure!(
+        entries.len() == 2 && entries[0] == MANIFEST && entries[1] == DISK,
+        "snapshot directory contains missing or unexpected entries"
+    );
+    let manifest = dir.regular(MANIFEST, true)?;
+    let disk = dir.regular(DISK, true)?;
+    let manifest_stat = manifest.metadata()?;
+    let disk_stat = disk.metadata()?;
+    let metadata = read_manifest_file(&manifest, name, snapshot)?;
+    ensure!(
+        metadata_unchanged(&manifest_stat, &manifest.metadata()?),
+        "snapshot manifest changed during inspection"
+    );
+    Ok(SnapshotFiles {
+        metadata,
+        manifest_stat,
+        disk_stat,
+    })
+}
+
+fn check_retention(cfg: &Config, dir: &Directory, cell: &str, new_disk_bytes: u64) -> Result<()> {
+    let limits = &cfg.snapshots;
+    ensure!(
+        limits.max_snapshots_per_cell > 0 && limits.max_logical_bytes_per_cell > 0,
+        "new snapshot creation is disabled by a zero retention limit"
+    );
+    let mut existing_count = 0u64;
+    let mut existing_bytes = 0u64;
+    for id in dir.all_entries()? {
+        // Hidden staging directories are not published snapshots, but may
+        // consume disk. Refuse to allocate more until recovered explicitly.
+        ensure!(
+            !id.starts_with('.'),
+            "unfinished or unexpected snapshot entry {id}; reconcile before creating new snapshots"
+        );
+        validate_cell_name(&id).context("invalid existing snapshot identifier")?;
+        let files = inspect_snapshot_files(&dir.child(&id, true)?, cell, &id)
+            .with_context(|| format!("inspect existing snapshot {id}"))?;
+        ensure!(
+            files.disk_stat.len() == files.metadata.disk_bytes,
+            "existing snapshot {id} disk length does not match manifest"
+        );
+        existing_count = existing_count
+            .checked_add(1)
+            .context("snapshot count overflow")?;
+        existing_bytes = existing_bytes
+            .checked_add(files.disk_stat.len())
+            .context("snapshot logical byte count overflow")?;
+    }
+    let projected_count = existing_count
+        .checked_add(1)
+        .context("snapshot count overflow")?;
+    let projected_bytes = existing_bytes
+        .checked_add(new_disk_bytes)
+        .context("snapshot logical byte budget overflow")?;
+    ensure!(projected_count <= limits.max_snapshots_per_cell,
+        "snapshot count limit exceeded ({projected_count} > {}); explicitly delete a named snapshot to free capacity",
+        limits.max_snapshots_per_cell);
+    ensure!(projected_bytes <= limits.max_logical_bytes_per_cell,
+        "snapshot logical byte limit exceeded ({projected_bytes} > {}); explicitly delete a named snapshot to free capacity",
+        limits.max_logical_bytes_per_cell);
+    Ok(())
+}
+
+#[derive(Debug)]
+struct SnapshotNotFound;
+impl std::fmt::Display for SnapshotNotFound {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("snapshot not found")
+    }
+}
+impl std::error::Error for SnapshotNotFound {}
+
+fn snapshot_not_found(error: anyhow::Error) -> anyhow::Error {
+    if error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
+    {
+        return SnapshotNotFound.into();
+    }
+    error
+}
+
+/// Atomically remove a directory from the published namespace before
+/// unlinking only its two validated files. The cell's live disk and retained
+/// pre-restore recovery directories are never addressed by this operation.
+fn delete_snapshot(cfg: &Config, name: &str, snapshot: &str) -> Result<()> {
+    validate_cell_name(name)?;
+    validate_cell_name(snapshot)?;
+    let snapshots = snapshot_directory(cfg, name, false).map_err(snapshot_not_found)?;
+    let dir = snapshots
+        .child(snapshot, true)
+        .map_err(snapshot_not_found)?;
+    let before = dir.0.metadata()?;
+    let files = inspect_snapshot_files(&dir, name, snapshot)?;
+    // A corrupt data checksum or mismatched length can be discarded if the
+    // manifest identity and fixed file ownership are still valid. No file
+    // contents are followed or restored during deletion.
+    let tombstone = format!(".delete-{}", Uuid::new_v4());
+    snapshots
+        .rename(snapshot, &snapshots, &tombstone, libc::RENAME_NOREPLACE)
+        .context("atomically unpublish snapshot")?;
+    (|| -> Result<()> {
+        snapshots.sync()?;
+        let tomb = snapshots.child(&tombstone, true)?;
+        let after = tomb.0.metadata()?;
+        ensure!(before.dev() == after.dev() && before.ino() == after.ino(),
+            "snapshot directory identity changed during unpublish");
+        let verified = inspect_snapshot_files(&tomb, name, snapshot)?;
+        ensure!(metadata_unchanged(&files.manifest_stat, &verified.manifest_stat) &&
+            metadata_unchanged(&files.disk_stat, &verified.disk_stat),
+            "snapshot contents changed during unpublish");
+        // Remove the disk first, leaving its manifest available if the
+        // process or host fails mid-cleanup. Unlink does not follow symlinks.
+        tomb.unlink(DISK, false)?;
+        tomb.unlink(MANIFEST, false)?;
+        tomb.sync()?;
+        snapshots.unlink(&tombstone, true)?;
+        snapshots.sync()?;
+        Ok(())
+    })().with_context(|| format!("snapshot was unpublished; deletion finalization uncertain, inspect {tombstone} before creating new snapshots"))
+}
+
 fn create_snapshot(cfg: &Config, cell: &CellIdentity, snapshot: &str) -> Result<SnapshotMetadata> {
     validate_cell_name(snapshot)?;
     ensure_no_interrupted_restore(cfg, &cell.name)?;
@@ -550,6 +702,7 @@ fn create_snapshot(cfg: &Config, cell: &CellIdentity, snapshot: &str) -> Result<
                 .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) => {}
         Err(e) => return Err(e),
     }
+    check_retention(cfg, &snapshots, &cell.name, before.len())?;
     let mut stage = Staging::new(&snapshots, format!(".stage-{}", Uuid::new_v4()))?;
     let sha256 = copy_disk(&source, stage.dir.new_file(DISK)?, &before)?;
     ensure!(
@@ -681,10 +834,13 @@ pub(super) async fn list(
     if let Err(e) = validate_cell_name(&name) {
         return json_err(StatusCode::BAD_REQUEST, &e.to_string(), &meta.request_id);
     }
-    if !state.store.read().await.cells.contains_key(&name) {
-        return json_err(StatusCode::NOT_FOUND, "cell not found", &meta.request_id);
-    }
+    let cell_exists = state.store.read().await.cells.contains_key(&name);
     match list_snapshots(&state.cfg, &name) {
+        Ok(items) if !cell_exists && items.is_empty() => json_err(
+            StatusCode::NOT_FOUND,
+            "cell and published snapshots not found",
+            &meta.request_id,
+        ),
         Ok(items) => Json(items).into_response(),
         Err(e) => json_err(StatusCode::CONFLICT, &e.to_string(), &meta.request_id),
     }
@@ -727,6 +883,46 @@ pub(super) async fn create(
         .await;
     match result {
         Ok(metadata) => (StatusCode::CREATED, Json(metadata)).into_response(),
+        Err(e) => json_err(StatusCode::CONFLICT, &format!("{e:#}"), &meta.request_id),
+    }
+}
+
+pub(super) async fn delete(
+    State(state): State<AppState>,
+    ApiPath((name, snapshot)): ApiPath<(String, String)>,
+    req: Request,
+) -> Response {
+    let meta = meta_of(req.extensions());
+    for id in [&name, &snapshot] {
+        if let Err(e) = validate_cell_name(id) {
+            return json_err(StatusCode::BAD_REQUEST, &e.to_string(), &meta.request_id);
+        }
+    }
+    // Safe even for running or deleted cells: deletion only touches a
+    // validated published snapshot's private namespace, never the VM tree.
+    // The mutation middleware serializes this against creates and restores.
+    let result = tokio::task::block_in_place(|| delete_snapshot(&state.cfg, &name, &snapshot));
+    state
+        .audit
+        .record(&AuditEvent::new(
+            &meta.request_id,
+            &meta.actor,
+            &meta.source,
+            "cell.snapshot.delete",
+            format!("{name}/{snapshot}"),
+            if result.is_ok() {
+                AuditOutcome::Success
+            } else {
+                AuditOutcome::Failure
+            },
+            None,
+        ))
+        .await;
+    match result {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) if e.downcast_ref::<SnapshotNotFound>().is_some() => {
+            json_err(StatusCode::NOT_FOUND, &e.to_string(), &meta.request_id)
+        }
         Err(e) => json_err(StatusCode::CONFLICT, &format!("{e:#}"), &meta.request_id),
     }
 }
@@ -903,6 +1099,157 @@ mod tests {
             .join(DISK);
         assert_eq!(fs::read(prior).unwrap(), changed);
         assert!(ensure_no_interrupted_restore(&f.cfg, "alpha").is_ok());
+    }
+
+    #[test]
+    fn retention_exact_boundaries_lowered_caps_and_explicit_delete() {
+        let mut f = Fixture::new();
+        let initial = f.write_initial();
+        let bytes = initial.len() as u64;
+        f.cfg.snapshots.max_snapshots_per_cell = 2;
+        f.cfg.snapshots.max_logical_bytes_per_cell = bytes * 2;
+        create_snapshot(&f.cfg, &f.cell, "first").unwrap();
+        let snapshot_tree = snapshot_directory(&f.cfg, "alpha", false).unwrap();
+        assert!(check_retention(&f.cfg, &snapshot_tree, "alpha", u64::MAX)
+            .unwrap_err()
+            .to_string()
+            .contains("overflow"));
+        create_snapshot(&f.cfg, &f.cell, "second").unwrap();
+        assert_eq!(list_snapshots(&f.cfg, "alpha").unwrap().len(), 2);
+        let rejected = create_snapshot(&f.cfg, &f.cell, "third").unwrap_err();
+        assert!(rejected.to_string().contains("count limit exceeded"));
+        assert!(!f.snapshot("third").exists());
+
+        // Lowering a cap does not evict snapshots or prevent a restore.
+        f.cfg.snapshots.max_snapshots_per_cell = 1;
+        f.cfg.snapshots.max_logical_bytes_per_cell = bytes - 1;
+        assert_eq!(list_snapshots(&f.cfg, "alpha").unwrap().len(), 2);
+        let changed = vec![42; initial.len()];
+        fs::write(f.disk(), &changed).unwrap();
+        let mut uncertain = false;
+        let restored = restore_snapshot(&f.cfg, &f.cell, "first", &mut uncertain).unwrap();
+        assert!(!uncertain);
+        delete_snapshot(&f.cfg, "alpha", "first").unwrap();
+        assert_eq!(fs::read(f.disk()).unwrap(), initial);
+        assert_eq!(
+            fs::read(
+                f.disk()
+                    .parent()
+                    .unwrap()
+                    .join(restored.recovery_id)
+                    .join(DISK)
+            )
+            .unwrap(),
+            changed
+        );
+        assert_eq!(list_snapshots(&f.cfg, "alpha").unwrap().len(), 1);
+        assert!(create_snapshot(&f.cfg, &f.cell, "third").is_err());
+        delete_snapshot(&f.cfg, "alpha", "second").unwrap();
+        assert!(list_snapshots(&f.cfg, "alpha").unwrap().is_empty());
+        f.cfg.snapshots.max_snapshots_per_cell = 4;
+        f.cfg.snapshots.max_logical_bytes_per_cell = bytes;
+        create_snapshot(&f.cfg, &f.cell, "third").unwrap();
+        let rejected = create_snapshot(&f.cfg, &f.cell, "fourth").unwrap_err();
+        assert!(rejected.to_string().contains("logical byte limit exceeded"));
+        delete_snapshot(&f.cfg, "alpha", "third").unwrap();
+        f.cfg.snapshots.max_logical_bytes_per_cell = 0;
+        assert!(create_snapshot(&f.cfg, &f.cell, "disabled")
+            .unwrap_err()
+            .to_string()
+            .contains("disabled"));
+        f.cfg.snapshots.max_logical_bytes_per_cell = bytes * 2;
+        f.cfg.snapshots.max_snapshots_per_cell = 0;
+        assert!(create_snapshot(&f.cfg, &f.cell, "disabled")
+            .unwrap_err()
+            .to_string()
+            .contains("disabled"));
+        assert!(list_snapshots(&f.cfg, "alpha").unwrap().is_empty());
+    }
+
+    #[test]
+    fn invalid_entries_and_interrupted_tombstones_block_new_admission() {
+        let f = Fixture::new();
+        f.write_initial();
+        create_snapshot(&f.cfg, &f.cell, "first").unwrap();
+        create_snapshot(&f.cfg, &f.cell, "second").unwrap();
+        let disk = f.snapshot("first").join(DISK);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&disk)
+            .unwrap()
+            .set_len(10)
+            .unwrap();
+        assert!(create_snapshot(&f.cfg, &f.cell, "third")
+            .unwrap_err()
+            .to_string()
+            .contains("disk length"));
+        // The valid manifest and regular files are safe to explicitly
+        // discard even though this snapshot's data was corrupted.
+        delete_snapshot(&f.cfg, "alpha", "first").unwrap();
+        create_snapshot(&f.cfg, &f.cell, "third").unwrap();
+
+        // Simulate process interruption just after atomic unpublish.
+        let snapshots = f.cfg.state_dir.join("snapshots/alpha");
+        fs::rename(f.snapshot("second"), snapshots.join(".delete-interrupted")).unwrap();
+        assert_eq!(list_snapshots(&f.cfg, "alpha").unwrap().len(), 1);
+        assert!(create_snapshot(&f.cfg, &f.cell, "fourth")
+            .unwrap_err()
+            .to_string()
+            .contains("unfinished"));
+        // Other published snapshots may still be restored or deleted.
+        let mut uncertain = false;
+        restore_snapshot(&f.cfg, &f.cell, "third", &mut uncertain).unwrap();
+        assert!(!uncertain);
+        delete_snapshot(&f.cfg, "alpha", "third").unwrap();
+        assert!(snapshots.join(".delete-interrupted").join(DISK).is_file());
+        assert!(create_snapshot(&f.cfg, &f.cell, "fourth").is_err());
+        assert!(delete_snapshot(&f.cfg, "alpha", ".delete-interrupted").is_err());
+    }
+
+    #[test]
+    fn deletion_refuses_unknown_files_bad_manifest_symlink_hardlink_and_traversal() {
+        let f = Fixture::new();
+        let initial = f.write_initial();
+        create_snapshot(&f.cfg, &f.cell, "first").unwrap();
+        let dir = f.snapshot("first");
+        let extra = dir.join("unknown");
+        fs::write(&extra, b"do not touch").unwrap();
+        assert!(delete_snapshot(&f.cfg, "alpha", "first").is_err());
+        assert_eq!(fs::read(&extra).unwrap(), b"do not touch");
+        assert!(create_snapshot(&f.cfg, &f.cell, "blocked").is_err());
+        fs::remove_file(extra).unwrap();
+        let manifest = dir.join(MANIFEST);
+        let manifest_original = fs::read(&manifest).unwrap();
+        fs::write(&manifest, b"not-json").unwrap();
+        assert!(delete_snapshot(&f.cfg, "alpha", "first").is_err());
+        assert!(create_snapshot(&f.cfg, &f.cell, "blocked").is_err());
+        fs::write(&manifest, manifest_original).unwrap();
+        let disk = dir.join(DISK);
+        fs::remove_file(&disk).unwrap();
+        symlink(f.disk(), &disk).unwrap();
+        assert!(delete_snapshot(&f.cfg, "alpha", "first").is_err());
+        assert_eq!(fs::read(f.disk()).unwrap(), initial);
+        fs::remove_file(&disk).unwrap();
+        fs::hard_link(f.disk(), &disk).unwrap();
+        assert!(delete_snapshot(&f.cfg, "alpha", "first").is_err());
+        assert_eq!(fs::read(f.disk()).unwrap(), initial);
+        fs::remove_file(&disk).unwrap();
+        fs::write(&disk, &initial).unwrap();
+        fs::set_permissions(&disk, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(delete_snapshot(&f.cfg, "alpha", "../first").is_err());
+        assert!(delete_snapshot(&f.cfg, "../alpha", "first").is_err());
+        assert!(dir.is_dir());
+        delete_snapshot(&f.cfg, "alpha", "first").unwrap();
+        assert!(!dir.exists());
+        assert_eq!(fs::read(f.disk()).unwrap(), initial);
+        assert!(delete_snapshot(&f.cfg, "alpha", "first")
+            .unwrap_err()
+            .downcast_ref::<SnapshotNotFound>()
+            .is_some());
+        assert!(fs::read_dir(f.cfg.state_dir.join("snapshots/alpha"))
+            .unwrap()
+            .next()
+            .is_none());
     }
 
     #[test]
@@ -1100,7 +1447,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn actual_router_snapshot_admin_only_and_runtime_preconditions() {
-        let f = Fixture::new();
+        let mut f = Fixture::new();
+        f.cfg.snapshots.max_snapshots_per_cell = 1;
         let initial = f.write_initial();
         let state = app_state(&f);
         let app = crate::api::build_router(state.clone(), true);
@@ -1125,6 +1473,7 @@ mod tests {
             for (method, path) in [
                 ("POST", snapshot_path),
                 ("POST", restore_path),
+                ("DELETE", snapshot_path),
                 ("GET", "/v1/cells/alpha/snapshots"),
             ] {
                 assert_eq!(
@@ -1185,6 +1534,20 @@ mod tests {
         .await;
         assert_eq!(listed.status(), StatusCode::OK);
         assert_eq!(response_json(listed).await.as_array().unwrap().len(), 1);
+        let overflow = call(
+            app.clone(),
+            "POST",
+            "/v1/cells/alpha/snapshots/second",
+            "admin-test",
+            "",
+        )
+        .await;
+        assert_eq!(overflow.status(), StatusCode::CONFLICT);
+        assert!(response_json(overflow).await["error"]
+            .as_str()
+            .unwrap()
+            .contains("count limit exceeded"));
+        assert!(!f.snapshot("second").exists());
         let changed = vec![42; initial.len()];
         fs::write(f.disk(), &changed).unwrap();
         let restored = call(app.clone(), "POST", restore_path, "admin-test", "").await;
@@ -1202,8 +1565,98 @@ mod tests {
             .unwrap(),
             changed
         );
-        assert!(fs::read_to_string(&f.cfg.audit_log_path)
+        let prior = f
+            .disk()
+            .parent()
             .unwrap()
-            .contains("cell.snapshot.restore"));
+            .join(restored["recovery_id"].as_str().unwrap())
+            .join(DISK);
+        // Deletion addresses only the named snapshot, not the current disk or
+        // recovery copy. It is allowed while a cell is running and frozen.
+        state
+            .store
+            .write()
+            .await
+            .cells
+            .get_mut("alpha")
+            .unwrap()
+            .state = CellState::Running;
+        assert_eq!(
+            call(
+                app.clone(),
+                "POST",
+                "/v1/maintenance",
+                "admin-test",
+                r#"{"enabled":true}"#
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        let denied = call(app.clone(), "DELETE", snapshot_path, "invalid", "").await;
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        let deleted = call(app.clone(), "DELETE", snapshot_path, "admin-test", "").await;
+        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+        assert!(axum::body::to_bytes(deleted.into_body(), 1024)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(fs::read(f.disk()).unwrap(), initial);
+        assert_eq!(fs::read(prior).unwrap(), changed);
+        assert!(!f.snapshot("first").exists());
+        assert_eq!(
+            call(app.clone(), "DELETE", snapshot_path, "admin-test", "")
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        let audit = fs::read_to_string(&f.cfg.audit_log_path).unwrap();
+        assert!(audit.contains("cell.snapshot.restore") && audit.contains("cell.snapshot.delete"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn orphan_snapshots_can_be_listed_and_deleted_but_not_restored() {
+        let f = Fixture::new();
+        f.write_initial();
+        let state = app_state(&f);
+        let app = crate::api::build_router(state.clone(), true);
+        let snapshot = "/v1/cells/alpha/snapshots/first";
+        let list = "/v1/cells/alpha/snapshots";
+        assert_eq!(
+            call(app.clone(), "POST", snapshot, "admin-test", "")
+                .await
+                .status(),
+            StatusCode::CREATED
+        );
+        // Simulate an already-deleted cell. No live disk path is consulted
+        // for listing or deleting its remaining named snapshots.
+        state.store.write().await.cells.remove("alpha");
+        fs::remove_file(f.disk()).unwrap();
+        let response = call(app.clone(), "GET", list, "admin-test", "").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response_json(response).await.as_array().unwrap().len(), 1);
+        assert_eq!(
+            call(
+                app.clone(),
+                "POST",
+                "/v1/cells/alpha/snapshots/first/restore",
+                "admin-test",
+                ""
+            )
+            .await
+            .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            call(app.clone(), "DELETE", snapshot, "admin-test", "")
+                .await
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert!(!f.snapshot("first").exists());
+        assert_eq!(
+            call(app, "GET", list, "admin-test", "").await.status(),
+            StatusCode::NOT_FOUND
+        );
     }
 }

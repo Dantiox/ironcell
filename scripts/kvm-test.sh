@@ -370,6 +370,29 @@ volume_probe() {
     --max-filesize 1024 -fsS -o "$volume_fixture_dir/observed" http://192.0.2.1:18081/
   cmp "$volume_fixture_dir/expected" "$volume_fixture_dir/observed"
 }
+# Read-only metadata observation must neither invent a missing volume nor
+# reveal physical storage IDs, guest paths, addresses, labels or credentials.
+# Exact JSON equality checks the complete response, not just status fields.
+volume_observe() {
+  local expected=$1 reason=$2 before
+  before=$(sha256sum /var/lib/ironcell/state.json)
+  curl --unix-socket /run/ironcell/api.sock --max-time 20 --max-filesize 4096 -fsS \
+    http://localhost/v1/containers/volume-data/volumes |
+    jq -e --arg status "$expected" --arg reason "$reason" \
+      '. == {"name":"volume-data","declared_claims":["data"],"status":$status,"reason":$reason}'
+  test "$(sha256sum /var/lib/ironcell/state.json)" = "$before"
+}
+volume_observation_missing() {
+  local code before
+  before=$(sha256sum /var/lib/ironcell/state.json)
+  code=$(curl --unix-socket /run/ironcell/api.sock --max-time 20 --max-filesize 4096 \
+    --silent --show-error -o "$volume_fixture_dir/observation-missing.json" -w '%{http_code}' \
+    http://localhost/v1/containers/volume-data/volumes)
+  test "$code" = 404
+  jq -e '.error == "container not found" and (keys | sort == ["error","request_id"])' \
+    "$volume_fixture_dir/observation-missing.json"
+  test "$(sha256sum /var/lib/ironcell/state.json)" = "$before"
+}
 volume_unreachable() {
   local rc
   if ip netns exec client curl --noproxy '*' --connect-timeout 2 --max-time 3 \
@@ -399,7 +422,9 @@ ctl cell list | jq -e 'length == 1 and .[0].name == "iso-volume-data" and .[0].s
   and .[0].volume_owner == "volume-data" and .[0].container_count == 1'
 volume_identity=$(ctl cell list | jq -ce '.[0] | {created_at,pid,process_identity}')
 volume_probe
+volume_observe verified_metadata metadata_matches
 ctl container delete volume-data
+volume_observation_missing
 ctl container list | jq -e 'length == 0'
 ctl ports | jq -e 'length == 0'
 ctl cell list | jq -e 'length == 1 and .[0].name == "iso-volume-data"
@@ -430,16 +455,20 @@ store_api /v1/containers "$volume_reader" 300 |
     and .last_error == null and .volumes == ["data:/data"]'
 test "$(ctl cell list | jq -ce '.[0] | {created_at,pid,process_identity}')" = "$volume_identity"
 volume_probe
+volume_observe verified_metadata metadata_matches
 # The reader is deliberately read-only with respect to the marker. Prove
 # existing disk/volume data survives a real cell stop/start as well.
 ctl cell stop iso-volume-data | jq -e '.state == "stopped" and .volume_owner == "volume-data"'
+volume_observe unknown workload_not_running
 ctl ports | jq -e 'length == 1 and .[0].host_port == 18081 and .[0].active == false'
 volume_unreachable
 ctl cell start iso-volume-data | jq -e '.state == "running" and .volume_owner == "volume-data"'
 ctl container list | jq -e 'length == 1 and .[0].name == "volume-data" and .[0].state == "running" and .[0].volumes == ["data:/data"]'
 ctl ports | jq -e 'length == 1 and .[0].container_name == "volume-data" and .[0].host_port == 18081 and .[0].active'
 volume_probe
+volume_observe verified_metadata metadata_matches
 ctl container delete volume-data
+volume_observation_missing
 ctl cell delete iso-volume-data
 ctl status | jq -e '.cells_total == 0 and .containers_total == 0 and .port_forwards_total == 0'
 test ! -e /var/lib/ironcell/vms/iso-volume-data
@@ -449,7 +478,7 @@ if nft list chain inet ironcell prerouting | grep -q 'dport 18081 '; then
   exit 1
 fi
 volume_unreachable
-echo "Named volume exact bytes retained after workload recreation and cell restart; owner pin, placement denial, and teardown verified on real KVM"
+echo "Named volume exact bytes retained after workload recreation and cell restart; owner pin, placement denial, redacted metadata observation, and teardown verified on real KVM"
 if [[ -n "$benchmark_log" ]]; then
   python3 -B scripts/kvm-benchmark.py write --acceptance-passed \
     --source-commit "$IRONCELL_KVM_BENCHMARK_SOURCE_COMMIT" \

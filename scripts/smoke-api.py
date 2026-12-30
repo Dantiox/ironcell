@@ -626,6 +626,25 @@ else:
             except ConnectionRefusedError:
                 assert guest.poll() is None
                 time.sleep(0.05)
+        # This smoke process runs on the CI host, not the Fedora guest.
+        # Its fixed vendor profile or delegated PID controller may be
+        # absent. Assert the real fail-closed guest path in that case;
+        # never install/override a host profile or fake capability health.
+        auth = {"Authorization": "Bearer guest-test"}
+        conn.request("GET", "/guest/v1/health", headers=auth)
+        response = conn.getresponse()
+        assert response.status == 200
+        health = json.loads(response.read())
+        assert health["status"] == "ok" and health["admission_inventory"] == 1
+        for field, expected in (("vendor_seccomp_policy", 1), ("fixed_pids_limit", 512)):
+            if field in health:
+                assert type(health[field]) is int and health[field] == expected, field
+        seccomp_ready = "vendor_seccomp_policy" in health
+        pids_ready = "fixed_pids_limit" in health
+        capable = seccomp_ready and pids_ready
+        if not capable:
+            expected_denial = (b"guest vendor seccomp policy unavailable for new workload"
+                               if not seccomp_ready else b"guest pids controller unavailable for new workload")
         for host_port in (8080, 8081):
             body = json.dumps(dict(name=f"web-{host_port}", image="nginx",
                                    env={"DEMO": "  sample-secret=with-spaces  ", "LD_PRELOAD": "#workload-only"},
@@ -634,22 +653,34 @@ else:
             conn.request("POST", "/guest/v1/containers", body,
                          {"Content-Type": "application/json", "Authorization": "Bearer guest-test"})
             response = conn.getresponse()
-            assert response.status == 201, response.read()
-            response.read()
-        args = trace.read_text().splitlines()
-        assert "8080:80/tcp" in args and "8081:80/tcp" in args
-        assert args.count("--network=pasta") == 2
-        assert args.count("--security-opt=no-new-privileges") == 2
-        assert args.count("--cap-drop=ALL") == 2
-        assert [arg for arg in args if arg.startswith("--cap-add=")] == ["--cap-add=NET_BIND_SERVICE"]
-        assert [arg for arg in args if arg.startswith("--user=")] == ["--user=0:0"]
-        # Explicit permissions belong only to the second actual guest child.
-        assert args.index("--cap-add=NET_BIND_SERVICE") > args.index("web-8081")
-        assert args.index("--user=0:0") > args.index("web-8081")
+            payload = response.read()
+            if capable:
+                assert response.status == 201, payload
+            else:
+                assert response.status == 503 and expected_denial in payload, payload
+                assert not trace.exists(), "denied workload invoked Podman"
+        if capable:
+            args = trace.read_text().splitlines()
+            assert "8080:80/tcp" in args and "8081:80/tcp" in args
+            assert args.count("--network=pasta") == 2
+            assert args.count("--security-opt=no-new-privileges") == 2
+            assert args.count("--security-opt=seccomp=/usr/share/containers/seccomp.json") == 2
+            assert args.count("--systemd=false") == 2
+            assert args.count("--pids-limit=512") == 2
+            assert args.count("--cap-drop=ALL") == 2
+            assert [arg for arg in args if arg.startswith("--cap-add=")] == ["--cap-add=NET_BIND_SERVICE"]
+            assert [arg for arg in args if arg.startswith("--user=")] == ["--user=0:0"]
+            # Explicit permissions belong only to the second actual guest child.
+            assert args.index("--cap-add=NET_BIND_SERVICE") > args.index("web-8081")
+            assert args.index("--user=0:0") > args.index("web-8081")
 
-        assert args.count("--env-file") == 2
-        assert all("sample-secret" not in arg and "LD_PRELOAD" not in arg for arg in args)
-        before = trace.read_text()
+            assert args.count("--env-file") == 2
+            assert all("sample-secret" not in arg and "LD_PRELOAD" not in arg for arg in args)
+        else:
+            print("Host guest preflight absent; verified exact 503 and no Podman call (positive argv fixture is in Rust tests)")
+        before = trace.read_text() if trace.exists() else None
+        def unchanged_trace():
+            return (trace.read_text() if trace.exists() else None) == before
         # Invalid multiline values must be rejected before invoking Podman.
         body = json.dumps(dict(name="invalid", image="nginx", env={"DEMO": "sample-secret\nINJECT=true"}))
         conn.request("POST", "/guest/v1/containers", body,
@@ -657,7 +688,7 @@ else:
         response = conn.getresponse()
         assert response.status == 400
         assert b"sample-secret" not in response.read()
-        assert trace.read_text() == before
+        assert unchanged_trace()
         for fields in ({"user":"private invalid"}, {"cap_add":["NET_BIND_SERVICE","NET_BIND_SERVICE"]},
                        {"cap_add":["SYS_ADMIN"]}, {"security_opt":"private"}, {"host_network":True}):
             body = json.dumps(dict(name="invalid", image="nginx", **fields))
@@ -666,7 +697,7 @@ else:
             response = conn.getresponse()
             assert response.status == 400
             assert b"private" not in response.read()
-            assert trace.read_text() == before
+            assert unchanged_trace()
         # A subprocess can echo a secret on failure; never expose that output
         # to host API responses or audit logs.
         body = json.dumps(dict(name="broken", image="nginx",
@@ -674,9 +705,13 @@ else:
         conn.request("POST", "/guest/v1/containers", body,
                      {"Content-Type": "application/json", "Authorization": "Bearer guest-test"})
         response = conn.getresponse()
-        assert response.status == 500
         error = response.read()
-        assert b"sample-secret" not in error and b"output withheld" in error and b"exit status: 42" in error
+        if capable:
+            assert response.status == 500
+            assert b"sample-secret" not in error and b"output withheld" in error and b"exit status: 42" in error
+        else:
+            assert response.status == 503 and expected_denial in error
+            assert unchanged_trace()
         conn.close()
         print("Setup and guest command smoke tests passed")
     finally:

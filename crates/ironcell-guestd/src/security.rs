@@ -245,6 +245,65 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn private_validated_profile_with_production_argv_and_fake_child() {
+        use super::super::{EnvironmentFile, GuestRunRequest, command_failed, podman_run_command};
+        use axum::http::StatusCode;
+        use tokio::process::Command;
+
+        // Only the test parser receives these temporary paths and test owner.
+        // The production availability predicate and fixed argv are unchanged.
+        let fixture = Fixture::new();
+        assert!(fixture.check());
+        let request: GuestRunRequest = serde_json::from_value(serde_json::json!({
+            "name": "fake-seccomp", "image": "alpine", "cap_add": ["NET_BIND_SERVICE"],
+            "user": "0:0", "ports": [{"host_port": 8081, "container_port": 80}],
+            "env": {"DEMO": "  private-fixture=with spaces  ", "LD_PRELOAD": "#workload-only"}
+        })).unwrap();
+        let file = EnvironmentFile::new(&request.env).unwrap();
+        let generated = podman_run_command(&request, Some(&file), &[]);
+        // Use the real argv builder but no Podman, PATH override or host
+        // proc/sys/cgroup mutation. The fake child validates flags and
+        // reads the real sealed procfd, then returns a synthetic failure.
+        let fake = r#"
+          set -eu
+          [ "$1" = run ]
+          sec=0; sys=0; cap=0; add=0; user=0; nn=0; pid=0; port=0; envfile=0; image=0
+          while [ "$#" -gt 0 ]; do
+            case "$1" in
+              --security-opt=seccomp=/usr/share/containers/seccomp.json) sec=$((sec+1));;
+              --systemd=false) sys=$((sys+1));;
+              --cap-drop=ALL) cap=$((cap+1));;
+              --cap-add=NET_BIND_SERVICE) add=$((add+1));;
+              --user=0:0) user=$((user+1));;
+              --security-opt=no-new-privileges) nn=$((nn+1));;
+              --pids-limit=512) pid=$((pid+1));;
+              8081:80/tcp) port=$((port+1));;
+              --env-file)
+                shift
+                [ "$(cat "$1")" = "$(printf 'DEMO=  private-fixture=with spaces  \nLD_PRELOAD=#workload-only')" ]
+                envfile=$((envfile+1));;
+              alpine) image=$((image+1)); [ "$#" = 1 ];;
+              --cap-add=*|--systemd=*|--security-opt=*|--pids-limit=*) exit 12;;
+              *private-fixture*|*LD_PRELOAD*) exit 13;;
+            esac
+            shift
+          done
+          [ "$sec:$sys:$cap:$add:$user:$nn:$pid:$port:$envfile:$image" = 1:1:1:1:1:1:1:1:1:1 ]
+          printf 'private-fixture' >&2
+          exit 42
+        "#;
+        let output = Command::new("/bin/sh").arg("-c").arg(fake).arg("fake-podman")
+            .args(generated.as_std().get_args()).output().await.unwrap();
+        assert_eq!(output.status.code(), Some(42));
+        assert_eq!(output.stderr, b"private-fixture");
+        let response = command_failed(StatusCode::INTERNAL_SERVER_ERROR, "podman run", output.status);
+        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let text = std::str::from_utf8(&body).unwrap();
+        assert!(text.contains("output withheld") && text.contains("exit status: 42"));
+        assert!(!text.contains("private-fixture"));
+    }
+
     #[test]
     fn bounded_vendor_shape_rejects_allow_default_missing_rules_and_duplicates() {
         assert!(vendor_profile_shape(PROFILE));

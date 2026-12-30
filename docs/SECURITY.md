@@ -143,3 +143,16 @@ for the vendor path and systemd/default mask semantics. The matching
 uses a deny-by-default ERRNO action; its exact distro-packaged bytes are not
 in this inventory. This is a package inventory observation, not a measured
 runtime filter from that earlier run.
+
+
+The ordinary CI API smoke runs the guest binary against a fake Podman
+child on the runner, not inside the Fedora guest. When the fixed profile
+or delegated PID controller is absent it checks the exact 503 denial,
+no Podman invocation, and malformed-input refusal. With both real
+preflight capabilities available it additionally checks the full argv,
+secret transport and redacted failure through that fake child. A Rust
+test always verifies isolated private profile/action fixtures with the
+production argv builder and a fake child, including the sealed environment
+file and redaction. These tests never substitute a host security policy
+or claim actual container filter enforcement; the mandatory KVM
+in-workload observations remain the separate runtime gate.

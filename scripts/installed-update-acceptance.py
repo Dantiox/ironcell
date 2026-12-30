@@ -54,7 +54,8 @@ def signed_ref(reference, channel):
 
 
 def observed_entry(entry, channel, expected, label):
-    need(isinstance(entry, dict) and entry.get("incompatible") is False,
+    need(isinstance(entry, dict) and entry.get("incompatible") is False
+         and entry.get("store", "ostreeContainer") == "ostreeContainer",
          label + " deployment is missing or incompatible.")
     need(entry.get("downloadOnly", False) is False,
          label + " deployment is download-only, not queued for a normal reboot.")
@@ -67,7 +68,8 @@ def observed_entry(entry, channel, expected, label):
 
 
 def verify_transition(status, phase, channel, old, new):
-    need(isinstance(status, dict) and status.get("kind") == "BootcHost",
+    need(isinstance(status, dict) and status.get("kind") == "BootcHost"
+         and status.get("apiVersion") == "org.containers.bootc/v1",
          "bootc did not return a supported host status.")
     spec = status.get("spec")
     state = status.get("status")

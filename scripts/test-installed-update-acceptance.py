@@ -18,7 +18,7 @@ def entry(digest):
 
 
 def status(booted, staged=None, rollback=None, queued=False):
-    return {"kind": "BootcHost", "spec": {"image": copy.deepcopy(REF), "bootOrder": "rollback" if queued else "default"},
+    return {"kind": "BootcHost", "apiVersion": "org.containers.bootc/v1", "spec": {"image": copy.deepcopy(REF), "bootOrder": "rollback" if queued else "default"},
             "status": {"booted": entry(booted), "staged": entry(staged) if staged else None,
                        "rollback": entry(rollback) if rollback else None, "rollbackQueued": queued}}
 
@@ -49,6 +49,12 @@ class TestTransition(unittest.TestCase):
         cases.append(state)
         state = status(OLD, NEW)
         state["status"]["staged"]["downloadOnly"] = True
+        cases.append(state)
+        state = status(OLD, NEW)
+        state["status"]["staged"]["store"] = "composefs"
+        cases.append(state)
+        state = status(OLD, NEW)
+        state["apiVersion"] = "org.containers.bootc/v1alpha1"
         cases.append(state)
         state = status(NEW, OLD)
         cases.append(state)

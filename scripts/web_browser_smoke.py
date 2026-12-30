@@ -320,6 +320,55 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
                      "mobile store fits viewport")
             cdp.call("Emulation.clearDeviceMetricsOverride")
 
+    def exercise_stacks(viewer):
+        baseline = store_inventory()
+        start = mark()
+        navigate("stacks", "#stack-batch-manifest")
+        localized("#stack-batch-status", "localized independent stack workflow")
+        assert cdp.evaluate("document.querySelector('#stack-batch-apply').disabled")
+        manifest = json.dumps({"containers": [{
+            "name": "web-stack-preview", "image": "docker.io/library/alpine:latest",
+        }]})
+        cdp.evaluate("""(() => {
+            const field = document.querySelector('#stack-batch-manifest');
+            field.value = """ + json.dumps(manifest) + """;
+            field.dispatchEvent(new Event('input',{bubbles:true}));
+        })()""")
+        cdp.wait(exists('#stack-batch-status[data-state="ready-to-preview"]'), "valid separate stack manifest")
+        assert writes_since(start) == [], "draft stack editing issued a mutation"
+        assert store_inventory() == baseline
+        # Preview itself requires an explicit confirmation; cancel first and
+        # verify that not even the read-only plan POST has been sent.
+        start = mark()
+        click("#stack-batch-preview")
+        cdp.wait("document.querySelector('#confirm-dialog')?.open === true", "explicit stack preview confirmation")
+        click("#confirm-cancel")
+        cdp.wait(exists('#stack-batch-status[data-state="ready-to-preview"]'), "stack preview cancelled")
+        assert writes_since(start) == [], "cancelled stack preview issued a request"
+        start = mark()
+        click("#stack-batch-preview")
+        accept()
+        wait_http(start, "POST", "/v1/containers/plan", 403 if viewer else 200)
+        expected = "denied" if viewer else "planned-ready"
+        cdp.wait(exists(f'#stack-batch-status[data-state="{expected}"]'), "separate stack preview settled")
+        localized("#stack-batch-status", "localized stack plan response")
+        writes = writes_since(start)
+        assert len(writes) == 1 and writes[0]["path"] == "/v1/containers/plan", writes
+        assert store_inventory() == baseline, "stack preview modified inventory"
+        if viewer:
+            assert cdp.evaluate("document.querySelector('#stack-batch-apply').disabled && "
+                                "document.querySelector('#stack-batch-preview').disabled")
+        else:
+            cdp.wait("document.querySelector('#stack-batch-result')?.innerText.includes('web-stack-preview') && "
+                     "!document.querySelector('#stack-batch-apply')?.disabled", "explicit stack apply available")
+            start = mark()
+            click("#stack-batch-apply")
+            cdp.wait("document.querySelector('#confirm-dialog')?.open === true", "explicit stack apply confirmation")
+            click("#confirm-cancel")
+            cdp.wait(exists('#stack-batch-status[data-state="planned-ready"]'), "stack apply cancelled")
+            assert writes_since(start) == [], "cancelled stack apply issued a request"
+            assert store_inventory() == baseline
+
     login(viewer_token)
     assert cdp.evaluate("document.documentElement.lang === 'ru'")
     localized('[data-view="dashboard"]', "localized dashboard navigation")
@@ -402,6 +451,7 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     assert cdp.evaluate("document.querySelector('[data-action=preview-stack-plan]').disabled")
     assert cdp.evaluate("document.querySelector('#stack-plan-result').textContent === ''")
     exercise_store(viewer=True)
+    exercise_stacks(viewer=True)
     click("#logout")
     login(admin_token)
     cdp.wait(exists("#status-node"), "dashboard data")
@@ -420,6 +470,13 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
              "(/[А-Яа-яЁё]/u).test(document.querySelector('#maintenance-toggle').innerText)",
              "admin maintenance enabled")
     assert cdp.evaluate("IC.api('/v1/maintenance').then(m=>m.enabled===true)")
+    navigate("cells", "#cell-create-form")
+    cdp.wait(exists('#workload-admission[data-state="frozen"]'), "cell admission visibly frozen")
+    assert cdp.evaluate("document.querySelector('#cell-create-form button[type=submit]').disabled")
+    navigate("containers", "#container-deploy-form")
+    cdp.wait(exists('#workload-admission[data-state="frozen"]'), "container admission visibly frozen")
+    assert cdp.evaluate("document.querySelector('#container-deploy-form button[type=submit]').disabled")
+    navigate("maintenance", "#maintenance-toggle")
     start = mark()
     click("#maintenance-toggle")
     accept()
@@ -429,6 +486,7 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
              "admin maintenance disabled")
     assert cdp.evaluate("IC.api('/v1/maintenance').then(m=>m.enabled===false)")
     exercise_store(viewer=False)
+    exercise_stacks(viewer=False)
 
     # Actual UI routes and real API response rendering, without starting a
     # VMM: this smoke intentionally lacks guest assets. KVM exercises VMMs.
@@ -450,6 +508,7 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     localized("#stack-plan-result", "localized stack preview output")
     result = cdp.evaluate("document.querySelector('#stack-plan-result').innerText")
     assert "web-preview" in result and "SMOKE_SECRET_" not in result
+    assert cdp.evaluate(exists('#stack-plan-result [data-state="create"]'))
     assert len(writes_since(start)) == 1 and writes_since(start)[0]["path"] == "/v1/containers/plan"
     assert inventory == cdp.evaluate("Promise.all([IC.api('/v1/cells'),IC.api('/v1/containers')]).then(x=>x.map(v=>v.map(r=>r.name).sort()))")
     set_stack_manifest(json.dumps({"containers": [{"name": "duplicate", "image": "alpine"},

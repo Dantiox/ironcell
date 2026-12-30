@@ -417,7 +417,7 @@ async fn cached_lookup(
 pub(super) async fn no_store(req: Request, next: Next) -> Response {
     let own = matches!(
         req.uri().path(),
-        "/v1/catalog/quay/resolve" | "/v1/catalog/ghcr/resolve"
+        "/v1/catalog/quay/resolve" | "/v1/catalog/quay/search" | "/v1/catalog/ghcr/resolve"
     );
     let mut response = next.run(req).await;
     if own {

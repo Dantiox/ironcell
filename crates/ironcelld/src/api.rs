@@ -52,6 +52,7 @@ mod volume_observation;
 mod stack_plan;
 mod public_hub;
 mod public_quay;
+mod quay_search;
 pub use recovery::restore_on_startup;
 // Keep the legacy schema for nodes that have never admitted named volumes.
 // A v2 fence is sticky: older daemons reject this version rather than
@@ -430,6 +431,7 @@ pub fn build_router(state: AppState, is_unix: bool) -> Router {
         .route("/v1/catalog/public/search", get(public_hub::search))
         .route("/v1/catalog/public/resolve", get(public_hub::resolve))
         .route("/v1/catalog/quay/resolve", get(public_quay::resolve))
+        .route("/v1/catalog/quay/search", get(quay_search::search))
         .route("/v1/catalog/ghcr/resolve", get(public_quay::resolve_ghcr))
         .route("/v1/catalog/public/plan", post(stack_plan::public_preview))
         .route("/v1/catalog/public/apply", post(stack_plan::public_apply))
@@ -1884,6 +1886,48 @@ mod persistence_tests {
         assert_eq!(call(app.clone(), "POST", "/v1/maintenance", Some("fixture"), r#"{"enabled":false}"#).await.status(), StatusCode::CONFLICT);
         assert!(state.maintenance.read().await.enabled());
         assert_eq!(call(app, "POST", "/v1/os-update/check", Some("fixture"), "{}").await.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn quay_search_route_public_candidates_no_ticket_or_resolution() {
+        let dir = TestDir::new();
+        let state = fixture_state(&dir);
+        let app = build_router(state.clone(), false);
+        let (_, viewer) = issue_scoped(app.clone(), "fixture", "viewer", 3600).await;
+        let before = serde_json::to_vec(&*state.store.read().await).unwrap();
+        for path in [
+            "/v1/catalog/quay/search?q=x",
+            "/v1/catalog/quay/search?q=nginx&page=6",
+            "/v1/catalog/quay/search?q=nginx&url=https%3A%2F%2Fexample.com",
+            "/v1/catalog/quay/search?q=nginx&q=redis",
+        ] {
+            let unauthorized = call(app.clone(), "GET", path, None, "").await;
+            assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(unauthorized.headers()[header::CACHE_CONTROL], "no-store");
+            let invalid = call(app.clone(), "GET", path, Some(&viewer), "").await;
+            assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(invalid.headers()[header::CACHE_CONTROL], "no-store");
+            let body: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(invalid.into_body(), 4096).await.unwrap()).unwrap();
+            assert_eq!(body["code"], "quay_registry_invalid");
+            assert!(!body.to_string().contains("example.com"));
+        }
+        quay_search::seed_test_cache();
+        let response = call(app.clone(), "GET", "/v1/catalog/quay/search?q=IRONCELL%20%20fixture&page=1", Some(&viewer), "").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["registry"], "quay.io");
+        assert_eq!(body["query"], "ironcell fixture");
+        assert_eq!(body["verification"],"public_repository_candidates_unverified");
+        assert_eq!(body["results"][0]["repository"],"fixture/ironcell-quay");
+        assert_eq!(body["results"][0]["kind"],"repository");
+        assert!(body.get("resolution_ticket").is_none());
+        assert!(body.get("image_reference").is_none());
+        assert!(body.get("manifest_digest").is_none());
+        assert_eq!(call(app,"GET","/v1/catalog/ghcr/search?q=prometheus",Some(&viewer),"").await.status(),StatusCode::NOT_FOUND);
+        assert_eq!(serde_json::to_vec(&*state.store.read().await).unwrap(), before);
     }
 
     #[tokio::test]

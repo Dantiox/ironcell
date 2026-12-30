@@ -58,7 +58,7 @@ metadata links are returned.
 [OCI Distribution Specification](https://github.com/opencontainers/distribution-spec/blob/main/spec.md)
 defines known repository/tag manifest requests, not a universal global
 catalog. Quay has a separate [provider search API](https://docs.redhat.com/en/documentation/red_hat_quay/3.14/html/red_hat_quay_api_reference/search);
-global search is not part of this narrow feature.
+global cross-registry search is not part of this feature. Quay-specific\nrepository search is described below.
 
 Normal deterministic tests never contact Quay. To run the optional
 public anonymous metadata probe on a development or disposable CI
@@ -72,3 +72,42 @@ It requests only the public Prometheus v3.5.0 index and its Linux/amd64
 child manifest, verifies the same byte/descriptor constraints, starts
 no daemon and performs no image pull. It is not part of mandatory CI.
 
+
+## Public repository candidate search
+
+The authenticated Viewer-or-higher endpoint
+GET /v1/catalog/quay/search?q=prometheus&page=1 queries only the fixed,
+documented Quay public repository search endpoint. It uses normalized
+ASCII literal query terms (2–64 characters), pages 1–5, and the provider's
+reported bounded page size (at most ten). A changed provider page shape or
+oversized response fails closed. It never follows a provider link,
+searches another registry, fetches repository details or resolves tags
+automatically.
+
+The response contains registry=quay.io, source=quay_repository_search,
+query, page, has_more, results, verification, and observed_at. Each result
+contains only a canonical repository name, kind=repository, is_public=true
+and a bounded plain-text description (no raw markup, href, avatar or
+provider token). Search reports public repository candidates:
+verification=public_repository_candidates_unverified. Quay search results
+may refer to artifacts or unsupported tags, not necessarily deployable
+Linux images. Only a separate, explicit tag lookup invokes the existing
+manifest byte check. Search itself does not return a digest, pinned image
+reference, resolution ticket or install action.
+
+The search feature uses independent bounds: at most ten admitted upstream
+search requests per rolling minute, one concurrent search, an eight-second
+deadline and 128 KiB HTTP response cap. At most sixteen positive search
+receipts are cached for sixty seconds, retaining the original observation
+time. Search uses the same fixed public Quay HTTPS origin with the OS CA
+store, vetted public IPv4 destinations, no credentials or redirects, and
+no-store API responses. No N+1 per-repository detail requests are made.
+
+To explicitly probe provider search metadata (ordinary CI does not do
+so), run:
+
+    cargo test --locked -p ironcelld live_anonymous_quay_repository_search -- --ignored
+
+This requests one fixed public Prometheus repository search page without
+starting a daemon, reading credentials, pulling a manifest or deploying
+anything.

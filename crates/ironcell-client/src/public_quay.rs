@@ -161,6 +161,53 @@ pub(super) async fn ghcr_token_response(repo: &str) -> Result<Vec<u8>> {
     .await
 }
 
+/// Normalize only deliberately public ASCII search terms; never accepts
+/// a URL, query parameter, arbitrary host or credentials.
+pub fn normalize_search_query(value: &str) -> Option<String> {
+    if value.len() > 64
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'.' | b'_' | b'-' | b'/'))
+    {
+        return None;
+    }
+    let normalized = value
+        .split(' ')
+        .filter(|x| !x.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    (normalized.len() >= 2
+        && normalized.as_bytes().first()?.is_ascii_alphanumeric()
+        && normalized.as_bytes().last()?.is_ascii_alphanumeric())
+    .then_some(normalized)
+}
+fn search_path(query: &str, page: u8) -> Option<String> {
+    if !(1..=5).contains(&page) || normalize_search_query(query).as_deref() != Some(query) {
+        return None;
+    }
+    let encoded = query.replace(' ', "%20").replace('/', "%2F");
+    Some(format!(
+        "/api/v1/find/repositories?query={encoded}&page={page}&includeUsage=false"
+    ))
+}
+/// Provider-specific public repository candidates; no Quay OAuth or
+/// registry token, not an image-type assertion or OCI global catalog.
+pub async fn search_repositories<T: serde::de::DeserializeOwned>(
+    query: &str,
+    page: u8,
+) -> Result<T> {
+    let path = search_path(query, page).context("invalid public Quay search")?;
+    let response = request_bytes(
+        PublicRegistry::Quay,
+        &path,
+        "application/json",
+        None,
+        MAX_RESPONSE,
+    )
+    .await?;
+    super::public_hub::parse_json(&response)
+}
 pub async fn get_manifest(repo: &str, reference: &str) -> Result<ManifestBytes> {
     let bytes = manifest_response(PublicRegistry::Quay, repo, reference, None).await?;
     let manifest = parse_manifest(&bytes)?;
@@ -321,6 +368,29 @@ mod tests {
             302
         );
         assert!(parse_manifest(&vec![0; MAX_RESPONSE + 1]).is_err());
+    }
+    #[test]
+    fn exact_public_search_path_no_extra_query_or_provider() {
+        assert_eq!(
+            normalize_search_query(" Next  CLOUD "),
+            Some("next cloud".into())
+        );
+        assert_eq!(search_path("prometheus/node exporter",2).as_deref(),
+            Some("/api/v1/find/repositories?query=prometheus%2Fnode%20exporter&page=2&includeUsage=false"));
+        for bad in [
+            "https://quay.io",
+            "nginx&scope=write",
+            "x%20y",
+            "/bad",
+            "one\nnext",
+            "x",
+            "Nginx",
+            "a  b",
+        ] {
+            assert!(search_path(bad, 1).is_none());
+        }
+        assert!(search_path("nginx", 0).is_none());
+        assert!(search_path("nginx", 6).is_none());
     }
     #[test]
     fn canonical_selector_no_user_url_or_query() {

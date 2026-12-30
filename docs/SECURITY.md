@@ -10,7 +10,7 @@ IronCell inherits **`secureblue` IoT** hardening (SELinux enforcing, `hardened_m
 | Least privilege (containers) | NIST SP 800-53 AC-6 | `ironcell-guestd` runs non-privileged Podman containers with `--security-opt=no-new-privileges`, `--cap-drop=ALL`, `--cap-add=NET_BIND_SERVICE` by default. The example nginx and Redis entrypoints also request CHOWN, SETUID, SETGID and FOWNER inside the container. |
 | Least privilege (daemon) | NIST SP 800-53 AC-6 | `ironcelld.service` applies `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, restricted address families, and minimal capabilities. |
 | Transport protection | NIST SP 800-53 SC-8 / SC-13 | Remote API listens strictly over TLS 1.2/1.3 (`rustls` + `aws-lc-rs`) on non-standard port `9443` with SHA-256 cert pinning support. |
-| Authentication | NIST SP 800-53 IA-2 / IA-5 | 256-bit CSPRNG Bearer token (`ic_...`), stored only as SHA-256 hash (`0600`), verified with `subtle::ConstantTimeEq`. |
+| Authentication / authorization | NIST SP 800-53 IA-2 / IA-5 / AC-3 | 256-bit CSPRNG bearer credentials (`ic_...`), stored as SHA-256 hashes (`0600`) and verified with constant-time comparison. Explicit node-wide Viewer, Operator and Admin permissions and finite-lived, individually revocable credentials. |
 | Per-VM trust boundary | NIST SP 800-207 | Each microVM receives its own unique CSPRNG token (`ironcell.token_hash=...` passed on kernel cmdline) for `ironcell-guestd`. |
 | Audit logging | NIST SP 800-53 AU-2 / AU-3 / AU-9 | Append-only JSONL audit log (`/var/log/ironcell/audit.jsonl`, `0600`) with UTC timestamp, `request_id`, actor, source, action, target, outcome, and detail. |
 | Basic DoS guard | NIST SP 800-53 SC-5 / AC-7 | Request body size cap (`1 MiB`) and per-source-IP TCP rate limiting (`180 req/min`). |
@@ -48,7 +48,7 @@ The disposable Linux network-namespace fixture exercises actual nftables, isolat
 
 ## Known Beta Limitations (Do Not Expose Directly to the Internet)
 
-- **No RBAC / multi-user accounts yet:** single admin Bearer token.
+- **Node-wide credential roles only:** Viewer, Operator and Admin scopes are enforced, but no project isolation or user/account directory exists yet. The bootstrap/rotated administrator token remains for compatibility and recovery. No scoped credential grants per-project authority. See [scoped credential API](API.md#issue-and-revoke-scoped-credentials).
 - **No mTLS yet:** remote API uses server TLS + Bearer token (mTLS client certificates planned for a later release).
 - **Private guest bridge uses HTTP + per-VM token:** `10.77.0.0/24` is internal to the host bridge; upgrading host↔guest to `vsock` + TLS is planned.
 - **Bootstrap token plaintext file:** created once at `/etc/ironcell/auth/bootstrap-token` (`0600`) for first login; delete or rotate via `ironcellctl token rotate` immediately after onboarding.

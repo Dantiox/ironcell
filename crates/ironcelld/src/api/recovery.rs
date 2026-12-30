@@ -404,6 +404,7 @@ mod tests {
             cfg: Arc::new(cfg),
             store: Arc::new(RwLock::new(store)),
             token_hash: Default::default(),
+            credentials: Default::default(),
             mutation_lock: Default::default(),
             persistence_failed: Default::default(),
             rate_limiter: Default::default(),

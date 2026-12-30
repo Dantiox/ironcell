@@ -5,7 +5,7 @@ use crate::audit::AuditLog;
 use crate::network::{allocate_guest_ip, apply_port_forward, remove_port_forward};
 use crate::vmm::{delete_cell_storage, probe_host_checks, start_microvm, stop_microvm};
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::extract::{ConnectInfo, MatchedPath, Path, Query, State};
 use axum::http::{header, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -13,7 +13,7 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use ironcell_client::ApiClient;
-use ironcell_core::auth::{generate_token, hash_token, verify_token_hash};
+use ironcell_core::auth::{generate_token, hash_token};
 use ironcell_core::validate::{
     validate_cell_name, validate_container_name, validate_deploy_request,
 };
@@ -32,6 +32,9 @@ use tokio::sync::{Mutex, RwLock};
 use tower_http::limit::RequestBodyLimitLayer;
 use tracing::{info, warn};
 
+mod credentials;
+pub use credentials::CredentialStore;
+use credentials::{authenticate_bearer, required_role, Identity, Role};
 mod recovery;
 pub use recovery::restore_on_startup;
 const STATE_SCHEMA_VERSION: u32 = 1;
@@ -81,6 +84,7 @@ pub struct AppState {
     pub started_at: Instant,
     pub tls_fingerprint: Arc<Option<String>>,
     pub token_hash: Arc<RwLock<String>>,
+    pub credentials: Arc<RwLock<CredentialStore>>,
     pub audit: Arc<AuditLog>,
     pub store: Arc<RwLock<PersistedState>>,
     pub rate_limiter: Arc<RwLock<HashMap<String, (Instant, u32)>>>,
@@ -164,6 +168,8 @@ pub fn build_router(state: AppState, is_unix: bool) -> Router {
         .route("/v1/ports", get(list_ports))
         .route("/v1/audit", get(get_audit))
         .route("/v1/auth/rotate", post(rotate_token))
+        .route("/v1/auth/credentials", get(credentials::list).post(credentials::issue))
+        .route("/v1/auth/credentials/{id}", delete(credentials::revoke))
         .layer(middleware::from_fn_with_state(
             (state.clone(), is_unix),
             auth_and_ratelimit,
@@ -240,65 +246,71 @@ async fn auth_and_ratelimit(
         }
     }
 
-    let trusted_unix = is_unix && state.cfg.auth.trust_unix_socket;
+    // A bearer explicitly supplied over a trusted Unix socket retains its
+    // scope; only an absent Authorization header can use the configured
+    // local administrative bypass.
+    let trusted_unix = is_unix && state.cfg.auth.trust_unix_socket &&
+        !req.headers().contains_key(header::AUTHORIZATION);
     let bearer = req
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "));
 
-    let authenticated = if trusted_unix {
-        true
+    let mut identity = if trusted_unix {
+        Some(Identity { actor: "local-unix".into(), role: Role::Admin })
     } else if let Some(tok) = bearer {
-        let hash = state.token_hash.read().await;
-        verify_token_hash(tok, &hash)
+        authenticate_bearer(&state, tok).await
     } else {
-        false
+        None
     };
 
-    if !authenticated {
-        state
-            .audit
-            .record(&AuditEvent::new(
-                &request_id,
-                "anonymous",
-                &source,
-                format!("{} {}", req.method(), req.uri().path()),
-                req.uri().path(),
-                AuditOutcome::Denied,
-                Some("missing or invalid bearer token".to_string()),
-            ))
-            .await;
-        return json_err(
-            StatusCode::UNAUTHORIZED,
-            "missing or invalid bearer token",
-            &request_id,
-        );
+    let mutation = !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD);
+    let required = req.extensions().get::<MatchedPath>()
+        .and_then(|path| required_role(req.method(), path.as_str()));
+    // Reject invalid credentials and insufficient privileges before queuing
+    // behind potentially long-running workload mutations.
+    if let Some(actor) = &identity {
+        if required.is_none_or(|role| actor.role < role) {
+            state.audit.record(&AuditEvent::new(&request_id, &actor.actor, &source,
+                format!("{} {}", req.method(), req.uri().path()), req.uri().path(),
+                AuditOutcome::Denied, Some("insufficient role".into()))).await;
+            return json_err(StatusCode::FORBIDDEN, "insufficient role", &request_id);
+        }
     }
 
-    let mutation = !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD);
-    let _mutation_guard = if mutation {
+    let _mutation_guard = if mutation && identity.is_some() {
         Some(state.mutation_lock.lock().await)
     } else {
         None
     };
 
-    // A queued request must not retain an expired token after key rotation.
-    if mutation && !trusted_unix {
-        let hash = state.token_hash.read().await;
-        if !bearer.is_some_and(|tok| verify_token_hash(tok, &hash)) {
-            return json_err(StatusCode::UNAUTHORIZED, "bearer token no longer valid", &request_id);
-        }
+    // A queued request must not retain an expired/revoked/rotated token or
+    // permissions that changed while waiting for the mutation lock.
+    if mutation && !trusted_unix && identity.is_some() {
+        identity = match bearer {
+            Some(tok) => authenticate_bearer(&state, tok).await,
+            None => None,
+        };
+    }
+
+    let Some(identity) = identity else {
+        state.audit.record(&AuditEvent::new(&request_id, "anonymous", &source,
+            format!("{} {}", req.method(), req.uri().path()), req.uri().path(),
+            AuditOutcome::Denied, Some("missing or invalid bearer token".into()))).await;
+        return json_err(StatusCode::UNAUTHORIZED, "missing or invalid bearer token", &request_id);
+    };
+    if required.is_none_or(|role| identity.role < role) {
+        state.audit.record(&AuditEvent::new(&request_id, &identity.actor, &source,
+            format!("{} {}", req.method(), req.uri().path()), req.uri().path(),
+            AuditOutcome::Denied, Some("insufficient role".into()))).await;
+        return json_err(StatusCode::FORBIDDEN, "insufficient role", &request_id);
     }
     if mutation && state.persistence_failed.load(Ordering::Acquire) {
         return json_err(StatusCode::SERVICE_UNAVAILABLE, "persistent state unavailable; operator recovery required", &request_id);
     }
 
-    let actor = if trusted_unix {
-        "local-unix".to_string()
-    } else {
-        "bearer-admin".to_string()
-    };
+    let actor = identity.actor;
     req.extensions_mut().insert(RequestMeta {
         request_id,
         source,
@@ -1098,11 +1110,10 @@ async fn rotate_token(
         AuditOutcome::Success, Some("previous token invalidated".to_string()),
     )).await;
 
-    Json(TokenRotateResponse {
+    ([(header::CACHE_CONTROL, "no-store")], Json(TokenRotateResponse {
         token: new_token,
         note: "Store this token securely; only its SHA-256 hash is kept on disk.".to_string(),
-    })
-    .into_response()
+    })).into_response()
 }
 
 async fn ensure_cell_exists_and_start(
@@ -1211,6 +1222,7 @@ mod persistence_tests {
             started_at: Instant::now(),
             tls_fingerprint: Arc::new(None),
             token_hash: Arc::new(RwLock::new(hash_token("fixture"))),
+            credentials: Default::default(),
             store: Arc::new(RwLock::new(PersistedState::default())),
             rate_limiter: Arc::new(RwLock::new(HashMap::new())),
             mutation_lock: Arc::new(Mutex::new(())),
@@ -1252,6 +1264,158 @@ mod persistence_tests {
         assert_eq!(call(app.clone(), "GET", "/v1/cells", Some("fixture"), "").await.status(), StatusCode::OK);
         assert_eq!(call(app, "POST", "/v1/containers",
             Some("fixture"), r#"{"name":"test","image":"alpine"}"#).await.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    async fn issue_scoped(app: Router, issuer: &str, role: &str, ttl_seconds: u64) -> (String, String) {
+        let response = call(app, "POST", "/v1/auth/credentials", Some(issuer),
+            &serde_json::json!({"label": role, "role": role, "ttl_seconds": ttl_seconds}).to_string()
+        ).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap()
+        ).unwrap();
+        (body["credential"]["id"].as_str().unwrap().to_string(), body["token"].as_str().unwrap().to_string())
+    }
+
+    #[tokio::test]
+    async fn real_router_scoped_role_matrix_and_durable_revocation() {
+        let dir = TestDir::new();
+        let state = fixture_state(&dir);
+        let app = build_router(state.clone(), false);
+        let (viewer_id, viewer) = issue_scoped(app.clone(), "fixture", "viewer", 3600).await;
+        let (_, operator) = issue_scoped(app.clone(), "fixture", "operator", 3600).await;
+        let (_, admin) = issue_scoped(app.clone(), "fixture", "admin", 3600).await;
+        let read_paths = ["/v1/status", "/v1/cells", "/v1/containers", "/v1/ports"];
+        for path in read_paths {
+            assert_eq!(call(app.clone(), "GET", path, Some(&viewer), "").await.status(), StatusCode::OK);
+            assert_eq!(call(app.clone(), "HEAD", path, Some(&viewer), "").await.status(), StatusCode::OK);
+        }
+        let operator_paths = [
+            ("POST", "/v1/cells"), ("POST", "/v1/cells/no-such-cell/start"),
+            ("POST", "/v1/cells/no-such-cell/stop"), ("POST", "/v1/containers"),
+            ("POST", "/v1/containers/batch"), ("POST", "/v1/containers/no-such-cont/stop"),
+            ("GET", "/v1/containers/no-such-cont/logs"),
+        ];
+        for (method, path) in operator_paths {
+            assert_eq!(call(app.clone(), method, path, Some(&viewer), "{").await.status(), StatusCode::FORBIDDEN);
+            let status = call(app.clone(), method, path, Some(&operator), "{").await.status();
+            assert!(matches!(status, StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND), "{method} {path}: {status}");
+        }
+        let credential_path = format!("/v1/auth/credentials/{viewer_id}");
+        let admin_paths = [
+            ("DELETE", "/v1/cells/no-such-cell"),
+            ("DELETE", "/v1/containers/no-such-cont"),
+            ("GET", "/v1/audit"), ("GET", "/v1/auth/credentials"),
+            ("POST", "/v1/auth/rotate"), ("POST", "/v1/auth/credentials"),
+            ("DELETE", credential_path.as_str()),
+        ];
+        for (method, path) in admin_paths {
+            assert_eq!(call(app.clone(), method, path, Some(&viewer), "{").await.status(), StatusCode::FORBIDDEN);
+            assert_eq!(call(app.clone(), method, path, Some(&operator), "{").await.status(), StatusCode::FORBIDDEN);
+        }
+        for (method, path) in [("DELETE", "/v1/cells/no-such-cell"), ("DELETE", "/v1/containers/no-such-cont")] {
+            assert_eq!(call(app.clone(), method, path, Some(&admin), "").await.status(), StatusCode::NOT_FOUND);
+        }
+        assert_eq!(call(app.clone(), "GET", "/v1/audit", Some(&admin), "").await.status(), StatusCode::OK);
+        assert_eq!(call(app.clone(), "POST", "/v1/auth/credentials", Some(&admin),
+            r#"{"label":"x","role":"admin","ttl_seconds":0}"#).await.status(), StatusCode::BAD_REQUEST);
+        let list = call(app.clone(), "GET", "/v1/auth/credentials", Some(&admin), "").await;
+        let list_bytes = axum::body::to_bytes(list.into_body(), 1024 * 1024).await.unwrap();
+        let list_text = std::str::from_utf8(&list_bytes).unwrap();
+        assert!(list_text.contains(&viewer_id));
+        assert!(!list_text.contains("sha256") && !list_text.contains(&viewer));
+
+        let path = state.cfg.state_dir.join("credentials.json");
+        let stored = std::fs::read_to_string(&path).unwrap();
+        assert!(stored.contains(&hash_token(&viewer)));
+        assert!(!stored.contains(&viewer) && !stored.contains(&operator) && !stored.contains(&admin));
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        *state.credentials.write().await = CredentialStore::load(&state.cfg).unwrap();
+        assert_eq!(call(app.clone(), "GET", "/v1/cells", Some(&viewer), "").await.status(), StatusCode::OK);
+
+        assert_eq!(call(app.clone(), "DELETE", &credential_path, Some(&admin), "").await.status(), StatusCode::NO_CONTENT);
+        *state.credentials.write().await = CredentialStore::load(&state.cfg).unwrap();
+        assert_eq!(call(app.clone(), "GET", "/v1/cells", Some(&viewer), "").await.status(), StatusCode::UNAUTHORIZED);
+        let audit = std::fs::read_to_string(&state.cfg.audit_log_path).unwrap();
+        assert!(audit.contains(&format!("credential:{viewer_id}")) && audit.contains("auth.credential.revoke"));
+        assert!(!audit.contains(&viewer) && !audit.contains(&operator) && !audit.contains(&admin));
+        assert!(state.store.read().await.cells.is_empty());
+    }
+
+    #[tokio::test]
+    async fn scoped_expiry_and_queued_revocation_deny_requests() {
+        let dir = TestDir::new();
+        let state = fixture_state(&dir);
+        let app = build_router(state.clone(), true);
+        let (_, brief) = issue_scoped(app.clone(), "fixture", "viewer", 1).await;
+        assert_eq!(call(app.clone(), "GET", "/v1/cells", Some(&brief), "").await.status(), StatusCode::OK);
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        assert_eq!(call(app.clone(), "GET", "/v1/cells", Some(&brief), "").await.status(), StatusCode::UNAUTHORIZED);
+
+        let (operator_id, operator) = issue_scoped(app.clone(), "fixture", "operator", 3600).await;
+        let lock = state.mutation_lock.lock().await;
+        let revoke_app = app.clone();
+        let mut revoking = tokio::spawn(async move {
+            call(revoke_app, "DELETE", &format!("/v1/auth/credentials/{operator_id}"), Some("fixture"), "").await
+        });
+        let wait = std::time::Duration::from_millis(100);
+        assert!(tokio::time::timeout(wait, &mut revoking).await.is_err());
+        let mut queued = tokio::spawn(async move {
+            call(app, "POST", "/v1/cells/no-such-cell/start", Some(&operator), "").await
+        });
+        assert!(tokio::time::timeout(wait, &mut queued).await.is_err());
+        // Tokio's FIFO mutation lock admits the revocation first; the
+        // previously authenticated queued operator must be checked again.
+        drop(lock);
+        assert_eq!(revoking.await.unwrap().status(), StatusCode::NO_CONTENT);
+        assert_eq!(queued.await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn scoped_store_failure_disables_cached_credentials_and_mutations() {
+        let dir = TestDir::new();
+        let state = fixture_state(&dir);
+        let app = build_router(state.clone(), true);
+        let (viewer_id, viewer) = issue_scoped(app.clone(), "fixture", "viewer", 3600).await;
+        let path = state.cfg.state_dir.join("credentials.json");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(CredentialStore::load(&state.cfg).is_err());
+        assert_eq!(call(app.clone(), "DELETE", &format!("/v1/auth/credentials/{viewer_id}"), Some("fixture"), "").await.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(call(app.clone(), "GET", "/v1/cells", Some(&viewer), "").await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(call(app.clone(), "GET", "/v1/cells", Some("fixture"), "").await.status(), StatusCode::OK);
+        assert_eq!(call(app, "POST", "/v1/cells", Some("fixture"), "{").await.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn scoped_store_rejects_malformed_version_or_public_file() {
+        let dir = TestDir::new();
+        let state = fixture_state(&dir);
+        let path = state.cfg.state_dir.join("credentials.json");
+        assert!(CredentialStore::load(&state.cfg).is_ok());
+        write_private_file(&path, b"not-json").unwrap();
+        assert!(CredentialStore::load(&state.cfg).is_err());
+        write_private_file(&path, br#"{"version":99,"records":[]}"#).unwrap();
+        assert!(CredentialStore::load(&state.cfg).is_err());
+        write_private_file(&path, br#"{"version":1,"records":[]}"#).unwrap();
+        assert!(CredentialStore::load(&state.cfg).is_ok());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(CredentialStore::load(&state.cfg).is_err());
+    }
+
+    #[tokio::test]
+    async fn trusted_unix_bypass_does_not_override_supplied_credential_scope() {
+        let dir = TestDir::new();
+        let mut state = fixture_state(&dir);
+        Arc::make_mut(&mut state.cfg).auth.trust_unix_socket = true;
+        let local = build_router(state.clone(), true);
+        let remote = build_router(state.clone(), false);
+        let (_, viewer) = issue_scoped(local.clone(), "fixture", "viewer", 3600).await;
+        assert_eq!(call(local.clone(), "GET", "/v1/auth/credentials", None, "").await.status(), StatusCode::OK);
+        assert_eq!(call(local.clone(), "GET", "/v1/auth/credentials", Some(&viewer), "").await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(call(local, "GET", "/v1/cells", Some("invalid"), "").await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(call(remote, "GET", "/v1/cells", None, "").await.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[test]

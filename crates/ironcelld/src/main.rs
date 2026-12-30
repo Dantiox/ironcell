@@ -6,7 +6,7 @@ mod audit;
 mod network;
 mod vmm;
 
-use crate::api::{build_router, write_secret_file, AppState};
+use crate::api::{build_router, write_secret_file, AppState, CredentialStore};
 use crate::audit::AuditLog;
 use crate::network::ensure_bridge_and_nft;
 use anyhow::{Context, Result};
@@ -51,6 +51,7 @@ async fn main() -> Result<()> {
 
     // Validate durable state before network or authentication side effects.
     let mut persisted = AppState::load_state(&cfg)?;
+    let credentials = CredentialStore::load(&cfg)?;
 
     // Do not admit workloads until enforcing network policy has been installed.
     ensure_bridge_and_nft(&cfg.network).await.context("configure IronCell network policy")?;
@@ -94,6 +95,7 @@ async fn main() -> Result<()> {
         started_at: Instant::now(),
         tls_fingerprint: Arc::new(fingerprint.clone()),
         token_hash: Arc::new(RwLock::new(token_hash)),
+        credentials: Arc::new(RwLock::new(credentials)),
         audit,
         store: Arc::new(RwLock::new(persisted)),
         rate_limiter: Arc::new(RwLock::new(Default::default())),

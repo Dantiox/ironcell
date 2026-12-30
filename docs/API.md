@@ -13,9 +13,10 @@ All management interfaces (`ironcellctl`, `ironcell-tui`, and remote host client
    ```http
    Authorization: Bearer ic_<64-hex-chars>
    ```
-   - Only the **SHA-256 hash** is stored in `/etc/ironcell/auth/token.sha256` (`0600`).
+   - The bootstrap/rotated administrator token is stored only as a **SHA-256 hash** in `/etc/ironcell/auth/token.sha256` (`0600`). Scoped credentials use the same bearer format and only digests plus metadata are stored in `state_dir/credentials.json` (`0600`, default `/var/lib/ironcell`).
    - Verification uses constant-time comparison (`subtle::ConstantTimeEq`).
-   - On initial boot only, the plaintext token is written once to `/etc/ironcell/auth/bootstrap-token` (`0600`). Rotate it with `POST /v1/auth/rotate` (`ironcellctl token rotate`) to remove the bootstrap file and invalidate the initial token.
+   - On initial boot only, the plaintext administrator token is written once to `/etc/ironcell/auth/bootstrap-token` (`0600`). Rotate it with `POST /v1/auth/rotate` (`ironcellctl token rotate`) to remove the bootstrap file and invalidate the previous administrator token. This does **not** revoke separately issued scoped credentials.
+   - Scoped bearer credentials each have a UUID, label, node-wide role and explicit expiry (1 second to 30 days). Administrator-only API endpoints issue, list and revoke them. A supplied bearer retains its scope over either HTTPS or Unix socket. With the optional `auth.trust_unix_socket` setting, a request without an Authorization header uses the local administrator bypass instead.
 3. **Abuse Controls:** Per-source-IP rate limit on TCP (`api.rate_limit_per_min`, default `180/min`) and body size cap (`api.max_body_bytes`, default `1 MiB`). The source table is bounded and remote connections are limited (default 128), with a 10-second TLS handshake deadline.
 
 ## Endpoints
@@ -23,21 +24,50 @@ All management interfaces (`ironcellctl`, `ironcell-tui`, and remote host client
 | Method | Path | Auth | Description |
 |---|---|---|---|
 | `GET` | `/v1/health` | Public | Liveness check (`{"status":"ok","version":"..."}`). |
-| `GET` | `/v1/status` | Bearer | Node summary, uptime, TLS fingerprint, KVM & QEMU-free checks. |
-| `GET` | `/v1/cells` | Bearer | List all Cloud Hypervisor microVM cells. |
-| `POST` | `/v1/cells` | Bearer | Create and boot a new microVM cell. |
-| `POST` | `/v1/cells/{name}/start` | Bearer | Start an existing stopped/degraded cell. |
-| `POST` | `/v1/cells/{name}/stop` | Bearer | Gracefully stop a running cell. |
-| `DELETE` | `/v1/cells/{name}` | Bearer | Stop cell, remove nftables rules, delete VM disk and containers. |
-| `GET` | `/v1/containers` | Bearer | List deployed containers and their placement explanation. |
-| `POST` | `/v1/containers` | Bearer | Deploy a single container (triggers auto-placement + VM boot + DNAT). |
-| `POST` | `/v1/containers/batch` | Bearer | Deploy a batch of containers (`{"containers": [...]}`). |
-| `POST` | `/v1/containers/{name}/stop` | Bearer | Stop container inside its microVM. |
-| `DELETE` | `/v1/containers/{name}` | Bearer | Remove container and tear down its nftables rules. |
-| `GET` | `/v1/containers/{name}/logs` | Bearer | Tail last 200 log lines from the guest container. |
-| `GET` | `/v1/ports` | Bearer | List active/pending automatic `nftables` DNAT port-forwarding rules. |
-| `GET` | `/v1/audit?limit=50` | Bearer | Return recent NIST-style JSONL audit events (newest first). |
-| `POST` | `/v1/auth/rotate` | Bearer | Generate new 256-bit token, invalidate previous token, delete bootstrap file. |
+| `GET` | `/v1/status` | Viewer | Node summary, uptime, TLS fingerprint, KVM & QEMU-free checks. |
+| `GET` | `/v1/cells` | Viewer | List all Cloud Hypervisor microVM cells. |
+| `POST` | `/v1/cells` | Operator | Create and boot a new microVM cell. |
+| `POST` | `/v1/cells/{name}/start` | Operator | Start an existing stopped/degraded cell. |
+| `POST` | `/v1/cells/{name}/stop` | Operator | Gracefully stop a running cell. |
+| `DELETE` | `/v1/cells/{name}` | Admin | Stop cell, remove nftables rules, delete VM disk and containers. |
+| `GET` | `/v1/containers` | Viewer | List deployed containers and their placement explanation. |
+| `POST` | `/v1/containers` | Operator | Deploy a single container (triggers auto-placement + VM boot + DNAT). |
+| `POST` | `/v1/containers/batch` | Operator | Deploy a batch of containers (`{"containers": [...]}`). |
+| `POST` | `/v1/containers/{name}/stop` | Operator | Stop container inside its microVM. |
+| `DELETE` | `/v1/containers/{name}` | Admin | Remove container and tear down its nftables rules. |
+| `GET` | `/v1/containers/{name}/logs` | Operator | Tail last 200 log lines from the guest container. |
+| `GET` | `/v1/ports` | Viewer | List active/pending automatic `nftables` DNAT port-forwarding rules. |
+| `GET` | `/v1/audit?limit=50` | Admin | Return recent NIST-style JSONL audit events (newest first). |
+| `POST` | `/v1/auth/rotate` | Admin | Generate new 256-bit token, invalidate previous token, delete bootstrap file. |
+| `POST` | `/v1/auth/credentials` | Admin | Issue one finite-lived bearer credential. Returns the plaintext token once (`201`). |
+| `GET` | `/v1/auth/credentials` | Admin | List credential metadata and expiry, never tokens or hashes. |
+| `DELETE` | `/v1/auth/credentials/{id}` | Admin | Revoke a scoped credential permanently (`204`). |
+
+Roles include lower-role permissions: Viewer may inspect node/cell/container/port inventory; Operator may also deploy and start/stop workloads and read container logs; Admin may additionally delete workloads, inspect audit events and manage credentials. Health remains public. Authenticated requests without the required role return `403`. Missing, revoked or expired bearer credentials return `401`. These roles are **node-wide**, not per-project or personal user accounts.
+
+## Issue and revoke scoped credentials
+
+In a trusted local administrator shell, set `IRONCELL_TOKEN` to an administrator token without putting the secret in shell history. Keep returned bearer tokens in a secret store; do not capture them in logs. The following examples keep the Authorization header out of curl's argument list:
+
+```bash
+# Create a viewer valid for one day; store the returned token securely.
+printf 'Authorization: Bearer %s\n' "$IRONCELL_TOKEN" |
+  curl --unix-socket /run/ironcell/api.sock --header @- \
+    -H 'Content-Type: application/json' \
+    --data '{"label":"inventory-service","role":"viewer","ttl_seconds":86400}' \
+    http://localhost/v1/auth/credentials
+
+# List metadata: use the returned credential.id to revoke precisely one token.
+printf 'Authorization: Bearer %s\n' "$IRONCELL_TOKEN" |
+  curl --unix-socket /run/ironcell/api.sock --header @- \
+    http://localhost/v1/auth/credentials
+
+printf 'Authorization: Bearer %s\n' "$IRONCELL_TOKEN" |
+  curl --unix-socket /run/ironcell/api.sock --header @- -X DELETE \
+    "http://localhost/v1/auth/credentials/${CREDENTIAL_ID}"
+```
+
+Allowed roles are `viewer`, `operator`, and `admin`; labels accept 1-64 ASCII letters, digits or `._-`. A maximum of 256 active credentials is enforced; issuing a credential prunes expired records. Keep the supervised local administrator token for recovery. A scoped admin has full node authority, including issuing other admin credentials; grant it sparingly. Revocation is durable, and queued mutations recheck auth after acquiring the mutation lock. Requests already executing may finish. Expiry depends on the host's trusted UTC clock. If credential persistence fails, scoped authentication and further mutations are disabled until operator recovery; a malformed store prevents startup.
 
 ## Examples (`curl`)
 

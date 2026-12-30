@@ -391,6 +391,9 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
     const applyUi=async f=>f.byId("public-install-apply").handlers.click();
     f=await selectedInstall();
     assert.equal(f.calls.length,2);
+    assert.ok(visible(f.byId("public-install-form")).includes("Управляемые именованные тома не запрашиваются"));
+    assert.ok(visible(f.byId("public-install-form")).includes("анонимные тома"));
+    assert.ok(visible(f.byId("public-install-form")).includes("не гарантирует их сохранность или резервное копирование"));
     assert.ok(f.byId("public-install-review").disabled);
     assert.equal(f.byId("public-install-user-mode").value,"non_root_default");
     assert.ok(!f.byId("public-install-publish").checked);
@@ -403,9 +406,12 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
     assert.deepEqual(f.calls.at(-1).opts.body,exact);
     assert.equal(currentState(f,"public-install-status"),"ready");
     assert.ok(!visible(f.host).includes(ticket));
+    assert.ok(visible(f.byId("public-install-review-output")).includes("анонимные тома"));
     f.confirms.push(false);await applyUi(f);
     assert.equal(f.calls.length,3);assert.equal(currentState(f,"public-install-status"),"ready");
     assert.ok(!f.confirmationText.at(-1).includes(ticket) && f.confirmationText.at(-1).includes("1000:1000"));
+    assert.ok(f.confirmationText.at(-1).includes("анонимные тома") &&
+        f.confirmationText.at(-1).includes("не гарантирует их сохранность или резервное копирование"));
     await applyUi(f);
     assert.equal(f.calls.at(-1).path,publicApply);
     assert.deepEqual(f.calls.at(-1).opts.body,{...exact,plan_digest:D});

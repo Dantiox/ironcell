@@ -58,8 +58,16 @@ This is a distinct, generic public-image path, not a curated application
 template. It does not claim that a discovered image can actually run,
 that setup is complete, or that its image is trusted. The safer fixed
 default uses UID:GID 1000:1000, one vCPU, 512 MiB RAM, a new dedicated
-isolated sensitive cell, and no added Linux capabilities, host publication,
-volumes, environment, commands, secrets, host sockets or devices.
+isolated sensitive cell, and no added Linux capabilities, default host
+publication, managed named-volume claims, environment overrides, command
+overrides, secrets, host sockets or devices. This is not a guarantee of
+a volume-free or stateless container: Docker Hub tag metadata does not
+inspect the OCI image's `Config.Volumes`. The current Podman default can
+create anonymous volumes for image-declared `VOLUME` paths. Those are not
+registered as IronCell managed named volumes; this catalog does not
+guarantee their data retention, ownership model, or backup/recovery.
+Treat application data as unprotected until separately reviewed and
+independently backed up.
 
 An Operator or Admin may explicitly preview a fresh install using the
 five-minute ticket returned by their own resolved tag. For example, the
@@ -90,8 +98,8 @@ with "publish_acknowledged":true. Review the actual app first: the
 service could expose unauthenticated setup or sensitive data. Use a
 trusted private network; the catalog does not configure app
 authentication or TLS. No port is published by default. An application
-requiring different resources, credentials, command arguments, volumes
-or capabilities must use a separate explicitly reviewed manual flow.
+requiring different resources, credentials, command arguments, managed
+named volumes or capabilities must use a separate explicitly reviewed manual flow.
 
 Review the returned single-entry registered-state plan and confirm the
 deployment separately. POST /v1/catalog/public/apply accepts the

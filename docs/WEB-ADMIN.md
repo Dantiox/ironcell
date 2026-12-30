@@ -223,8 +223,14 @@ metadata request was interrupted. New requests are not sent automatically.
 The separate **Установка непроверенного публичного образа** form
 requires a recent actor-bound resolver ticket (five-minute lifetime) and
 unique instance name. The node builds the fixed sensitive isolated
-workload (1 vCPU / 512 MiB) with no added capabilities, volumes, env,
-secrets or commands. UID/GID 1000:1000 is the default, with no automatic
+workload (1 vCPU / 512 MiB) with no added capabilities, managed
+named-volume claims, environment or command overrides, or secrets.
+Docker Hub metadata does not inspect the image's `Config.Volumes`;
+Podman can create anonymous volumes for image-declared `VOLUME`
+paths by default. These are not IronCell-managed named volumes, and
+the catalog does not guarantee their retention or backup/recovery.
+Do not assume the workload is stateless or its data is protected.
+UID/GID 1000:1000 is the default, with no automatic
 root or privilege fallback if the image cannot start. Preserving the
 OCI image's USER requires deliberately selecting and acknowledging that
 mode; it may be UID 0 inside the container. A single TCP publication is

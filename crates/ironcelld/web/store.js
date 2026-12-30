@@ -602,9 +602,10 @@
         const installStatus = el("p", { id: "public-install-status", role: "status", "aria-live": "polite",
             "data-state": "idle", className: "muted" }, "Сначала явно разрешите тег в точный digest.");
         const installOutput = el("div", { id: "public-install-review-output", className: "store-review stack", "aria-live": "polite" });
+        const anonymousVolumeNotice = "Управляемые именованные тома не запрашиваются. OCI-образ может объявлять VOLUME, а Podman — создавать анонимные тома. Каталог не проверяет эти объявления, не управляет такими данными и не гарантирует их сохранность или резервное копирование.";
         const installForm = el("form", { id: "public-install-form", className: "stack", autocomplete: "off" },
             el("h3", {}, "Отдельная установка непроверенного публичного образа"),
-            el("p", { className: "error" }, "Только новая изолированная microVM: 1 vCPU, 512 МиБ, чувствительная нагрузка. Без дополнительных capabilities, томов, секретов, env и произвольных команд. Запуск с 1000:1000 может не поддерживаться образом; автоматического повышения прав нет. Установка доступна оператору или администратору после проверки точного плана."),
+            el("p", { className: "error" }, "Только новая изолированная microVM: 1 vCPU, 512 МиБ, чувствительная нагрузка. Без дополнительных capabilities, секретов, env и произвольных команд. " + anonymousVolumeNotice + " Запуск с 1000:1000 может не поддерживаться образом; автоматического повышения прав нет. Установка доступна оператору или администратору после проверки точного плана."),
             el("div", { className: "form-grid" },
                 field("Имя нового экземпляра", installName, "1–48 строчных латинских букв, цифр или дефисов."),
                 field("Пользователь OCI", userMode),
@@ -681,7 +682,7 @@
                     "1000:1000 (без root)" : "USER образа, может быть UID 0")),
                 el("div", {}, el("dt", {}, "Публикация порта"), el("dd", {}, body.port ?
                     body.port.host_port + ":" + body.port.container_port + "/tcp" : "Нет (не опубликован)")),
-                el("div", {}, el("dt", {}, "Полномочия и данные"), el("dd", {}, "Без дополнительных capabilities, томов, env и секретов")));
+                el("div", {}, el("dt", {}, "Полномочия и данные"), el("dd", {}, "Без дополнительных capabilities, env и секретов. " + anonymousVolumeNotice)));
         }
         function discardInstallPermit() {
             // Copyable digest metadata remains, but another installation
@@ -909,7 +910,7 @@
                     (body.user_mode === "non_root_default" ? "Пользователь 1000:1000; запуск может быть несовместим." :
                     "Выбран USER образа: он может иметь UID 0 внутри контейнера.") +
                     "\nПубликация: " + (body.port ? body.port.host_port + ":" + body.port.container_port + "/tcp; доступ ограничиваете вы." : "нет.") +
-                    "\nБез дополнительных capabilities, томов, env, секретов и произвольных команд. Подпись, безопасность и готовность приложения не проверены. Установка будет только по точному проверенному плану; автоматического повтора или повышения прав нет.");
+                    "\nБез дополнительных capabilities, env, секретов и произвольных команд. " + anonymousVolumeNotice + " Подпись, безопасность и готовность приложения не проверены. Установка будет только по точному проверенному плану; автоматического повтора или повышения прав нет.");
                 if (!sameInstall(captured, local, snapshot)) return;
                 if (!accepted) {
                     setStatus(installStatus, "ready", "Установка отменена. Ничего не отправлено.");

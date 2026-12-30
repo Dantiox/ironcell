@@ -1,0 +1,373 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Static local catalog. No registry calls, external assets, arbitrary image,
+// command, secret, device or volume input. The node remains authoritative.
+(() => {
+    "use strict";
+    const IC = window.IC;
+    const { el, api, view } = IC;
+    const slug = value => typeof value === "string" && /^[a-z0-9][a-z0-9-]{0,47}$/.test(value) && !/[\r\n]/.test(value);
+    const whole = (value, min, max) => Number.isSafeInteger(value) && value >= min && value <= max;
+
+    // Upstream documented image references/HTTP ports; compatibility is not
+    // asserted until actual guest deployment. Tags remain mutable.
+    // https://github.com/nginx/docker-nginx-unprivileged
+    // https://github.com/CorentinTh/it-tools/blob/main/Dockerfile
+    // https://github.com/jgraph/docker-drawio
+    // https://github.com/traefik/whoami
+    // https://github.com/openspeedtest/Docker-Image
+    // https://github.com/gchq/CyberChef
+    const catalog = [
+        {
+            id: "nginx", name: "NGINX", category: "Веб-сервер", mark: "N",
+            image: "docker.io/nginx/nginx-unprivileged:stable-alpine", port: 8080, hostPort: 8080,
+            cpu: 1, memory: 128, caps: [],
+            description: "Непривилегированный NGINX с демонстрационной страницей. Проверка веб-доступа и основа для экспериментов.",
+            note: "Загрузка собственного сайта и подключение конфигурации с хоста в этом шаблоне не предусмотрены.",
+        },
+        {
+            id: "it-tools", name: "IT-Tools", category: "Инструменты", mark: "IT",
+            image: "docker.io/corentinth/it-tools:latest", port: 80, hostPort: 8081,
+            cpu: 1, memory: 128, caps: ["CHOWN", "SETUID", "SETGID"],
+            description: "Набор браузерных конвертеров, кодировок, форматирования и утилит для разработчика.",
+            note: "Образ использует обычный NGINX; указанные ограниченные capabilities нужны его рабочим процессам. Не вводите секреты в неподтверждённое приложение.",
+        },
+        {
+            id: "drawio", name: "draw.io", category: "Диаграммы", mark: "↗",
+            image: "docker.io/jgraph/drawio:latest", port: 8080, hostPort: 8082,
+            cpu: 2, memory: 1024, caps: [],
+            description: "Редактор схем, архитектуры, блок-схем и сетевых диаграмм в браузере.",
+            note: "Сохраняйте документы отдельно на своём устройстве. Серверное хранилище, облачные интеграции и TLS приложения не настраиваются.",
+        },
+        {
+            id: "whoami", name: "Traefik whoami", category: "Диагностика", mark: "?",
+            image: "ghcr.io/traefik/whoami:v1.11", port: 80, hostPort: 8083,
+            cpu: 1, memory: 64, caps: [],
+            description: "Лёгкий HTTP-ответчик для проверки маршрутизации и доступности.",
+            note: "Отражает данные HTTP-запроса, включая заголовки: только для закрытой лабораторной сети, не отправляйте токены и пароли.",
+        },
+        {
+            id: "openspeedtest", name: "OpenSpeedTest", category: "Сеть", mark: "↔",
+            image: "docker.io/openspeedtest/latest:latest", port: 3000, hostPort: 3000,
+            cpu: 1, memory: 256, caps: [],
+            description: "Тест скорости между браузером и локальным узлом. Измеряет путь до приложения, не скорость провайдера.",
+            note: "Публикуется только HTTP-порт. Внешняя выдача сертификатов и дополнительные порты не настраиваются. Тест потребляет сетевые ресурсы.",
+        },
+        {
+            id: "cyberchef", name: "CyberChef", category: "Инструменты", mark: "C",
+            image: "ghcr.io/gchq/cyberchef:latest", port: 8080, hostPort: 8084,
+            cpu: 1, memory: 128, caps: [],
+            description: "Инструменты обработки текста, кодировок, хешей и преобразований в браузере.",
+            note: "Не используйте неподтверждённый образ для чувствительных данных или как гарантию криптографической защиты.",
+        },
+    ].map(template => Object.freeze({ ...template, caps: Object.freeze(template.caps) }));
+
+    const actionLabels = Object.freeze({
+        create: "Создание", match: "Совпадение", conflict: "Конфликт", unknown: "Неизвестно",
+    });
+
+    function badge(text) { return el("span", { className: "badge" }, text); }
+    function field(label, control, hint) {
+        return el("label", {}, el("span", {}, label), control,
+            hint ? el("small", { className: "muted" }, hint) : null);
+    }
+    function num(id, value, min, max) {
+        const input = el("input", { id, name: id, type: "number", min: String(min), max: String(max), step: "1", required: true });
+        input.value = String(value);
+        return input;
+    }
+    function errorMessage(error) {
+        // Never show raw server/process errors; may include runtime details.
+        if (error?.status === 403) return "Недостаточно прав: требуется оператор или администратор.";
+        if (error?.status === 401) return "Необходима повторная авторизация.";
+        if ([400, 409, 413, 422].includes(error?.status)) return "Узел отклонил параметры или обнаружил конфликт. Проверьте конфигурацию и состояние узла.";
+        if ([404, 405].includes(error?.status)) return "Эта операция не поддерживается данной версией IronCell.";
+        if (error?.status === 429) return "Слишком много запросов. Повторите позже.";
+        return "Операция недоступна или её результат не подтверждён. Проверьте состояние узла и список контейнеров перед повторением.";
+    }
+
+    function requestedPorts(body) {
+        if (!body.ports.length) return "Нет (не опубликован)";
+        const p = body.ports[0];
+        return p.host_port + ":" + p.container_port + "/" + p.protocol;
+    }
+
+    function reviewSummary(body) {
+        return el("dl", { className: "store-template-meta" },
+            el("div", {}, el("dt", {}, "Имя"), el("dd", {}, body.name)),
+            el("div", {}, el("dt", {}, "Образ"), el("dd", {}, el("code", {}, body.image))),
+            el("div", {}, el("dt", {}, "Размещение"), el("dd", {}, "Изолированная microVM")),
+            el("div", {}, el("dt", {}, "Запрос ресурсов"), el("dd", {}, body.vcpus + " vCPU · " + body.memory_mib + " МиБ")),
+            el("div", {}, el("dt", {}, "Публикация порта"), el("dd", {}, requestedPorts(body))),
+            el("div", {}, el("dt", {}, "Доп. capabilities"), el("dd", {}, body.cap_add.join(", ") || "Нет")),
+            el("div", {}, el("dt", {}, "Данные"), el("dd", {}, "Без постоянных томов и подключений к хосту")));
+    }
+
+    function readPlan(result, body) {
+        if (!result || result.mode !== "live_registered_preview" || result.live_guest_checked !== false ||
+            typeof result.maintenance_enabled !== "boolean" || typeof result.persistence_healthy !== "boolean" ||
+            !Array.isArray(result.entries) || result.entries.length !== 1) return null;
+        const entry = result.entries[0];
+        if (!entry || entry.entry !== 1 || entry.name !== body.name ||
+            !Object.hasOwn(actionLabels, entry.action) ||
+            typeof entry.reason !== "string" || !entry.reason || entry.reason.length > 512 ||
+            /[\u0000-\u001f\u007f]/.test(entry.reason) ||
+            !(entry.registered_cell === null || slug(entry.registered_cell)) ||
+            !(entry.pending_cell === null || slug(entry.pending_cell)) ||
+            !(entry.proposed_cell === null || slug(entry.proposed_cell)) ||
+            !(entry.creates_cell === null || typeof entry.creates_cell === "boolean")) return null;
+        return {
+            entry, maintenance: result.maintenance_enabled, persistence: result.persistence_healthy,
+            allowed: entry.action === "create" && entry.registered_cell === null && entry.pending_cell === null &&
+                slug(entry.proposed_cell) && typeof entry.creates_cell === "boolean" &&
+                !result.maintenance_enabled && result.persistence_healthy,
+        };
+    }
+
+    function templateForm(template, setCatalogBusy, isLive) {
+        const name = el("input", {
+            id: "store-instance-name", name: "name", type: "text", required: true,
+            maxlength: "48", autocomplete: "off", spellcheck: "false",
+            pattern: "[a-z0-9](?:[a-z0-9]|-){0,47}",
+        });
+        name.value = template.id;
+        const cpu = num("store-vcpus", template.cpu, 1, 64);
+        const memory = num("store-memory", template.memory, 16, 1048576);
+        const publish = el("input", { id: "store-publish", name: "publish", type: "checkbox" });
+        publish.checked = false;
+        const hostPort = num("store-host-port", template.hostPort, 1, 65535);
+        hostPort.disabled = true;
+        const review = el("button", { className: "btn primary", type: "submit", "data-action": "review-template" }, "Проверить и подготовить");
+        const deploy = el("button", { className: "btn", type: "button", "data-action": "deploy-template", disabled: true }, "Развернуть приложение");
+        const status = el("p", { id: "store-status", role: "status", "aria-live": "polite", className: "muted" },
+            "Проверьте параметры. Развёртывание начнётся только после отдельного подтверждения.");
+        const output = el("div", { id: "store-review", className: "store-review stack", "aria-live": "polite" });
+        const form = el("form", { id: "store-deploy-form", className: "stack", autocomplete: "off", "data-state": "idle" },
+            el("div", { className: "form-grid" },
+                field("Имя экземпляра", name, "1–48 строчных латинских букв, цифр или дефисов."),
+                field("vCPU", cpu, "Запрос приложения, не полный размер microVM."),
+                field("Память приложения (МиБ)", memory, "Логический запрос; реальные требования образа могут быть выше."),
+                field("Порт узла (TCP)", hostPort, "Порт контейнера: " + template.port)),
+            field("Публиковать HTTP-порт на узле", publish, "По умолчанию выключено. При публикации ограничьте доступ доверенной сетью; HTTPS и авторизация приложения не настраиваются."),
+            el("p", { className: "muted" }, template.note),
+            el("div", { className: "toolbar" }, review, deploy),
+            status, output);
+
+        let generation = 0;
+        let busy = false;
+        let candidate = null;
+        let denied = false;
+        const live = () => form.isConnected && isLive();
+
+        function readInputs() {
+            if (!slug(name.value)) throw new Error("Укажите допустимое имя экземпляра.");
+            const vcpus = cpu.valueAsNumber, memoryMib = memory.valueAsNumber;
+            if (!whole(vcpus, 1, 64) || !whole(memoryMib, 16, 1048576)) throw new Error("Укажите допустимые целые значения vCPU и памяти.");
+            let ports = [];
+            if (publish.checked) {
+                const port = hostPort.valueAsNumber;
+                if (!whole(port, 1, 65535) || port === 9443 || port === 9444) {
+                    throw new Error("Укажите допустимый TCP-порт, отличный от стандартных портов IronCell.");
+                }
+                ports = [{ host_port: port, container_port: template.port, protocol: "tcp" }];
+            }
+            return {
+                name: name.value, image: template.image, placement: "isolated",
+                vcpus, memory_mib: memoryMib, ports, cap_add: [...template.caps],
+            };
+        }
+
+        function state(value, message) {
+            form.dataset.state = value;
+            status.textContent = message;
+        }
+        function validate() {
+            try {
+                readInputs();
+                review.disabled = busy || denied;
+                return true;
+            } catch (error) {
+                review.disabled = true;
+                if (!busy && !denied) state("idle", error.message);
+                return false;
+            }
+        }
+        function setBusy(value) {
+            busy = value;
+            [name, cpu, memory, publish].forEach(input => { input.disabled = value; });
+            hostPort.disabled = value || !publish.checked;
+            setCatalogBusy(value);
+            if (value) {
+                form.setAttribute("aria-busy", "true");
+                review.disabled = true;
+                deploy.disabled = true;
+            } else {
+                form.removeAttribute("aria-busy");
+                validate();
+                deploy.disabled = candidate === null || denied;
+            }
+        }
+        function changed() {
+            generation++;
+            candidate = null;
+            deploy.disabled = true;
+            output.replaceChildren();
+            hostPort.disabled = busy || !publish.checked;
+            if (denied) {
+                state("denied", "Недостаточно прав: требуется оператор или администратор.");
+            } else {
+                state("idle", "Параметры изменены. Повторите проверку перед развёртыванием.");
+            }
+            validate();
+        }
+        for (const control of [name, cpu, memory, publish, hostPort]) {
+            control.addEventListener("input", changed);
+            control.addEventListener("change", changed);
+        }
+
+        form.addEventListener("submit", async event => {
+            event.preventDefault();
+            if (busy || denied || review.disabled) return;
+            let body;
+            try { body = readInputs(); }
+            catch (_) { changed(); return; }
+            const captured = ++generation;
+            candidate = null;
+            output.replaceChildren(reviewSummary(body));
+            setBusy(true);
+            state("checking", "Проверяем зарегистрированное состояние и логические лимиты узла…");
+            try {
+                const result = await api("/v1/containers/plan", {
+                    method: "POST", body: { containers: [body] }, responseLimit: 256 * 1024,
+                });
+                if (!live() || captured !== generation) return;
+                const plan = readPlan(result, body);
+                if (!plan) throw new Error("invalid plan response");
+                const { entry } = plan;
+                const notices = [];
+                if (plan.maintenance) notices.push("Включён режим обслуживания.");
+                if (!plan.persistence) notices.push("Хранилище состояния недоступно.");
+                output.append(
+                    el("p", {}, badge(actionLabels[entry.action])),
+                    el("p", { className: "muted" }, entry.reason),
+                    el("p", {}, "Предполагаемая ячейка: " + (entry.proposed_cell || "неизвестно") +
+                        (entry.creates_cell === true ? " (новая)" : entry.creates_cell === false ? " (существующая)" : "")),
+                    notices.length ? el("p", { className: "error", role: "alert" }, notices.join(" ")) : null,
+                    el("p", { className: "muted" }, "Это предварительная проверка по зарегистрированным данным. Доступность образа, гостя, реального порта и физические ресурсы не проверялись. Резервирования нет."));
+                if (plan.allowed) {
+                    candidate = { body, generation: captured };
+                    state("ready", "План допускает создание. Перепроверьте параметры и отдельно подтвердите развёртывание.");
+                } else {
+                    state("blocked", "План не допускает новое развёртывание. Существующие экземпляры не изменяются магазином.");
+                }
+            } catch (error) {
+                if (!live() || captured !== generation || error?.name === "AbortError") return;
+                output.replaceChildren(reviewSummary(body));
+                denied = error?.status === 403;
+                state(denied ? "denied" : "failed", errorMessage(error));
+            } finally {
+                if (live()) setBusy(false);
+            }
+        });
+
+        deploy.addEventListener("click", async () => {
+            if (busy || denied || deploy.disabled || !candidate) return;
+            const selected = candidate;
+            const body = selected.body;
+            // Direct DOM edits or a changed reviewed form must never apply a
+            // different request from the one explicitly previewed.
+            try {
+                if (selected.generation !== generation || JSON.stringify(readInputs()) !== JSON.stringify(body)) {
+                    changed(); return;
+                }
+            } catch (_) { changed(); return; }
+            setBusy(true);
+            state("confirming", "Ожидаем явного подтверждения.");
+            try {
+                const accepted = await IC.confirm(
+                    "Развернуть " + template.name + " как " + body.name + "?\n" +
+                    body.image + "\nИзолированная microVM, " + body.vcpus + " vCPU, " + body.memory_mib + " МиБ.\n" +
+                    "Публикация: " + requestedPorts(body) + ".\n" +
+                    "Образ не проверен IronCell, тег может измениться. Постоянные тома не поддерживаются.");
+                if (!live()) return;
+                if (!accepted) {
+                    state("ready", "Развёртывание отменено. Ничего не отправлено.");
+                    return;
+                }
+                if (!candidate || selected.generation !== generation ||
+                    JSON.stringify(readInputs()) !== JSON.stringify(body)) { changed(); return; }
+                candidate = null; // No blind retry after an ambiguous response.
+                state("deploying", "Запрос отправляется узлу. Загрузка образа и запуск могут занять время…");
+                const result = await api("/v1/containers", { method: "POST", body, responseLimit: 256 * 1024 });
+                if (!live() || selected.generation !== generation) return;
+                if (!result || result.name !== body.name || !slug(result.cell_name)) {
+                    throw new Error("invalid deployment response");
+                }
+                const confirmed = result.state === "running" && !result.last_error;
+                state(confirmed ? "complete" : "failed", confirmed ?
+                    "Узел подтвердил запуск контейнера. Доступность приложения по сети не проверена." :
+                    "Контейнер зарегистрирован, но состояние запуска или публикации не подтверждено. Проверьте список контейнеров.");
+                output.replaceChildren(reviewSummary(body),
+                    el("p", {}, "Ячейка: " + result.cell_name),
+                    el("p", { className: "muted" }, body.ports.length ?
+                        "Порт запрошен. Проверьте активное правило в разделе портов; не открывайте приложение в Интернет без настройки безопасности." :
+                        "Публикация порта не запрашивалась."));
+            } catch (error) {
+                if (!live() || selected.generation !== generation || error?.name === "AbortError") return;
+                candidate = null;
+                denied = error?.status === 403;
+                state(denied ? "denied" : "failed", errorMessage(error));
+            } finally {
+                if (live()) setBusy(false);
+            }
+        });
+        validate();
+        return form;
+    }
+
+    view("store", "Магазин приложений", "Подборка простых приложений для домашней лаборатории с проверкой и явным развёртыванием.", async container => {
+        const list = el("div", { id: "store-catalog", className: "store-catalog" });
+        const panel = el("section", { id: "store-config", className: "card stack" },
+            el("h2", {}, "Настройка приложения"),
+            el("p", { className: "muted" }, "Выберите шаблон в каталоге."));
+        let selected = null;
+        let busy = false;
+        const choices = [];
+        function setBusy(value) {
+            busy = value;
+            choices.forEach(button => { button.disabled = value; });
+        }
+        for (const template of catalog) {
+            const select = el("button", {
+                className: "btn", type: "button", "data-action": "select-template",
+                "data-template": template.id, "aria-pressed": "false",
+            }, "Настроить");
+            choices.push(select);
+            select.addEventListener("click", () => {
+                if (busy || !panel.isConnected) return;
+                const token = {};
+                selected = token;
+                for (const choice of choices) choice.setAttribute("aria-pressed", String(choice === select));
+                panel.replaceChildren(el("h2", {}, "Настройка: " + template.name),
+                    el("p", { className: "muted" }, template.description),
+                    el("code", {}, template.image),
+                    templateForm(template, setBusy, () => selected === token));
+            });
+            list.append(el("article", { className: "card stack store-card", "data-template": template.id },
+                el("div", { className: "toolbar" },
+                    el("span", { className: "store-template-mark", "aria-hidden": "true" }, template.mark),
+                    badge(template.category)),
+                el("h2", {}, template.name),
+                el("p", {}, template.description),
+                el("code", {}, template.image),
+                el("p", { className: "muted" }, template.cpu + " vCPU · " + template.memory + " МиБ · TCP " + template.port),
+                select));
+        }
+        container.append(el("section", { className: "card stack" },
+            el("h2", {}, "Локальный каталог шаблонов"),
+            el("p", {}, "Шаблоны со стандартными образами и параметрами из документации проектов. IronCell не проверяет их подписи, происхождение и уязвимости; теги могут измениться. Совместимость с конкретной версией гостя не гарантируется: эти образы не проверены на вашем узле."),
+            el("p", { id: "store-persistence-notice", className: "muted" },
+                "Постоянные тома, произвольные подключения к хосту, устройства и сокеты не поддерживаются. Для важных данных храните отдельную резервную копию. Каталог ничего не загружает и не запускает при просмотре."),
+            el("p", { className: "muted" }, "Все приложения запрашивают изолированную microVM. Для проверки и запуска нужны права оператора или администратора. Без публикации порт не открывается на узле.")),
+            list, panel);
+    });
+})();

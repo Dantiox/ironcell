@@ -162,6 +162,31 @@ def browser_smoke(browser, remote, admin_token, viewer_token, work):
 def exercise_panel(cdp, admin_token, viewer_token, downloads):
     # Stable selectors are part of the panel's acceptance contract and are
     # asserted against the actual bundled HTML/JavaScript served by the daemon.
+    screenshot_path = os.environ.get("IRONCELL_WEB_SCREENSHOT_DIR")
+    screenshot_dir = Path(screenshot_path) if screenshot_path else None
+    if screenshot_dir is not None:
+        assert screenshot_dir.is_dir() and not screenshot_dir.is_symlink(), "provide an existing screenshot directory"
+    captured = set()
+
+    def screenshot(name):
+        # Optional local visual acceptance evidence from this disposable
+        # fixture only. Never capture a filled credential field or the
+        # one-time token reveal; never overwrite caller files.
+        if screenshot_dir is None or name in captured:
+            return
+        assert name in {"login", "dashboard", "store"}
+        assert cdp.evaluate("!document.querySelector('#issued-token') && "
+                            "document.querySelector('#login-token')?.value === ''")
+        cdp.evaluate("document.fonts.ready.then(()=>true)")
+        payload = cdp.call("Page.captureScreenshot", format="png", captureBeyondViewport=False)["data"]
+        data = base64.b64decode(payload, validate=True)
+        assert data.startswith(b"\x89PNG\r\n\x1a\n") and len(data) <= 16 * 1024 * 1024
+        fd = os.open(screenshot_dir / (name + ".png"),
+                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+        captured.add(name)
+
     def exists(selector):
         return "!!document.querySelector(" + json.dumps(selector) + ")"
 
@@ -176,6 +201,9 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     def login(token):
         cdp.wait("document.readyState === 'complete' && typeof window.IC === 'object' && "
                  "document.querySelector('#login-screen')?.hidden === false", "sign-in initialized")
+        assert cdp.evaluate("document.documentElement.lang === 'ru'")
+        localized("#login-title", "Russian sign-in")
+        screenshot("login")
         cdp.evaluate("document.querySelector('#login-token').value = " + json.dumps(token))
         click("#login-submit")
         try:
@@ -194,7 +222,108 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
         cdp.wait("document.querySelector('#confirm-dialog')?.open === true", "confirmation")
         click("#confirm-accept")
 
+    # Observe the real authenticated fetches without mocking, changing, or
+    # capturing any bearer, request body, response body or query string.
+    # This proves the UI actually made (or did not make) a request, rather
+    # than mistaking a translated label for a successful RBAC check.
+    def observe_fetches():
+        cdp.evaluate("""(() => {
+            window.__smokeHttp = [];
+            const original = window.fetch.bind(window);
+            window.fetch = async (input, options) => {
+                const route = new URL(typeof input === 'string' ? input : input.url, location.href);
+                const entry = {method: (options?.method || input.method || 'GET').toUpperCase(),
+                               path: route.pathname, status: null};
+                window.__smokeHttp.push(entry);
+                const response = await original(input, options);
+                entry.status = response.status;
+                return response;
+            };
+        })()""")
+
+    def mark():
+        return cdp.evaluate("window.__smokeHttp.length")
+
+    def wait_http(start, method, path, status):
+        cdp.wait(f"window.__smokeHttp.slice({start}).some(r=>r.method==={json.dumps(method)} && "
+                 f"r.path==={json.dumps(path)} && r.status==={status})",
+                 f"{method} {path} returned {status}")
+
+    def writes_since(start):
+        return cdp.evaluate(f"window.__smokeHttp.slice({start}).filter(r=>r.method!=='GET' && r.method!=='HEAD')")
+
+    def localized(selector, description):
+        cdp.wait("(/[А-Яа-яЁё]/u).test(document.querySelector(" + json.dumps(selector) + ")?.innerText || '')",
+                 description)
+
+    def store_inventory():
+        return cdp.evaluate("""Promise.all([IC.api('/v1/cells'), IC.api('/v1/containers'),
+                                            IC.api('/v1/ports'), IC.api('/v1/metrics')]).then(([cells, containers, ports, metrics]) => ({
+            cells: cells.map(c => [c.name, c.state, c.vcpus, c.memory_mib, c.disk_gib]).sort(),
+            containers: containers.map(c => [c.name, c.state, c.cell_name]).sort(),
+            ports: ports.map(p => [p.host_port, p.container_port, p.active, p.cell_name, p.container_name]).sort(),
+            allocation: metrics.allocation,
+        }))""")
+
+    def exercise_store(viewer):
+        baseline = store_inventory()
+        start = mark()
+        navigate("store", "#store-catalog")
+        localized("#store-catalog", "Russian store catalogue")
+        if not viewer:
+            screenshot("store")
+        card = "[data-action='select-template'][data-template='nginx']"
+        click(card)
+        cdp.wait(exists("#store-deploy-form"), "selected catalog template")
+        assert cdp.evaluate("document.querySelector('#store-publish').checked === false")
+        localized("#store-persistence-notice", "persistent storage limitation")
+        notice = cdp.evaluate("document.querySelector('#store-persistence-notice').innerText.toLowerCase()")
+        assert any(word in notice for word in ("хранилищ", "данн", "том", "сохран")) and (
+            "не поддерж" in notice or "не сохраня" in notice or "временн" in notice), notice
+        assert cdp.evaluate("document.querySelector('[data-action=deploy-template]').disabled")
+        assert writes_since(start) == [], "store browse or template selection issued a mutation"
+        assert store_inventory() == baseline
+        cdp.evaluate("""(() => {
+            const field = document.querySelector('#store-instance-name');
+            field.value = 'web-store-preview';
+            field.dispatchEvent(new Event('input',{bubbles:true}));
+            field.dispatchEvent(new Event('change',{bubbles:true}));
+        })()""")
+        cdp.wait("!document.querySelector('[data-action=review-template]')?.disabled", "valid catalog instance")
+        start = mark()
+        click("[data-action=review-template]")
+        wait_http(start, "POST", "/v1/containers/plan", 403 if viewer else 200)
+        expected = "denied" if viewer else "ready"
+        cdp.wait(exists(f'#store-deploy-form[data-state="{expected}"]'), "store review settled")
+        localized("#store-status", "localized catalog review")
+        writes = writes_since(start)
+        assert len(writes) == 1 and writes[0]["path"] == "/v1/containers/plan", writes
+        assert store_inventory() == baseline, "catalog review changed inventory"
+        if viewer:
+            assert cdp.evaluate("document.querySelector('[data-action=deploy-template]').disabled")
+            assert not cdp.evaluate(exists('#store-deploy-form[data-state="ready"]'))
+        else:
+            cdp.wait("document.querySelector('#store-review')?.innerText.trim().length > 0 && "
+                     "!document.querySelector('[data-action=deploy-template]')?.disabled", "advisory reviewed deployment")
+            localized("#store-review", "localized catalog review result")
+            start = mark()
+            click("[data-action=deploy-template]")
+            cdp.wait("document.querySelector('#confirm-dialog')?.open === true", "explicit store deploy confirmation")
+            click("#confirm-cancel")
+            cdp.wait("document.querySelector('#confirm-dialog')?.open === false", "store deployment cancelled")
+            cdp.wait(exists('#store-deploy-form[data-state="ready"]'), "review preserved after cancellation")
+            assert writes_since(start) == [], "cancelled catalog deployment issued a mutation"
+            assert store_inventory() == baseline
+            cdp.call("Emulation.setDeviceMetricsOverride", width=390, height=844,
+                     deviceScaleFactor=1, mobile=True)
+            cdp.wait("document.documentElement.scrollWidth <= window.innerWidth + 2",
+                     "mobile store fits viewport")
+            cdp.call("Emulation.clearDeviceMetricsOverride")
+
     login(viewer_token)
+    assert cdp.evaluate("document.documentElement.lang === 'ru'")
+    localized('[data-view="dashboard"]', "localized dashboard navigation")
+    observe_fetches()
     navigate("metrics", "#metrics-allocation")
     cdp.wait(exists('[data-resource="cells"]'), "logical capacity rendered")
     cdp.wait(exists('#metrics-host [data-host-metric="memory_available_bytes"]'), "measured host telemetry rendered")
@@ -204,9 +333,9 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     cdp.wait(exists("[data-check-id]"), "node preflight checks rendered")
     assert cdp.evaluate("document.querySelector('#support-download').disabled")
     click("#support-prepare")
-    cdp.wait("!document.querySelector('#support-download')?.disabled && "
-             "document.querySelector('#support-status')?.textContent.includes('Report prepared')",
-             "redacted support report prepared")
+    cdp.wait(exists('#support-status[data-status="ready"]'), "redacted support report prepared")
+    assert not cdp.evaluate("document.querySelector('#support-download').disabled")
+    localized("#support-status", "localized support report status")
     cdp.evaluate("document.querySelector('#support-download').scrollIntoView({block:'center'})")
     position = cdp.evaluate("(()=>{const r=document.querySelector('#support-download').getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2]})()")
     assert cdp.evaluate(f"document.elementFromPoint({position[0]},{position[1]})?.id === 'support-download'")
@@ -229,24 +358,32 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
                                       "persistence_healthy", "maintenance_enabled", "host"}
     assert len(report["diagnostics"]["checks"]) == 16
     assert all(set(check) == {"id", "status"} for check in report["diagnostics"]["checks"])
+    start = mark()
     navigate("credentials", "#view-content")
-    cdp.wait("document.querySelector('#view-content')?.innerText.includes('requires an administrator credential')",
-             "viewer denied credential administration")
+    wait_http(start, "GET", "/v1/auth/credentials", 403)
+    cdp.wait(exists('#view-content [data-status="denied"]'), "viewer denied credential administration")
+    localized('#view-content [data-status="denied"]', "localized credential denial")
+    assert not cdp.evaluate(exists("#credential-issue-form"))
+    start = mark()
     navigate("audit", "#audit-events")
-    cdp.wait("document.querySelector('#audit-summary')?.innerText.includes('requires an administrator credential')",
-             "viewer denied audit export")
+    wait_http(start, "GET", "/v1/audit/page", 403)
+    cdp.wait(exists('#audit-summary[data-status="denied"]'), "viewer denied audit export")
+    localized("#audit-summary", "localized audit denial")
     assert cdp.evaluate("document.querySelector('#audit-download').disabled && document.querySelector('#audit-older').disabled")
     navigate("maintenance", "#maintenance-toggle")
+    start = mark()
     click("#maintenance-toggle")
     accept()
-    cdp.wait("document.querySelector('#maintenance-toggle')?.innerText.includes('Enable maintenance') && "
+    wait_http(start, "POST", "/v1/maintenance", 403)
+    cdp.wait("document.querySelector('#maintenance-toggle')?.dataset.enabled === 'false' && "
              "!document.querySelector('#maintenance-toggle')?.disabled", "viewer mutation denied")
-    assert not cdp.evaluate("document.querySelector('#maintenance-panel').innerText.includes('Frozen')")
+    assert cdp.evaluate("IC.api('/v1/maintenance').then(m=>m.enabled===false)")
     navigate("cells", "#cell-create-form")
     cdp.evaluate("document.querySelector('#cell-create-form input[name=name]').value='web-denied'")
+    start = mark()
     click("#cell-create-form button[type=submit]")
-    cdp.wait("document.querySelector('#notifications')?.innerText.includes('Permission denied')",
-             "viewer denied cell creation")
+    wait_http(start, "POST", "/v1/cells", 403)
+    localized("#notifications", "localized cell permission denial")
     assert cdp.evaluate("IC.api('/v1/cells').then(cells=>!cells.some(cell=>cell.name==='web-denied'))")
     navigate("containers", "#stack-plan-form")
     preview = json.dumps({"containers": [{"name": "web-preview", "image": "docker.io/library/alpine:latest",
@@ -256,28 +393,42 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
                      json.dumps(value) + ";t.dispatchEvent(new Event('input',{bubbles:true}));})()")
     set_stack_manifest(preview)
     cdp.wait("!document.querySelector('[data-action=preview-stack-plan]')?.disabled", "valid stack plan input")
+    start = mark()
     click("[data-action=preview-stack-plan]")
-    cdp.wait("document.querySelector('#stack-plan-status')?.textContent.includes('Permission denied')",
-             "viewer denied stack plan")
+    wait_http(start, "POST", "/v1/containers/plan", 403)
+    cdp.wait(exists('#stack-plan-status[data-status="denied"]') + " && "
+             "!document.querySelector('#stack-plan-form')?.hasAttribute('aria-busy')", "viewer denied stack plan")
+    localized("#stack-plan-status", "localized stack plan denial")
     assert cdp.evaluate("document.querySelector('[data-action=preview-stack-plan]').disabled")
     assert cdp.evaluate("document.querySelector('#stack-plan-result').textContent === ''")
+    exercise_store(viewer=True)
     click("#logout")
     login(admin_token)
     cdp.wait(exists("#status-node"), "dashboard data")
+    screenshot("dashboard")
     cdp.call("Emulation.setDeviceMetricsOverride", width=390, height=844,
              deviceScaleFactor=1, mobile=True)
     cdp.wait("document.documentElement.scrollWidth <= window.innerWidth + 2",
              "mobile dashboard fits viewport")
     cdp.call("Emulation.clearDeviceMetricsOverride")
     navigate("maintenance", "#maintenance-toggle")
+    start = mark()
     click("#maintenance-toggle")
     accept()
-    cdp.wait("document.querySelector('#maintenance-toggle')?.innerText.includes('Disable maintenance')",
+    wait_http(start, "POST", "/v1/maintenance", 200)
+    cdp.wait("document.querySelector('#maintenance-toggle')?.dataset.enabled === 'true' && "
+             "(/[А-Яа-яЁё]/u).test(document.querySelector('#maintenance-toggle').innerText)",
              "admin maintenance enabled")
+    assert cdp.evaluate("IC.api('/v1/maintenance').then(m=>m.enabled===true)")
+    start = mark()
     click("#maintenance-toggle")
     accept()
-    cdp.wait("document.querySelector('#maintenance-toggle')?.innerText.includes('Enable maintenance')",
+    wait_http(start, "POST", "/v1/maintenance", 200)
+    cdp.wait("document.querySelector('#maintenance-toggle')?.dataset.enabled === 'false' && "
+             "(/[А-Яа-яЁё]/u).test(document.querySelector('#maintenance-toggle').innerText)",
              "admin maintenance disabled")
+    assert cdp.evaluate("IC.api('/v1/maintenance').then(m=>m.enabled===false)")
+    exercise_store(viewer=False)
 
     # Actual UI routes and real API response rendering, without starting a
     # VMM: this smoke intentionally lacks guest assets. KVM exercises VMMs.
@@ -290,18 +441,24 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     inventory = cdp.evaluate("Promise.all([IC.api('/v1/cells'),IC.api('/v1/containers')]).then(x=>x.map(v=>v.map(r=>r.name).sort()))")
     set_stack_manifest(preview)
     cdp.wait("!document.querySelector('[data-action=preview-stack-plan]')?.disabled", "stack preview ready")
+    start = mark()
     click("[data-action=preview-stack-plan]")
-    cdp.wait("document.querySelector('#stack-plan-status')?.textContent === 'Preview complete.'",
+    wait_http(start, "POST", "/v1/containers/plan", 200)
+    cdp.wait(exists('#stack-plan-status[data-status="complete"]') + " && "
+             "document.querySelector('#stack-plan-result')?.innerText.includes('web-preview')",
              "live registered preview complete")
+    localized("#stack-plan-result", "localized stack preview output")
     result = cdp.evaluate("document.querySelector('#stack-plan-result').innerText")
-    assert "web-preview" in result and "create" in result and "SMOKE_SECRET_" not in result
-    assert "No resources were reserved or deployed" in result
+    assert "web-preview" in result and "SMOKE_SECRET_" not in result
+    assert len(writes_since(start)) == 1 and writes_since(start)[0]["path"] == "/v1/containers/plan"
     assert inventory == cdp.evaluate("Promise.all([IC.api('/v1/cells'),IC.api('/v1/containers')]).then(x=>x.map(v=>v.map(r=>r.name).sort()))")
     set_stack_manifest(json.dumps({"containers": [{"name": "duplicate", "image": "alpine"},
                                                   {"name": "duplicate", "image": "alpine"}]}))
     assert cdp.evaluate("document.querySelector('[data-action=preview-stack-plan]').disabled")
     assert cdp.evaluate("document.querySelector('#stack-plan-result').textContent === ''")
-    assert cdp.evaluate("document.querySelector('#stack-plan-status').innerText.toLowerCase().includes('duplicate')")
+    cdp.wait(exists('#stack-plan-status[data-status="invalid"][data-error="duplicate"]'),
+             "duplicate manifest validation")
+    localized("#stack-plan-status", "localized duplicate manifest validation")
     click("[data-action=clear-stack-plan]")
     assert cdp.evaluate("document.querySelector('#stack-plan-manifest').value === ''")
     navigate("ports", "#view-content")
@@ -338,24 +495,22 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     cdp.wait("!Array.from(document.querySelectorAll('#credential-list-body tr')).some("
              "r=>r.innerText.includes('browser-test'))", "credential revoked")
     navigate("audit", "#audit-events")
-    cdp.wait("document.querySelector('#audit-summary')?.textContent.startsWith('Page 1:')",
-             "first authenticated audit page")
+    cdp.wait(exists('#audit-summary[data-status="ready"][data-page="1"]'), "first authenticated audit page")
+    localized("#audit-summary", "localized audit page")
     cdp.evaluate("document.querySelector('#audit-limit').value='10';"
                  "document.querySelector('#audit-limit').dispatchEvent(new Event('change'))")
-    cdp.wait("document.querySelector('#audit-summary')?.textContent.startsWith('Page 1:') && "
+    cdp.wait(exists('#audit-summary[data-status="ready"][data-page="1"][data-count="10"]') + " && "
              "document.querySelectorAll('#audit-events tr').length === 10 && "
              "!document.querySelector('#audit-older').disabled", "bounded page with older events")
     newest_ids = cdp.evaluate("Array.from(document.querySelectorAll('#audit-events tr')).map(r=>r.cells[4].textContent)")
     click("#audit-older")
-    cdp.wait("document.querySelector('#audit-summary')?.textContent.startsWith('Page 2:')",
-             "older authenticated page")
+    cdp.wait(exists('#audit-summary[data-status="ready"][data-page="2"]'), "older authenticated page")
     older_ids = cdp.evaluate("Array.from(document.querySelectorAll('#audit-events tr')).map(r=>r.cells[4].textContent)")
     assert newest_ids and older_ids and set(newest_ids).isdisjoint(older_ids), "audit pages overlap"
     # Filter only the visible page. Download intentionally includes all of it.
     cdp.evaluate("document.querySelector('#audit-search').value='never_match_8517035';"
                  "document.querySelector('#audit-search').dispatchEvent(new Event('input'))")
-    cdp.wait("document.querySelector('#audit-summary')?.textContent.includes('showing 0 of ')",
-             "page-local filter")
+    cdp.wait(exists('#audit-summary[data-status="ready"][data-filtered="0"]'), "page-local filter")
     # Chromium treats initiated downloads differently from script-generated
     # clicks; send a real DevTools pointer interaction for user activation.
     cdp.evaluate("document.querySelector('#audit-download').scrollIntoView({block:'center'})")
@@ -378,8 +533,7 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     assert 0 < len(envelope["events"]) <= 10
     assert [str(entry["request_id"]) for entry in envelope["events"]] == older_ids
     click("#audit-reload")
-    cdp.wait("document.querySelector('#audit-summary')?.textContent.startsWith('Page 1:')",
-             "return to newest page")
+    cdp.wait(exists('#audit-summary[data-status="ready"][data-page="1"]'), "return to newest page")
     assert cdp.evaluate("localStorage.length === 0 && sessionStorage.length === 0 && document.cookie === ''")
 
     # Reload must require fresh login rather than revive the credential.

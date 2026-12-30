@@ -33,6 +33,7 @@ const cell = (name, owner) => ({
 });
 function fixture() {
     const calls = [], views = new Map(), confirmations = [], notices = [], modalText = [];
+    let generation = 0, observation = null;
     const cells = [cell("plain-cell", undefined), cell("iso-owner", "owner"), cell("broken-cell", "UNSAFE_OWNER")];
     const records = [
         { name: "owner", image: "alpine", cell_name: "iso-owner", state: "running", vcpus: 1, memory_mib: 128,
@@ -46,12 +47,18 @@ function fixture() {
         confirm: async text => { modalText.push(text); return confirmations.shift() ?? true; },
         notify: (message, kind) => notices.push({message,kind}),
         refresh: async () => {},
+        captureScope: () => { const captured = generation; return () => captured === generation; },
         api: async (path, opts = {}) => {
             calls.push({path, opts});
             if (path === "/v1/maintenance") return {enabled:false,persistence_healthy:true};
             if (path === "/v1/cells") return cells;
             if (path === "/v1/containers" && opts.method !== "POST") return records;
             if (path === "/v1/containers" && opts.method === "POST") return {name:opts.body.name,state:"running",volumes:opts.body.volumes};
+            if (path === "/v1/containers/owner/volumes") {
+                if (typeof observation === "function") return observation();
+                if (observation instanceof Error) throw observation;
+                return observation;
+            }
             if (path === "/v1/containers/plan") return {
                 mode:"live_registered_preview",live_guest_checked:false,maintenance_enabled:false,
                 persistence_healthy:true,plan_digest:"a".repeat(64),
@@ -78,7 +85,8 @@ function fixture() {
         await views.get(id)(host);
         return host;
     }
-    return {window,render,calls,confirmations,notices,modalText};
+    return {window,render,calls,confirmations,notices,modalText,
+        setObservation: value => { observation = value; }, invalidateScope: () => { generation++; }};
 }
 const byId = (root,id) => nodes(root).find(item => item.id === id);
 const byName = (root,name) => nodes(root).find(item => item.attrs.name === name);
@@ -153,4 +161,75 @@ test("checked stack accepts exact validated volume manifest, blocks invalid clai
     assert.match(visible(byId(host,"stack-volume-warning")),/схему v2/);
     assert.match(f.modalText.at(-1),/откатом ОС через API блокируется/);
     assert.equal(byId(host,"stack-batch-status").attrs["data-state"],"result");
+});
+
+test("named-volume observation is explicit, bounded, redacted and strictly scoped", async () => {
+    const f = fixture(), host = await f.render("containers");
+    const requests = () => f.calls.filter(c=>c.path.endsWith("/volumes"));
+    const controls = nodes(host).filter(node=>node.attrs["data-action"]==="observe-volumes");
+    assert.equal(controls.length,1);
+    const control=controls[0];
+    const status=nodes(host).find(node=>node.attrs["data-volume-observation"]==="idle");
+    const valid={name:"owner",declared_claims:["data"],status:"verified_metadata",reason:"metadata_matches"};
+    assert.equal(requests().length,0);
+    f.setObservation(valid);
+    await control.trigger("click");
+    assert.equal(status.attrs["data-volume-observation"],"verified");
+    assert.match(visible(status),/на момент проверки/);
+    assert.deepEqual(requests()[0],{path:"/v1/containers/owner/volumes",opts:{method:"GET",responseLimit:4096}});
+    for (const [reason,text] of [["workload_not_running",/не работает/],
+        ["guest_capability_unavailable",/Версия гостевого агента/],
+        ["node_busy",/занят/], ["future_PRIVATE_REASON",/Узел не подтвердил/]]) {
+        f.setObservation({...valid,status:"unknown",reason:reason.toLowerCase()});
+        await control.trigger("click");
+        assert.equal(status.attrs["data-volume-observation"],"unknown");
+        assert.match(visible(status),text);
+        assert.ok(!visible(status).includes("private_reason"));
+    }
+    for (const invalid of [{...valid,mountpoint:"/PRIVATE_RAW"},
+        {...valid,reason:"/PRIVATE_RAW"}, {...valid,status:"unknown",reason:"metadata_matches"}]) {
+        f.setObservation(invalid); await control.trigger("click");
+        assert.equal(status.attrs["data-volume-observation"],"invalid-response");
+        assert.ok(!visible(status).includes("PRIVATE_RAW"));
+    }
+    for (const stale of [{...valid,name:"other"}, {...valid,declared_claims:["different"]},
+        {...valid,declared_claims:[],status:"not_declared",reason:"no_registered_claims"}]) {
+        f.setObservation(stale); await control.trigger("click");
+        assert.equal(status.attrs["data-volume-observation"],"stale");
+    }
+    for (const [code,state] of [[403,"denied"],[401,"denied"],[404,"unsupported"],[405,"unsupported"],[503,"unavailable"]]) {
+        f.setObservation(Object.assign(new Error("RAW_SECRET"),{status:code}));
+        await control.trigger("click");
+        assert.equal(status.attrs["data-volume-observation"],state);
+        assert.ok(!visible(status).includes("RAW_SECRET"));
+    }
+    let resolve;
+    f.setObservation(()=>new Promise(r=>{resolve=r;}));
+    const pending=control.trigger("click");
+    assert.equal(status.attrs["data-volume-observation"],"loading");
+    const count=requests().length;
+    await control.trigger("click");
+    assert.equal(requests().length,count);
+    // Token rotation, logout, view or refresh invalidate the shell guard
+    // even if the previous DOM has not yet been detached.
+    f.invalidateScope();
+    resolve(valid); await pending;
+    assert.equal(status.attrs["data-volume-observation"],"loading");
+    assert.ok(!visible(status).includes("на момент проверки"));
+    assert.equal(requests().length,count);
+    assert.ok(f.calls.every(c=>c.opts.method!=="POST"));
+});
+
+test("observation also rejects a detached row despite current shell scope", async () => {
+    const f=fixture(),host=await f.render("containers");
+    const control=nodes(host).find(node=>node.attrs["data-action"]==="observe-volumes");
+    const status=nodes(host).find(node=>node.attrs["data-volume-observation"]==="idle");
+    let resolve;
+    f.setObservation(()=>new Promise(r=>{resolve=r;}));
+    const pending=control.trigger("click");
+    control.isConnected=false;
+    resolve({name:"owner",declared_claims:["data"],status:"verified_metadata",reason:"metadata_matches"});
+    await pending;
+    assert.equal(status.attrs["data-volume-observation"],"loading");
+    assert.ok(!visible(status).includes("на момент проверки"));
 });

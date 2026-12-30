@@ -653,8 +653,15 @@
     endSession("", false);
   }
 
+  // A component may use this opaque guard to reject a completed API result
+  // if its view/session changed before the component's await continuation.
+  function captureScope() {
+    const session = sessionVersion, view = viewVersion, signal = scope.signal;
+    return () => signedIn && !signal.aborted && session === sessionVersion && view === viewVersion;
+  }
+
   window.IC = Object.freeze({
-    api, el, view, notify, confirm: confirmAction, refresh, format,
+    api, el, view, notify, confirm: confirmAction, refresh, format, captureScope,
     tokenPresent: () => signedIn && Boolean(token),
     setToken: value => {
       if (!signedIn || !validBearer(value)) throw new ApiError(0, "Недопустимый новый токен доступа.");

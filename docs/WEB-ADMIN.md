@@ -156,7 +156,14 @@ capability, namespace and admission policy; these are not arbitrary host
 paths or mount options. Both write flows warn about retention and schema
 compatibility before submission. The inventory shows declared claims and
 the cell's durable logical owner, not a live check of mounted data,
-volume sizes, ownership inside the guest or application health.
+volume sizes, ownership inside the guest or application health. Each workload with valid
+declared claims offers an explicit **Проверить метаданные томов** action
+(Operator/Admin). The read-only request verifies registered owner-labelled
+local volume and writable mount metadata at observation time only, not
+file contents, storage capacity, active mount namespaces, or application
+health. No automatic polling occurs. Unknown/denied/unsupported or changed
+registry states are shown explicitly; stale results from a replaced
+view or credential session are discarded. See [observation API](VOLUMES.md#read-only-observation-of-registered-workload-claims).
 
 Workload stop/delete and cell stop/start leave the retained guest disk and
 owner pin intact. The same logical workload and claim deployed into its

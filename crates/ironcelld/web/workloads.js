@@ -62,10 +62,86 @@
         try { return validateVolumeClaims(workload.volumes, "isolated"); }
         catch (_) { return null; }
     }
+    const volumeObservationReasons = Object.freeze({
+        node_busy: "Узел занят другой операцией.",
+        pending_deployment: "Развёртывание ожидает согласования.",
+        workload_not_running: "Нагрузка или микроВМ не работает.",
+        vmm_unverified: "Не подтверждён работающий процесс микроВМ.",
+        invalid_registry: "Сведения о владельце или реестре не подтверждены.",
+        persistence_unhealthy: "Постоянное хранилище реестра недоступно.",
+        guest_capability_unavailable: "Версия гостевого агента не поддерживает эту проверку.",
+        guest_unavailable: "Гостевой агент недоступен или не ответил в установленный срок.",
+        metadata_unverified: "Не удалось подтвердить соответствие всех заявленных томов.",
+    });
+    function observationReceipt(result, name, declared) {
+        const exactKeys = ["declared_claims", "name", "reason", "status"];
+        if (!result || typeof result !== "object" || Array.isArray(result) ||
+            Object.keys(result).sort().join(",") !== exactKeys.join(",") ||
+            typeof result.reason !== "string" || !/^[a-z0-9_]{1,96}$/.test(result.reason) ||
+            !Array.isArray(result.declared_claims) || result.declared_claims.length > 8 ||
+            result.declared_claims.some(claim => !volumeSlug(claim)) ||
+            new Set(result.declared_claims).size !== result.declared_claims.length) {
+            return ["invalid-response", "Не удалось подтвердить ответ узла."];
+        }
+        if (result.name !== name || result.declared_claims.length !== declared.length ||
+            !declared.every((claim, index) => result.declared_claims[index] === claim)) {
+            return ["stale", "Реестр изменился или не подтверждён. Обновите раздел перед повторной проверкой."];
+        }
+        if (result.status === "verified_metadata" && result.reason === "metadata_matches") {
+            return ["verified", "Метаданные всех заявленных томов соответствовали реестру на момент проверки."];
+        }
+        if (result.status === "unknown" && !["metadata_matches", "no_registered_claims"].includes(result.reason)) {
+            return ["unknown", "Неизвестно. " + (Object.hasOwn(volumeObservationReasons, result.reason)
+                ? volumeObservationReasons[result.reason] : "Узел не подтвердил метаданные.")];
+        }
+        return ["invalid-response", "Не удалось подтвердить ответ узла."];
+    }
     function volumeInventory(workload) {
         const values = declaredVolumes(workload);
-        return values === null ? "Некорректные данные реестра" : values.length ?
-            el("div", { className: "stack", "data-declared-volumes": String(values.length) }, ...values.map(value => el("code", {}, value))) : "—";
+        if (values === null) return "Некорректные данные реестра";
+        if (!values.length) return "—";
+        const declared = values.map(value => value.slice(0, value.indexOf(":")));
+        const inventory = el("div", { className: "stack", "data-declared-volumes": String(values.length) },
+            el("p", { className: "muted" }, "Заявки и пути внутри контейнера (реестр):"),
+            ...values.map(value => el("code", {}, value)));
+        if (!volumeSlug(workload.name)) return inventory;
+        // The shell scope guard includes credential replacement, logout,
+        // refresh and navigation; DOM detachment is a second independent gate.
+        const scopeCurrent = IC.captureScope();
+        const status = el("p", { className: "muted", role: "status", "aria-live": "polite",
+            "data-volume-observation": "idle" }, "Метаданные не проверялись.");
+        const control = el("button", { className: "btn", type: "button", "data-action": "observe-volumes",
+            title: "Требуются права оператора или администратора" }, "Проверить метаданные томов");
+        const current = () => scopeCurrent() && inventory.isConnected && status.isConnected && control.isConnected;
+        function setResult(state, message) {
+            status.setAttribute("data-volume-observation", state);
+            status.replaceChildren(message);
+        }
+        control.addEventListener("click", async () => {
+            if (control.disabled || !current()) return;
+            control.disabled = true;
+            control.setAttribute("aria-busy", "true");
+            setResult("loading", "Проверка метаданных…");
+            try {
+                const result = await api(containerPath(workload.name) + "/volumes", { method: "GET", responseLimit: 4096 });
+                if (current()) setResult(...observationReceipt(result, workload.name, declared));
+            } catch (error) {
+                if (!current() || error?.name === "AbortError") return;
+                if (error?.status === 403) setResult("denied", "Недостаточно прав. Требуется оператор или администратор.");
+                else if (error?.status === 401) setResult("denied", "Требуется заново авторизоваться.");
+                else if (error?.status === 404) setResult("unsupported", "Проверка отсутствует в этой версии API либо нагрузка уже удалена. Обновите раздел.");
+                else if (error?.status === 405 || error?.status === 501) setResult("unsupported", "Эта версия API не поддерживает проверку.");
+                else setResult("unavailable", "Не удалось получить подтверждение метаданных от узла.");
+            } finally {
+                if (current()) {
+                    control.disabled = false;
+                    control.removeAttribute("aria-busy");
+                }
+            }
+        });
+        inventory.append(control, status, el("p", { className: "muted" },
+            "Только метаданные Podman, не содержимое файлов, место на диске, активность монтирования или состояние приложения. Без изменений."));
+        return inventory;
     }
 
     function identifier(value, label) {
@@ -882,7 +958,7 @@
         ]);
         container.append(
             admissionPanel(p),
-            card("Реестр контейнеров", "Состояние нагрузки и заявленные тома из реестра, а не живая проверка Podman или содержимого тома. Журнал и остановка требуют прав оператора; удаление требует прав администратора и доступного гостя.",
+            card("Реестр контейнеров", "Состояние нагрузки и заявленные тома из реестра. Метаданные можно проверить явно для каждой нагрузки с заявками; автоматической проверки нет. Содержимое томов не проверяется. Проверка метаданных, журнал и остановка требуют прав оператора; удаление требует прав администратора и доступного гостя.",
                 table(["Имя", "Образ", "МикроВМ", "Состояние", "Зарезервированные vCPU", "Память", "Пробросы портов", "Заявленные тома", "Стек", "Причина размещения", "Действия"],
                     rows, "Нагрузки пока не развёрнуты.")),
             pendingPanel(cells, p),

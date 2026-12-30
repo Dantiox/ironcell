@@ -161,8 +161,15 @@ the read-only Podman inspection at eight seconds total, with an output
 limit of 64 KiB per command. The host request has separate bounded
 health and observation deadlines (2 + 10 seconds). Local external guest
 root actions and application activity are not controlled by these locks.
-The new endpoint is API-only; the current web inventory continues to
-show declared claims and the registered owner, not observed status.
+The web inventory shows declared claims/targets and the registered owner.
+For a workload with valid declared claims, an explicit **Проверить метаданные
+томов** action invokes this authenticated read-only endpoint (Operator/Admin).
+It does not poll automatically. A successful response is an observation at
+request time only, not a current guarantee. Changing the view or session
+discards an in-flight result; refresh before repeating if the registry differs.
+An older host returning 404 cannot be distinguished from deletion, so the UI
+reports both possibilities. No backend paths, free-form errors or unknown
+reason values are shown.
 
 ## Verification scope
 

@@ -7,6 +7,7 @@
 use anyhow::{bail, Context, Result};
 use ironcell_core::auth::normalize_fingerprint;
 use ironcell_core::credentials::{CredentialId, CredentialMetadata, IssueCredentialRequest, IssuedCredential};
+use ironcell_core::management::{MaintenanceStatus, MaintenanceRequest, SnapshotMetadata, SnapshotRestore};
 use ironcell_core::{
     AuditEvent, BatchDeployRequest, BatchDeployResponse, CellInfo, ContainerInfo,
     CreateCellRequest, DeployContainerRequest, GuestContainerSummary, GuestLogsResponse,
@@ -160,6 +161,31 @@ impl ApiClient {
 
     pub async fn revoke_credential(&self, id: CredentialId) -> Result<()> {
         self.request("DELETE", &format!("/v1/auth/credentials/{id}"), Option::<&()>::None).await
+    }
+
+    pub async fn maintenance_status(&self) -> Result<MaintenanceStatus> {
+        self.request("GET", "/v1/maintenance", Option::<&()>::None).await
+    }
+
+    pub async fn set_maintenance(&self, enabled: bool) -> Result<MaintenanceStatus> {
+        self.request("POST", "/v1/maintenance", Some(&MaintenanceRequest { enabled })).await
+    }
+
+    pub async fn list_snapshots(&self, cell: &str) -> Result<Vec<SnapshotMetadata>> {
+        ironcell_core::validate_cell_name(cell)?;
+        self.request("GET", &format!("/v1/cells/{cell}/snapshots"), Option::<&()>::None).await
+    }
+
+    pub async fn create_snapshot(&self, cell: &str, id: &str) -> Result<SnapshotMetadata> {
+        ironcell_core::validate_cell_name(cell)?;
+        ironcell_core::validate_cell_name(id)?;
+        self.request("POST", &format!("/v1/cells/{cell}/snapshots/{id}"), Option::<&()>::None).await
+    }
+
+    pub async fn restore_snapshot(&self, cell: &str, id: &str) -> Result<SnapshotRestore> {
+        ironcell_core::validate_cell_name(cell)?;
+        ironcell_core::validate_cell_name(id)?;
+        self.request("POST", &format!("/v1/cells/{cell}/snapshots/{id}/restore"), Option::<&()>::None).await
     }
 
     // Internal helpers for host daemon -> guest agent calls.

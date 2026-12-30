@@ -74,6 +74,16 @@ enum Cmd {
         #[arg(long, default_value_t = 30)]
         limit: usize,
     },
+    /// Inspect or change the node's durable maintenance admission freeze.
+    Maintenance {
+        #[command(subcommand)]
+        action: MaintenanceCmd,
+    },
+    /// Manage private, local, offline snapshots of stopped cells.
+    Snapshot {
+        #[command(subcommand)]
+        action: SnapshotCmd,
+    },
     /// Token management.
     Token {
         #[command(subcommand)]
@@ -138,6 +148,29 @@ enum ContainerCmd {
     Stop { name: String },
     Delete { name: String },
     Logs { name: String },
+}
+
+#[derive(Subcommand, Debug)]
+enum MaintenanceCmd {
+    Status,
+    Enable,
+    Disable,
+}
+
+#[derive(Subcommand, Debug)]
+enum SnapshotCmd {
+    /// List metadata for a cell's local snapshots.
+    List { cell: String },
+    /// Copy and verify a stopped cell's disk.
+    Create { cell: String, id: String },
+    /// Restore a verified snapshot to the same stopped cell; keep prior disk.
+    Restore {
+        cell: String,
+        id: String,
+        /// Explicitly confirm replacement of the current cell disk.
+        #[arg(long)]
+        confirm: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -397,6 +430,28 @@ async fn main() -> Result<()> {
                 );
             }
         }
+        Cmd::Maintenance { action } => {
+            let status = match action {
+                MaintenanceCmd::Status => client.maintenance_status().await?,
+                MaintenanceCmd::Enable => client.set_maintenance(true).await?,
+                MaintenanceCmd::Disable => client.set_maintenance(false).await?,
+            };
+            println!("{}", serde_json::to_string_pretty(&status)?);
+        }
+        Cmd::Snapshot { action } => match action {
+            SnapshotCmd::List { cell } => {
+                println!("{}", serde_json::to_string_pretty(&client.list_snapshots(&cell).await?)?);
+            }
+            SnapshotCmd::Create { cell, id } => {
+                println!("{}", serde_json::to_string_pretty(&client.create_snapshot(&cell, &id).await?)?);
+            }
+            SnapshotCmd::Restore { cell, id, confirm } => {
+                if !confirm {
+                    anyhow::bail!("restore replaces the current stopped-cell disk; review the snapshot and pass --confirm");
+                }
+                println!("{}", serde_json::to_string_pretty(&client.restore_snapshot(&cell, &id).await?)?);
+            }
+        },
         Cmd::Token { action } => match action {
             TokenCmd::Info => {
                 let info = std::fs::read_to_string("/run/ironcell/api.info")

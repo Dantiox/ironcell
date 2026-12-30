@@ -6,6 +6,7 @@ pub mod audit;
 pub mod auth;
 pub mod config;
 pub mod credentials;
+pub mod management;
 pub mod placement;
 pub mod types;
 pub mod validate;

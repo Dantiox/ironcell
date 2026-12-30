@@ -247,7 +247,9 @@ GnuPG emitted an AEAD packet rather than CFB/MDC or plaintext.
 GnuPG's AEAD data format (including its tag-20 format) is not universally
 supported by all OpenPGP implementations. Unsupported options, algorithms,
 keys/filesystems, or unexpected output fail closed, never falling back to
-unencrypted output.
+unencrypted output. Use the normal host user namespace: a mapped-root test
+namespace may report the system utility owner as unmapped and is deliberately
+rejected rather than weakening executable ownership checks.
 
 The CLI binds reads to validated open file descriptors, verifies the source
 disk checksum and rechecks the input bundle identity after streaming. GNU

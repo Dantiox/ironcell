@@ -45,7 +45,8 @@ pub(super) fn required_role(method: &Method, matched_path: &str) -> Option<Role>
     match (method, matched_path) {
         (
             &Method::GET | &Method::HEAD,
-            "/v1/status" | "/v1/cells" | "/v1/containers" | "/v1/ports" | "/v1/maintenance",
+            "/v1/status" | "/v1/cells" | "/v1/containers" | "/v1/ports" | "/v1/maintenance"
+                | "/v1/metrics" | "/v1/metrics/prometheus",
         ) => Some(Viewer),
         (&Method::GET | &Method::HEAD, "/v1/containers/{name}/logs") => Some(Operator),
         (

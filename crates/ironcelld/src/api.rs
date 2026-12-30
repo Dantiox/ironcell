@@ -38,6 +38,7 @@ mod web;
 pub use credentials::CredentialStore;
 use credentials::{authenticate_bearer, required_role, Identity, Role};
 mod maintenance;
+mod metrics;
 pub use maintenance::MaintenanceStore;
 mod snapshots;
 mod recovery;
@@ -162,6 +163,8 @@ pub fn build_router(state: AppState, is_unix: bool) -> Router {
     let max_body = state.cfg.api.max_body_bytes;
     let protected = Router::new()
         .route("/v1/status", get(get_status))
+        .route("/v1/metrics", get(metrics::json))
+        .route("/v1/metrics/prometheus", get(metrics::prometheus))
         .route("/v1/maintenance", get(maintenance::status).post(maintenance::change))
         .route("/v1/cells", get(list_cells).post(create_cell))
         .route("/v1/cells/{name}/start", post(start_cell))

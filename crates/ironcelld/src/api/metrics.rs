@@ -1,0 +1,673 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Authenticated aggregate metrics. Snapshot inventory under one read lock,
+//! without probing host resources or waiting behind long-running mutations.
+use super::{json_err, meta_of, AppState};
+use axum::{
+    extract::{Request, State},
+    http::{header, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use ironcell_core::{
+    capacity::AllocationUsage,
+    metrics::{
+        AllocationMetrics, CellMetrics, ContainerMetrics, MetricLimit, NodeMetrics, PortMetrics,
+    },
+    CellState,
+};
+use std::fmt::Write;
+use std::sync::atomic::Ordering;
+
+async fn collect(state: &AppState) -> anyhow::Result<NodeMetrics> {
+    let (allocation, cells, containers, ports) = {
+        let store = state.store.read().await;
+        // Reuse admission's checked reservation accounting, but do not
+        // reject over-limit usage: administrators need to see it to recover.
+        let usage = AllocationUsage::from_cells(store.cells.values())?;
+        let mut cells = CellMetrics {
+            total: usage.cells,
+            running: u64::try_from(
+                store
+                    .cells
+                    .values()
+                    .filter(|cell| cell.state == CellState::Running)
+                    .count(),
+            )?,
+            stopped: u64::try_from(
+                store
+                    .cells
+                    .values()
+                    .filter(|cell| cell.state == CellState::Stopped)
+                    .count(),
+            )?,
+            degraded: u64::try_from(
+                store
+                    .cells
+                    .values()
+                    .filter(|cell| cell.state == CellState::Degraded)
+                    .count(),
+            )?,
+            starting: u64::try_from(
+                store
+                    .cells
+                    .values()
+                    .filter(|cell| cell.state == CellState::Starting)
+                    .count(),
+            )?,
+            other: 0,
+        };
+        cells.other = cells
+            .total
+            .checked_sub(cells.running)
+            .and_then(|n| n.checked_sub(cells.stopped))
+            .and_then(|n| n.checked_sub(cells.degraded))
+            .and_then(|n| n.checked_sub(cells.starting))
+            .ok_or_else(|| anyhow::anyhow!("invalid cell counts"))?;
+        let total = u64::try_from(store.containers.len())?;
+        let running = u64::try_from(
+            store
+                .containers
+                .values()
+                .filter(|container| container.state == "running")
+                .count(),
+        )?;
+        let stopped = u64::try_from(
+            store
+                .containers
+                .values()
+                .filter(|container| container.state == "stopped")
+                .count(),
+        )?;
+        let containers = ContainerMetrics {
+            total,
+            running,
+            stopped,
+            // Each record appears in precisely one observed-state bucket.
+            other: total
+                .checked_sub(running)
+                .and_then(|n| n.checked_sub(stopped))
+                .ok_or_else(|| anyhow::anyhow!("invalid container counts"))?,
+        };
+        let ports = PortMetrics {
+            total: u64::try_from(store.port_forwards.len())?,
+            active: u64::try_from(
+                store
+                    .port_forwards
+                    .iter()
+                    .filter(|rule| rule.active)
+                    .count(),
+            )?,
+        };
+        (
+            AllocationMetrics::from_usage(usage, &state.cfg.capacity),
+            cells,
+            containers,
+            ports,
+        )
+    };
+    // Policy and persistence health are sampled separately, outside the
+    // inventory lock, so readers do not block recovery or invert lock order.
+    Ok(NodeMetrics {
+        allocation,
+        cells,
+        containers,
+        ports,
+        uptime_secs: state.started_at.elapsed().as_secs(),
+        persistence_healthy: !state.persistence_failed.load(Ordering::Acquire),
+        maintenance_enabled: state.maintenance.read().await.enabled(),
+    })
+}
+
+pub(super) async fn json(State(state): State<AppState>, req: Request) -> Response {
+    match collect(&state).await {
+        Ok(metrics) => ([(header::CACHE_CONTROL, "no-store")], Json(metrics)).into_response(),
+        Err(_) => json_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "metrics unavailable; invalid or overflowing allocation inventory",
+            &meta_of(req.extensions()).request_id,
+        ),
+    }
+}
+
+pub(super) async fn prometheus(State(state): State<AppState>, req: Request) -> Response {
+    match collect(&state).await {
+        Ok(metrics) => (
+            [
+                (header::CACHE_CONTROL, "no-store"),
+                (
+                    header::CONTENT_TYPE,
+                    "text/plain; version=0.0.4; charset=utf-8",
+                ),
+            ],
+            render_prometheus(&metrics),
+        )
+            .into_response(),
+        Err(_) => json_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "metrics unavailable; invalid or overflowing allocation inventory",
+            &meta_of(req.extensions()).request_id,
+        ),
+    }
+}
+
+fn describe(out: &mut String, name: &str, description: &str) {
+    // All names, help strings and labels are compile-time literals at call
+    // sites. String formatting is infallible; no resource labels are emitted.
+    writeln!(out, "# HELP {name} {description}\n# TYPE {name} gauge").expect("write String");
+}
+
+fn allocation(out: &mut String, name: &str, description: &str, measure: MetricLimit, scale: u128) {
+    describe(out, name, description);
+    // u128 covers all u64 MiB/GiB values multiplied into base units
+    // without overflow, including configured limits larger than inventory.
+    writeln!(
+        out,
+        "{name}{{kind=\"used\"}} {}",
+        u128::from(measure.used) * scale
+    )
+    .expect("write String");
+    writeln!(
+        out,
+        "{name}{{kind=\"limit\"}} {}",
+        u128::from(measure.limit) * scale
+    )
+    .expect("write String");
+}
+
+fn gauge(out: &mut String, name: &str, description: &str, value: u64) {
+    describe(out, name, description);
+    writeln!(out, "{name} {value}").expect("write String");
+}
+
+fn states(out: &mut String, name: &str, description: &str, values: &[(&str, u64)]) {
+    describe(out, name, description);
+    for (state, count) in values {
+        writeln!(out, "{name}{{state=\"{state}\"}} {count}").expect("write String");
+    }
+}
+
+fn render_prometheus(metrics: &NodeMetrics) -> String {
+    let mut out = String::new();
+    let a = metrics.allocation;
+    allocation(
+        &mut out,
+        "ironcell_allocation_cells",
+        "Logical cell allocation and configured limit.",
+        a.cells,
+        1,
+    );
+    allocation(
+        &mut out,
+        "ironcell_allocation_vcpus",
+        "Logical virtual CPU allocation and configured limit.",
+        a.vcpus,
+        1,
+    );
+    allocation(
+        &mut out,
+        "ironcell_allocation_memory_bytes",
+        "Logical memory allocation and configured limit in bytes.",
+        a.memory_mib,
+        1 << 20,
+    );
+    allocation(
+        &mut out,
+        "ironcell_allocation_disk_bytes",
+        "Logical disk allocation and configured limit in bytes.",
+        a.disk_gib,
+        1 << 30,
+    );
+    gauge(
+        &mut out,
+        "ironcell_cells",
+        "Number of recorded cells.",
+        metrics.cells.total,
+    );
+    states(
+        &mut out,
+        "ironcell_cells_by_state",
+        "Recorded cells by observed state.",
+        &[
+            ("running", metrics.cells.running),
+            ("stopped", metrics.cells.stopped),
+            ("degraded", metrics.cells.degraded),
+            ("starting", metrics.cells.starting),
+            ("other", metrics.cells.other),
+        ],
+    );
+    gauge(
+        &mut out,
+        "ironcell_containers",
+        "Number of recorded containers.",
+        metrics.containers.total,
+    );
+    states(
+        &mut out,
+        "ironcell_containers_by_state",
+        "Recorded containers by observed state.",
+        &[
+            ("running", metrics.containers.running),
+            ("stopped", metrics.containers.stopped),
+            ("other", metrics.containers.other),
+        ],
+    );
+    gauge(
+        &mut out,
+        "ironcell_port_forwards",
+        "Number of recorded port forwards.",
+        metrics.ports.total,
+    );
+    gauge(
+        &mut out,
+        "ironcell_port_forwards_active",
+        "Number of port forwards recorded as active.",
+        metrics.ports.active,
+    );
+    gauge(
+        &mut out,
+        "ironcell_uptime_seconds",
+        "Daemon uptime in seconds.",
+        metrics.uptime_secs,
+    );
+    gauge(
+        &mut out,
+        "ironcell_persistence_healthy",
+        "Persistent mutation state is healthy (1) or failed (0).",
+        u64::from(metrics.persistence_healthy),
+    );
+    gauge(
+        &mut out,
+        "ironcell_maintenance_enabled",
+        "Maintenance admission freeze is enabled (1) or disabled (0).",
+        u64::from(metrics.maintenance_enabled),
+    );
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        api::{build_router, PersistedState},
+        audit::AuditLog,
+    };
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request as HttpRequest,
+        Router,
+    };
+    use chrono::Utc;
+    use ironcell_core::{
+        auth::hash_token, credentials::IssuedCredential, CapacityConfig, CellInfo, CellKind,
+        Config, ContainerInfo, PlacementDecision, PlacementReason, PortForwardRule,
+    };
+    use std::{
+        path::PathBuf,
+        sync::{atomic::AtomicBool, Arc},
+        time::Instant,
+    };
+    use tokio::sync::RwLock;
+    use tower::ServiceExt;
+
+    struct TestDir(PathBuf);
+    impl TestDir {
+        fn new() -> Self {
+            let path =
+                std::env::temp_dir().join(format!("ironcell-metrics-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fixture(dir: &TestDir, capacity: CapacityConfig) -> AppState {
+        let config = Config {
+            state_dir: dir.0.join("state"),
+            audit_log_path: dir.0.join("audit.jsonl"),
+            capacity,
+            ..Config::default()
+        };
+        AppState {
+            audit: Arc::new(AuditLog::new(config.audit_log_path.clone())),
+            cfg: Arc::new(config),
+            started_at: Instant::now(),
+            tls_fingerprint: Arc::new(None),
+            token_hash: Arc::new(RwLock::new(hash_token("admin-test-token"))),
+            credentials: Default::default(),
+            maintenance: Default::default(),
+            store: Arc::new(RwLock::new(PersistedState::default())),
+            rate_limiter: Default::default(),
+            mutation_lock: Default::default(),
+            persistence_failed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    async fn call(
+        app: Router,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: &str,
+    ) -> Response {
+        let mut request = HttpRequest::builder()
+            .method(method)
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(token) = token {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        app.oneshot(request.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap()
+    }
+    async fn bytes(response: Response) -> Vec<u8> {
+        to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap()
+            .to_vec()
+    }
+    async fn viewer(app: Router) -> String {
+        let issued = call(
+            app,
+            "POST",
+            "/v1/auth/credentials",
+            Some("admin-test-token"),
+            r#"{"label":"metrics-test","role":"viewer","ttl_seconds":3600}"#,
+        )
+        .await;
+        assert_eq!(issued.status(), StatusCode::CREATED);
+        serde_json::from_slice::<IssuedCredential>(&bytes(issued).await)
+            .unwrap()
+            .token
+    }
+
+    fn test_cell(name: String, state: CellState) -> CellInfo {
+        CellInfo {
+            name,
+            kind: CellKind::Shared,
+            state,
+            vcpus: 2,
+            memory_mib: 1024,
+            reserved_memory_mib: 128,
+            disk_gib: 8,
+            ip_address: Some("10.77.0.10".into()),
+            socket_path: "/private/path/guest.sock".into(),
+            pid: None,
+            process_identity: None,
+            container_count: 1,
+            created_at: Utc::now(),
+            last_error: Some("private-cell-error".into()),
+        }
+    }
+
+    fn test_container(name: String, state: &str) -> ContainerInfo {
+        ContainerInfo {
+            name,
+            image: "private-registry.example/custom-workload".into(),
+            cell_name: "private-cell-0".into(),
+            state: state.into(),
+            ports: Vec::new(),
+            stack: None,
+            memory_mib: 128,
+            placement: PlacementDecision {
+                cell_name: "private-cell-0".into(),
+                cell_kind: CellKind::Shared,
+                create_new_cell: false,
+                vcpus: 2,
+                memory_mib: 1024,
+                reason: PlacementReason::SharedPacked,
+                risk_score: 0,
+                explanation: "private-placement-explanation".into(),
+            },
+            created_at: Utc::now(),
+            last_error: Some("private-container-error".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn real_router_viewer_metrics_report_all_reservations_over_limits_without_leaking_names()
+    {
+        let dir = TestDir::new();
+        // Intentionally below inventory: read-only observability must not
+        // reject over-cap state that administrators need to reconcile.
+        let state = fixture(
+            &dir,
+            CapacityConfig {
+                max_cells: 2,
+                max_vcpus: 4,
+                max_memory_mib: 2048,
+                max_disk_gib: 16,
+            },
+        );
+        {
+            let mut store = state.store.write().await;
+            for (index, status) in [
+                CellState::Running,
+                CellState::Stopped,
+                CellState::Degraded,
+                CellState::Starting,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let name = format!("private-cell-{index}");
+                store
+                    .cells
+                    .insert(name.clone(), test_cell(name.clone(), status));
+                store
+                    .guest_tokens
+                    .insert(name, "private-guest-token".into());
+            }
+            for (index, status) in ["running", "stopped", "private-unknown-state"]
+                .into_iter()
+                .enumerate()
+            {
+                let name = format!("private-container-{index}");
+                store
+                    .containers
+                    .insert(name.clone(), test_container(name, status));
+            }
+            for active in [true, false] {
+                store.port_forwards.push(PortForwardRule {
+                    host_port: 18080,
+                    container_port: 80,
+                    protocol: "tcp".into(),
+                    cell_name: "private-cell-0".into(),
+                    target_ip: "10.77.0.10".into(),
+                    container_name: "private-container-0".into(),
+                    active,
+                });
+            }
+        }
+        let app = build_router(state.clone(), false);
+        for path in ["/v1/metrics", "/v1/metrics/prometheus"] {
+            assert_eq!(
+                call(app.clone(), "GET", path, None, "").await.status(),
+                StatusCode::UNAUTHORIZED
+            );
+            assert_eq!(
+                call(app.clone(), "GET", path, Some("invalid-token"), "")
+                    .await
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        let token = viewer(app.clone()).await;
+        let entered = call(
+            app.clone(),
+            "POST",
+            "/v1/maintenance",
+            Some("admin-test-token"),
+            r#"{"enabled":true}"#,
+        )
+        .await;
+        assert_eq!(entered.status(), StatusCode::OK);
+        // Observability must remain accessible under maintenance/fail-closed
+        // persistence while new mutations are disallowed.
+        state.persistence_failed.store(true, Ordering::Release);
+        for path in ["/v1/metrics", "/v1/metrics/prometheus"] {
+            assert_eq!(
+                call(app.clone(), "HEAD", path, Some(&token), "")
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+        }
+        let response = call(app.clone(), "GET", "/v1/metrics", Some(&token), "").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let body = bytes(response).await;
+        let metrics: NodeMetrics = serde_json::from_slice(&body).unwrap();
+        assert_eq!(metrics.allocation.cells, MetricLimit { used: 4, limit: 2 });
+        assert_eq!(metrics.allocation.vcpus, MetricLimit { used: 8, limit: 4 });
+        assert_eq!(
+            metrics.allocation.memory_mib,
+            MetricLimit {
+                used: 4096,
+                limit: 2048
+            }
+        );
+        assert_eq!(
+            metrics.allocation.disk_gib,
+            MetricLimit {
+                used: 32,
+                limit: 16
+            }
+        );
+        assert_eq!(
+            metrics.cells,
+            CellMetrics {
+                total: 4,
+                running: 1,
+                stopped: 1,
+                degraded: 1,
+                starting: 1,
+                other: 0
+            }
+        );
+        assert_eq!(
+            metrics.containers,
+            ContainerMetrics {
+                total: 3,
+                running: 1,
+                stopped: 1,
+                other: 1
+            }
+        );
+        assert_eq!(
+            metrics.ports,
+            PortMetrics {
+                total: 2,
+                active: 1
+            }
+        );
+        assert!(!metrics.persistence_healthy);
+        assert!(metrics.maintenance_enabled);
+
+        let prom = call(app, "GET", "/v1/metrics/prometheus", Some(&token), "").await;
+        assert_eq!(prom.status(), StatusCode::OK);
+        assert_eq!(
+            prom.headers()[header::CONTENT_TYPE],
+            "text/plain; version=0.0.4; charset=utf-8"
+        );
+        assert_eq!(prom.headers()[header::CACHE_CONTROL], "no-store");
+        let prom = String::from_utf8(bytes(prom).await).unwrap();
+        for line in [
+            "# TYPE ironcell_allocation_cells gauge",
+            r#"ironcell_allocation_cells{kind="used"} 4"#,
+            r#"ironcell_allocation_memory_bytes{kind="used"} 4294967296"#,
+            r#"ironcell_allocation_disk_bytes{kind="limit"} 17179869184"#,
+            r#"ironcell_cells_by_state{state="degraded"} 1"#,
+            r#"ironcell_containers_by_state{state="other"} 1"#,
+            "ironcell_port_forwards_active 1",
+            "ironcell_persistence_healthy 0",
+            "ironcell_maintenance_enabled 1",
+        ] {
+            assert!(prom.contains(line), "missing sample {line}");
+        }
+        let json = String::from_utf8(body).unwrap();
+        for forbidden in [
+            "private-cell",
+            "private-container",
+            "private-guest-token",
+            "private-registry",
+            "10.77.0.10",
+            "/private/path",
+            "admin-test-token",
+            token.as_str(),
+        ] {
+            assert!(!json.contains(forbidden));
+            assert!(!prom.contains(forbidden));
+        }
+        let audit = state.audit.tail(20).await;
+        assert!(audit.iter().any(|entry| entry.target == "/v1/metrics"));
+        assert!(audit
+            .iter()
+            .any(|entry| entry.target == "/v1/metrics/prometheus"));
+    }
+
+    #[tokio::test]
+    async fn zero_limits_are_reported_without_division_and_invalid_inventory_is_503() {
+        let dir = TestDir::new();
+        let state = fixture(
+            &dir,
+            CapacityConfig {
+                max_cells: 0,
+                max_vcpus: 0,
+                max_memory_mib: 0,
+                max_disk_gib: 0,
+            },
+        );
+        let app = build_router(state.clone(), false);
+        let token = viewer(app.clone()).await;
+        let response = call(app.clone(), "GET", "/v1/metrics", Some(&token), "").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let metrics: NodeMetrics = serde_json::from_slice(&bytes(response).await).unwrap();
+        assert_eq!(metrics.allocation.cells, MetricLimit { used: 0, limit: 0 });
+        assert_eq!(metrics.allocation.vcpus, MetricLimit { used: 0, limit: 0 });
+        assert_eq!(
+            metrics.allocation.memory_mib,
+            MetricLimit { used: 0, limit: 0 }
+        );
+        assert_eq!(
+            metrics.allocation.disk_gib,
+            MetricLimit { used: 0, limit: 0 }
+        );
+        assert_eq!(metrics.cells, CellMetrics::default());
+        assert_eq!(metrics.containers, ContainerMetrics::default());
+        assert_eq!(metrics.ports, PortMetrics::default());
+        assert!(metrics.persistence_healthy);
+        assert!(!metrics.maintenance_enabled);
+        let response = call(
+            app.clone(),
+            "GET",
+            "/v1/metrics/prometheus",
+            Some(&token),
+            "",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let prom = String::from_utf8(bytes(response).await).unwrap();
+        assert!(prom.contains(r#"ironcell_allocation_cells{kind="limit"} 0"#));
+        // A persisted size whose byte representation overflows is invalid.
+        let mut cell = test_cell("secret-overflowing-cell".into(), CellState::Degraded);
+        cell.memory_mib = u64::MAX;
+        state
+            .store
+            .write()
+            .await
+            .cells
+            .insert(cell.name.clone(), cell);
+        for path in ["/v1/metrics", "/v1/metrics/prometheus"] {
+            let response = call(app.clone(), "GET", path, Some(&token), "").await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let error = String::from_utf8(bytes(response).await).unwrap();
+            assert!(error.contains("invalid or overflowing allocation inventory"));
+            assert!(!error.contains("secret-overflowing-cell"));
+        }
+    }
+}

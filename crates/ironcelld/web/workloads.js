@@ -88,7 +88,7 @@
             return ["stale", "Реестр изменился или не подтверждён. Обновите раздел перед повторной проверкой."];
         }
         if (result.status === "verified_metadata" && result.reason === "metadata_matches") {
-            return ["verified", "Метаданные всех заявленных томов соответствовали реестру на момент проверки."];
+            return ["verified", "Метаданные всех заявленных томов соответствовали текущему реестру узла на момент проверки. Показанные пути могли устареть: совпадение путей на экране не проверяется. Обновите раздел."];
         }
         if (result.status === "unknown" && !["metadata_matches", "no_registered_claims"].includes(result.reason)) {
             return ["unknown", "Неизвестно. " + (Object.hasOwn(volumeObservationReasons, result.reason)
@@ -102,7 +102,7 @@
         if (!values.length) return "—";
         const declared = values.map(value => value.slice(0, value.indexOf(":")));
         const inventory = el("div", { className: "stack", "data-declared-volumes": String(values.length) },
-            el("p", { className: "muted" }, "Заявки и пути внутри контейнера (реестр):"),
+            el("p", { className: "muted" }, "Заявки и пути внутри контейнера (реестр на момент загрузки раздела):"),
             ...values.map(value => el("code", {}, value)));
         if (!volumeSlug(workload.name)) return inventory;
         // The shell scope guard includes credential replacement, logout,

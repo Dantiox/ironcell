@@ -111,7 +111,7 @@ def exercise_volume_observation(cdp, navigate, click, mark, writes_since):
         cdp.wait("!!" + state("idle"), "declared-only initial observation")
         assert cdp.evaluate("window.__volumeObservationFixture.reads===0")
         for mode, expected, message in (
-            ("verified", "verified", "на момент проверки"),
+            ("verified", "verified", "текущему реестру узла на момент проверки"),
             ("unknown", "unknown", "Версия гостевого агента"),
             ("denied", "denied", "Недостаточно прав"),
             ("missing", "unsupported", "либо нагрузка уже удалена"),
@@ -121,6 +121,9 @@ def exercise_volume_observation(cdp, navigate, click, mark, writes_since):
             click(control)
             cdp.wait("!!" + state(expected), "observation state " + expected)
             assert cdp.evaluate(state(expected) + ".innerText.includes(" + json.dumps(message) + ")")
+            if mode == "verified":
+                assert cdp.evaluate(state(expected) + ".innerText.includes('совпадение путей на экране не проверяется')")
+                assert cdp.evaluate(state(expected) + ".innerText.includes('Обновите раздел')")
             assert cdp.evaluate("!document.querySelector('#view-content').innerText.includes('PRIVATE_RAW_ERROR')")
         assert cdp.evaluate("window.__volumeObservationFixture.reads===5")
         cdp.evaluate("window.__volumeObservationFixture.mode='delayed'")

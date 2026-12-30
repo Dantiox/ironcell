@@ -159,8 +159,11 @@ the cell's durable logical owner, not a live check of mounted data,
 volume sizes, ownership inside the guest or application health. Each workload with valid
 declared claims offers an explicit **Проверить метаданные томов** action
 (Operator/Admin). The read-only request verifies registered owner-labelled
-local volume and writable mount metadata at observation time only, not
-file contents, storage capacity, active mount namespaces, or application
+local volume and writable mount metadata against the node's current
+registry at observation time only. The response supplies claim names,
+not target paths; a displayed path may be stale after a redeployment with
+the same name/claim but changed target. A match does not verify the
+displayed path; refresh the inventory. It does not check file contents, storage capacity, active mount namespaces, or application
 health. No automatic polling occurs. Unknown/denied/unsupported or changed
 registry states are shown explicitly; stale results from a replaced
 view or credential session are discarded. See [observation API](VOLUMES.md#read-only-observation-of-registered-workload-claims).

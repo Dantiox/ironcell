@@ -165,7 +165,11 @@ The web inventory shows declared claims/targets and the registered owner.
 For a workload with valid declared claims, an explicit **Проверить метаданные
 томов** action invokes this authenticated read-only endpoint (Operator/Admin).
 It does not poll automatically. A successful response is an observation at
-request time only, not a current guarantee. Changing the view or session
+request time only against the node's current registry, not a current
+guarantee. The redacted response gives claim names only; the browser's
+previously loaded target paths may be stale if the same name/claim was
+redeployed with a changed target. A matching receipt does not verify
+those displayed paths: refresh the inventory. Changing the view or session
 discards an in-flight result; refresh before repeating if the registry differs.
 An older host returning 404 cannot be distinguished from deletion, so the UI
 reports both possibilities. No backend paths, free-form errors or unknown

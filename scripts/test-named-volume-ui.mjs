@@ -175,7 +175,9 @@ test("named-volume observation is explicit, bounded, redacted and strictly scope
     f.setObservation(valid);
     await control.trigger("click");
     assert.equal(status.attrs["data-volume-observation"],"verified");
-    assert.match(visible(status),/на момент проверки/);
+    assert.match(visible(status),/текущему реестру узла на момент проверки/);
+    assert.match(visible(status),/совпадение путей на экране не проверяется/);
+    assert.match(visible(status),/Обновите раздел/);
     assert.deepEqual(requests()[0],{path:"/v1/containers/owner/volumes",opts:{method:"GET",responseLimit:4096}});
     for (const [reason,text] of [["workload_not_running",/не работает/],
         ["guest_capability_unavailable",/Версия гостевого агента/],

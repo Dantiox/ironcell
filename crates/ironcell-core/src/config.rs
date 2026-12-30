@@ -61,6 +61,9 @@ pub struct ApiConfig {
     pub tls_cert: PathBuf,
     /// Path to PEM private key (auto-generated on first boot if missing, 0600).
     pub tls_key: PathBuf,
+    /// Optional client CA PEM bundle. When HTTPS is enabled and this is set,
+    /// a validated client certificate is mandatory in addition to Bearer auth.
+    pub client_ca_cert: Option<PathBuf>,
     /// Runtime metadata file exposing certificate fingerprint and ports.
     pub info_file: PathBuf,
     /// Max HTTP request body size in bytes (NIST SC-5 basic DoS guard).
@@ -79,6 +82,7 @@ impl Default for ApiConfig {
             tcp_addr: format!("127.0.0.1:{DEFAULT_API_PORT}"),
             tls_cert: PathBuf::from("/etc/ironcell/tls/cert.pem"),
             tls_key: PathBuf::from("/etc/ironcell/tls/key.pem"),
+            client_ca_cert: None,
             info_file: PathBuf::from("/run/ironcell/api.info"),
             max_body_bytes: 1024 * 1024,
             rate_limit_per_min: 180,
@@ -275,6 +279,10 @@ mod tests {
         let shipped: Config = toml::from_str(include_str!("../../../config/config.toml")).unwrap();
         assert!(!shipped.api.listen_tcp);
         assert!(!shipped.auth.trust_unix_socket);
+        assert!(cfg.api.client_ca_cert.is_none());
+        assert!(shipped.api.client_ca_cert.is_none());
+        let client_ca: Config = toml::from_str("[api]\nclient_ca_cert = \"/etc/ironcell/client-ca.pem\"").unwrap();
+        assert_eq!(client_ca.api.client_ca_cert, Some(PathBuf::from("/etc/ironcell/client-ca.pem")));
     }
 
     #[test]

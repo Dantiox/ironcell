@@ -18,7 +18,8 @@ use ironcell_core::auth::{cert_fingerprint_sha256, generate_token, hash_token};
 use ironcell_core::{AuditEvent, AuditOutcome, Config};
 use rcgen::{generate_simple_self_signed, CertifiedKey};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::ServerConfig;
+use rustls::{RootCertStore, ServerConfig};
+use rustls::server::WebPkiClientVerifier;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -272,13 +273,31 @@ async fn load_or_generate_tls(cfg: &Config) -> Result<(TlsAcceptor, String)> {
         .context("parse TLS private key PEM")?
         .context("missing private key in TLS key file")?;
 
-    let server_cfg = ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()?
-    .with_no_client_auth()
-    .with_single_cert(certs, key)
-    .context("configure rustls ServerConfig")?;
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let builder = ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()?;
+    let builder = if let Some(ca_path) = &cfg.api.client_ca_cert {
+        let certificates = ironcell_client::tls_material::read_certificates_pem(ca_path)
+            .context("load configured TLS client CA bundle")?;
+        let mut roots = RootCertStore::empty();
+        for certificate in certificates {
+            roots.add(certificate).context("invalid TLS client CA certificate")?;
+        }
+        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+            .build().context("configure mandatory TLS client certificate verification")?;
+        info!("management HTTPS requires mutual TLS and bearer authentication");
+        builder.with_client_cert_verifier(verifier)
+    } else {
+        builder.with_no_client_auth()
+    };
+    let mut server_cfg = builder.with_single_cert(certs, key)
+        .context("configure rustls ServerConfig")?;
+    if cfg.api.client_ca_cert.is_some() {
+        // Require a fresh certificate proof for new TLS connections rather
+        // than resuming sessions authenticated under an older client cert.
+        server_cfg.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        server_cfg.send_tls13_tickets = 0;
+    }
 
     Ok((TlsAcceptor::from(Arc::new(server_cfg)), fingerprint))
 }
@@ -289,6 +308,7 @@ async fn write_api_info(cfg: &Config, fingerprint: Option<&str>) {
         "unix_socket": cfg.api.unix_socket,
         "tcp_addr": if cfg.api.listen_tcp { Some(&cfg.api.tcp_addr) } else { None },
         "tls_fingerprint_sha256": fingerprint,
+        "tls_client_cert_required": cfg.api.listen_tcp && cfg.api.client_ca_cert.is_some(),
         "bootstrap_token_file": cfg.auth.bootstrap_token_file,
     });
     if let Some(parent) = cfg.api.info_file.parent() {

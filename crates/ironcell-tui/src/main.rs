@@ -36,6 +36,12 @@ struct Args {
     /// SHA-256 certificate fingerprint pin for self-signed HTTPS.
     #[arg(long, env = "IRONCELL_TLS_PIN")]
     tls_pin: Option<String>,
+    /// Optional client certificate chain PEM (mTLS; requires client key and TLS pin).
+    #[arg(long, env = "IRONCELL_CLIENT_CERT")]
+    client_cert: Option<PathBuf>,
+    /// Optional client private key PEM (mTLS; must pair with client certificate).
+    #[arg(long, env = "IRONCELL_CLIENT_KEY")]
+    client_key: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -65,11 +71,13 @@ async fn main() -> Result<()> {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
     });
-    let client = ApiClient::new(
+    let client = ApiClient::new_with_client_identity(
         &args.api_url,
         token,
         args.ca_cert.as_deref(),
         args.tls_pin.as_deref(),
+        args.client_cert.as_deref(),
+        args.client_key.as_deref(),
     )?;
 
     enable_raw_mode()?;

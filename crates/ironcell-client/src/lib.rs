@@ -25,6 +25,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixStream};
 use tokio_rustls::TlsConnector;
 
+pub mod tls_material;
+
 #[derive(Debug, Clone)]
 enum Endpoint {
     Unix { path: PathBuf },
@@ -45,13 +47,38 @@ impl ApiClient {
         ca_cert: Option<&std::path::Path>,
         pin_sha256: Option<&str>,
     ) -> Result<Self> {
+        Self::new_with_client_identity(api_url, token, ca_cert, pin_sha256, None, None)
+    }
+
+    /// Build a management HTTPS client with optional mutual TLS identity.
+    /// Both PEM paths and an explicit server certificate pin are required
+    /// together. A client certificate authenticates the transport only;
+    /// the normal bearer token remains independent.
+    pub fn new_with_client_identity(
+        api_url: &str,
+        token: Option<String>,
+        ca_cert: Option<&std::path::Path>,
+        pin_sha256: Option<&str>,
+        client_cert: Option<&std::path::Path>,
+        client_key: Option<&std::path::Path>,
+    ) -> Result<Self> {
         if token.as_ref().is_some_and(|token| token.is_empty() || token.bytes().any(|b| !(0x21..=0x7e).contains(&b))) {
             bail!("invalid bearer token format");
         }
         let endpoint = parse_endpoint(api_url)?;
+        let identity_paths = match (client_cert, client_key) {
+            (None, None) => None,
+            (Some(cert), Some(key)) => {
+                anyhow::ensure!(matches!(&endpoint, Endpoint::Tcp { tls: true, .. }),
+                    "client certificate identity requires HTTPS");
+                anyhow::ensure!(pin_sha256.is_some(), "client certificate identity requires an explicit --tls-pin");
+                Some((cert, key))
+            }
+            _ => bail!("both --client-cert and --client-key are required"),
+        };
         let tls_connector = match &endpoint {
             Endpoint::Tcp { tls: true, .. } => {
-                let cfg = build_tls_config(ca_cert, pin_sha256)?;
+                let cfg = build_tls_config(ca_cert, pin_sha256, identity_paths)?;
                 Some(Arc::new(TlsConnector::from(Arc::new(cfg))))
             }
             _ => None,
@@ -435,54 +462,44 @@ fn parse_host_port(rest: &str, tls: bool, default_port: u16) -> Result<Endpoint>
 fn build_tls_config(
     ca_cert: Option<&std::path::Path>,
     pin_sha256: Option<&str>,
+    identity_paths: Option<(&std::path::Path, &std::path::Path)>,
 ) -> Result<ClientConfig> {
-    if let Some(pin) = pin_sha256 {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let builder = ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()?;
+    let builder = if let Some(pin) = pin_sha256 {
         let expected = normalize_fingerprint(pin);
-        if expected.len() != 64 {
+        if expected.len() != 64 || !pin.bytes().all(|b| b.is_ascii_hexdigit() || b.is_ascii_whitespace() || matches!(b, b':' | b'-')) {
             bail!("--tls-pin must be a 64-hex-char SHA-256 certificate fingerprint");
         }
         let verifier = Arc::new(PinnedCertVerifier {
             expected_sha256_hex: expected,
-            provider: Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+            provider,
         });
-        return Ok(ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()?
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth());
-    }
-
-    let mut roots = RootCertStore::empty();
-    if let Some(ca_path) = ca_cert {
-        let data = std::fs::read(ca_path)
-            .with_context(|| format!("read CA cert {}", ca_path.display()))?;
-        let mut cursor = std::io::Cursor::new(data);
-        for cert in rustls_pemfile::certs(&mut cursor) {
-            roots.add(cert.context("parse PEM CA cert")?)?;
-        }
+        builder.dangerous().with_custom_certificate_verifier(verifier)
     } else {
+        let mut roots = RootCertStore::empty();
         let default_cert = std::path::Path::new("/etc/ironcell/tls/cert.pem");
-        if default_cert.exists() {
-            let data = std::fs::read(default_cert)?;
-            let mut cursor = std::io::Cursor::new(data);
-            for cert in rustls_pemfile::certs(&mut cursor) {
-                roots.add(cert?)?;
-            }
-        } else {
-            bail!(
-                "no CA certificate found; pass --ca-cert <cert.pem> or --tls-pin <SHA256-FINGERPRINT>"
-            );
+        let path = match ca_cert {
+            Some(path) => path,
+            None if default_cert.exists() => default_cert,
+            None => bail!("no CA certificate found; pass --ca-cert <cert.pem> or --tls-pin <SHA256-FINGERPRINT>"),
+        };
+        for cert in tls_material::read_certificates_pem(path)? {
+            roots.add(cert).context("invalid server CA certificate")?;
         }
+        builder.with_root_certificates(roots)
+    };
+    match identity_paths {
+        Some((cert_path, key_path)) => {
+            let certs = tls_material::read_certificates_pem(cert_path)
+                .context("load TLS client certificate chain")?;
+            let key = tls_material::read_private_key_pem(key_path)
+                .context("load TLS client private key")?;
+            builder.with_client_auth_cert(certs, key).context("configure TLS client identity")
+        }
+        None => Ok(builder.with_no_client_auth()),
     }
-
-    Ok(
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-            .with_safe_default_protocol_versions()?
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    )
 }
 
 #[derive(Debug)]
@@ -543,5 +560,31 @@ impl ServerCertVerifier for PinnedCertVerifier {
         self.provider
             .signature_verification_algorithms
             .supported_schemes()
+    }
+}
+
+
+#[cfg(test)]
+mod mutual_tls_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn client_identity_requires_pair_https_and_pin_before_loading_files() {
+        let cert = Path::new("/nonexistent/client.pem");
+        let key = Path::new("/nonexistent/client-key.pem");
+        let pin = "00".repeat(32);
+        for (url, fingerprint, cert, key, expected) in [
+            ("https://localhost:9443", Some(pin.as_str()), Some(cert), None, "both --client-cert"),
+            ("https://localhost:9443", Some(pin.as_str()), None, Some(key), "both --client-cert"),
+            ("https://localhost:9443", None, Some(cert), Some(key), "explicit --tls-pin"),
+            ("unix:///run/ironcell/api.sock", Some(pin.as_str()), Some(cert), Some(key), "requires HTTPS"),
+            ("http://localhost:9443", Some(pin.as_str()), Some(cert), Some(key), "requires HTTPS"),
+        ] {
+            let result = ApiClient::new_with_client_identity(url, None, None, fingerprint, cert, key);
+            let error = result.err().expect("invalid client identity accepted");
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+        assert!(ApiClient::new("unix:///run/ironcell/api.sock", None, None, None).is_ok());
     }
 }

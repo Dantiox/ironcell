@@ -31,6 +31,12 @@ struct Cli {
     /// Expected SHA-256 certificate fingerprint for pinned HTTPS connection.
     #[arg(long, env = "IRONCELL_TLS_PIN")]
     tls_pin: Option<String>,
+    /// Optional client certificate chain PEM (mTLS; requires client key and TLS pin).
+    #[arg(long, env = "IRONCELL_CLIENT_CERT")]
+    client_cert: Option<PathBuf>,
+    /// Optional client private key PEM (mTLS; must pair with client certificate).
+    #[arg(long, env = "IRONCELL_CLIENT_KEY")]
+    client_key: Option<PathBuf>,
 
     /// Output raw JSON.
     #[arg(long)]
@@ -226,11 +232,13 @@ async fn main() -> Result<()> {
     let token = cli.token.or_else(|| {
         (cli.api_url == "unix:///run/ironcell/api.sock").then(try_read_local_bootstrap_token).flatten()
     });
-    let client = ApiClient::new(
+    let client = ApiClient::new_with_client_identity(
         &cli.api_url,
         token,
         cli.ca_cert.as_deref(),
         cli.tls_pin.as_deref(),
+        cli.client_cert.as_deref(),
+        cli.client_key.as_deref(),
     )?;
 
     match cli.cmd {

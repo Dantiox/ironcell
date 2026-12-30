@@ -128,6 +128,113 @@ with tempfile.TemporaryDirectory() as tmp:
         daemon.terminate()
         daemon.wait(timeout=5)
 
+    # Real mTLS: create disposable trust roots and client certificates; no
+    # credentials or certificates are taken from the host. Exercise the
+    # same ironcelld HTTPS listener and ironcellctl binary as production.
+    def openssl(*args):
+        subprocess.run(["openssl", *map(str, args)], check=True,
+                       capture_output=True, timeout=15)
+
+    def make_ca(name):
+        cert = work / f"{name}.pem"
+        key = work / f"{name}.key"
+        openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+                "-subj", f"/CN={name}", "-keyout", key, "-out", cert,
+                "-addext", "basicConstraints=critical,CA:TRUE",
+                "-addext", "keyUsage=critical,keyCertSign,cRLSign")
+        return cert, key
+
+    def make_client(name, ca, usage="clientAuth"):
+        cert = work / f"{name}.pem"
+        key = work / f"{name}.key"
+        csr = work / f"{name}.csr"
+        extensions = work / f"{name}.ext"
+        extensions.write_text("basicConstraints=critical,CA:FALSE\n"
+                              "keyUsage=critical,digitalSignature\n"
+                              f"extendedKeyUsage={usage}\n")
+        openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", f"/CN={name}",
+                "-keyout", key, "-out", csr)
+        openssl("x509", "-req", "-in", csr, "-CA", ca[0], "-CAkey", ca[1],
+                "-CAcreateserial", "-days", "1", "-sha256", "-extfile", extensions, "-out", cert)
+        return cert, key
+
+    trusted = make_ca("trusted-client-ca")
+    untrusted = make_ca("untrusted-client-ca")
+    good_client = make_client("good-client", trusted)
+    bad_client = make_client("untrusted-client", untrusted)
+    wrong_eku = make_client("wrong-server-usage", trusted, "serverAuth")
+    mtls_config = config.replace("[api]\n", f'[api]\nclient_ca_cert = "{trusted[0]}"\n', 1)
+    path.write_text(mtls_config)
+    daemon = subprocess.Popen([bins / "ironcelld", "--config", path], env=os.environ.copy())
+    try:
+        for _ in range(100):
+            assert daemon.poll() is None, "mTLS daemon exited"
+            try:
+                info = json.loads((work / "run/ironcell/api.info").read_text())
+                if info.get("tls_client_cert_required"):
+                    with socket.create_connection(("127.0.0.1", port), timeout=.1):
+                        break
+            except (OSError, ValueError):
+                pass
+            time.sleep(.05)
+        else:
+            raise AssertionError("mTLS daemon never started")
+        assert info["tls_fingerprint_sha256"] == pin, "unexpected server identity rotation"
+
+        def mtls_cli(url=remote, identity=None, secret=replacement, fingerprint=pin, success=True):
+            argv = [bins / "ironcellctl", "--json", "--api-url", url]
+            if identity is not None:
+                if identity[0] is not None:
+                    argv += ["--client-cert", identity[0]]
+                if identity[1] is not None:
+                    argv += ["--client-key", identity[1]]
+            env = {}
+            if secret is not None:
+                env["IRONCELL_TOKEN"] = secret
+            if fingerprint is not None:
+                env["IRONCELL_TLS_PIN"] = fingerprint
+            result = subprocess.run(argv + ["status"], env=env, capture_output=True,
+                                    text=True, timeout=10)
+            assert (result.returncode == 0) == success, (result.stderr, result.stdout)
+            return result.stdout if success else result.stderr
+
+        # A certificate grants neither an API role nor a bearer token.
+        assert json.loads(mtls_cli(identity=good_client))["node_name"] == "ironcell-node"
+        assert "401" in mtls_cli(identity=good_client, secret="invalid", success=False)
+        assert "401" in mtls_cli(identity=good_client, secret=None, success=False)
+        # Missing/untrusted or inappropriate-EKU certs must fail at transport,
+        # not reach HTTP authentication with otherwise valid admin credentials.
+        for identity in (None, bad_client, wrong_eku):
+            assert "API returned HTTP" not in mtls_cli(identity=identity, success=False)
+        assert "pin mismatch" in mtls_cli(identity=good_client, fingerprint="0"*64, success=False)
+        assert "explicit --tls-pin" in mtls_cli(identity=good_client, fingerprint=None, success=False)
+        assert "both --client-cert" in mtls_cli(identity=(good_client[0], None), success=False)
+        wrong_key = mtls_cli(identity=(good_client[0], bad_client[1]), success=False)
+        assert "configure TLS client identity" in wrong_key
+        double_key = work / "double-key.pem"
+        double_key.write_bytes(good_client[1].read_bytes() * 2)
+        assert "exactly one private key" in mtls_cli(identity=(good_client[0], double_key), success=False)
+        # Unix socket authentication stays unchanged, with no TLS identity.
+        assert json.loads(mtls_cli(url=local))["node_name"] == "ironcell-node"
+        assert "401" in mtls_cli(url=local, secret="invalid", success=False)
+        assert "requires HTTPS" in mtls_cli(url=local, identity=good_client, success=False)
+        print("Mutual TLS and bearer authentication smoke test passed")
+    finally:
+        daemon.terminate()
+        daemon.wait(timeout=5)
+
+    # A configured missing/malformed CA must fail closed instead of silently
+    # enabling ordinary HTTPS. Check separate startup attempts only.
+    malformed_ca = work / "malformed-ca.pem"
+    malformed_ca.write_text(trusted[0].read_text() + "\nunexpected data\n")
+    for ca in (work / "missing-ca.pem", malformed_ca):
+        path.write_text(config.replace("[api]\n", f'[api]\nclient_ca_cert = "{ca}"\n', 1))
+        denied = subprocess.run([bins / "ironcelld", "--config", path], env=os.environ.copy(),
+                                capture_output=True, text=True, timeout=5)
+        assert denied.returncode != 0 and "load configured TLS client CA bundle" in denied.stderr
+    path.write_text(config)
+    print("Invalid client CA configuration fails closed")
+
     # Keep systemctl and podman isolated from the host, even on a privileged runner.
     def fake_command(name):
         script = work / name

@@ -89,6 +89,11 @@ enum Cmd {
         #[arg(long, requires = "check")]
         policy_config: Option<PathBuf>,
     },
+    /// Apply a fixed tested catalog preset through an explicit checked plan.
+    Catalog {
+        #[command(subcommand)]
+        action: CatalogCmd,
+    },
     /// Validate a local node configuration copy without contacting or changing a daemon.
     Config {
         #[command(subcommand)]
@@ -146,6 +151,24 @@ enum CellCmd {
     Start { name: String },
     Stop { name: String },
     Delete { name: String },
+}
+
+#[derive(Subcommand, Debug)]
+enum CatalogCmd {
+    /// Uptime Kuma (pinned), dedicated fresh cell only; retained data recovery is manual.
+    UptimeKuma {
+        /// New instance name.
+        name: String,
+        /// Optional TCP publication on the node. First app setup is unauthenticated.
+        #[arg(long)]
+        host_port: Option<u16>,
+        /// Obtain a read-only checked catalog plan.
+        #[arg(long)]
+        plan: bool,
+        /// Apply the exact reviewed catalog plan.
+        #[arg(long, conflicts_with = "plan")]
+        apply_plan: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -416,6 +439,14 @@ async fn main() -> Result<()> {
             "stack requires --check, --plan, or --apply-plan DIGEST; no deployment sent"))?;
         anyhow::ensure!(stack::valid_plan_digest(digest), "invalid plan digest; no deployment sent");
     }
+    if let Cmd::Catalog { action: CatalogCmd::UptimeKuma { name, host_port, plan, apply_plan } } = &cli.cmd {
+        anyhow::ensure!(*plan || apply_plan.is_some(), "catalog requires --plan or --apply-plan DIGEST; no deployment sent");
+        if let Some(digest) = apply_plan {
+            anyhow::ensure!(stack::valid_plan_digest(digest), "invalid catalog plan digest; no deployment sent");
+        }
+        ironcell_core::catalog::KumaCatalogRequest { name: name.clone(), host_port: *host_port }.workload()
+            .map_err(|_| anyhow::anyhow!("invalid catalog name or host port; no deployment sent"))?;
+    }
     if cli.api_url.starts_with("http://") {
         anyhow::bail!("remote administration requires HTTPS");
     }
@@ -668,6 +699,44 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&report)?);
             if !report.complete {
                 anyhow::bail!("checked apply incomplete; inspect the reported outcomes and inventory, then obtain a fresh plan");
+            }
+        }
+        Cmd::Catalog { action: CatalogCmd::UptimeKuma { name, host_port, plan, apply_plan } } => {
+            use ironcell_core::{catalog::{KumaCatalogApply, KumaCatalogRequest}, stack_plan::{ApplyAction, CheckedStackApply, CheckedStackApplyRequest, PlanAction, StackPlan}};
+            let body = KumaCatalogRequest { name, host_port };
+            let workload = body.workload().map_err(|_| anyhow::anyhow!("invalid catalog request"))?;
+            let expected = ironcell_core::placement::decide_placement(&workload, &[], &ironcell_core::Config::default().placement).cell_name;
+            if host_port.is_some() {
+                eprintln!("Uptime Kuma's first HTTP setup is unauthenticated. Publish only to a trusted private network; create your app administrator immediately.");
+            }
+            if plan {
+                eprintln!("Fixed Uptime Kuma preset: {} | isolated, 1 vCPU / 1024 MiB | UID:GID 1000:1000 | data:/app/data | sensitive workload. Publication: {}",
+                    ironcell_core::catalog::KUMA_IMAGE, host_port.map_or_else(|| "none".into(), |port| format!("{port}:3001/tcp")));
+                let report: StackPlan = tokio::time::timeout(std::time::Duration::from_secs(30),
+                    client.request_with_response_limit("POST", "/v1/catalog/uptime-kuma/plan", Some(&body), 256 * 1024))
+                    .await.map_err(|_| anyhow::anyhow!("catalog plan timed out"))?
+                    .map_err(|_| anyhow::anyhow!("catalog plan unavailable; check daemon version and role"))?;
+                anyhow::ensure!(report.mode == "live_registered_preview" && !report.live_guest_checked && report.entries.len() == 1
+                    && report.entries[0].entry == 1 && report.entries[0].name.as_deref() == Some(&body.name), "invalid catalog plan response");
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                let entry = &report.entries[0];
+                anyhow::ensure!(!report.maintenance_enabled && report.persistence_healthy
+                    && report.plan_digest.as_deref().is_some_and(stack::valid_plan_digest)
+                    && entry.action == PlanAction::Create && entry.creates_cell == Some(true)
+                    && entry.registered_cell.is_none() && entry.registered_state.is_none() && entry.pending_cell.is_none()
+                    && entry.proposed_cell.as_deref() == Some(&expected), "catalog requires a fresh isolated cell; retained data recovery is manual");
+            } else {
+                let plan_digest = apply_plan.expect("catalog mode checked");
+                let request = KumaCatalogApply { name: body.name, host_port, plan_digest: plan_digest.clone() };
+                let report: CheckedStackApply = tokio::time::timeout(std::time::Duration::from_secs(30 * 60),
+                    client.request_with_response_limit("POST", "/v1/catalog/uptime-kuma/apply", Some(&request), 256 * 1024))
+                    .await.map_err(|_| anyhow::anyhow!("catalog apply timed out; outcome unknown; inspect inventory, no automatic retry"))?
+                    .map_err(stack::checked_apply_error)?;
+                stack::validate_apply_report(&CheckedStackApplyRequest { plan_digest, containers: vec![workload] }, &report)?;
+                anyhow::ensure!(!report.complete || report.entries[0].action == ApplyAction::Created
+                    && report.entries[0].registered_cell.as_deref() == Some(&expected), "invalid catalog receipt; inspect inventory before retrying");
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                anyhow::ensure!(report.complete, "catalog apply incomplete; inspect retained data and inventory; no automatic retry or rollback");
             }
         }
         Cmd::Stack { .. } => unreachable!("offline and explicit stack modes handled before API construction"),

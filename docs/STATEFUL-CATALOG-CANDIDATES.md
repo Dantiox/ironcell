@@ -1,10 +1,13 @@
-# Stateful catalog candidate acceptance (HOLD)
+# Stateful catalog acceptance
 
-This is **not a released or deployable catalog entry**. It records
-upstream evidence and a deterministic input for a future disposable KVM
-acceptance fixture. No candidate image was pulled, started, or tested
-against the application. General named-volume acceptance alone is not
-sufficient to enable a stateful application template.
+The first exact pinned Uptime Kuma preset is now implemented through a
+dedicated server-enforced fresh-create catalog API. The previously held
+candidate passed the actual opt-in KVM application acceptance in
+[run 52822454889](https://github.com/Dantiox/ironcell/actions/runs/52822454889)
+on commit `44a3302`. This is evidence for that exact app and guest fixture,
+not proof of the new dedicated catalog endpoint on KVM or a production
+security certification. The dedicated endpoint's own KVM acceptance
+remains required. Other stateful applications are not enabled by this result.
 
 ## First candidate: Uptime Kuma (slim, non-root)
 
@@ -65,27 +68,44 @@ The memory request is a conservative test starting point, not a measured
 minimum or a capacity recommendation. It does not change runtime
 permissions or grant ownership privileges.
 
-### Why it is held
+### Active catalog boundary
 
-The current guest launches Podman with `--security-opt=no-new-privileges`,
-`--cap-drop=ALL` plus only its fixed baseline and expressly requested
-allowlisted capabilities, and a guest-local named volume with `nocopy`.
-An unused empty Podman local volume may be assigned the process UID/GID
-as documented, but until the actual non-root app makes successful writes
-on the new compiled guest disk, its suitability is unknown. A process
-that starts and displays a setup screen can still fail database writes
-or write to an unexpected nonpersistent layer.
+The preset is fixed to the reviewed Linux/amd64 image, UID/GID, isolated
+placement, 1 vCPU / 1024 MiB request, sensitive workload and one declared
+named volume. API callers can choose only a canonical instance name and
+optionally one TCP host port targeting container port 3001. Default is
+no publication. The app supplies its own first-admin setup; there are no
+preset credentials, custom images, commands, environment variables,
+capabilities, mount paths or host sockets.
 
-Also, the existing stateless catalog's advisory plan and separate direct
-deployment request are not a sufficiently strict create-only admission
-path for a held sensitive, retained-data template. A future entry must
-send the server-bound checked plan digest using the reviewed
-`POST /v1/containers/apply` route, require a **new** registered workload
-with no pending/registered match, and never fall back to direct deployment.
-The backend guest capability, isolated-volume ownership pin and final
-admission checks remain authoritative.
+`POST /v1/catalog/uptime-kuma/plan` takes
+`{"name":"uptime-kuma","host_port":null}` and returns a read-only checked
+registered-state plan. For an eligible new cell it includes an opaque
+plan digest. `POST /v1/catalog/uptime-kuma/apply` adds the exact
+`plan_digest` to the same request. Both require Operator or Admin
+credentials; the daemon binds the canonical preset, actor, registered
+state, policy and epoch to a dedicated HMAC domain. A generic stack
+digest is not a catalog authorization. The apply route rechecks fresh
+creation under the mutation lock, refuses registered or retained cell
+reuse and rejects pre-existing/uninspectable target VM, snapshot owner
+or runtime socket paths. A stale/conflicting apply returns 409 before
+entry execution; uncertain or incomplete outcomes are not retried or
+rolled back automatically. Inspect inventory and retained data before
+any deliberate manual recovery. Existing owner recreation is supported
+only through separate explicit checked stack review/apply, not by the
+catalog.
 
-### Dedicated KVM gate (not performed)
+CLI example (a different local credential or API URL must be configured
+through the normal authenticated CLI options):
+```sh
+ironcellctl catalog uptime-kuma uptime-kuma --plan
+ironcellctl catalog uptime-kuma uptime-kuma --apply-plan REVIEWED_DIGEST
+```
+For private test publication, supply the same explicit `--host-port`
+on both commands. The first HTTP setup is unauthenticated until the
+operator creates an app admin. Do not expose it to an untrusted network.
+
+### Dedicated KVM gate
 
 Use an independently provisioned disposable KVM daemon and isolated test
 network, not an installed/user node or an open Internet port.
@@ -111,7 +131,7 @@ network, not an installed/user node or an open Internet port.
    Assert normal app setup/login succeeds without adding capabilities,
    forcing root, granting a Docker socket or manually changing guest
    data directory mode/owner. If the image or app fails at any step,
-   keep the candidate held; do not broaden privilege or use a mutable
+   fail the acceptance gate; do not broaden privilege or use a mutable
    replacement image to pass the test.
 4. Create a test monitor against an already-approved disposable HTTP
    fixture with a unique marker. Observe the app version and successful
@@ -130,10 +150,9 @@ network, not an installed/user node or an open Internet port.
 7. Record the precise daemon/guest digest, app manifest digest, safe
    setup/login result, stop/start and deletion/recreation persistence,
    and snapshot result. No production data, token or account secret
-   goes into CI logs. Approval of this exact image and contract is
-   needed before enabling a catalog card or shipping app defaults.
+   goes into CI logs. Approval of this exact image and contract is needed before changing app defaults.
 
-The held [acceptance source](../scripts/kvm-uptime-kuma-candidate.py)
+The [acceptance source](../scripts/kvm-uptime-kuma-candidate.py)
 implements the above sequence using the pinned application's versioned
 setup/login and monitor controls. The exact upstream controls were
 reviewed in [SetupDatabase.vue](https://github.com/louislam/uptime-kuma/blob/2.5.13/src/pages/SetupDatabase.vue),
@@ -177,12 +196,12 @@ network and management authentication policies remain unchanged.
 The normal KVM timing JSON is written before the fixture and verified
 independently, even if the opted-in fixture fails. A successful candidate
 summary requires the full fixture and post-cleanup inventory checks.
-No shipping store card invokes this fixture. On a disposable failure,
+The shipping store card uses the dedicated catalog API; it never invokes this test fixture. On a disposable failure,
 leave state for runner teardown; raw logs and browser output are withheld
 for the entire opted-in run. Only fixed stage/result lines are emitted,
 never app credentials or raw response payloads.
 
-For a real manual installation, the first app admin setup must occur
+For a real installation, the first app admin setup must occur
 on a private trusted network (or via an independently configured HTTPS
 reverse proxy). The app's HTTP port is not a request for access to
 IronCell's host administration. If no host publication is chosen, the

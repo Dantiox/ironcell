@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-# HOLD: acceptance input only. Not a released store template.
+# Exact tested acceptance/manual-recovery input; catalog API generates its own fixed preset.
 # Exact upstream Linux/amd64 image manifest (2.5.13-slim-rootless).
 # No host publication, preset credentials, capabilities or arbitrary mounts.
 [[containers]]

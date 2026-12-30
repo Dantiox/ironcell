@@ -3,6 +3,8 @@
 
 node_name = "hv-lab-01"
 audit_log_path = "/var/log/ironcell/audit.jsonl"
+audit_max_file_bytes = 8388608
+audit_rotated_files = 4
 state_dir = "/var/lib/ironcell"
 
 [api]

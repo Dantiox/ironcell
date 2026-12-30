@@ -8,6 +8,9 @@ use std::path::PathBuf;
 pub const DEFAULT_API_PORT: u16 = 9443;
 /// Internal guest agent port inside each microVM on the private bridge.
 pub const DEFAULT_GUEST_AGENT_PORT: u16 = 9444;
+/// Audit retention defaults: active file plus four rotations, 8 MiB each.
+pub const DEFAULT_AUDIT_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+pub const DEFAULT_AUDIT_ROTATED_FILES: usize = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -20,6 +23,10 @@ pub struct Config {
     pub placement: PlacementConfig,
     pub capacity: CapacityConfig,
     pub audit_log_path: PathBuf,
+    /// Maximum bytes per active/rotated audit file, 256..=64 MiB.
+    pub audit_max_file_bytes: u64,
+    /// Number of retained archives, 1..=16 (in addition to the active file).
+    pub audit_rotated_files: usize,
     pub state_dir: PathBuf,
 }
 
@@ -34,6 +41,8 @@ impl Default for Config {
             placement: PlacementConfig::default(),
             capacity: CapacityConfig::default(),
             audit_log_path: PathBuf::from("/var/log/ironcell/audit.jsonl"),
+            audit_max_file_bytes: DEFAULT_AUDIT_MAX_FILE_BYTES,
+            audit_rotated_files: DEFAULT_AUDIT_ROTATED_FILES,
             state_dir: PathBuf::from("/var/lib/ironcell"),
         }
     }

@@ -12,7 +12,7 @@ IronCell inherits **`secureblue` IoT** hardening (SELinux enforcing, `hardened_m
 | Transport protection | NIST SP 800-53 SC-8 / SC-13 | Remote API listens strictly over TLS 1.2/1.3 (`rustls` + `aws-lc-rs`) on non-standard port `9443` with SHA-256 cert pinning support. |
 | Authentication / authorization | NIST SP 800-53 IA-2 / IA-5 / AC-3 | 256-bit CSPRNG bearer credentials (`ic_...`), stored as SHA-256 hashes (`0600`) and verified with constant-time comparison. Explicit node-wide Viewer, Operator and Admin permissions and finite-lived, individually revocable credentials. |
 | Per-VM trust boundary | NIST SP 800-207 | Each microVM receives its own unique CSPRNG token (`ironcell.token_hash=...` passed on kernel cmdline) for `ironcell-guestd`. |
-| Audit logging | NIST SP 800-53 AU-2 / AU-3 / AU-9 | Append-only JSONL audit log (`/var/log/ironcell/audit.jsonl`, `0600`) with UTC timestamp, `request_id`, actor, source, action, target, outcome, and detail. |
+| Audit logging | NIST SP 800-53 AU-2 / AU-3 / AU-9 | Bounded, fsynced local JSONL audit log (`/var/log/ironcell/audit.jsonl`, owner-only) with structured events and minimized details; see [retention and limitations](AUDIT.md). |
 | Basic DoS guard | NIST SP 800-53 SC-5 / AC-7 | Request body size cap (`1 MiB`) and per-source-IP TCP rate limiting (`180 req/min`). |
 | Input validation | NIST SP 800-53 SI-10 | Strict slug/image/env-key/port validation; no shell invocation anywhere in `ironcelld` or `ironcell-guestd`. |
 | Artifact integrity | NIST SP 800-53 SI-7 | `cloud-hypervisor`, `ch-remote`, `hypervisor-fw`, and `CLOUDHV.fd` are pinned by SHA-256 checksum during image build. |

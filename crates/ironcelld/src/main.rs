@@ -53,6 +53,10 @@ async fn main() -> Result<()> {
     let mut persisted = AppState::load_state(&cfg)?;
     let credentials = CredentialStore::load(&cfg)?;
     let maintenance = MaintenanceStore::load(&cfg)?;
+    let audit = Arc::new(AuditLog::with_limits(
+        cfg.audit_log_path.clone(), cfg.audit_max_file_bytes, cfg.audit_rotated_files,
+    ).context("validate audit configuration")?);
+    audit.prepare().await.context("prepare secure local audit log")?;
 
     // Do not admit workloads until enforcing network policy has been installed.
     ensure_bridge_and_nft(&cfg.network).await.context("configure IronCell network policy")?;
@@ -69,7 +73,6 @@ async fn main() -> Result<()> {
 
     write_api_info(&cfg, fingerprint.as_deref()).await;
 
-    let audit = Arc::new(AuditLog::new(cfg.audit_log_path.clone()));
     audit
         .record(&AuditEvent::new(
             AuditEvent::fresh_request_id(),

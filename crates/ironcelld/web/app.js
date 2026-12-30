@@ -238,7 +238,7 @@
 
   function routeGroup(id) {
     if (id === "dashboard" || id === "status" || id === "metrics") return "Обзор";
-    if (id === "store" || /^(cell|container|workload|port|network|snapshot)/.test(id)) return "Вычисления";
+    if (id === "store" || id === "stacks" || /^(cell|container|workload|port|network|snapshot)/.test(id)) return "Вычисления";
     return "Администрирование";
   }
 
@@ -247,6 +247,7 @@
     if (id === "metrics") return "▥";
     if (id === "diagnostics") return "◉";
     if (id === "store") return "▧";
+    if (id === "stacks") return "▤";
     if (id.startsWith("cell")) return "▦";
     if (id.startsWith("container") || id.startsWith("workload")) return "◇";
     if (id.startsWith("port") || id.startsWith("network")) return "↔";
@@ -267,6 +268,10 @@
     if (initialized && signedIn) renderNav();
   }
 
+  function navTitle(entry) {
+    return ({store: "Магазин", ports: "Порты", metrics: "Метрики"})[entry.id] || entry.title;
+  }
+
   function renderNav() {
     const groups = new Map();
     for (const entry of views.values()) {
@@ -282,7 +287,7 @@
           className: "nav-button", type: "button", "data-view": entry.id,
           "aria-current": activeView === entry.id ? "page" : null,
           onClick: () => { if (entry.id !== activeView) void renderView(entry.id, true); },
-        }, el("span", { className: "nav-icon", "aria-hidden": "true" }, routeIcon(entry.id)), entry.title))));
+        }, el("span", { className: "nav-icon", "aria-hidden": "true" }, routeIcon(entry.id)), navTitle(entry)))));
     }
     dom.navigation.replaceChildren(...result);
   }

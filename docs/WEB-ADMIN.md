@@ -90,6 +90,20 @@ offered here. Applications that require durable state are not presented as
 safe persistent installations. The catalog does not claim that apps have
 started merely because their API request was accepted.
 
+### Stack deployment (Стэки)
+
+The **Стэки** view exposes the existing sequential batch endpoint with a
+bounded typed JSON manifest. It requires explicit consent to send the full
+manifest over authenticated HTTPS, a valid all-create preview with no
+registered or pending names, healthy persistence and open admission, and
+a separate confirmation for apply. The plan is rerun immediately before
+submission and changes invalidate the review. The API still makes the
+actual admission decision at apply; there is no atomic plan reservation,
+transaction or automatic rollback. Some entries can succeed while others
+fail. The UI displays bounded per-name outcomes, does not expose raw
+daemon errors or secrets, and never retries a potentially committed batch
+automatically. Inspect existing workloads before resubmitting.
+
 ### Read-only live stack preview
 
 In **Контейнеры** (Containers), paste a typed JSON batch (not TOML), for example

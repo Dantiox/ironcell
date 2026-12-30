@@ -62,8 +62,8 @@ The node's bounded local audit log is not independently tamper-proof.
 - **Metrics:** logical allocation reservations and limits, aggregate workload/port state, persistence and maintenance, plus measured Linux load, memory availability and state-filesystem headroom. Host measurements are not per-cell utilization; missing samples are shown as Unknown.
 - **Diagnostics:** read-only workload preflight with pass/warn/fail/unknown results; not upgrade safety proof.
 - **Overview:** node status, cell and workload counts, host checks, and management endpoint information.
-- **Cells:** list resources; create, start, stop and delete cells. The daemon enforces allocation limits and safe lifecycle state.
-- **Containers:** deploy using the existing placement policy, inspect workload state, view logs, stop and delete workloads; only supported request fields are shown.
+- **Cells:** list resources; create, start, stop and delete cells. The daemon enforces allocation limits and safe lifecycle state. Pending deployment recovery is shown separately, with explicit administrative deletion only.
+- **Containers:** deploy using the existing placement policy, inspect workload state, view logs, stop and delete workloads; only supported request fields are shown. Recorded vCPU demand is displayed; legacy unknown demand is never treated as zero.
 - **Ports:** inspect published mappings and their active state. Port publication is associated with workload deployment.
 - **Snapshots:** list and create offline snapshots of stopped cells, and restore an existing snapshot to the same cell after explicit confirmation, or explicitly delete a named snapshot without touching the live disk/recovery copy. See [snapshot limitations](SNAPSHOTS.md).
 - **Maintenance, Credentials, Audit:** the management operations described above.

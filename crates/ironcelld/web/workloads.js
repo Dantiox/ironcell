@@ -197,6 +197,33 @@
         return form;
     }
 
+    function pendingNames(cell) {
+        return Array.isArray(cell?.pending_deployments)
+            ? cell.pending_deployments.filter(name => typeof name === "string" && slugPattern.test(name))
+            : [];
+    }
+
+    function pendingPanel(cells) {
+        const rows = cells.flatMap(cell => pendingNames(cell).map(name => [
+            cell.name, name, badge("recovery required"),
+            button("Delete pending workload", () => mutate(containerPath(name), "DELETE", undefined,
+                "Pending workload " + name + " reconciled."), {
+                danger: true, action: "delete-pending",
+                disabled: cell.state !== "running",
+                title: "Requires administrator permission. The server verifies workload absence.",
+                confirm: "Delete the pending guest workload " + name + " in " + cell.name +
+                    "? Any existing writable container data may be lost. This does not delete the whole cell.",
+            })
+        ]));
+        const contents = table(["Cell", "Pending name", "Admission", "Action"], rows,
+            "No pending deployments reported.");
+        return el("section", { className: "card", id: "pending-deployments" },
+            el("h2", {}, "Deployment recovery"),
+            el("p", { className: "muted" },
+                "An ambiguous guest operation blocks new admission into its cell. An administrator may explicitly delete the pending workload; if absence cannot be verified on the original VM, use a planned stop/start before retrying. Do not restart a valuable workload without preparing for downtime."),
+            contents);
+    }
+
     function cellActions(cell) {
         const name = cell.name;
         const stopped = cell.state === "stopped" && cell.pid == null;
@@ -223,7 +250,9 @@
         const cells = await api("/v1/cells");
         const rows = cells.map(cell => [
             el("div", {}, el("strong", {}, cell.name),
-                cell.last_error ? el("p", { className: "error" }, cell.last_error) : null),
+                cell.last_error ? el("p", { className: "error" }, cell.last_error) : null,
+                pendingNames(cell).length ? el("p", { className: "error", "data-pending-cell": cell.name },
+                    "Deployment recovery required: " + pendingNames(cell).join(", ")) : null),
             cell.kind, badge(cell.state), cell.ip_address,
             String(cell.vcpus),
             cell.reserved_memory_mib + " / " + cell.memory_mib + " MiB",
@@ -234,6 +263,7 @@
             card("Cell inventory", "Start and stop require operator access. Deletion requires administrator access and a stopped cell.",
                 el("div", { id: "cell-list" }, table(["Name", "Kind", "State", "Guest IP", "vCPU", "Reserved / total RAM", "Disk", "Workloads", "Actions"],
                       rows, "No cells exist yet."))),
+            pendingPanel(cells),
             card("Create cell", "Create and boot a cell. Node limits, KVM and guest storage are checked by the server.",
                 cellCreateForm()));
     });
@@ -302,7 +332,8 @@
         ]);
         const named = select("named_cell", [["", "Choose a cell"], ...cells
             .filter(cell => ["running", "stopped"].includes(cell.state))
-            .map(cell => [cell.name, cell.name + " (" + cell.kind + ", " + cell.state + ")"])]);
+            .map(cell => [cell.name, cell.name + " (" + cell.kind + ", " + cell.state +
+                (pendingNames(cell).length ? ", recovery required" : "") + ")"])]);
         const namedField = field("Named cell", named, "Only eligible existing cells are shown.");
         namedField.hidden = true;
         named.disabled = true;
@@ -410,6 +441,7 @@
             el("div", {}, el("strong", {}, workload.name),
                 workload.last_error ? el("p", { className: "error" }, workload.last_error) : null),
             workload.image, workload.cell_name, badge(workload.state),
+            Number.isSafeInteger(workload.vcpus) && workload.vcpus > 0 ? String(workload.vcpus) : "Unknown (legacy)",
             workload.memory_mib + " MiB",
             (workload.ports || []).map(mapping =>
                 mapping.host_port + ":" + mapping.container_port + "/" + mapping.protocol).join(", ") || "—",
@@ -419,8 +451,9 @@
         ]);
         container.append(
             card("Container inventory", "Logs and stop require operator permission; deletion requires administrator permission.",
-                table(["Name", "Image", "Cell", "State", "Memory", "Port mappings", "Stack", "Placement reason", "Actions"],
+                table(["Name", "Image", "Cell", "State", "Reserved vCPU", "Memory", "Port mappings", "Stack", "Placement reason", "Actions"],
                     rows, "No workloads have been deployed.")),
+            pendingPanel(cells),
             logPanel,
             card("Deploy workload", "Existing names can be replayed only with matching deployment specifications. The API enforces admission, capacity and isolation.",
                 containerDeployForm(cells)));

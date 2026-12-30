@@ -240,7 +240,9 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     # Actual UI routes and real API response rendering, without starting a
     # VMM: this smoke intentionally lacks guest assets. KVM exercises VMMs.
     navigate("cells", "#cell-create-form")
+    cdp.wait(exists("#pending-deployments"), "cell deployment recovery panel")
     navigate("containers", "#container-deploy-form")
+    cdp.wait(exists("#pending-deployments"), "container deployment recovery panel")
     navigate("ports", "#view-content")
     navigate("snapshots", "#snapshot-cell-select")
     navigate("cells", "#cell-create-form")

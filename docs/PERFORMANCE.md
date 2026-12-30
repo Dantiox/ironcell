@@ -178,9 +178,37 @@ python3 -B scripts/kvm-benchmark.py verify \
 
 `python3 -B scripts/test-kvm-benchmark.py` covers the report contract and
 failure paths with bounded synthetic fixtures. A passing fixture is not a
-real KVM run; actual timing artifact evidence remains pending the first
-successful workflow run with this instrumentation. Each case contributes
-one observation, not an empirical distribution, p95/p99, SLO or capacity
-claim. Retain complete reports together with run outcomes, use multiple
-controlled repeated samples on fixed hardware and measure idle and loaded
-resource consumption separately before publishing comparative results.
+real KVM run. Each actual case contributes one observation, not an empirical
+distribution, p95/p99, SLO or capacity claim. Retain complete reports
+together with run outcomes, use multiple controlled repeated samples on
+fixed hardware and measure idle and loaded resource consumption separately
+before publishing comparative results.
+
+### Recorded real KVM run (IC-14)
+
+[GitHub Actions run 52816722550](https://github.com/Dantiox/ironcell/actions/runs/52816722550)
+passed the real workload and cleanup gates for exact source commit
+`89179dfa17dc9ab323ca10f25665e67aa0b3d19f`. Its independently validated
+[timing artifact 18268284361](https://github.com/Dantiox/ironcell/actions/runs/52816722550/artifacts/18268284361)
+contains the expected source SHA and all thirteen duration windows.
+Elapsed seconds below are rounded to three decimal places; paired
+intervals share the same starting event.
+
+| Actual case | Command/API interval (s) | Through verification (s) |
+| --- | ---: | ---: |
+| Fresh four-workload stack / three cells | 36.844 | 43.407 |
+| PostgreSQL existing stopped disk start | 1.941 | 2.057 |
+| Offline snapshot restore/checksum | — | 28.240 |
+| PostgreSQL restored disk start | 1.801 | 1.894 |
+| Same running stack replay | 0.029 | 0.100 |
+| Authenticated store plan / no mutation | — | 0.032 |
+| Fresh isolated NGINX preset / peer DNAT HTTP | 7.058 | 7.091 |
+| Store deletion and clean inventory/rules | — | 5.357 |
+
+These are single real observations on the amd64 Ubuntu KVM CI runner,
+not an installed IronCell ISO appliance or a measured capacity envelope.
+Registry/network/pull and host page-cache conditions were uncontrolled.
+The fresh-stack verified window includes the deliberate pause and
+application probes; neither it nor the cell start windows isolate VMM
+boot time. No percentile, throughput, saturation, production latency
+SLO or cross-hardware performance claim follows from this report.

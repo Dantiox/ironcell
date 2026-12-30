@@ -46,6 +46,7 @@ jobs:
           # Entrypoint/failure-path and real read-only ext4 fixtures only;
           # this is NOT an installed IronCell ISO run.
           python3 -B scripts/test-installed-acceptance.py
+          python3 -B scripts/test-api-benchmark.py
           browser="$(command -v google-chrome || command -v chromium)"
           test -x "$browser"
           sudo unshare -n env IRONCELL_OUTER_NETNS="$(readlink /proc/self/ns/net)" IRONCELL_WEB_BROWSER="$browser" PYTHONDONTWRITEBYTECODE=1 python3 scripts/smoke-api.py

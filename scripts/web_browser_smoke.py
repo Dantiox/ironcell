@@ -174,7 +174,7 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
         # one-time token reveal; never overwrite caller files.
         if screenshot_dir is None or name in captured:
             return
-        assert name in {"login", "dashboard", "store"}
+        assert name in {"login", "dashboard", "store", "host-update"}
         assert cdp.evaluate("!document.querySelector('#issued-token') && "
                             "document.querySelector('#login-token')?.value === ''")
         cdp.evaluate("document.fonts.ready.then(()=>true)")
@@ -383,6 +383,7 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
         else:
             assert not cdp.evaluate("document.querySelector('#host-update-refresh').disabled")
             assert cdp.evaluate(exists('#host-update-summary [data-update-state]'))
+            screenshot("host-update")
             click("#host-update-refresh")
             # When explicitly refreshing, expect a second read rather than
             # any hidden update command or automatic action.

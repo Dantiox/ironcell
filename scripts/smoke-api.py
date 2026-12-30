@@ -85,6 +85,16 @@ with tempfile.TemporaryDirectory() as tmp:
             assert json.loads(cli(url, "status", secret=viewer))["node_name"] == "ironcell-node"
             assert "403" in cli(url, "cell", "create", "denied", secret=viewer, success=False)
             assert "403" in cli(url, "audit", secret=viewer, success=False)
+        assert not json.loads(cli(remote, "maintenance", "status", secret=viewer))["enabled"]
+        assert "403" in cli(remote, "maintenance", "enable", secret=viewer, success=False)
+        assert json.loads(cli(remote, "maintenance", "enable"))["enabled"]
+        assert json.loads(cli(local, "maintenance", "status", secret=viewer))["enabled"]
+        assert "503" in cli(local, "cell", "create", "frozen", success=False)
+        assert "503" in cli(local, "container", "deploy", "--name", "frozen",
+                            "--image", "nginx", success=False)
+        assert not json.loads(cli(local, "cell", "list"))
+        assert not json.loads(cli(local, "maintenance", "disable"))["enabled"]
+        print("Maintenance freeze verified on Unix and HTTPS")
         metadata = credential_request("GET", "/v1/auth/credentials")
         assert viewer not in json.dumps(metadata)
         credential_request("DELETE", f"/v1/auth/credentials/{issued['credential']['id']}", expected=204)

@@ -17,7 +17,7 @@
   - Every successfully published port is automatically mapped via `nftables` DNAT (`table inet ironcell`).
 - **API-first management (no web UI in beta):**
   - Local Unix socket: `unix:///run/ironcell/api.sock` (`0660`).
-  - Remote HTTPS API (opt-in): non-standard port **`:9443`** with auto-generated TLS cert (SHA-256 fingerprint pinning supported), 256-bit CSPRNG Bearer token (stored as SHA-256 hash, verified in constant time), per-IP rate limiting, request body limits, and append-only JSONL audit logs.
+  - Remote HTTPS API (opt-in): non-standard port **`:9443`** with auto-generated TLS cert (SHA-256 fingerprint pinning supported), 256-bit CSPRNG Bearer token (stored as SHA-256 hash, verified in constant time), per-IP rate limiting, request body limits, and JSONL audit logs. The development branch adds individually scoped viewer/operator/admin credentials.
   - `ironcell-tui` and `ironcellctl` talk **strictly** to the REST API — the same TUI works inside the VM and remotely from your host.
 - **License:** [AGPL-3.0-only](LICENSE).
 
@@ -28,6 +28,9 @@
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — component architecture, auto-placement scoring rules, networking/DNAT, guest agent, and QEMU-free gate.
 - [docs/SECURITY.md](docs/SECURITY.md) — threat model, NIST SP 800-53 / 800-190 / 800-207 mapping, token rotation, and beta limitations.
 - [docs/ROADMAP.md](docs/ROADMAP.md) — prioritized engineering milestones, upstream design references, and acceptance gates.
+- [docs/MANAGEMENT-CLI.md](docs/MANAGEMENT-CLI.md) — scoped credentials, maintenance, and offline snapshot commands.
+- [docs/CAPACITY.md](docs/CAPACITY.md) — node allocation budgets.
+- [docs/MAINTENANCE.md](docs/MAINTENANCE.md) — admission freeze and deferred recovery.
 
 ## Quick Start (after installing the ISO)
 

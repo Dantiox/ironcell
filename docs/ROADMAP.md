@@ -100,6 +100,13 @@ These are release blockers. Prioritize a correct single node over multi-node or 
 
 - Combined local acceptance: 40 Rust tests, 7 guest artifact verification tests, 8 real isolated packet paths, and actual API/CLI smoke tests (including viewer scope on Unix and HTTPS, credential revocation and secret redaction) passed from an independent integrated build target.
 
+### Single-node operations wave
+
+- Prior integrated branch gate: [KVM run 52767372463](https://github.com/Dantiox/ironcell/actions/runs/52767372463) passed actual Cloud Hypervisor guests, Podman, nginx/Redis/PostgreSQL traffic, restart/replay, isolation of unpublished ingress, failed startup, and teardown on commit `7106503`. Installed-ISO, hardware Secure Boot and project-level tenancy remain unproven.
+- IC-03: Typed credential issue/list/revoke commands over Unix or pinned HTTPS, plus role/expiry/revocation smoke tests; see [management CLI](MANAGEMENT-CLI.md).
+- IC-04: Finite node-wide hard logical allocations for cell count, vCPU, memory and disk; reservations include stopped and failed cells, and existing cells are not double counted. Concurrent admission and lowered-cap denial tested. Host headroom, physical storage quotas, cgroups and per-project limits remain open; see [capacity](CAPACITY.md).
+- IC-11: Persistent admission freeze, read-only viewer status, admin-only enable/disable, manual stop while frozen, retained desired state and explicit deferred recovery. Linux file persistence, restart simulation, racing admission and real API/CLI role checks passed. Coordinated drain, break-glass and installed-node recovery remain open; see [maintenance](MAINTENANCE.md).
+
 **Alpha exit:** IC-00–06 accepted on a clean host. Document exact supported hardware, risk model and remaining limitations. The existing alpha may remain available as experimental; do not describe it as production-safe.
 
 ## Phase 1 — hardened single-node beta (P1; depends on Phase 0)

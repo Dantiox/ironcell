@@ -83,12 +83,26 @@ db_query() {
 }
 db_query 'CREATE TABLE recovery_test AS SELECT 42 AS value'
 ctl cell stop iso-db
+# The local offline snapshot must preserve the stopped VM's disk and workload identity.
+ctl snapshot create iso-db data-test | jq -e '.snapshot_id == "data-test" and (.sha256 | length == 64)'
+ctl snapshot list iso-db | jq -e 'length == 1 and .[0].snapshot_id == "data-test"'
 ctl cell start iso-db
 for i in {1..30}; do
   ip netns exec client pg_isready -h 192.0.2.1 -p 5432 && break
   sleep 1
 done
 db_query 'SELECT value FROM recovery_test' | grep -x 42
+db_query 'UPDATE recovery_test SET value = 43'
+db_query 'SELECT value FROM recovery_test' | grep -x 43
+ctl cell stop iso-db
+ctl snapshot restore iso-db data-test --confirm | jq -e '.snapshot_id == "data-test" and (.restored_sha256 | length == 64)'
+ctl cell start iso-db
+for i in {1..30}; do
+  ip netns exec client pg_isready -h 192.0.2.1 -p 5432 && break
+  sleep 1
+done
+db_query 'SELECT value FROM recovery_test' | grep -x 42
+echo "Offline snapshot and restore recovered PostgreSQL data"
 ctl stack /tmp/stack.toml
 ctl ports | jq -e 'length == 4 and all(.active)'
 ctl container list | jq -e 'length == 4 and all(.state == "running")'

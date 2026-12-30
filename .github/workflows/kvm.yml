@@ -71,7 +71,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - name: Boot microVMs and test workloads
-        run: sudo env GITHUB_ACTIONS=true timeout 600 bash scripts/kvm-test.sh
+        run: sudo env GITHUB_ACTIONS=true timeout 900 bash scripts/kvm-test.sh
       - name: Summarize verified behavior
         run: |
           cat >>"$GITHUB_STEP_SUMMARY" <<'EOF'

@@ -43,3 +43,7 @@ tower-http = { version = "0.6", features = ["limit"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 uuid = { version = "1.11", features = ["v4", "serde"] }
+
+# Snapshot acceptance hashes multi-GiB disk images in debug CI.
+[profile.dev.package.sha2]
+opt-level = 3

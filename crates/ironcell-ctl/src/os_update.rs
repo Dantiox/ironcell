@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use std::time::Duration;
 
 const RESPONSE_BYTES: usize = 32 * 1024;
-const STATUS_TIMEOUT: Duration = Duration::from_secs(30);
+const STATUS_TIMEOUT: Duration = Duration::from_secs(75);
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(3600);
 
 #[derive(Subcommand, Debug)]

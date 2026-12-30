@@ -582,6 +582,12 @@
             el("div", { className: "toolbar" }, resolve), resolveStatus,
             field("Точная ссылка OCI по digest", reference, "Ссылка не является разрешением на запуск; сначала отдельно проверьте образ и требования к изоляции и полномочиям."),
             el("div", { className: "toolbar" }, copy), copyStatus);
+        const inspect = el("button", {id: "public-oci-inspect", className: "btn primary", type: "button", disabled: true}, "Проверить OCI config перед установкой");
+        const inspectStatus = el("p", {id: "public-oci-inspect-status", role: "status", "aria-live": "polite", className: "muted", "data-state": "idle"}, "Сначала явно разрешите тег.");
+        const inspectPanel = el("div", {className: "stack"},
+            el("h3", {}, "Отдельная проверка OCI config"),
+            el("p", {className: "muted"}, "Узел проверяет digest точного manifest и OCI config, не скачивая слои. Установка разрешается только если OCI config не декларирует VOLUME. Это не проверка издателя, подписи или безопасности образа."),
+            inspect, inspectStatus);
         const installName = el("input", { id: "public-install-name", type: "text", maxlength: "48",
             autocomplete: "off", spellcheck: "false", placeholder: "my-app", disabled: true });
         const userMode = el("select", { id: "public-install-user-mode", disabled: true },
@@ -600,12 +606,11 @@
         const installApply = el("button", { id: "public-install-apply", className: "btn", type: "button", disabled: true },
             "Подтвердить установку");
         const installStatus = el("p", { id: "public-install-status", role: "status", "aria-live": "polite",
-            "data-state": "idle", className: "muted" }, "Сначала явно разрешите тег в точный digest.");
+            "data-state": "idle", className: "muted" }, "Сначала явно разрешите тег и отдельно проверьте OCI config.");
         const installOutput = el("div", { id: "public-install-review-output", className: "store-review stack", "aria-live": "polite" });
-        const anonymousVolumeNotice = "Управляемые именованные тома не запрашиваются. OCI-образ может объявлять VOLUME, а Podman — создавать анонимные тома. Каталог не проверяет эти объявления, не управляет такими данными и не гарантирует их сохранность или резервное копирование.";
         const installForm = el("form", { id: "public-install-form", className: "stack", autocomplete: "off" },
             el("h3", {}, "Отдельная установка непроверенного публичного образа"),
-            el("p", { className: "error" }, "Только новая изолированная microVM: 1 vCPU, 512 МиБ, чувствительная нагрузка. Без дополнительных capabilities, секретов, env и произвольных команд. " + anonymousVolumeNotice + " Запуск с 1000:1000 может не поддерживаться образом; автоматического повышения прав нет. Установка доступна оператору или администратору после проверки точного плана."),
+            el("p", { className: "error" }, "Только новая изолированная microVM: 1 vCPU, 512 МиБ, чувствительная нагрузка. Без дополнительных capabilities, управляемых именованных томов, секретов, env и произвольных команд. OCI VOLUME должен отсутствовать; это не гарантия сохранности данных. Запуск с 1000:1000 может не поддерживаться образом; автоматического повышения прав нет. Установка доступна оператору или администратору после проверки точного плана."),
             el("div", { className: "form-grid" },
                 field("Имя нового экземпляра", installName, "1–48 строчных латинских букв, цифр или дефисов."),
                 field("Пользователь OCI", userMode),
@@ -621,7 +626,7 @@
             el("h2", {}, "Публичные образы Docker Hub"),
             el("p", { className: "muted" }, "Отдельный поиск публичных репозиториев Docker Hub (docker.io), не всех OCI-реестров. По явному запросу узел обращается к Docker Hub за метаданными. Не вводите приватные данные."),
             el("p", { className: "error" }, "Непроверенные публичные образы. Метка Docker Official Image, число скачиваний и digest из метаданных не доказывают безопасность, подпись, уязвимости, совместимость или непривилегированный запуск. Поиск, выбор и разрешение тега ничего не загружают и не запускают. Установка — отдельная операция после проверенного плана и явного подтверждения."),
-            searchForm, resolveForm, installForm);
+            searchForm, resolveForm, inspectPanel, installForm);
         let generation = 0, busy = null, selected = null, pageInfo = null, pinned = null, resultButtons = [];
         let installGeneration = 0, installCandidate = null;
         const live = () => scopeCurrent() && panel.isConnected;
@@ -640,18 +645,20 @@
             installContainerPort.value = "";
             installPublishAck.checked = false;
             installOutput.replaceChildren();
-            setStatus(installStatus, "idle", "Сначала явно разрешите тег в точный digest.");
+            setStatus(installStatus, "idle", "Сначала явно разрешите тег и отдельно проверьте OCI config.");
         }
         function clearReference() {
             pinned = null;
             reference.value = "";
             copyStatus.textContent = "";
+            setStatus(inspectStatus, "idle", "Сначала явно разрешите тег.");
             resetInstaller();
         }
-        function hasTicket() {
+        function hasResolveTicket() {
             return pinned !== null && pinned.ticket !== null && pageInfo !== null &&
                 pageInfo.query === canonicalQuery(query.value) && pinned.repo === selected && pinned.tag === tag.value;
         }
+        function hasTicket() { return hasResolveTicket() && typeof pinned.installTicket === "string"; }
         function readInstall() {
             if (!hasTicket() || !slug(installName.value)) throw new Error("Укажите допустимое имя нового экземпляра.");
             const mode = userMode.value;
@@ -667,7 +674,7 @@
                 port = { host_port: host, container_port: target, protocol: "tcp" };
             }
             return { repository: pinned.repo, tag: pinned.tag, manifest_digest: pinned.manifestDigest,
-                resolution_ticket: pinned.ticket, name: installName.value, user_mode: mode,
+                resolution_ticket: pinned.installTicket, name: installName.value, user_mode: mode,
                 port, publish_acknowledged: port !== null };
         }
         function installValid() {
@@ -682,12 +689,13 @@
                     "1000:1000 (без root)" : "USER образа, может быть UID 0")),
                 el("div", {}, el("dt", {}, "Публикация порта"), el("dd", {}, body.port ?
                     body.port.host_port + ":" + body.port.container_port + "/tcp" : "Нет (не опубликован)")),
-                el("div", {}, el("dt", {}, "Полномочия и данные"), el("dd", {}, "Без дополнительных capabilities, env и секретов. " + anonymousVolumeNotice)));
+                el("div", {}, el("dt", {}, "Полномочия и данные"), el("dd", {}, "Без дополнительных capabilities, управляемых томов, env и секретов; отсутствие OCI VOLUME проверено; сохранность данных и резервное копирование не гарантируются")));
         }
         function discardInstallPermit() {
             // Copyable digest metadata remains, but another installation
             // attempt must explicitly resolve the tag again.
-            if (pinned) pinned = { ...pinned, ticket: null };
+            if (pinned) pinned = { ...pinned, ticket: null, installTicket: null };
+            setStatus(inspectStatus, "stale", "Для новой попытки снова явно проверьте тег и OCI config.");
             installCandidate = null;
             installGeneration++;
         }
@@ -711,6 +719,7 @@
             resolve.disabled = Boolean(busy) || !selected || !publicTag(tag.value);
             reference.disabled = pinned === null;
             copy.disabled = Boolean(busy) || pinned === null;
+            inspect.disabled = Boolean(busy) || !hasResolveTicket() || Boolean(pinned?.installTicket);
             const installDisabled = Boolean(busy) || !hasTicket();
             for (const control of [installName, userMode, installPublish]) control.disabled = installDisabled;
             imageUserAck.disabled = installDisabled || userMode.value !== "image_user_acknowledged";
@@ -817,13 +826,14 @@
                     setStatus(resolveStatus, "invalid-response", "Не удалось подтвердить формат ответа или точную ссылку образа.");
                     return;
                 }
-                pinned = { repo, tag: requestedTag, ...checked };
+                pinned = { repo, tag: requestedTag, ...checked, installTicket: null };
                 reference.value = checked.image;
                 setStatus(resolveStatus, "ready", "Docker Hub сообщил digest для linux/amd64 (" + requestedTag + ") на " +
                     payload.observed_at + ". Это непроверенный публичный образ; подписи, OCI-байты и права запуска не проверялись.");
-                setStatus(installStatus, checked.ticket ? "idle" : "unsupported", checked.ticket ?
-                    "Укажите имя и параметры новой нагрузки. Разрешение на подготовку действует ограниченное время (5 минут)." :
-                    "Эта версия узла предоставила только метаданные: доступно копирование ссылки, установка недоступна.");
+                setStatus(inspectStatus, checked.ticket ? "idle" : "unsupported", checked.ticket ?
+                    "Отдельно проверьте OCI config. Разрешение на проверку ограничено по времени." :
+                    "Эта версия узла предоставила только метаданные: доступно копирование ссылки, проверка и установка недоступны.");
+                setStatus(installStatus, checked.ticket ? "idle" : "unsupported", "Установка недоступна до успешной проверки OCI config.");
             } catch (error) {
                 if (live() && captured === generation && error?.name !== "AbortError")
                     setStatus(resolveStatus, ...discoveryError(error, true));
@@ -831,6 +841,60 @@
                 busy = null;
                 if (live()) syncControls();
             }
+        }
+
+        async function runInspect() {
+            if (!live() || busy || !hasResolveTicket() || pinned.installTicket) return;
+            const snapshot = pinned, captured = ++generation;
+            installCandidate = null;
+            installGeneration++;
+            installOutput.replaceChildren();
+            busy = "inspect";
+            setStatus(inspectStatus, "loading", "Проверяем байты manifest и OCI config…");
+            setStatus(installStatus, "idle", "Установка недоступна до успешной проверки OCI config.");
+            syncControls();
+            try {
+                const payload = await api(poolPath + "/inspect", {method: "POST", responseLimit: 8192,
+                    body: {repository: snapshot.repo, tag: snapshot.tag, manifest_digest: snapshot.manifestDigest,
+                        resolution_ticket: snapshot.ticket}});
+                if (!live() || captured !== generation || pinned !== snapshot || !hasResolveTicket()) return;
+                const digest = value => typeof value === "string" && value.length === 71 && /^sha256:[0-9a-f]{64}$/.test(value);
+                const ticket = value => typeof value === "string" && !/[\r\n]/.test(value) &&
+                    /^v2\.[1-9][0-9]{0,18}\.[0-9a-f]{64}\.[0-9a-f]{64}$/.test(value) &&
+                    value.split(".")[2] === payload.config_digest.slice(7) &&
+                    BigInt(value.split(".")[1]) <= BigInt(snapshot.ticket.split(".")[1]);
+                if (!exactKeys(payload, ["registry","repository","tag","platform","manifest_digest","config_digest","verification","volumes","install_ticket"]) ||
+                    payload.registry !== "docker.io" || payload.repository !== snapshot.repo || payload.tag !== snapshot.tag ||
+                    payload.platform !== "linux/amd64" || payload.manifest_digest !== snapshot.manifestDigest || !digest(payload.config_digest) ||
+                    payload.verification !== "metadata_digest_verified" ||
+                    !["none_declared","declared"].includes(payload.volumes) ||
+                    (payload.volumes === "none_declared" ? !ticket(payload.install_ticket) : payload.install_ticket !== null)) {
+                    setStatus(inspectStatus, "invalid-response", "Не удалось подтвердить формат ответа проверки. Установка недоступна."); return;
+                }
+                if (payload.volumes === "declared") {
+                    pinned = {...snapshot, ticket: null, installTicket: null};
+                    setStatus(inspectStatus, "blocked", "OCI config декларирует VOLUME. Установка из публичного каталога заблокирована; точную ссылку можно скопировать.");
+                    setStatus(installStatus, "blocked", "Для образов с OCI VOLUME эта установка недоступна.");
+                    return;
+                }
+                pinned = {...snapshot, installTicket: payload.install_ticket};
+                setStatus(inspectStatus, "ready", "Узел проверил digest manifest и OCI config; VOLUME не декларируется. Издатель, слои, безопасность и совместимость не проверены.");
+                setStatus(installStatus, "idle", "Укажите имя и параметры новой нагрузки. Разрешение на подготовку действует ограниченное время.");
+            } catch (error) {
+                if (!live() || captured !== generation || pinned !== snapshot || error?.name === "AbortError") return;
+                if (error?.status === 409) {
+                    pinned = {...snapshot, ticket: null, installTicket: null};
+                    setStatus(inspectStatus, "stale", "Разрешение устарело или неприменимо. Явно проверьте тег повторно.");
+                } else if ([404,405,501].includes(error?.status)) {
+                    setStatus(inspectStatus, "unsupported", "Узел не поддерживает проверку OCI config. Доступно только копирование ссылки.");
+                } else if ([401,403].includes(error?.status)) {
+                    setStatus(inspectStatus, "denied", "Требуется авторизация с доступом к публичным метаданным.");
+                } else if (error?.status === 429) {
+                    setStatus(inspectStatus, "rate-limited", "Слишком много запросов. Повторите вручную позже.");
+                } else {
+                    setStatus(inspectStatus, "unavailable", "OCI config не подтверждён или недоступен. Установка заблокирована; автоматического повтора нет.");
+                }
+            } finally { busy = null; if (live()) syncControls(); }
         }
         function changedInstall() {
             installGeneration++;
@@ -910,7 +974,7 @@
                     (body.user_mode === "non_root_default" ? "Пользователь 1000:1000; запуск может быть несовместим." :
                     "Выбран USER образа: он может иметь UID 0 внутри контейнера.") +
                     "\nПубликация: " + (body.port ? body.port.host_port + ":" + body.port.container_port + "/tcp; доступ ограничиваете вы." : "нет.") +
-                    "\nБез дополнительных capabilities, env, секретов и произвольных команд. " + anonymousVolumeNotice + " Подпись, безопасность и готовность приложения не проверены. Установка будет только по точному проверенному плану; автоматического повтора или повышения прав нет.");
+                    "\nБез дополнительных capabilities, управляемых томов, env, секретов и произвольных команд; отсутствие OCI VOLUME проверено. Сохранность данных и резервное копирование не гарантируются. Подпись, безопасность и готовность приложения не проверены. Установка будет только по точному проверенному плану; автоматического повтора или повышения прав нет.");
                 if (!sameInstall(captured, local, snapshot)) return;
                 if (!accepted) {
                     setStatus(installStatus, "ready", "Установка отменена. Ничего не отправлено.");
@@ -953,6 +1017,7 @@
                 if (live()) syncControls();
             }
         }
+        inspect.addEventListener("click", runInspect);
         installForm.addEventListener("submit", async event => { event.preventDefault(); await runInstallPlan(); });
         installApply.addEventListener("click", runInstallApply);
         searchForm.addEventListener("submit", async event => { event.preventDefault(); await runSearch(1); });
@@ -967,7 +1032,7 @@
             if (!live() || !busy || busy.startsWith("install")) return;
             generation++;
             clearReference();
-            setStatus(busy === "search" ? searchStatus : resolveStatus, "cancelled",
+            setStatus(busy === "search" ? searchStatus : busy === "inspect" ? inspectStatus : resolveStatus, "cancelled",
                 "Ожидание отменено; ответ будет отброшен. Запрос мог уже уйти. Дождитесь его завершения перед новым запросом.");
             // Do not start overlapping requests while the old one drains.
             syncControls();

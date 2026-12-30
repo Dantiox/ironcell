@@ -28,6 +28,9 @@ def exercise_public_oci(cdp, navigate, click, mark, writes_since, wait_http):
     start = mark()
     assert cdp.evaluate("IC.api('/v1/catalog/ghcr/resolve?repository=bad&tag=x',{responseLimit:4096}).then(()=>false,e=>e.status===400)")
     wait_http(start, "GET", "/v1/catalog/ghcr/resolve", 400)
+    start = mark()
+    assert cdp.evaluate("IC.api('/v1/catalog/public/inspect',{method:'POST',body:{},responseLimit:4096}).then(()=>false,e=>e.status===400)")
+    wait_http(start, "POST", "/v1/catalog/public/inspect", 400)
     assert cdp.evaluate("document.querySelector('#public-oci-search').disabled")
     cdp.evaluate("""(() => {
         const original=window.fetch;
@@ -36,6 +39,7 @@ def exercise_public_oci(cdp, navigate, click, mark, writes_since, wait_http):
         const digest="sha256:"+"a".repeat(64), repo="library/nginx";
         const observed="2026-12-30T12:00:00Z";
         const ticket="v1.1798632300."+"b".repeat(64);
+        const configDigest="sha256:"+"c".repeat(64), installTicket="v2.1798632300."+"c".repeat(64)+"."+"d".repeat(64);
         const response=(data,status=200)=>new Response(JSON.stringify(data),{
             status,headers:{"Content-Type":"application/json","Cache-Control":"no-store"}});
         window.fetch=async (input,options) => {
@@ -73,12 +77,26 @@ def exercise_public_oci(cdp, navigate, click, mark, writes_since, wait_http):
                 return response(r);
             }
             if(!url.pathname.startsWith("/v1/catalog/public/")) return original(input,options);
+
+            if(url.pathname.endsWith("/inspect")) {
+                if(options.method!=="POST" || options.cache!=="no-store") throw new Error("unexpected inspect request");
+                const body=JSON.parse(options.body);
+                if(Object.keys(body).sort().join(",")!=="manifest_digest,repository,resolution_ticket,tag" ||
+                    body.repository!==repo || body.tag!=="Stable-Alpine" || body.manifest_digest!==digest ||
+                    body.resolution_ticket!==ticket) throw new Error("unexpected inspect descriptor");
+                fixture.requests.push({path:url.pathname,method:"POST"});
+                if(fixture.mode==="throttle") return response({error:"PRIVATE_RAW_PROVIDER"},429);
+                return response({registry:"docker.io",repository:repo,tag:body.tag,platform:"linux/amd64",
+                    manifest_digest:digest,config_digest:configDigest,verification:"metadata_digest_verified",
+                    volumes:fixture.mode==="declared"?"declared":"none_declared",
+                    install_ticket:fixture.mode==="declared"?null:installTicket});
+            }
             if(url.pathname.endsWith("/plan")) {
                 if(options.method!=="POST" || options.cache!=="no-store") throw new Error("unexpected plan request");
                 const body=JSON.parse(options.body);
                 const keys=["manifest_digest","name","port","publish_acknowledged","repository","resolution_ticket","tag","user_mode"];
                 if(Object.keys(body).sort().join(",")!==keys.join(",") || body.repository!==repo ||
-                    body.tag!=="Stable-Alpine" || body.manifest_digest!==digest || body.resolution_ticket!==ticket ||
+                    body.tag!=="Stable-Alpine" || body.manifest_digest!==digest || body.resolution_ticket!==installTicket ||
                     body.name!=="web-public-install" || body.user_mode!=="non_root_default" ||
                     body.port!==null || body.publish_acknowledged!==false) throw new Error("unexpected plan descriptor");
                 // Do not store or log the ticket or request body.
@@ -153,6 +171,20 @@ def exercise_public_oci(cdp, navigate, click, mark, writes_since, wait_http):
         assert cdp.evaluate("document.querySelector('#public-install-review').disabled && "
                             "document.querySelector('#public-install-user-mode').value==='non_root_default' && "
                             "!document.querySelector('#public-install-publish').checked")
+
+        assert cdp.evaluate("document.querySelector('#public-install-name').disabled && !document.querySelector('#public-oci-inspect').disabled")
+        cdp.evaluate("window.__publicOciFixture.mode='declared'")
+        click("#public-oci-inspect")
+        state("#public-oci-inspect-status", "blocked", "OCI VOLUME blocks public install")
+        assert cdp.evaluate("document.querySelector('#public-install-name').disabled && !document.querySelector('#public-oci-copy').disabled")
+        cdp.evaluate("window.__publicOciFixture.mode='ready'")
+        click("#public-oci-resolve")
+        state("#public-oci-resolve-status", "ready", "explicit new resolution")
+        click("#public-oci-inspect")
+        state("#public-oci-inspect-status", "ready", "explicit OCI config digest check")
+        assert cdp.evaluate("!document.querySelector('#public-install-name').disabled && "
+                            "document.querySelector('#public-oci-inspect-status').innerText.includes('Издатель') && "
+                            "!document.querySelector('#public-oci-panel').innerText.includes('v2.1798632300.')")
         change("#public-install-name", "web-public-install")
         click("#public-install-review")
         state("#public-install-status", "ready", "dedicated exact public plan")

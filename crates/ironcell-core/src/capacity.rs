@@ -141,6 +141,7 @@ mod tests {
             pid: None,
             process_identity: None,
             container_count: 1,
+            pending_deployments: Vec::new(),
             created_at: Utc::now(),
             last_error: None,
         }

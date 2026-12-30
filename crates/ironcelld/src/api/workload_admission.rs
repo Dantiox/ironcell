@@ -1,0 +1,731 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Durable admission guard around the external guest container creation.
+use super::{json_err, meta_of, AppState, PersistedState};
+use axum::{
+    extract::Request,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
+use ironcell_client::ApiClient;
+use ironcell_core::{
+    validate_container_name, workload_capacity::WorkloadUsage, AuditEvent, AuditOutcome, CellInfo,
+    CellState, GuestContainerSummary, ProcessIdentity,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub(super) struct PendingDeployment {
+    pub(super) cell_name: String,
+    /// Needed to distinguish a verified new guest from the guest that may
+    /// still be completing an ambiguous creation request.
+    pub(super) vmm_identity: Option<ProcessIdentity>,
+}
+
+pub(super) fn check_existing(
+    store: &PersistedState,
+    cell: &CellInfo,
+    memory_mib: u64,
+    vcpus: u32,
+    max_shared: usize,
+) -> Result<WorkloadUsage, (StatusCode, String)> {
+    if let Some((name, _)) = store
+        .pending_deployments
+        .iter()
+        .find(|(_, pending)| pending.cell_name == cell.name)
+    {
+        return Err((StatusCode::CONFLICT, format!("cell has unfinished deployment '{name}'; explicitly reconcile before new admission")));
+    }
+    WorkloadUsage::from_records(
+        store
+            .containers
+            .values()
+            .filter(|record| record.cell_name == cell.name),
+    )
+    .and_then(|usage| usage.admit_existing(cell, memory_mib, vcpus, max_shared))
+    .map_err(|e| (StatusCode::CONFLICT, e.to_string()))
+}
+
+async fn inventory(client: &ApiClient) -> Result<Vec<GuestContainerSummary>, (StatusCode, String)> {
+    // Older guests may silently turn malformed Podman output into an empty
+    // array. Require the admission-inventory capability before trusting it.
+    let health = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.request_with_response_limit::<(), serde_json::Value>(
+            "GET",
+            "/guest/v1/health",
+            None,
+            64 * 1024,
+        ),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .ok_or((
+        StatusCode::BAD_GATEWAY,
+        "guest admission inventory health unavailable".into(),
+    ))?;
+    if health["admission_inventory"] != 1 {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "guest does not support verified admission inventory; update/recreate guest before new deployment".into()));
+    }
+    let records = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.request_with_response_limit::<(), Vec<GuestContainerSummary>>(
+            "GET",
+            "/guest/v1/containers",
+            None,
+            1024 * 1024,
+        ),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .ok_or((
+        StatusCode::BAD_GATEWAY,
+        "guest admission inventory unavailable".into(),
+    ))?;
+    let mut seen = BTreeSet::new();
+    if records.iter().any(|record| {
+        validate_container_name(&record.name).is_err()
+            || record.status.is_empty()
+            || !seen.insert(record.name.as_str())
+    }) {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            "guest inventory contains malformed or duplicate workload identity".into(),
+        ));
+    }
+    Ok(records)
+}
+
+fn validate_inventory<'a>(
+    records: &[GuestContainerSummary],
+    known: impl IntoIterator<Item = &'a str>,
+    new_name: &str,
+) -> Result<(), (StatusCode, String)> {
+    let known: BTreeSet<_> = known.into_iter().collect();
+    let mut seen = BTreeSet::new();
+    for record in records {
+        if validate_container_name(&record.name).is_err() || !seen.insert(record.name.as_str()) {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                "guest inventory contains malformed or duplicate workload identity".into(),
+            ));
+        }
+        if record.name == new_name {
+            return Err((
+                StatusCode::CONFLICT,
+                "guest already has this untracked workload name; refuse to overwrite".into(),
+            ));
+        }
+        // Inactive, untracked legacy leftovers consume disk but are not
+        // granted CPU/memory by the host agent. Any active or uncertain
+        // untracked workload blocks new co-location instead of undercounting.
+        if !known.contains(record.name.as_str())
+            && !matches!(
+                record.status.as_str(),
+                "configured" | "created" | "exited" | "stopped"
+            )
+        {
+            return Err((StatusCode::CONFLICT, "guest has an unrecorded active or uncertain workload; reconcile cell before new admission".into()));
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn reserve(
+    state: &AppState,
+    cell: &CellInfo,
+    client: &ApiClient,
+    name: &str,
+    memory_mib: u64,
+    vcpus: u32,
+) -> Result<WorkloadUsage, (StatusCode, String)> {
+    let records = inventory(client).await?;
+    let projected = {
+        let mut store = state.store.write().await;
+        let projected = check_existing(
+            &store,
+            cell,
+            memory_mib,
+            vcpus,
+            state.cfg.placement.shared_max_containers,
+        )?;
+        validate_inventory(
+            &records,
+            store
+                .containers
+                .values()
+                .filter(|record| record.cell_name == cell.name)
+                .map(|record| record.name.as_str()),
+            name,
+        )?;
+        if store.containers.contains_key(name) || store.pending_deployments.contains_key(name) {
+            return Err((
+                StatusCode::CONFLICT,
+                "workload name already reserved".into(),
+            ));
+        }
+        store.pending_deployments.insert(
+            name.into(),
+            PendingDeployment {
+                cell_name: cell.name.clone(),
+                vmm_identity: cell.process_identity.clone(),
+            },
+        );
+        projected
+    };
+    // Persist before the asynchronous side effect. A failed durable write
+    // disables mutations and no guest POST is attempted.
+    state.save_state().await?;
+    Ok(projected)
+}
+
+fn verified_new_vmm(pending: &PendingDeployment, cell: &CellInfo) -> bool {
+    match (&pending.vmm_identity, &cell.process_identity) {
+        (Some(old), Some(current)) => old != current,
+        _ => false,
+    }
+}
+
+/// Explicit Admin DELETE of a pending workload is the recovery action; no
+/// automatic removal of pre-existing guest data is attempted.
+pub(super) async fn cleanup_pending(state: &AppState, name: &str, req: Request) -> Response {
+    let meta = meta_of(req.extensions());
+    let result = cleanup_pending_checked(state, name).await;
+    state
+        .audit
+        .record(&AuditEvent::new(
+            &meta.request_id,
+            &meta.actor,
+            &meta.source,
+            "container.pending_delete",
+            name,
+            if result.is_ok() {
+                AuditOutcome::Success
+            } else {
+                AuditOutcome::Failure
+            },
+            None,
+        ))
+        .await;
+    match result {
+        Ok(()) => {
+            Json(serde_json::json!({"status":"deleted","name":name,"pending":true})).into_response()
+        }
+        Err((code, message)) => json_err(code, &message, &meta.request_id),
+    }
+}
+
+async fn cleanup_pending_checked(state: &AppState, name: &str) -> Result<(), (StatusCode, String)> {
+    let (pending, cell, token) = {
+        let store = state.store.read().await;
+        let pending = store
+            .pending_deployments
+            .get(name)
+            .cloned()
+            .ok_or((StatusCode::NOT_FOUND, "container not found".into()))?;
+        let cell = store.cells.get(&pending.cell_name).cloned().ok_or((
+            StatusCode::CONFLICT,
+            "pending deployment cell missing; operator reconciliation required".into(),
+        ))?;
+        let token = store.guest_tokens.get(&cell.name).cloned().ok_or((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "guest credential unavailable".into(),
+        ))?;
+        (pending, cell, token)
+    };
+    if cell.state != CellState::Running {
+        return Err((
+            StatusCode::CONFLICT,
+            "start the cell before reconciling its pending deployment".into(),
+        ));
+    }
+    let ip = cell.ip_address.as_deref().ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "cell IP unavailable".into(),
+    ))?;
+    let client = ApiClient::new(
+        &format!("http://{ip}:{}", state.cfg.runtime.guest_agent_port),
+        Some(token),
+        None,
+        None,
+    )
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "invalid guest endpoint".into(),
+        )
+    })?;
+    // Verify the strict, serialized inventory capability before removal.
+    let before = inventory(&client).await?;
+    if before.iter().any(|record| record.name == name) {
+        let removed = tokio::time::timeout(
+            Duration::from_secs(30),
+            client.request_with_response_limit::<(), serde_json::Value>(
+                "DELETE",
+                &format!("/guest/v1/containers/{name}"),
+                None,
+                64 * 1024,
+            ),
+        )
+        .await;
+        if !matches!(removed, Ok(Ok(ref reply)) if reply["status"] == "deleted" && reply["name"] == name)
+        {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                "pending workload removal not confirmed; reservation retained".into(),
+            ));
+        }
+        let after = inventory(&client).await?;
+        if after.iter().any(|record| record.name == name) {
+            return Err((
+                StatusCode::CONFLICT,
+                "pending workload still appears in guest inventory; reservation retained".into(),
+            ));
+        }
+    } else if !verified_new_vmm(&pending, &cell) {
+        // Absence from the original guest is not proof that its previous
+        // ambiguous POST cannot still arrive or complete. A verified fresh
+        // VMM cannot execute that original guest request.
+        return Err((StatusCode::CONFLICT, "pending workload absent but original guest may still have an unfinished request; stop/start the cell then retry cleanup".into()));
+    }
+    state.store.write().await.pending_deployments.remove(name);
+    state.save_state().await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{api::build_router, audit::AuditLog};
+    use axum::{
+        body::{to_bytes, Body},
+        extract::State,
+        http::{header, Request as HttpRequest},
+        routing::{delete, get},
+        Router,
+    };
+    use chrono::Utc;
+    use ironcell_core::{auth::hash_token, CellKind, Config, GuestRunRequest};
+    use std::{
+        path::PathBuf,
+        sync::{
+            atomic::{AtomicU8, AtomicUsize, Ordering},
+            Arc,
+        },
+        time::Instant,
+    };
+    use tokio::sync::{Mutex, RwLock};
+    use tower::ServiceExt;
+
+    struct TestDir(PathBuf);
+    impl TestDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("ironcell-cell-admission-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct MockGuest {
+        records: Arc<Mutex<Vec<GuestContainerSummary>>>,
+        mode: Arc<AtomicU8>,
+        runs: Arc<AtomicUsize>,
+        fail_final_save: Arc<Mutex<Option<PathBuf>>>,
+    }
+    async fn guest_health() -> Json<serde_json::Value> {
+        Json(serde_json::json!({"status":"ok","admission_inventory":1}))
+    }
+    async fn guest_list(State(mock): State<MockGuest>) -> Json<Vec<GuestContainerSummary>> {
+        Json(mock.records.lock().await.clone())
+    }
+    async fn guest_run(
+        State(mock): State<MockGuest>,
+        Json(req): Json<GuestRunRequest>,
+    ) -> Response {
+        mock.runs.fetch_add(1, Ordering::SeqCst);
+        let mode = mock.mode.load(Ordering::SeqCst);
+        if mode == 1 {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({"error":"ambiguous absent"})),
+            )
+                .into_response();
+        }
+        let summary = GuestContainerSummary {
+            name: req.name,
+            image: req.image,
+            status: "running".into(),
+        };
+        mock.records.lock().await.push(summary.clone());
+        if mode == 2 {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({"error":"ambiguous active"})),
+            )
+                .into_response();
+        }
+        if let Some(path) = mock.fail_final_save.lock().await.take() {
+            // Preserve the actual durable pre-POST state while forcing the
+            // subsequent write to fail. Test-owned directory only.
+            std::fs::rename(&path, path.with_file_name("previous-state")).unwrap();
+            std::fs::write(&path, "not a directory").unwrap();
+        }
+        (StatusCode::CREATED, Json(summary)).into_response()
+    }
+    async fn guest_delete(
+        State(mock): State<MockGuest>,
+        axum::extract::Path(name): axum::extract::Path<String>,
+    ) -> Response {
+        let mut records = mock.records.lock().await;
+        let old = records.len();
+        records.retain(|record| record.name != name);
+        if records.len() == old {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error":"not found"})),
+            )
+                .into_response();
+        }
+        Json(serde_json::json!({"status":"deleted","name":name})).into_response()
+    }
+
+    async fn fixture(dir: &TestDir) -> (AppState, MockGuest, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mock = MockGuest::default();
+        let server = Router::new()
+            .route("/guest/v1/health", get(guest_health))
+            .route("/guest/v1/containers", get(guest_list).post(guest_run))
+            .route("/guest/v1/containers/{name}", delete(guest_delete))
+            .with_state(mock.clone());
+        let task = tokio::spawn(async move {
+            axum::serve(listener, server).await.unwrap();
+        });
+        let mut cfg = Config {
+            state_dir: dir.0.join("state"),
+            audit_log_path: dir.0.join("audit.jsonl"),
+            ..Default::default()
+        };
+        cfg.runtime.guest_agent_port = port;
+        cfg.network.auto_port_forward = false;
+        let mut store = PersistedState::default();
+        let cell = CellInfo {
+            name: "test-cell".into(),
+            kind: CellKind::Shared,
+            state: CellState::Running,
+            vcpus: 1,
+            memory_mib: 1024,
+            reserved_memory_mib: 0,
+            disk_gib: 8,
+            ip_address: Some("127.0.0.1".into()),
+            socket_path: "unused-test-socket".into(),
+            pid: None,
+            process_identity: Some(ProcessIdentity {
+                boot_id: "fixture".into(),
+                start_ticks: 1,
+            }),
+            container_count: 0,
+            pending_deployments: Vec::new(),
+            created_at: Utc::now(),
+            last_error: None,
+        };
+        store.cells.insert(cell.name.clone(), cell);
+        store
+            .guest_tokens
+            .insert("test-cell".into(), "fixture-guest-token".into());
+        let state = AppState {
+            audit: Arc::new(AuditLog::new(cfg.audit_log_path.clone())),
+            cfg: Arc::new(cfg),
+            started_at: Instant::now(),
+            tls_fingerprint: Arc::new(None),
+            token_hash: Arc::new(RwLock::new(hash_token("fixture-admin"))),
+            credentials: Default::default(),
+            maintenance: Default::default(),
+            store: Arc::new(RwLock::new(store)),
+            rate_limiter: Default::default(),
+            mutation_lock: Default::default(),
+            persistence_failed: Default::default(),
+        };
+        (state, mock, task)
+    }
+
+    async fn request(app: Router, method: &str, path: &str, body: &str) -> Response {
+        app.oneshot(
+            HttpRequest::builder()
+                .method(method)
+                .uri(path)
+                .header(header::AUTHORIZATION, "Bearer fixture-admin")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    }
+    async fn deploy(app: Router, name: &str) -> Response {
+        request(
+            app,
+            "POST",
+            "/v1/containers",
+            &serde_json::json!({
+                "name":name, "image":"alpine", "placement":{"named":"test-cell"}
+            })
+            .to_string(),
+        )
+        .await
+    }
+    async fn error_message(response: Response) -> String {
+        String::from_utf8_lossy(&to_bytes(response.into_body(), 8192).await.unwrap()).to_string()
+    }
+
+    #[tokio::test]
+    async fn concurrent_admission_exact_cpu_limit_and_confirmed_delete_release() {
+        let dir = TestDir::new();
+        let (state, mock, task) = fixture(&dir).await;
+        let app = build_router(state.clone(), true);
+        let (a, b) = tokio::join!(deploy(app.clone(), "first"), deploy(app.clone(), "second"));
+        let statuses = [a.status(), b.status()];
+        assert!(statuses.contains(&StatusCode::CREATED));
+        assert!(statuses.contains(&StatusCode::CONFLICT));
+        assert_eq!(mock.runs.load(Ordering::SeqCst), 1);
+        let (name, old) = {
+            let store = state.store.read().await;
+            assert_eq!(store.cells["test-cell"].container_count, 1);
+            assert_eq!(store.cells["test-cell"].reserved_memory_mib, 128);
+            assert!(store.pending_deployments.is_empty());
+            let record = store.containers.values().next().unwrap();
+            assert_eq!(record.vcpus, Some(1));
+            (record.name.clone(), record.clone())
+        };
+        // Stopped/legacy workload still reserves count/memory and its old CPU
+        // is unknown rather than being silently counted as zero.
+        {
+            let mut store = state.store.write().await;
+            let record = store.containers.get_mut(&name).unwrap();
+            record.vcpus = None;
+            record.state = "stopped".into();
+        }
+        let denied = deploy(app.clone(), "legacy-block").await;
+        assert_eq!(denied.status(), StatusCode::CONFLICT);
+        assert!(error_message(denied)
+            .await
+            .contains("unknown CPU reservations"));
+        state
+            .store
+            .write()
+            .await
+            .containers
+            .insert(name.clone(), old);
+        state
+            .store
+            .write()
+            .await
+            .cells
+            .get_mut("test-cell")
+            .unwrap()
+            .container_count = 0;
+        let denied = deploy(app.clone(), "stale-counter").await;
+        assert_eq!(denied.status(), StatusCode::CONFLICT);
+        assert!(error_message(denied)
+            .await
+            .contains("counters do not match"));
+        // Deletion recalculates count/memory from remaining inventory rather
+        // than saturating stale cached counters.
+        assert_eq!(
+            request(app.clone(), "DELETE", &format!("/v1/containers/{name}"), "")
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            state.store.read().await.cells["test-cell"].reserved_memory_mib,
+            0
+        );
+        assert_eq!(
+            deploy(app, "replacement").await.status(),
+            StatusCode::CREATED
+        );
+        assert_eq!(mock.runs.load(Ordering::SeqCst), 2);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn ambiguous_absence_is_durable_and_requires_new_vmm_before_cleanup() {
+        let dir = TestDir::new();
+        let (state, mock, task) = fixture(&dir).await;
+        mock.mode.store(1, Ordering::SeqCst);
+        let app = build_router(state.clone(), true);
+        let failed = deploy(app.clone(), "uncertain").await;
+        assert_eq!(failed.status(), StatusCode::BAD_GATEWAY);
+        assert!(error_message(failed)
+            .await
+            .contains("pending admission retained"));
+        assert!(AppState::load_state(&state.cfg)
+            .unwrap()
+            .pending_deployments
+            .contains_key("uncertain"));
+        assert!(state.store.read().await.containers.is_empty());
+        let cell_list = request(app.clone(), "GET", "/v1/cells", "").await;
+        let body = to_bytes(cell_list.into_body(), 8192).await.unwrap();
+        let cells: Vec<CellInfo> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(cells[0].pending_deployments, ["uncertain"]);
+        assert_eq!(
+            deploy(app.clone(), "another").await.status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            deploy(app.clone(), "uncertain").await.status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(mock.runs.load(Ordering::SeqCst), 1);
+        let denied = request(app.clone(), "DELETE", "/v1/containers/uncertain", "").await;
+        assert_eq!(denied.status(), StatusCode::CONFLICT);
+        assert!(error_message(denied).await.contains("original guest"));
+        // Simulate a verified fresh VMM identity, without real VM operations.
+        state
+            .store
+            .write()
+            .await
+            .cells
+            .get_mut("test-cell")
+            .unwrap()
+            .process_identity = Some(ProcessIdentity {
+            boot_id: "fixture".into(),
+            start_ticks: 2,
+        });
+        assert_eq!(
+            request(app.clone(), "DELETE", "/v1/containers/uncertain", "")
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert!(AppState::load_state(&state.cfg)
+            .unwrap()
+            .pending_deployments
+            .is_empty());
+        mock.mode.store(0, Ordering::SeqCst);
+        assert_eq!(deploy(app, "another").await.status(), StatusCode::CREATED);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn ambiguous_active_workload_requires_explicit_delete_and_untracked_active_is_denied() {
+        let dir = TestDir::new();
+        let (state, mock, task) = fixture(&dir).await;
+        let app = build_router(state.clone(), true);
+        // Existing untracked active workload is not automatically removed by
+        // admission. An inactive leftover still blocks reuse of its own name.
+        mock.records.lock().await.push(GuestContainerSummary {
+            name: "unknown-guest".into(),
+            image: "alpine".into(),
+            status: "running".into(),
+        });
+        let denied = deploy(app.clone(), "new").await;
+        assert_eq!(denied.status(), StatusCode::CONFLICT);
+        assert!(error_message(denied).await.contains("unrecorded active"));
+        assert_eq!(mock.records.lock().await.len(), 1);
+        assert_eq!(mock.runs.load(Ordering::SeqCst), 0);
+        mock.records.lock().await[0].status = "exited".into();
+        assert_eq!(
+            deploy(app.clone(), "unknown-guest").await.status(),
+            StatusCode::CONFLICT
+        );
+        mock.mode.store(2, Ordering::SeqCst);
+        let failed = deploy(app.clone(), "uncertain-active").await;
+        assert_eq!(failed.status(), StatusCode::BAD_GATEWAY);
+        assert!(state
+            .store
+            .read()
+            .await
+            .pending_deployments
+            .contains_key("uncertain-active"));
+        assert!(mock
+            .records
+            .lock()
+            .await
+            .iter()
+            .any(|record| record.name == "uncertain-active"));
+        assert_eq!(
+            deploy(app.clone(), "another").await.status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            request(app.clone(), "DELETE", "/v1/containers/uncertain-active", "")
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert!(!mock
+            .records
+            .lock()
+            .await
+            .iter()
+            .any(|record| record.name == "uncertain-active"));
+        assert!(mock
+            .records
+            .lock()
+            .await
+            .iter()
+            .any(|record| record.name == "unknown-guest"));
+        assert!(state.store.read().await.pending_deployments.is_empty());
+        mock.mode.store(0, Ordering::SeqCst);
+        assert_eq!(deploy(app, "another").await.status(), StatusCode::CREATED);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn failed_final_save_does_not_report_durable_success_after_guest_creation() {
+        let dir = TestDir::new();
+        let (state, mock, task) = fixture(&dir).await;
+        *mock.fail_final_save.lock().await = Some(state.cfg.state_dir.clone());
+        let app = build_router(state.clone(), true);
+        let response = deploy(app.clone(), "final-save-failure").await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(mock.runs.load(Ordering::SeqCst), 1);
+        assert!(state.persistence_failed.load(Ordering::Acquire));
+        let previous_cfg = Config {
+            state_dir: state.cfg.state_dir.with_file_name("previous-state"),
+            ..(*state.cfg).clone()
+        };
+        let persisted = AppState::load_state(&previous_cfg).unwrap();
+        // The last durable checkpoint retained the pending marker and did
+        // not claim a workload was successfully recorded.
+        assert!(persisted
+            .pending_deployments
+            .contains_key("final-save-failure"));
+        assert!(!persisted.containers.contains_key("final-save-failure"));
+        assert_eq!(
+            deploy(app, "another").await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(mock.runs.load(Ordering::SeqCst), 1);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn failed_reservation_persistence_never_calls_guest_run() {
+        let dir = TestDir::new();
+        let (state, mock, task) = fixture(&dir).await;
+        std::fs::write(&state.cfg.state_dir, "not a directory").unwrap();
+        let app = build_router(state.clone(), true);
+        assert_eq!(
+            deploy(app, "persist-failure").await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(mock.runs.load(Ordering::SeqCst), 0);
+        assert!(state.store.read().await.containers.is_empty());
+        assert!(state.persistence_failed.load(Ordering::Acquire));
+        task.abort();
+    }
+}

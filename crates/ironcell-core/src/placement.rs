@@ -114,6 +114,19 @@ pub fn decide_placement(
     existing_cells: &[CellInfo],
     cfg: &PlacementConfig,
 ) -> PlacementDecision {
+    decide_placement_with_reuse_filter(req, existing_cells, cfg, |_| true)
+}
+
+/// Runtime admission can exclude shared candidates with unavailable
+/// reservations without removing their names from the inventory. Offline
+/// planning retains the original estimate, with the daemon authoritative.
+#[must_use]
+pub fn decide_placement_with_reuse_filter(
+    req: &DeployContainerRequest,
+    existing_cells: &[CellInfo],
+    cfg: &PlacementConfig,
+    reuse_allowed: impl Fn(&CellInfo) -> bool,
+) -> PlacementDecision {
     let (risk_score, risk_factors) = compute_risk_score(req);
     let requested_mem = req.memory_mib.unwrap_or(128);
     let requested_vcpus = req.vcpus.unwrap_or(1);
@@ -157,8 +170,8 @@ pub fn decide_placement(
                 requested_mem,
                 requested_vcpus,
                 risk_score,
-                PlacementReason::ExplicitShared,
-                "explicitly requested shared microVM pool",
+                (PlacementReason::ExplicitShared, "explicitly requested shared microVM pool"),
+                &reuse_allowed,
             );
         }
         PlacementMode::Auto => {}
@@ -232,8 +245,8 @@ pub fn decide_placement(
         requested_mem,
         requested_vcpus,
         risk_score,
-        PlacementReason::SharedPacked,
-        "auto-packed low-risk container into shared microVM pool",
+        (PlacementReason::SharedPacked, "auto-packed low-risk container into shared microVM pool"),
+        &reuse_allowed,
     )
 }
 
@@ -243,15 +256,17 @@ fn pick_or_create_shared(
     requested_mem: u64,
     requested_vcpus: u32,
     risk_score: u32,
-    reuse_reason: PlacementReason,
-    reuse_msg: &str,
+    reuse: (PlacementReason, &str),
+    reuse_allowed: &impl Fn(&CellInfo) -> bool,
 ) -> PlacementDecision {
+    let (reuse_reason, reuse_msg) = reuse;
     let candidate = existing_cells.iter().find(|c| {
         c.kind == CellKind::Shared
             && c.state == CellState::Running
             && c.vcpus >= requested_vcpus
             && c.container_count < cfg.shared_max_containers
             && c.memory_mib.saturating_sub(c.reserved_memory_mib) >= requested_mem
+            && reuse_allowed(c)
     });
 
     if let Some(cell) = candidate {
@@ -364,6 +379,7 @@ mod tests {
             pid: Some(1234),
             process_identity: None,
             container_count: containers,
+            pending_deployments: Vec::new(),
             created_at: Utc::now(),
             last_error: None,
         }
@@ -396,6 +412,19 @@ mod tests {
         assert!(!d2.create_new_cell);
         assert_eq!(d2.cell_name, "shared-1");
         assert_eq!(d2.reason, PlacementReason::SharedPacked);
+    }
+
+    #[test]
+    fn runtime_reuse_filter_skips_cells_but_preserves_all_existing_names() {
+        let cfg = PlacementConfig::default();
+        let req = sample_req("next", "alpine");
+        let cells = [sample_shared_cell("shared-1", 1, 128), sample_shared_cell("shared-2", 0, 0)];
+        let reused = decide_placement_with_reuse_filter(&req, &cells, &cfg, |cell| cell.name == "shared-2");
+        assert!(!reused.create_new_cell);
+        assert_eq!(reused.cell_name, "shared-2");
+        let new = decide_placement_with_reuse_filter(&req, &cells, &cfg, |_| false);
+        assert!(new.create_new_cell);
+        assert_eq!(new.cell_name, "shared-3");
     }
 
     #[test]

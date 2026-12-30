@@ -11,6 +11,9 @@ sed -e "s|/usr/bin/cloud-hypervisor|$PWD/dist/bin/cloud-hypervisor|" \
 # Use an intentionally small snapshot count cap to test real admission.
 sed -i 's/^max_snapshots_per_cell = 4$/max_snapshots_per_cell = 1/' /etc/ironcell/config.toml
 grep -qx 'max_snapshots_per_cell = 1' /etc/ironcell/config.toml
+# Reserve one spare CPU for the third, intentionally failing stack workload.
+sed -i 's/^shared_vcpus = 2$/shared_vcpus = 3/' /etc/ironcell/config.toml
+grep -qx 'shared_vcpus = 3' /etc/ironcell/config.toml
 # Exercise prerouting from an isolated peer, without publishing any service externally.
 ip netns add client
 ip link add ic-host type veth peer name ic-peer netns client
@@ -150,6 +153,9 @@ fi
 jq -e '.deployed == [] and (.errors[0].error | contains("failed startup"))' /tmp/exit.json
 ctl container list | jq -e 'length == 4 and all(.name != "exit-test")'
 ctl ports | jq -e 'all(.host_port != 8082)'
+# Explicitly reconcile the failed startup's durable pending reservation.
+ctl container delete exit-test
+ctl cell list | jq -e 'all((.pending_deployments // []) | length == 0)'
 ctl container stop web-a
 ctl container delete web-a
 ctl ports | jq -e 'all(.host_port != 8080)'

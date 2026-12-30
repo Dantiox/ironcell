@@ -353,6 +353,7 @@ async fn resume(state: &AppState, cell: &CellInfo, name: &str, token: &str) -> R
 
 #[cfg(test)]
 mod tests {
+    use ironcell_core::decide_placement;
     use super::*;
     use ironcell_core::CellKind;
 
@@ -373,6 +374,7 @@ mod tests {
             pid: None,
             process_identity: None,
             container_count: 1,
+            pending_deployments: Vec::new(),
             created_at: Utc::now(),
             last_error: None,
         };
@@ -384,6 +386,7 @@ mod tests {
             ports: vec![],
             stack: None,
             memory_mib: 128,
+            vcpus: Some(1),
             placement: decide_placement(&request, &[], &Default::default()),
             created_at: Utc::now(),
             last_error: None,

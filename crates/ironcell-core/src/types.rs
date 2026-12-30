@@ -45,6 +45,10 @@ pub struct CellInfo {
     #[serde(default)]
     pub process_identity: Option<ProcessIdentity>,
     pub container_count: usize,
+    /// Names awaiting explicit uncertain-deployment reconciliation, derived
+    /// from the daemon's durable markers for inspection responses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_deployments: Vec<String>,
     pub created_at: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
@@ -153,6 +157,10 @@ pub struct ContainerInfo {
     #[serde(default)]
     pub stack: Option<String>,
     pub memory_mib: u64,
+    /// Effective requested CPU limit; absent in legacy inventory and therefore
+    /// unknown for new co-location admission (not assumed to be one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vcpus: Option<u32>,
     pub placement: PlacementDecision,
     pub created_at: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]

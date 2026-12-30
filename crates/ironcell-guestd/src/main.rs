@@ -44,6 +44,9 @@ struct Args {
 struct AppState {
     token_hash: Arc<Option<String>>,
     listen_port: u16,
+    /// Serialize guest mutations with the inventory read used for admission
+    /// and explicit reconciliation of uncertain host deployment requests.
+    mutation_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[tokio::main]
@@ -66,6 +69,7 @@ async fn main() -> Result<()> {
     let state = AppState {
         token_hash: Arc::new(token_hash),
         listen_port,
+        mutation_lock: Default::default(),
     };
 
     let app = Router::new()
@@ -130,7 +134,7 @@ fn check_auth(headers: &HeaderMap, state: &AppState) -> std::result::Result<(), 
 
 async fn health(headers: HeaderMap, State(state): State<AppState>) -> Response {
     if let Err(response) = check_auth(&headers, &state) { return response; }
-    Json(serde_json::json!({"status": "ok", "agent": "ironcell-guestd"})).into_response()
+    Json(serde_json::json!({"status": "ok", "agent": "ironcell-guestd", "admission_inventory": 1})).into_response()
 }
 
 async fn list_containers(
@@ -138,43 +142,31 @@ async fn list_containers(
     State(state): State<AppState>,
 ) -> std::result::Result<Json<Vec<GuestContainerSummary>>, Response> {
     check_auth(&headers, &state)?;
+    let _guard = state.mutation_lock.lock().await;
     let output = Command::new("podman")
         .args(["ps", "-a", "--format", "json"])
+        .kill_on_drop(true)
         .output()
         .await
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("podman ps failed: {e}")))?;
     if !output.status.success() {
         return Err(command_failed(StatusCode::INTERNAL_SERVER_ERROR, "podman ps", output.status));
     }
-    let items: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap_or_default();
-    let summaries = items
-        .into_iter()
-        .map(|v| {
-            let name = v
-                .get("Names")
-                .and_then(|n| n.as_array())
-                .and_then(|a| a.first())
-                .and_then(|s| s.as_str())
-                .unwrap_or("unknown")
-                .to_string();
-            let image = v
-                .get("Image")
-                .and_then(|s| s.as_str())
-                .unwrap_or("")
-                .to_string();
-            let status = v
-                .get("State")
-                .and_then(|s| s.as_str())
-                .unwrap_or("unknown")
-                .to_string();
-            GuestContainerSummary {
-                name,
-                image,
-                status,
-            }
-        })
-        .collect();
+    let summaries = parse_container_inventory(&output.stdout)
+        .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "invalid guest container inventory".to_string()))?;
     Ok(Json(summaries))
+}
+
+fn parse_container_inventory(bytes: &[u8]) -> std::result::Result<Vec<GuestContainerSummary>, ()> {
+    let items: Vec<serde_json::Value> = serde_json::from_slice(bytes).map_err(|_| ())?;
+    items.into_iter().map(|value| {
+        let names = value.get("Names").and_then(|n| n.as_array()).ok_or(())?;
+        if names.len() != 1 { return Err(()); }
+        let name = names[0].as_str().filter(|s| !s.is_empty()).ok_or(())?.to_string();
+        let image = value.get("Image").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let status = value.get("State").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).ok_or(())?.to_string();
+        Ok(GuestContainerSummary { name, image, status })
+    }).collect()
 }
 
 /// Transfer validated environment values without putting them in Podman's argv
@@ -229,6 +221,7 @@ async fn run_container(
     check_auth(&headers, &state)?;
     validate_guest_request(&req, state.listen_port)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let _guard = state.mutation_lock.lock().await;
 
     let mut cmd = Command::new("podman");
     // No implicit replacement; preserve beta's pasta and log-driver.
@@ -311,6 +304,7 @@ async fn start_container(
     check_auth(&headers, &state)?;
     validate_container_name(&name)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let _guard = state.mutation_lock.lock().await;
     let output = Command::new("podman")
         .args(["start", &name])
         .kill_on_drop(true)
@@ -330,6 +324,7 @@ async fn quiesce(
     State(state): State<AppState>,
 ) -> std::result::Result<Json<serde_json::Value>, Response> {
     check_auth(&headers, &state)?;
+    let _guard = state.mutation_lock.lock().await;
     for (bin, args) in [("podman", &["stop", "--all", "--time", "12"][..]), ("sync", &[][..])] {
         let output = Command::new(bin).args(args).kill_on_drop(true).output().await
             .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -348,6 +343,7 @@ async fn stop_container(
     check_auth(&headers, &state)?;
     validate_container_name(&name)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let _guard = state.mutation_lock.lock().await;
     let output = Command::new("podman")
         .args(["stop", "-t", "10", &name])
         .output()
@@ -367,6 +363,7 @@ async fn remove_container(
     check_auth(&headers, &state)?;
     validate_container_name(&name)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let _guard = state.mutation_lock.lock().await;
     let output = Command::new("podman")
         .args(["rm", "-f", &name])
         .output()
@@ -412,6 +409,16 @@ fn err_resp(status: StatusCode, msg: String) -> Response {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn guest_inventory_malformed_or_ambiguous_names_fail_closed() {
+        let valid = parse_container_inventory(br#"[{"Names":["known"],"Image":"alpine","State":"running"}]"#).unwrap();
+        assert_eq!(valid[0].name, "known");
+        for bad in [b"invalid-json".as_slice(), br#"{}"#, br#"[{"Names":[],"State":"running"}]"#,
+            br#"[{"Names":["a","b"],"State":"running"}]"#, br#"[{"Names":["a"]}]"#] {
+            assert!(parse_container_inventory(bad).is_err());
+        }
+    }
+
     use super::*;
     use ironcell_core::auth::hash_token;
 
@@ -443,18 +450,18 @@ mod tests {
 
     #[tokio::test]
     async fn readiness_requires_provisioned_guest_identity() {
-        let state = AppState { token_hash: Arc::new(Some(hash_token("fixture"))), listen_port: 9444 };
+        let state = AppState { token_hash: Arc::new(Some(hash_token("fixture"))), listen_port: 9444, mutation_lock: Default::default() };
         let mut headers = HeaderMap::new();
         assert_eq!(health(headers.clone(), State(state.clone())).await.status(), StatusCode::UNAUTHORIZED);
         headers.insert(axum::http::header::AUTHORIZATION, "Bearer fixture".parse().unwrap());
         assert_eq!(health(headers.clone(), State(state)).await.status(), StatusCode::OK);
-        let missing = AppState { token_hash: Arc::new(None), listen_port: 9444 };
+        let missing = AppState { token_hash: Arc::new(None), listen_port: 9444, mutation_lock: Default::default() };
         assert_eq!(health(headers, State(missing)).await.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]
     async fn privileged_workload_rejected_before_podman_invocation() {
-        let state = AppState { token_hash: Arc::new(Some(hash_token("fixture"))), listen_port: 9444 };
+        let state = AppState { token_hash: Arc::new(Some(hash_token("fixture"))), listen_port: 9444, mutation_lock: Default::default() };
         let mut headers = HeaderMap::new();
         headers.insert(axum::http::header::AUTHORIZATION, "Bearer fixture".parse().unwrap());
         let request: GuestRunRequest = serde_json::from_value(serde_json::json!({

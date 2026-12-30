@@ -288,6 +288,29 @@ impl ApiClient {
         path: &str,
         body: Option<&B>,
     ) -> Result<R> {
+        self.request_inner(method, path, body, None).await
+    }
+
+    /// Bound a response from an untrusted guest before parsing HTTP or JSON.
+    /// The limit includes response headers and any transfer framing.
+    pub async fn request_with_response_limit<B: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&B>,
+        max_response_bytes: usize,
+    ) -> Result<R> {
+        anyhow::ensure!(max_response_bytes > 0, "response limit must be positive");
+        self.request_inner(method, path, body, Some(max_response_bytes)).await
+    }
+
+    async fn request_inner<B: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&B>,
+        response_limit: Option<usize>,
+    ) -> Result<R> {
         if !matches!(method, "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE")
             || !path.starts_with('/') || path.bytes().any(|b| !(0x21..=0x7e).contains(&b)) {
             bail!("invalid HTTP request target");
@@ -318,7 +341,7 @@ impl ApiClient {
                 let mut stream = UnixStream::connect(path)
                     .await
                     .with_context(|| format!("connect unix socket {}", path.display()))?;
-                exchange(&mut stream, raw_req.as_bytes(), &payload).await?
+                exchange(&mut stream, raw_req.as_bytes(), &payload, response_limit).await?
             }
             Endpoint::Tcp {
                 host,
@@ -328,7 +351,7 @@ impl ApiClient {
                 let mut stream = TcpStream::connect((host.as_str(), *port))
                     .await
                     .with_context(|| format!("connect tcp {host}:{port}"))?;
-                exchange(&mut stream, raw_req.as_bytes(), &payload).await?
+                exchange(&mut stream, raw_req.as_bytes(), &payload, response_limit).await?
             }
             Endpoint::Tcp {
                 host,
@@ -349,7 +372,7 @@ impl ApiClient {
                     .connect(server_name, tcp)
                     .await
                     .with_context(|| format!("TLS handshake failed with {host}:{port}"))?;
-                exchange(&mut tls_stream, raw_req.as_bytes(), &payload).await?
+                exchange(&mut tls_stream, raw_req.as_bytes(), &payload, response_limit).await?
             }
         };
 
@@ -368,6 +391,7 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     headers: &[u8],
     body: &[u8],
+    response_limit: Option<usize>,
 ) -> Result<Vec<u8>> {
     stream.write_all(headers).await?;
     if !body.is_empty() {
@@ -375,8 +399,14 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     }
     stream.flush().await?;
 
-    let mut out = Vec::with_capacity(4096);
-    stream.read_to_end(&mut out).await?;
+    let mut out = Vec::with_capacity(response_limit.unwrap_or(4096).min(4096));
+    if let Some(limit) = response_limit {
+        let read_limit = u64::try_from(limit)?.checked_add(1).context("response limit overflow")?;
+        stream.take(read_limit).read_to_end(&mut out).await?;
+        anyhow::ensure!(out.len() <= limit, "HTTP response exceeds configured byte limit");
+    } else {
+        stream.read_to_end(&mut out).await?;
+    }
     Ok(out)
 }
 
@@ -617,5 +647,27 @@ mod mutual_tls_tests {
             assert!(error.to_string().contains(expected), "{error}");
         }
         assert!(ApiClient::new("unix:///run/ironcell/api.sock", None, None, None).is_ok());
+    }
+}
+
+
+#[cfg(test)]
+mod response_limit_tests {
+    use super::*;
+    #[tokio::test]
+    async fn bounded_exchange_accepts_exact_limit_and_rejects_oversize() {
+        for (limit, expected) in [(5, true), (4, false)] {
+            let (mut client, mut server) = tokio::io::duplex(128);
+            let task = tokio::spawn(async move {
+                let mut request = [0; 3];
+                server.read_exact(&mut request).await.unwrap();
+                assert_eq!(&request, b"GET");
+                server.write_all(b"12345").await.unwrap();
+                server.shutdown().await.unwrap();
+            });
+            let result = exchange(&mut client, b"GET", b"", Some(limit)).await;
+            assert_eq!(result.is_ok(), expected);
+            task.await.unwrap();
+        }
     }
 }

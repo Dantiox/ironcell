@@ -457,6 +457,7 @@ mod tests {
             pid: None,
             process_identity: None,
             container_count: 1,
+            pending_deployments: Vec::new(),
             created_at: Utc::now(),
             last_error: Some("private-cell-error".into()),
         }
@@ -471,6 +472,7 @@ mod tests {
             ports: Vec::new(),
             stack: None,
             memory_mib: 128,
+            vcpus: Some(1),
             placement: PlacementDecision {
                 cell_name: "private-cell-0".into(),
                 cell_kind: CellKind::Shared,

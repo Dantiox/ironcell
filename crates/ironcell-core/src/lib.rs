@@ -13,6 +13,7 @@ pub mod metrics;
 pub mod placement;
 pub mod types;
 pub mod validate;
+pub mod workload_capacity;
 
 pub use audit::{AuditEvent, AuditOutcome, AuditPage};
 pub use auth::{generate_token, hash_token, verify_token_hash};

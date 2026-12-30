@@ -19,7 +19,7 @@ use ironcell_core::validate::{
     validate_cell_name, validate_container_name, validate_deploy_request,
 };
 use ironcell_core::{
-    decide_placement, ApiErrorBody, AuditEvent, AuditOutcome, BatchDeployError, BatchDeployRequest,
+    ApiErrorBody, AuditEvent, AuditOutcome, BatchDeployError, BatchDeployRequest,
     BatchDeployResponse, CellInfo, CellState, Config, ContainerInfo, CreateCellRequest,
     DeployContainerRequest, GuestLogsResponse, GuestRunRequest, HealthResponse, NodeStatus,
     PortForwardRule, TokenRotateResponse,
@@ -44,6 +44,7 @@ mod host_telemetry;
 pub use maintenance::MaintenanceStore;
 mod snapshots;
 mod recovery;
+mod workload_admission;
 pub use recovery::restore_on_startup;
 const STATE_SCHEMA_VERSION: u32 = 1;
 
@@ -65,6 +66,10 @@ pub struct PersistedState {
     /// Hash the typed request, never store plaintext environment variables.
     #[serde(default)]
     spec_hashes: BTreeMap<String, String>,
+    /// Name reservations across uncertain guest creation requests. Keep
+    /// private and fail closed until explicit reconciliation/deletion.
+    #[serde(default)]
+    pending_deployments: BTreeMap<String, workload_admission::PendingDeployment>,
 }
 
 fn state_schema_version() -> u32 {
@@ -82,6 +87,7 @@ impl Default for PersistedState {
             desired_cells: BTreeSet::new(),
             desired_containers: BTreeSet::new(),
             spec_hashes: BTreeMap::new(),
+            pending_deployments: BTreeMap::new(),
         }
     }
 }
@@ -114,6 +120,15 @@ fn read_state(path: &std::path::Path) -> anyhow::Result<PersistedState> {
         .context("invalid persisted IronCell state; refusing to initialize empty state")?;
     anyhow::ensure!(state.schema_version == STATE_SCHEMA_VERSION,
         "unsupported persisted state schema {}", state.schema_version);
+    for (name, pending) in &state.pending_deployments {
+        anyhow::ensure!(
+            validate_container_name(name).is_ok()
+                && validate_cell_name(&pending.cell_name).is_ok()
+                && state.cells.contains_key(&pending.cell_name)
+                && !state.containers.contains_key(name),
+            "invalid pending deployment reservation; operator reconciliation required"
+        );
+    }
     Ok(state)
 }
 
@@ -403,7 +418,12 @@ async fn get_status(State(state): State<AppState>) -> Json<NodeStatus> {
 
 async fn list_cells(State(state): State<AppState>) -> Json<Vec<CellInfo>> {
     let store = state.store.read().await;
-    Json(store.cells.values().cloned().collect())
+    Json(store.cells.values().cloned().map(|mut cell| {
+        cell.pending_deployments = store.pending_deployments.iter()
+            .filter(|(_, pending)| pending.cell_name == cell.name)
+            .map(|(name, _)| name.clone()).collect();
+        cell
+    }).collect())
 }
 
 /// Account for all durable cell reservations while the caller holds the
@@ -663,6 +683,7 @@ async fn delete_cell(
         store.cells.remove(&name);
         store.guest_tokens.remove(&name);
         store.desired_cells.remove(&name);
+        store.pending_deployments.retain(|_, pending| pending.cell_name != name);
         let removed: Vec<_> = store.containers.values().filter(|c| c.cell_name == name)
             .map(|c| c.name.clone()).collect();
         for container in removed {
@@ -762,6 +783,9 @@ async fn deploy_checked(
     {
         let store = state.store.read().await;
         checked_node_usage(&state.cfg, &store)?;
+        if store.pending_deployments.contains_key(&body.name) {
+            return Err((StatusCode::CONFLICT, "workload has an unfinished deployment; explicitly reconcile before retrying".into()));
+        }
         let mut ports = BTreeSet::new();
         for p in &body.ports {
             if !ports.insert((p.host_port, &p.protocol)) ||
@@ -800,7 +824,9 @@ async fn deploy_checked(
     let decision = {
         let store = state.store.read().await;
         let existing: Vec<CellInfo> = store.cells.values().cloned().collect();
-        decide_placement(&body, &existing, &state.cfg.placement)
+        ironcell_core::placement::decide_placement_with_reuse_filter(&body, &existing, &state.cfg.placement, |cell| {
+            workload_admission::check_existing(&store, cell, body.memory_mib.unwrap_or(128), body.vcpus.unwrap_or(1), state.cfg.placement.shared_max_containers).is_ok()
+        })
     };
     validate_cell_name(&decision.cell_name).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     {
@@ -809,17 +835,12 @@ async fn deploy_checked(
             if cell.kind != decision.cell_kind || !matches!(cell.state, CellState::Running | CellState::Stopped) {
                 return Err((StatusCode::CONFLICT, "selected cell has incompatible type or is not ready".to_string()));
             }
-            if cell.kind == ironcell_core::CellKind::Isolated && cell.container_count != 0 {
-                return Err((StatusCode::CONFLICT, "isolated cell is already occupied".to_string()));
-            }
-            if cell.kind != ironcell_core::CellKind::Isolated && cell.container_count >= state.cfg.placement.shared_max_containers {
-                return Err((StatusCode::CONFLICT, "selected cell reached its workload limit".to_string()));
-            }
-            if cell.memory_mib.saturating_sub(cell.reserved_memory_mib) < body.memory_mib.unwrap_or(128)
-                || cell.vcpus < body.vcpus.unwrap_or(1) {
-                return Err((StatusCode::CONFLICT, "selected cell lacks requested capacity".to_string()));
-            }
-
+            workload_admission::check_existing(&store, cell, body.memory_mib.unwrap_or(128), body.vcpus.unwrap_or(1), state.cfg.placement.shared_max_containers)?;
+        } else {
+            ironcell_core::workload_capacity::WorkloadUsage::admit_new(
+                decision.cell_kind, decision.memory_mib, decision.vcpus,
+                body.memory_mib.unwrap_or(128), body.vcpus.unwrap_or(1), state.cfg.placement.shared_max_containers,
+            ).map_err(|e| (StatusCode::CONFLICT, e.to_string()))?;
         }
     }
     info!(
@@ -875,6 +896,11 @@ async fn deploy_checked(
     let url = format!("http://{target_ip}:{}", state.cfg.runtime.guest_agent_port);
     let client = ApiClient::new(&url, Some(guest_token), None, None)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    // Durable reservation before the external guest side effect; inventory
+    // and requested capacity are checked while mutations remain serialized.
+    let projected = workload_admission::reserve(
+        state, &cell, &client, &body.name, body.memory_mib.unwrap_or(128), body.vcpus.unwrap_or(1),
+    ).await?;
     let guest_req = GuestRunRequest {
         name: body.name.clone(),
         image: body.image.clone(),
@@ -887,8 +913,12 @@ async fn deploy_checked(
         cap_add: body.cap_add,
         privileged: body.privileged,
     };
-    client.guest_run(&guest_req).await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let observed: ironcell_core::GuestContainerSummary = client.request_with_response_limit(
+        "POST", "/guest/v1/containers", Some(&guest_req), 1024 * 1024,
+    ).await.map_err(|e| (StatusCode::BAD_GATEWAY, format!("{e}; pending admission retained, explicitly delete this workload to reconcile")))?;
+    if observed.name != body.name || observed.status != "running" {
+        return Err((StatusCode::BAD_GATEWAY, "guest did not confirm the requested running workload; pending admission retained".into()));
+    }
     let mut last_error = None;
 
     // Configure nftables DNAT forwards automatically.
@@ -924,6 +954,7 @@ async fn deploy_checked(
         ports: body.ports,
         stack: body.stack,
         memory_mib: req_mem,
+        vcpus: Some(body.vcpus.unwrap_or(1)),
         placement: decision.clone(),
         created_at: Utc::now(),
         last_error: last_error.clone(),
@@ -934,9 +965,10 @@ async fn deploy_checked(
         store.spec_hashes.insert(body.name.clone(), digest);
         store.desired_containers.insert(body.name.clone());
         store.containers.insert(body.name.clone(), info.clone());
+        store.pending_deployments.remove(&body.name);
         if let Some(c) = store.cells.get_mut(&cell.name) {
-            c.container_count += 1;
-            c.reserved_memory_mib += req_mem;
+            c.container_count = projected.count;
+            c.reserved_memory_mib = projected.memory_mib;
         }
         store.port_forwards.retain(|r| r.container_name != body.name);
         store.port_forwards.extend(new_rules);
@@ -1051,7 +1083,14 @@ async fn delete_container(
     if let Err(e) = validate_container_name(&name) {
         return json_err(StatusCode::BAD_REQUEST, &e.to_string(), &meta.request_id);
     }
-    let (info, target_ip, guest_token, rules) = {
+    let is_pending = {
+        let store = state.store.read().await;
+        store.pending_deployments.contains_key(&name) && !store.containers.contains_key(&name)
+    };
+    if is_pending {
+        return workload_admission::cleanup_pending(&state, &name, req).await;
+    }
+    let (info, target_ip, guest_token, rules, remaining_usage) = {
         let store = state.store.read().await;
         let Some(c) = store.containers.get(&name).cloned() else {
             return json_err(StatusCode::NOT_FOUND, "container not found", &meta.request_id);
@@ -1064,7 +1103,13 @@ async fn delete_container(
             .filter(|r| r.container_name == name)
             .cloned()
             .collect();
-        (c, ip, tok, rules)
+        let remaining_usage = match ironcell_core::workload_capacity::WorkloadUsage::from_records(
+            store.containers.values().filter(|other| other.cell_name == c.cell_name && other.name != name)
+        ) {
+            Ok(usage) => usage,
+            Err(error) => return json_err(StatusCode::CONFLICT, &error.to_string(), &meta.request_id),
+        };
+        (c, ip, tok, rules, remaining_usage)
     };
     let Some(ip) = target_ip else {
         return json_err(StatusCode::SERVICE_UNAVAILABLE, "cell IP unavailable", &meta.request_id);
@@ -1088,8 +1133,8 @@ async fn delete_container(
         store.forget_container(&name);
         store.port_forwards.retain(|r| r.container_name != name);
         if let Some(c) = store.cells.get_mut(&info.cell_name) {
-            c.container_count = c.container_count.saturating_sub(1);
-            c.reserved_memory_mib = c.reserved_memory_mib.saturating_sub(info.memory_mib);
+            c.container_count = remaining_usage.count;
+            c.reserved_memory_mib = remaining_usage.memory_mib;
         }
     }
     if let Err((status, message)) = state.save_state().await {
@@ -1270,6 +1315,7 @@ async fn ensure_cell_exists_and_start(
             pid: None,
             process_identity: None,
             container_count: 0,
+            pending_deployments: Vec::new(),
             created_at: Utc::now(),
             last_error: None,
         };

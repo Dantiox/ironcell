@@ -443,6 +443,7 @@ async fn stopped_identity(
         || cell.pid.is_some()
         || cell.process_identity.is_some()
         || store.desired_cells.contains(name)
+        || store.pending_deployments.values().any(|pending| pending.cell_name == name)
         || store
             .port_forwards
             .iter()
@@ -1394,6 +1395,7 @@ mod tests {
                 pid: None,
                 process_identity: None,
                 container_count: 0,
+                pending_deployments: Vec::new(),
                 created_at: f.cell.created_at,
                 last_error: None,
             },

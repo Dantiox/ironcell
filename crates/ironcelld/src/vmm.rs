@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Cloud Hypervisor microVM lifecycle manager (strictly QEMU-free).
 
-use crate::network::{create_tap, delete_tap, mac_for_cell, tap_name_for_cell};
+use crate::network::{bind_guest_identity, create_tap, delete_tap, mac_for_cell, tap_name_for_cell};
 use anyhow::{bail, Context, Result};
 use ironcell_client::ApiClient;
 use ironcell_core::auth::hash_token;
@@ -138,7 +138,7 @@ pub async fn start_microvm(
         .open(cell_log_path(cfg, &cell.name))
         .context("open VM console log")?;
     let err_file = log_file.try_clone()?;
-    create_tap(&cfg.network, &tap).await?;
+    create_tap(&cfg.network, &tap, &guest_ip, &mac).await?;
 
     let mut cmd = Command::new(&cfg.runtime.cloud_hypervisor_bin);
     cmd.arg("--api-socket")
@@ -166,7 +166,7 @@ pub async fn start_microvm(
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
-            let _ = delete_tap(&tap).await;
+            let _ = delete_tap(&cfg.network, &tap).await;
             return Err(e).context("spawn cloud-hypervisor");
         }
     };
@@ -176,7 +176,7 @@ pub async fn start_microvm(
         Err(e) => {
             // Tokio owns this child directly; no stored PID lookup is used.
             let _ = child.kill().await;
-            let _ = delete_tap(&tap).await;
+            let _ = delete_tap(&cfg.network, &tap).await;
             return Err(e).context("capture VMM process identity");
         }
     };
@@ -196,7 +196,7 @@ pub async fn start_microvm(
         if let Some(status) = child.try_wait()? {
             cell.pid = None;
             cell.process_identity = None;
-            let _ = delete_tap(&tap).await;
+            let _ = delete_tap(&cfg.network, &tap).await;
             let _ = tokio::fs::remove_file(&sock).await;
             bail!("VMM exited before readiness: {status}");
         }
@@ -280,6 +280,15 @@ pub fn recover_process_identity(cfg: &Config, cell: &CellInfo) -> Result<bool> {
     }
 }
 
+/// Restore anti-spoof rules for a verified VMM surviving daemon restart.
+pub async fn restore_cell_network(cfg: &Config, cell: &CellInfo) -> Result<()> {
+    anyhow::ensure!(recover_process_identity(cfg, cell)?, "VMM identity no longer verified");
+    let tap = tap_name_for_cell(&cell.name);
+    let mac = mac_for_cell(&cell.name);
+    let ip = cell.ip_address.as_deref().context("missing cell IP")?;
+    bind_guest_identity(&cfg.network, &tap, ip, &mac).await
+}
+
 fn pidfd_exited(fd: &OwnedFd) -> io::Result<bool> {
     let mut entry = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
     let rc = unsafe { libc::poll(&mut entry, 1, 0) };
@@ -332,7 +341,7 @@ pub async fn stop_microvm(cfg: &Config, cell: &mut CellInfo) -> Result<()> {
         return Ok(());
     }
     let tap = tap_name_for_cell(&cell.name);
-    delete_tap(&tap).await?;
+    delete_tap(&cfg.network, &tap).await?;
     match tokio::fs::remove_file(&sock).await {
         Ok(()) => {},
         Err(e) if e.kind() == io::ErrorKind::NotFound => {},

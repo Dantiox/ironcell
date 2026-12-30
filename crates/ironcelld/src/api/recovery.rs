@@ -79,10 +79,15 @@ pub async fn restore_on_startup(state: &AppState) {
             store.cells.get(&name).filter(|c| c.pid.is_some()).cloned()
         };
         let result = if let Some(cell) = active {
-            let token = state.store.read().await.guest_tokens.get(&name).cloned();
-            match token {
-                Some(token) => restore_workloads(state, &cell, &token).await,
-                None => Err("missing guest token".into()),
+            match crate::vmm::restore_cell_network(&state.cfg, &cell).await {
+                Ok(()) => {
+                    let token = state.store.read().await.guest_tokens.get(&name).cloned();
+                    match token {
+                        Some(token) => restore_workloads(state, &cell, &token).await,
+                        None => Err("missing guest token".into()),
+                    }
+                }
+                Err(error) => Err(format!("cannot restore guest network identity: {error}")),
             }
         } else {
             boot_existing(state, &name)

@@ -65,13 +65,21 @@ fn validate_network(cfg: &NetworkConfig) -> Result<()> {
     Ok(())
 }
 
-fn base_rules(cfg: &NetworkConfig, replace: bool) -> Result<String> {
+fn base_rules(cfg: &NetworkConfig, replace: bool, replace_bridge: bool) -> Result<String> {
     validate_network(cfg)?;
     let t = &cfg.nft_table;
     let bridge = &cfg.bridge_name;
     let subnet = format!("{}.0/24", cfg.subnet_prefix);
     let mut script = if replace { format!("delete table inet {t}\n") } else { String::new() };
-    script.push_str(&format!(r#"add table inet {t}
+    if replace_bridge {
+        script.push_str(&format!("delete table bridge {t}\n"));
+    }
+    script.push_str(&format!(r#"add table bridge {t}
+add chain bridge {t} prerouting {{ type filter hook prerouting priority -300; policy accept; }}
+add chain bridge {t} cell_ingress
+add rule bridge {t} prerouting meta ibrname "{bridge}" jump cell_ingress
+add rule bridge {t} prerouting meta ibrname "{bridge}" counter drop
+add table inet {t}
 add chain inet {t} prerouting {{ type nat hook prerouting priority dstnat; policy accept; }}
 add chain inet {t} postrouting {{ type nat hook postrouting priority srcnat; policy accept; }}
 add chain inet {t} input {{ type filter hook input priority filter; policy accept; }}
@@ -85,8 +93,9 @@ add rule inet {t} forward oifname "{bridge}" meta nfproto != ipv4 drop
 add rule inet {t} forward iifname "{bridge}" ct state invalid drop
 add rule inet {t} forward oifname "{bridge}" ct state invalid drop
 add rule inet {t} forward iifname "{bridge}" ip saddr != {subnet} drop
+add rule inet {t} forward oifname "{bridge}" ct status dnat jump published
+add rule inet {t} forward oifname "{bridge}" ct status dnat drop
 add rule inet {t} forward oifname "{bridge}" ct state established,related accept
-add rule inet {t} forward oifname "{bridge}" jump published
 add rule inet {t} forward oifname "{bridge}" drop
 add rule inet {t} postrouting iifname "{bridge}" ip saddr {subnet} oifname != "{bridge}" masquerade
 "#));
@@ -122,16 +131,90 @@ pub async fn ensure_bridge_and_nft(cfg: &NetworkConfig) -> Result<()> {
     // Install policy before bringing the bridge up or enabling forwarding.
     let listing = Command::new("nft").args(["list", "tables"]).output().await.context("inspect nft table inventory")?;
     anyhow::ensure!(listing.status.success(), "unable to inspect nft table inventory");
-    let expected = format!("table inet {}", cfg.nft_table);
-    let replace = String::from_utf8_lossy(&listing.stdout).lines().any(|line| line.trim() == expected);
-    nft_batch(&base_rules(cfg, replace)?).await?;
+    let tables = String::from_utf8_lossy(&listing.stdout);
+    let exists = |family: &str| {
+        let expected = format!("table {family} {}", cfg.nft_table);
+        tables.lines().any(|line| line.trim() == expected)
+    };
+    nft_batch(&base_rules(cfg, exists("inet"), exists("bridge"))?).await?;
     run_checked("ip", &["link", "set", &cfg.bridge_name, "up"]).await?;
     tokio::fs::write("/proc/sys/net/ipv4/ip_forward", b"1\n").await.context("enable IPv4 forwarding")?;
     info!(bridge = %cfg.bridge_name, "configured isolated IronCell network");
     Ok(())
 }
 
-pub async fn create_tap(cfg: &NetworkConfig, tap: &str) -> Result<()> {
+/// Parse an address once and ensure it is a member of the allocatable pool,
+/// excluding the bridge itself and subnet/broadcast addresses.
+fn guest_address(cfg: &NetworkConfig, ip: &str) -> Result<std::net::Ipv4Addr> {
+    validate_network(cfg)?;
+    let address: std::net::Ipv4Addr = ip.parse().context("invalid guest IP")?;
+    let network: std::net::Ipv4Addr = format!("{}.0", cfg.subnet_prefix).parse()?;
+    anyhow::ensure!(
+        address.octets()[..3] == network.octets()[..3]
+            && (cfg.dhcp_start_octet..=cfg.dhcp_end_octet).contains(&address.octets()[3]),
+        "guest address outside allocatable pool"
+    );
+    Ok(address)
+}
+
+/// Rules bind the physical bridge port (both index and name), the assigned
+/// Ethernet source and the assigned IPv4/ARP sender. Unknown ingress, IPv6,
+/// VLAN-tagged packets and non-IPv4/ARP EtherTypes are denied by prerouting.
+fn identity_rules(cfg: &NetworkConfig, tap: &str, index: u32, ip: &str, mac: &str) -> Result<String> {
+    let ip = guest_address(cfg, ip)?;
+    anyhow::ensure!(valid_ifname(tap) && index != 0, "invalid guest interface");
+    let bytes: Vec<_> = mac.split(':').collect();
+    anyhow::ensure!(bytes.len() == 6 && bytes.iter().all(|b| b.len() == 2 && b.bytes().all(|c| c.is_ascii_hexdigit())), "invalid guest MAC");
+    let first = u8::from_str_radix(bytes[0], 16)?;
+    anyhow::ensure!(first & 1 == 0 && mac != "00:00:00:00:00:00", "guest MAC must be unicast");
+    let t = &cfg.nft_table;
+    let match_port = format!(r#"meta iif {index} iifname "{tap}" ether saddr {mac}"#);
+    let comment = format!(r#"comment "ic:identity:{tap}""#);
+    Ok(format!(r#"add rule bridge {t} cell_ingress {match_port} ether type ip ip saddr {ip} counter accept {comment}
+add rule bridge {t} cell_ingress {match_port} ether type arp arp operation {{ request, reply }} arp saddr ether {mac} arp saddr ip {ip} counter accept {comment}
+add rule bridge {t} cell_ingress {match_port} ether type arp arp operation request arp saddr ether {mac} arp saddr ip 0.0.0.0 arp daddr ip {ip} counter accept {comment}
+"#))
+}
+
+/// Delete matching rules by exact comment, using handles in a single batch.
+async fn removal_batch(cfg: &NetworkConfig, family: &str, chains: &[&str], comment: &str) -> Result<String> {
+    let needle = format!(r#"comment "{comment}""#);
+    let mut script = String::new();
+    for chain in chains {
+        let out = Command::new("nft").args(["-a", "list", "chain", family, &cfg.nft_table, chain])
+            .output().await.context("read IronCell firewall rules")?;
+        anyhow::ensure!(out.status.success(), "cannot inspect managed firewall chain {family}/{chain}");
+        for line in String::from_utf8_lossy(&out.stdout).lines().filter(|line| line.contains(&needle)) {
+            let handle: u64 = line.split("# handle ").nth(1).context("missing nft handle")?.trim().parse()?;
+            script.push_str(&format!("delete rule {family} {} {chain} handle {handle}\n", cfg.nft_table));
+        }
+    }
+    Ok(script)
+}
+
+/// Install or restore a port's identity atomically. The device must already
+/// be attached to the managed bridge; only the VMM recovery path may restore
+/// a preexisting TAP after verifying its process ownership.
+pub async fn bind_guest_identity(cfg: &NetworkConfig, tap: &str, ip: &str, mac: &str) -> Result<()> {
+    anyhow::ensure!(valid_ifname(tap), "invalid guest interface");
+    let detail = Command::new("ip").args(["-j", "link", "show", "dev", tap])
+        .output().await.context("inspect guest interface")?;
+    anyhow::ensure!(detail.status.success(), "cannot inspect guest interface {tap}");
+    let links: Vec<serde_json::Value> = serde_json::from_slice(&detail.stdout)?;
+    let link = links.first().context("missing guest interface")?;
+    anyhow::ensure!(links.len() == 1 && link["ifname"] == tap && link["master"] == cfg.bridge_name,
+        "guest interface is not attached to the managed bridge");
+    let index = u32::try_from(link["ifindex"].as_u64().context("missing interface index")?)?;
+    // Enforce isolation on both new and recovered ports before authorization.
+    run_checked("bridge", &["link", "set", "dev", tap, "isolated", "on"]).await?;
+    let mut script = removal_batch(cfg, "bridge", &["cell_ingress"], &format!("ic:identity:{tap}")).await?;
+    script.push_str(&identity_rules(cfg, tap, index, ip, mac)?);
+    nft_batch(&script).await
+}
+
+pub async fn create_tap(cfg: &NetworkConfig, tap: &str, ip: &str, mac: &str) -> Result<()> {
+    // Validate before creating any host interface.
+    identity_rules(cfg, tap, 1, ip, mac)?;
     let exists = Command::new("ip")
         .args(["link", "show", tap])
         .output()
@@ -144,14 +227,19 @@ pub async fn create_tap(cfg: &NetworkConfig, tap: &str) -> Result<()> {
         run_checked("ip", &["link", "set", tap, "master", &cfg.bridge_name]).await?;
         // Isolated bridge ports cannot forward directly to other isolated
         // ports; routed traffic is separately filtered by the inet chain.
-        run_checked("bridge", &["link", "set", "dev", tap, "isolated", "on"]).await?;
+        bind_guest_identity(cfg, tap, ip, mac).await?;
         run_checked("ip", &["link", "set", tap, "up"]).await
     }.await;
-    if setup.is_err() { let _ = delete_tap(tap).await; }
+    if setup.is_err() { let _ = delete_tap(cfg, tap).await; }
     setup
 }
 
-pub async fn delete_tap(tap: &str) -> Result<()> {
+pub async fn delete_tap(cfg: &NetworkConfig, tap: &str) -> Result<()> {
+    validate_network(cfg)?;
+    anyhow::ensure!(valid_ifname(tap), "invalid guest interface");
+    // Revoke the authorization first, including if the device has disappeared.
+    let script = removal_batch(cfg, "bridge", &["cell_ingress"], &format!("ic:identity:{tap}")).await?;
+    if !script.is_empty() { nft_batch(&script).await?; }
     let out = Command::new("ip").args(["link", "show", tap]).output().await
         .context("inspect TAP before removal")?;
     if !out.status.success() {
@@ -171,9 +259,7 @@ fn port_rules(cfg: &NetworkConfig, rule: &PortForwardRule) -> Result<String> {
     validate_network(cfg)?;
     ironcell_core::validate::validate_cell_name(&rule.cell_name)?;
     ironcell_core::validate::validate_container_name(&rule.container_name)?;
-    let ip: std::net::Ipv4Addr = rule.target_ip.parse().context("invalid target guest IP")?;
-    let network: std::net::Ipv4Addr = format!("{}.0", cfg.subnet_prefix).parse()?;
-    anyhow::ensure!(ip.octets()[..3] == network.octets()[..3], "port target outside managed guest subnet");
+    let ip = guest_address(cfg, &rule.target_ip)?;
     anyhow::ensure!(rule.host_port > 0 && rule.container_port > 0 && matches!(rule.protocol.as_str(), "tcp" | "udp"),
         "invalid port forward");
     let t = &cfg.nft_table;
@@ -184,7 +270,7 @@ fn port_rules(cfg: &NetworkConfig, rule: &PortForwardRule) -> Result<String> {
         format!(r#"iifname "{}""#, cfg.external_interface)
     };
     Ok(format!(r#"add rule inet {t} prerouting {iface} fib daddr type local {proto} dport {host} dnat ip to {ip}:{guest} comment "{comment}"
-add rule inet {t} published ct status dnat ip daddr {ip} {proto} dport {guest} ct original proto-dst {host} accept comment "{comment}"
+add rule inet {t} published {iface} ct status dnat ip daddr {ip} {proto} dport {guest} ct original proto-dst {host} accept comment "{comment}"
 "#, proto=rule.protocol, host=rule.host_port, guest=rule.host_port))
 }
 
@@ -199,17 +285,9 @@ pub async fn remove_port_forward(cfg: &NetworkConfig, rule: &PortForwardRule) ->
     validate_network(cfg)?;
     ironcell_core::validate::validate_cell_name(&rule.cell_name)?;
     ironcell_core::validate::validate_container_name(&rule.container_name)?;
-    let needle = format!(r#"comment "ic:{}:{}:{}:{}""#, rule.cell_name, rule.container_name, rule.protocol, rule.host_port);
-    let mut script = String::new();
-    for chain in ["prerouting", "published"] {
-        let out = Command::new("nft").args(["-a", "list", "chain", "inet", &cfg.nft_table, chain])
-            .output().await.context("read IronCell firewall rules")?;
-        anyhow::ensure!(out.status.success(), "cannot inspect managed firewall chain {chain}");
-        for line in String::from_utf8_lossy(&out.stdout).lines().filter(|line| line.contains(&needle)) {
-            let handle: u64 = line.split("# handle ").nth(1).context("missing nft handle")?.trim().parse()?;
-            script.push_str(&format!("delete rule inet {} {chain} handle {handle}\n", cfg.nft_table));
-        }
-    }
+    anyhow::ensure!(matches!(rule.protocol.as_str(), "tcp" | "udp"), "invalid port protocol");
+    let comment = format!("ic:{}:{}:{}:{}", rule.cell_name, rule.container_name, rule.protocol, rule.host_port);
+    let script = removal_batch(cfg, "inet", &["prerouting", "published"], &comment).await?;
     if !script.is_empty() { nft_batch(&script).await?; }
     Ok(())
 }
@@ -251,9 +329,27 @@ mod tests {
         };
         // Prove the transaction only replaces the designated table.
         run_checked("nft", &["add", "table", "inet", "unrelated_test"]).await.unwrap();
+        run_checked("nft", &["add", "table", "bridge", "unrelated_test"]).await.unwrap();
         ensure_bridge_and_nft(&cfg).await.unwrap();
         ensure_bridge_and_nft(&cfg).await.unwrap();
         run_checked("nft", &["list", "table", "inet", "unrelated_test"]).await.unwrap();
+        run_checked("nft", &["list", "table", "bridge", "unrelated_test"]).await.unwrap();
+        // Create veth pairs before the fixture moves the peers. Bind actual
+        // physical ingress identities using the same Rust function as TAPs.
+        for (outer, inner, ip, mac) in [
+            ("icv1", "icg1", "10.77.0.10", "02:49:43:01:00:01"),
+            ("icv2", "icg2", "10.77.0.11", "02:49:43:01:00:02"),
+        ] {
+            run_checked("ip", &["link", "add", outer, "type", "veth", "peer", "name", inner]).await.unwrap();
+            run_checked("ip", &["link", "set", outer, "master", &cfg.bridge_name]).await.unwrap();
+            run_checked("bridge", &["link", "set", "dev", outer, "isolated", "on"]).await.unwrap();
+            bind_guest_identity(&cfg, outer, ip, mac).await.unwrap();
+            bind_guest_identity(&cfg, outer, ip, mac).await.unwrap();
+            run_checked("ip", &["link", "set", outer, "up"]).await.unwrap();
+        }
+        let out = Command::new("nft").args(["list", "chain", "bridge", "ic_test", "cell_ingress"]).output().await.unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).matches("ic:identity:").count(), 6);
         let rule = PortForwardRule {
             host_port: 18080, container_port: 80, protocol: "tcp".into(),
             cell_name: "test".into(), container_name: "service".into(), target_ip: "10.77.0.10".into(), active: false,
@@ -266,17 +362,23 @@ mod tests {
         let out = Command::new("nft").args(["list", "table", "inet", "ic_test"]).output().await.unwrap();
         assert!(out.status.success());
         assert!(!String::from_utf8_lossy(&out.stdout).contains("ic:test:service"));
+        delete_tap(&cfg, "icv1").await.unwrap();
+        delete_tap(&cfg, "icv2").await.unwrap();
+        let out = Command::new("nft").args(["list", "chain", "bridge", "ic_test", "cell_ingress"]).output().await.unwrap();
+        assert!(out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("ic:identity:"));
     }
 
     #[test]
     fn firewall_baseline_does_not_remove_other_tables() {
         let cfg = NetworkConfig::default();
-        let script = base_rules(&cfg, true).unwrap();
-        assert!(script.starts_with("delete table inet ironcell\n"));
+        let script = base_rules(&cfg, true, true).unwrap();
+        assert!(script.starts_with("delete table inet ironcell\ndelete table bridge ironcell\n"));
         assert!(!script.contains("flush ruleset"));
         assert!(script.contains(r#"iifname "irbr0" oifname "irbr0" drop"#));
         assert!(script.contains(r#"iifname "irbr0" drop"#));
-        assert!(script.contains(r#"oifname "irbr0" jump published"#));
+        assert!(script.contains(r#"oifname "irbr0" ct status dnat jump published"#));
+        assert!(script.contains(r#"meta ibrname "irbr0" counter drop"#));
         assert!(script.contains(r#"oifname "irbr0" drop"#));
     }
 
@@ -295,9 +397,21 @@ mod tests {
     }
 
     #[test]
+    fn ingress_identity_is_bound_to_physical_port_mac_and_ip() {
+        let cfg = NetworkConfig::default();
+        let rules = identity_rules(&cfg, "irtap-test", 42, "10.77.0.10", "02:49:43:01:00:01").unwrap();
+        assert!(rules.contains(r#"meta iif 42 iifname "irtap-test" ether saddr 02:49:43:01:00:01 ether type ip ip saddr 10.77.0.10"#));
+        assert!(rules.contains("arp saddr ether 02:49:43:01:00:01 arp saddr ip 10.77.0.10"));
+        assert!(identity_rules(&cfg, "irtap-test", 42, "10.77.0.1", "02:49:43:01:00:01").is_err());
+        assert!(identity_rules(&cfg, "irtap-test", 42, "10.77.0.10", "ff:ff:ff:ff:ff:ff").is_err());
+        assert!(identity_rules(&cfg, "bad;name", 42, "10.77.0.10", "02:49:43:01:00:01").is_err());
+        assert!(identity_rules(&cfg, "irtap-test", 0, "10.77.0.10", "02:49:43:01:00:01").is_err());
+    }
+
+    #[test]
     fn invalid_network_configuration_does_not_generate_commands() {
         let mut cfg = NetworkConfig { nft_table: "bad;flush ruleset".into(), ..Default::default() };
-        assert!(base_rules(&cfg, false).is_err());
+        assert!(base_rules(&cfg, false, false).is_err());
         cfg = NetworkConfig::default();
         cfg.dhcp_start_octet = 1;
         assert!(allocate_guest_ip(&cfg, &BTreeSet::new()).is_err());

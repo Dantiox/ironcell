@@ -153,6 +153,12 @@ These are release blockers. Prioritize a correct single node over multi-node or 
 - IC-10: `snapshot verify-encrypted` checks the entire ciphertext digest against an independently supplied value and validates complete supported OpenPGP packet framing without private-key access or plaintext staging. This is a transport integrity preflight, not AEAD authentication, recipient recovery, decryption or verified restoration.
 - IC-12: TUI now exposes API request metrics and explicit permission errors without polling admin-only audit from unrelated views. The demo deployment shortcut requires a separate confirmation; port targets show the actual container port. Optional Prometheus alerts account for traffic volume, sustained errors/slow completed responses, counter resets and missing samples, and are not an end-to-end availability SLO.
 
+### Additional operator console improvements
+
+- IC-09/IC-12: The Russian management console has a new responsive Graphite interface, a local six-template homelab catalog (NGINX, IT-Tools, draw.io, Traefik whoami, OpenSpeedTest and CyberChef) using existing operator API validation and explicit confirmed deployment, and a sequential batch stack view with a second checked plan before apply. Catalog images are not IronCell-verified, and persistent volumes, custom host mounts and automatic rollback are not provided. A required KVM fixture exercises the exact NGINX preset through real guest HTTP; acceptance is recorded only on passing CI.
+- IC-10/IC-12: Exact-name offline orphan snapshot lookup, explicit maintenance-time stop of desired workload intent, and conservative mutation/credential reconciliation expose actual API state without implying unsupported operations.
+- IC-11: Ordinary stock interactive non-root Bash login prompts receive a Fedora-style fallback without overwriting user prompt preferences; built-OCI login verification and local shell tests are included.
+
 **Alpha exit:** IC-00–06 accepted on a clean host. Document exact supported hardware, risk model and remaining limitations. The existing alpha may remain available as experimental; do not describe it as production-safe.
 
 ## Phase 1 — hardened single-node beta (P1; depends on Phase 0)

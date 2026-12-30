@@ -126,6 +126,141 @@ def decrypt(home, ciphertext):
                "--output", "-", "--decrypt", ciphertext)
 
 
+def aead_authentication_failure(result, lines):
+    # GnuPG 2.4.4 can emit DECRYPTION_OKAY/GOODMDC even after an OCB
+    # tag checksum error (upstream T7042). The correction shipped in
+    # 2.4.6. Require the process result AND real tag-failure evidence,
+    # never merely an arbitrary failure or the absence of a success token.
+    # Older builds may only emit the specific C-locale diagnostic; newer
+    # ones also use BADMDC and ERROR aead_checktag.
+    return (any(line == [b"BADMDC"] or line[:2] == [b"ERROR", b"aead_checktag"]
+                for line in lines)
+            or any(re.fullmatch(rb"gpg: gcry_cipher_checktag(?: \(final\))? failed: Checksum error", line)
+                   for line in result.stderr.splitlines()))
+
+
+def authenticated_success(result, lines):
+    failed = {b"BADMDC", b"DECRYPTION_FAILED", b"ERROR", b"FAILURE", b"NO_SECKEY",
+              b"BAD_PASSPHRASE", b"NODATA", b"UNEXPECTED", b"BADSIG", b"ERRSIG", b"NO_PUBKEY"}
+    return (result.returncode == 0 and [b"DECRYPTION_OKAY"] in lines
+            and not any(line and line[0] in failed for line in lines)
+            and not aead_authentication_failure(result, lines))
+
+
+def intended_aead(lines, encryption_key, primary):
+    intended_key = any(line[:3] == [b"DECRYPTION_KEY", encryption_key.encode(), primary.encode()]
+                       for line in lines)
+    # AES-256 = 9 and OCB = 2. Require the actual GnuPG-reported context
+    # for success and corruption failures, not only the untrusted header.
+    intended_cipher = any(len(line) >= 4 and line[0] == b"DECRYPTION_INFO"
+                          and line[2:4] == [b"9", b"2"] for line in lines)
+    return intended_key and intended_cipher
+
+
+def packet_length(data, offset):
+    need(offset < len(data), "synthetic packet length missing")
+    first = data[offset]
+    offset += 1
+    if first < 192:
+        return first, False, offset
+    if first < 224:
+        need(offset < len(data), "synthetic packet length truncated")
+        return ((first - 192) << 8) + data[offset] + 192, False, offset + 1
+    if first == 255:
+        need(offset + 4 <= len(data), "synthetic packet length truncated")
+        return int.from_bytes(data[offset:offset + 4], "big"), False, offset + 4
+    return 1 << (first & 31), True, offset
+
+
+def packet_head(data, offset):
+    need(offset < len(data) and data[offset] & 128, "synthetic packet header missing")
+    first = data[offset]
+    offset += 1
+    if first & 64:
+        size, partial, offset = packet_length(data, offset)
+        return first & 63, size, partial, offset
+    code = first & 3
+    need(code != 3, "synthetic old-format packet length is indeterminate")
+    width = 1 << code
+    need(offset + width <= len(data), "synthetic packet length truncated")
+    return (first >> 2) & 15, int.from_bytes(data[offset:offset + width], "big"), False, offset + width
+
+
+def corruption_offsets(data):
+    """Locate actual first-chunk ciphertext and the final OCB tag byte.
+
+    Test-only bounded parser for IronCell's two-packet envelope. Account
+    for partial-body length octets: a zero-length terminating octet is not
+    a tag byte. Never corrupt a PKESK, packet header, clear IV/salt or length.
+    """
+    need(0 < len(data) <= MAX_ARCHIVE, "synthetic ciphertext exceeds bound")
+    tag, size, partial, start = packet_head(data, 0)
+    need(tag == 1 and not partial and 11 <= size <= 256 * 1024 and start + size < len(data),
+         "synthetic recipient packet has unexpected framing")
+    tag, size, partial, start = packet_head(data, start + size)
+    need(size >= 4 and start + size <= len(data), "synthetic AEAD packet header truncated")
+    prefix = data[start:start + 4]
+    if tag == 20 and prefix[:3] == b"\x01\x09\x02":
+        form, header_size = "tag20-v1", 4 + 15  # version/cipher/AEAD/chunk + OCB IV
+    elif tag == 18 and prefix[:3] == b"\x02\x09\x02":
+        form, header_size = "tag18-v2", 4 + 32  # version/cipher/AEAD/chunk + salt
+    else:
+        raise AssertionError("unexpected synthetic AES-256 OCB packet form")
+    need(prefix[3] <= (56 if tag == 20 else 16), "invalid synthetic AEAD chunk size")
+    # Stay inside the first ciphertext chunk beyond its clear prefix;
+    # enough bytes from its beginning to avoid changing a plaintext
+    # literal-packet header if an old utility streams the damaged chunk.
+    chunk_size = 1 << (prefix[3] + 6)
+    first = start + header_size + min(64, chunk_size // 2)
+    need(first < start + size, "first encrypted chunk byte is outside the first body")
+
+    total = 0
+    last = None
+    while True:
+        need(start + size <= len(data) and (not partial or size >= 512),
+             "invalid synthetic encrypted partial body")
+        total += size
+        if size:
+            last = start + size - 1
+        start += size
+        if not partial:
+            break
+        size, partial, start = packet_length(data, start)
+    need(start == len(data) and total >= header_size + 32 and last is not None
+         and last > first, "synthetic encrypted packet lacks a separate final tag")
+    return form, first, last
+
+
+def test_decryption_status_guard():
+    # A regression for GnuPG T7042's contradictory status stream, not a
+    # substitute for the real encrypted-byte mutations below.
+    contradictory = (b"[GNUPG:] DECRYPTION_OKAY\n[GNUPG:] GOODMDC\n"
+                     b"gpg: gcry_cipher_checktag (final) failed: Checksum error\n")
+    for exit_code in (0, 2):
+        result = subprocess.CompletedProcess([], exit_code, b"untrusted bytes", contradictory)
+        lines = status_lines(result)
+        need(aead_authentication_failure(result, lines)
+             and not authenticated_success(result, lines),
+             "contradictory status must never authorize plaintext")
+    arbitrary_error = subprocess.CompletedProcess([], 2, b"", b"[GNUPG:] NODATA 1\n")
+    need(not aead_authentication_failure(arbitrary_error, status_lines(arbitrary_error)),
+         "unrelated parse failure must not count as an AEAD rejection")
+
+
+def test_corruption_offsets():
+    # Definite body and a partial body ending in a zero-length terminal
+    # octet. Both are synthetic framing-only checks, never auth claims.
+    pkesk = b"\x84\x0b" + bytes([3]) + bytes(10)
+    definite = pkesk + b"\xd2\x96" + b"\x02\x09\x02\x00" + bytes(146)
+    form, first, last = corruption_offsets(definite)
+    need(form == "tag18-v2" and first == len(pkesk) + 2 + 36 + 32
+         and last == len(definite) - 1, "wrong synthetic definite corruption offsets")
+    partial = pkesk + b"\xd4\xe9" + b"\x01\x09\x02\x00" + bytes(508) + b"\x00"
+    form, first, last = corruption_offsets(partial)
+    need(form == "tag20-v1" and first == len(pkesk) + 2 + 19 + 32
+         and last == len(partial) - 2, "wrong synthetic partial corruption offsets")
+
+
 def validate_archive(data, expected_manifest, expected_disk_size, expected_disk_sha):
     """Independently verify logical tar members in memory; no extraction.
 
@@ -251,34 +386,40 @@ def exercise(cli, root):
         verify_transport(ciphertext_path, cipher_sha)
 
         recovered = decrypt(key_home, ciphertext_path)
-        need(recovered.returncode == 0, "disposable recipient authenticated decryption failed")
         lines = status_lines(recovered)
-        need([b"DECRYPTION_OKAY"] in lines, "GnuPG did not confirm successful decryption")
-        need(any(line[:3] == [b"DECRYPTION_KEY", encryption_key.encode(), primary.encode()] for line in lines),
-             "GnuPG did not confirm intended disposable encryption key")
-        # GnuPG DETAILS: DECRYPTION_INFO <mdc_method> <sym_algo> [<aead_algo>];
-        # AES-256 = 9 and OCB = 2. Require the actual AEAD mode, not the header alone.
-        need(any(len(line) >= 4 and line[0] == b"DECRYPTION_INFO" and line[2:4] == [b"9", b"2"] for line in lines),
-             "decryption did not report AES-256 OCB authenticated mode")
+        need(authenticated_success(recovered, lines),
+             "disposable recipient authentication failed or GnuPG reported a contradictory failure")
+        need(intended_aead(lines, encryption_key, primary),
+             "GnuPG did not confirm the intended disposable encryption key and AES-256 OCB mode")
         validated = validate_archive(recovered.stdout, manifest, disk_size, disk_sha)
 
         # No private recipient key in an isolated empty recovery home.
         wrong = decrypt(wrong_home, ciphertext_path)
-        need(wrong.returncode != 0 and [b"DECRYPTION_OKAY"] not in status_lines(wrong),
+        wrong_lines = status_lines(wrong)
+        need(wrong.returncode != 0 and not authenticated_success(wrong, wrong_lines)
+             and any(line and line[0] == b"NO_SECKEY" for line in wrong_lines),
              "decryption unexpectedly succeeded without the private recipient key")
 
         # Correct OpenPGP framing and a recomputed attacker-supplied digest
-        # cannot establish recipient authentication. Flip the final AEAD tag.
-        altered = bytearray(ciphertext)
-        altered[-1] ^= 1
-        tamper = destination / "tamper.gpg"
-        private_file(tamper, altered)
-        verify_transport(tamper, sha(altered))
-        corrupted = decrypt(key_home, tamper)
-        need(corrupted.returncode != 0 and [b"DECRYPTION_OKAY"] not in status_lines(corrupted),
-             "altered ciphertext unexpectedly authenticated")
-        # Never pass unauthenticated stdout into a parser even if GnuPG
-        # streamed partial plaintext before discovering a final tag failure.
+        # cannot establish recipient authentication. Mutate independently
+        # located bytes in the first encrypted chunk and final tag; neither
+        # mutation can be mistaken for an altered framing/recipient header.
+        form, first, final_tag = corruption_offsets(ciphertext)
+        for label, offset in (("first-chunk", first), ("final-tag", final_tag)):
+            altered = bytearray(ciphertext)
+            altered[offset] ^= 1
+            tamper = destination / ("tamper-" + label + ".gpg")
+            private_file(tamper, altered)
+            verify_transport(tamper, sha(altered))
+            corrupted = decrypt(key_home, tamper)
+            corrupt_lines = status_lines(corrupted)
+            need(corrupted.returncode != 0 and aead_authentication_failure(corrupted, corrupt_lines)
+                 and intended_aead(corrupt_lines, encryption_key, primary)
+                 and not authenticated_success(corrupted, corrupt_lines),
+                 "altered " + label + " did not produce an actual OCB authentication failure")
+            # Never pass unauthenticated stdout into any parser even if an
+            # old GnuPG emitted partial plaintext or DECRYPTION_OKAY.
+            del corrupted
 
         data = disk.read_bytes()
         good_members = [(MANIFEST, tarfile.REGTYPE, manifest), (DISK, tarfile.REGTYPE, data)]
@@ -298,7 +439,8 @@ def exercise(cli, root):
                        manifest, disk_size, disk_sha)
         need(not (root / "outside").exists(), "unexpected extraction occurred")
         need(not any(decoy_home.iterdir()), "CLI accessed caller keyring")
-        print("PASS synthetic recipient AES-256 OCB decrypt, exact sparse disk/manifest digest, corrupt/no-key/traversal rejection")
+        print("PASS synthetic recipient AES-256 OCB decrypt, exact sparse disk/manifest digest, "
+              f"first-chunk/final-tag/no-key/traversal rejection ({form}; offsets {first}/{final_tag})")
     finally:
         # gpgconf scope is the exact test-owned home; never signal a user's
         # default GnuPG agent or remove anything outside this temp directory.
@@ -311,6 +453,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cli", type=Path, required=True, help="trusted locally built ironcellctl executable")
     args = parser.parse_args()
+    test_corruption_offsets()
+    test_decryption_status_guard()
     cli = args.cli.resolve(strict=True)
     need(cli.is_file() and os.access(cli, os.X_OK), "local ironcellctl executable required")
     with tempfile.TemporaryDirectory(prefix="ironcell-recovery-acceptance-") as directory:

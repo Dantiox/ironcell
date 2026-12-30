@@ -472,16 +472,27 @@ RSA primary/encryption subkey only in a unique private temporary
 GNUPGHOME, exports its public key, and exercises the actual offline CLI
 encryption and ciphertext-only verification. The corresponding temporary
 recipient must successfully authenticate and decrypt the produced
-AES-256 OCB ciphertext; GnuPG's decryption status must identify the
-expected synthetic key and algorithm. An independent Python tar reader
+AES-256 OCB ciphertext; GnuPG must exit successfully, report the expected
+synthetic key and algorithm and not emit any explicit failure. In
+particular, GnuPG [T7042](https://static.dev.gnupg.org/T7042.html) documents
+older OCB decryption builds emitting misleading success statuses after a
+real authentication-tag failure; the upstream correction is recorded in
+the [2.4.6 release notes](https://static.dev.gnupg.org/T7030.html).
+Do not use a status token alone as authorization to process plaintext.
+Use a maintained release with the fix, require a successful process exit
+and reject contradictory failure indications. An independent Python tar reader
 then verifies the exact two regular members in memory (including the
 logical bytes of a sparse synthetic disk), exact original manifest bytes,
 disk size and independently computed SHA-256. No archive member is
 extracted to disk, and no restore or target state is accessed.
 
-The regression rejects decryption without the private key, an altered
-ciphertext whose recomputed transport digest still passes framing checks,
-wrong disk contents, traversal/absolute member names, links, duplicate
+The regression rejects decryption without the private key and independently
+flips an actual first encrypted chunk byte and a final authentication-tag
+byte (not a clear packet header or partial-length octet). Each altered
+ciphertext still passes the recomputed transport digest and framing check,
+but must fail the real recipient decrypt with nonzero exit and explicit
+OCB tag authentication-failure evidence. It also rejects wrong disk
+contents, traversal/absolute member names, links, duplicate
 and extra members, and appended nonzero archives. Unauthenticated
 plaintext output is never parsed. The test stops only its temporary
 GnuPG agents and removes the private temp fixture. Existing user keyrings

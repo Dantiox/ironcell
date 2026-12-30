@@ -77,6 +77,9 @@ enum Cmd {
         /// Validate and preview the stack offline, without contacting the API.
         #[arg(long)]
         check: bool,
+        /// Compare the manifest against registered live node state (no deployment).
+        #[arg(long, conflicts_with = "check")]
+        plan: bool,
         /// Read the target node's policy from a local configuration copy (check only).
         #[arg(long, requires = "check")]
         policy_config: Option<PathBuf>,
@@ -352,7 +355,7 @@ async fn main() -> Result<()> {
             _ => {}
         }
     }
-    if let Cmd::Stack { file, check: true, policy_config } = &cli.cmd {
+    if let Cmd::Stack { file, check: true, policy_config, .. } = &cli.cmd {
         let request = stack::read(file)?;
         let (config, policy) = match policy_config {
             Some(path) => (ironcell_core::Config::load_from_path(path)
@@ -590,6 +593,16 @@ async fn main() -> Result<()> {
                 println!("{}", res.logs);
             }
         },
+        Cmd::Stack { file, plan: true, .. } => {
+            let req = stack::read(&file)?;
+            let report = tokio::time::timeout(std::time::Duration::from_secs(30), client.plan_stack(&req))
+                .await.map_err(|_| anyhow::anyhow!("stack plan request timed out"))?
+                .map_err(|_| anyhow::anyhow!("stack plan request failed; check daemon version, operator credentials, connectivity and manifest size"))?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if report.maintenance_enabled || !report.persistence_healthy || report.entries.iter().any(|e| matches!(e.action, ironcell_core::stack_plan::PlanAction::Conflict | ironcell_core::stack_plan::PlanAction::Unknown)) {
+                anyhow::bail!("stack plan has conflicts, unknowns, or admission is blocked");
+            }
+        }
         Cmd::Stack { file, .. } => {
             let req = stack::read(&file)?;
             let res = client.deploy_batch(&req).await?;

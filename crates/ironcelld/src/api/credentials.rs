@@ -56,6 +56,7 @@ pub(super) fn required_role(method: &Method, matched_path: &str) -> Option<Role>
             | "/v1/cells/{name}/stop"
             | "/v1/containers"
             | "/v1/containers/batch"
+            | "/v1/containers/plan"
             | "/v1/containers/{name}/stop",
         ) => Some(Operator),
         (

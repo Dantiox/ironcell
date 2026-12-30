@@ -129,6 +129,10 @@ impl ApiClient {
         self.request("POST", "/v1/containers", Some(req)).await
     }
 
+    pub async fn plan_stack(&self, req: &BatchDeployRequest) -> Result<ironcell_core::stack_plan::StackPlan> {
+        self.request_with_response_limit("POST", "/v1/containers/plan", Some(req), 1024 * 1024).await
+    }
+
     pub async fn deploy_batch(&self, req: &BatchDeployRequest) -> Result<BatchDeployResponse> {
         self.request("POST", "/v1/containers/batch", Some(req)).await
     }

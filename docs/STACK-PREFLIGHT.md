@@ -33,5 +33,54 @@ ironcellctl stack config/stack.example.toml
 
 It also performs strict structural and duplicate validation before sending the
 batch. Server-side admission remains authoritative; a live batch can have
-partial success. Versioned manifests, live diff/plan, drift detection and
-transactional rollout are not yet implemented.
+partial success. Versioned manifests, live guest drift detection and transactional rollout
+are not yet implemented.
+
+
+## Live registered-state plan
+
+```sh
+ironcellctl --api-url unix:///run/ironcell/api.sock stack config/stack.example.toml --plan
+```
+
+This opt-in preview sends the typed manifest (including its environment and
+command values) to the authenticated management endpoint over the existing
+trusted Unix socket or verified HTTPS connection; it requires Operator or
+Admin authorization, unlike offline check. The response and diagnostic
+messages never include environment or command values, their digest, or
+guest credentials. No guest contact or deployment occurs. Use offline
+`--check` when you do not want the manifest to leave the machine.
+
+The JSON response lists each manifest entry in order with its name,
+action, reason, registered cell/state, pending cell, and projected target
+cell (if calculated). Actions are:
+
+- `create`: the new workload fits the current policy and projected logical
+  cell and node allocations, IP pool, and recorded port reservations.
+- `match`: the saved typed request digest matches; this is **not** a
+  comparison of the running guest image, environment, filesystem or
+  runtime configuration.
+- `conflict`: policy, changed recorded request, pending admission, port
+  reservation, or logical capacity would prevent apply.
+- `unknown`: e.g. a legacy registered workload lacks a request digest or
+  persisted inventory cannot be accounted for. Existing data is preserved.
+
+Earlier entries marked create are assumed successful for later allocation
+and placement decisions; a failing entry is not projected into capacity.
+Top-level maintenance and persistence health flags warn of globally blocked
+admission. Exit status is nonzero for conflicts, unknowns, or global
+admission blockers; JSON is still printed for a successful preview request.
+
+The route is `POST /v1/containers/plan`: despite POST (used to keep the
+manifest out of URLs), it is a read-only authenticated operation. It does
+not hold the mutation lock, save state, start cells, contact guests,
+install host firewall rules, reserve any resources, or alter desired state.
+It accepts 1–128 entries and at most 2 MiB (or the configured smaller API
+body cap); duplicate names/ports are rejected. The preview refuses
+inventory over 4096 combined recorded cells, containers, digests, port rules
+and pending records/port intents. CLI network wait is bounded to 30 seconds.
+
+Results are advisory snapshots and may change before apply. Host physical
+capacity, guest inventory/capabilities, guest workloads, image availability,
+and actual port binds are not checked. No live guest drift detection or
+transactional rollout guarantee is implied.

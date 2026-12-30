@@ -45,6 +45,7 @@ pub use maintenance::MaintenanceStore;
 mod snapshots;
 mod recovery;
 mod workload_admission;
+mod stack_plan;
 pub use recovery::restore_on_startup;
 const STATE_SCHEMA_VERSION: u32 = 1;
 
@@ -210,6 +211,7 @@ pub fn build_router(state: AppState, is_unix: bool) -> Router {
         .route("/v1/cells/{name}", delete(delete_cell))
         .route("/v1/containers", get(list_containers).post(deploy_container))
         .route("/v1/containers/batch", post(deploy_batch))
+        .route("/v1/containers/plan", post(stack_plan::preview))
         .route("/v1/containers/{name}/stop", post(stop_container))
         .route("/v1/containers/{name}", delete(delete_container))
         .route("/v1/containers/{name}/logs", get(container_logs))
@@ -324,7 +326,12 @@ async fn auth_and_ratelimit(
         None
     };
 
-    let mutation = !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD);
+    // This POST is a read-only preview: the JSON manifest can be large and
+    // sensitive, so it is never put into the URL. It does not enter the
+    // mutation lock or maintenance gate.
+    let preview = *req.method() == axum::http::Method::POST &&
+        req.extensions().get::<MatchedPath>().is_some_and(|p| p.as_str() == "/v1/containers/plan");
+    let mutation = !preview && !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD);
     let required = req.extensions().get::<MatchedPath>()
         .and_then(|path| required_role(req.method(), path.as_str()));
     // Reject invalid credentials and insufficient privileges before queuing
@@ -1476,6 +1483,107 @@ mod persistence_tests {
             &axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap()
         ).unwrap();
         (body["credential"]["id"].as_str().unwrap().to_string(), body["token"].as_str().unwrap().to_string())
+    }
+
+    #[tokio::test]
+    async fn stack_plan_auth_capacity_freeze_and_no_mutation() {
+        let dir = TestDir::new();
+        let mut state = fixture_state(&dir);
+        Arc::make_mut(&mut state.cfg).capacity.max_cells = 1;
+        let app = build_router(state.clone(), true);
+        let (_, viewer) = issue_scoped(app.clone(), "fixture", "viewer", 3600).await;
+        let (_, operator) = issue_scoped(app.clone(), "fixture", "operator", 3600).await;
+        let path = "/v1/containers/plan";
+        let body = r#"{"containers":[{"name":"first","image":"alpine","placement":"isolated","command":["SECRET_COMMAND"],"env":{"SECRET_KEY":"SECRET_VALUE"}},{"name":"second","image":"alpine","placement":"isolated"}]}"#;
+        assert_eq!(call(app.clone(), "POST", path, None, "{").await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(call(app.clone(), "POST", path, Some(&viewer), "{").await.status(), StatusCode::FORBIDDEN);
+        for invalid in [r#"{"containers":[]}"#, r#"{"containers":[{"name":"same","image":"alpine"},{"name":"same","image":"alpine"}]}"#, r#"{"containers":[{"name":"first","image":"alpine","env":{"SECRET_KEY":123}}]}"#] {
+            let response = call(app.clone(), "POST", path, Some(&operator), invalid).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let bytes = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
+            assert!(!String::from_utf8_lossy(&bytes).contains("SECRET_KEY"));
+        }
+        let freeze = call(app.clone(), "POST", "/v1/maintenance", Some("fixture"), r#"{"enabled":true}"#).await;
+        assert_eq!(freeze.status(), StatusCode::OK);
+        let before = serde_json::to_vec(&*state.store.read().await).unwrap();
+        state.persistence_failed.store(true, Ordering::Release);
+        let _guard = state.mutation_lock.lock().await;
+        let response = tokio::time::timeout(std::time::Duration::from_secs(2),
+            call(app, "POST", path, Some(&operator), body)).await.expect("read-only plan must not acquire mutation lock");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let bytes = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("SECRET_"));
+        let plan: ironcell_core::stack_plan::StackPlan = serde_json::from_slice(&bytes).unwrap();
+        assert!(plan.maintenance_enabled);
+        assert!(!plan.persistence_healthy);
+        assert!(!plan.live_guest_checked);
+        use ironcell_core::stack_plan::PlanAction::*;
+        assert_eq!(plan.entries[0].action, Create);
+        assert_eq!(plan.entries[0].creates_cell, Some(true));
+        assert_eq!(plan.entries[1].action, Conflict);
+        assert!(plan.entries[1].reason.contains("node capacity exceeded"));
+        assert_eq!(serde_json::to_vec(&*state.store.read().await).unwrap(), before);
+        assert!(state.store.read().await.cells.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stack_plan_registered_exact_digest_legacy_pending_ports_and_workload_projection() {
+        let dir = TestDir::new();
+        let mut state = fixture_state(&dir);
+        Arc::make_mut(&mut state.cfg).placement.shared_vcpus = 2;
+        let req: DeployContainerRequest = serde_json::from_str(r#"{"name":"existing","image":"alpine","env":{"SECRET_KEY":"SECRET_VALUE"},"placement":{"named":"fixture-cell"}}"#).unwrap();
+        let mut decision = ironcell_core::placement::decide_placement(&req, &[], &state.cfg.placement);
+        decision.cell_kind = ironcell_core::CellKind::Shared;
+        let mut store = state.store.write().await;
+        store.cells.insert("fixture-cell".into(), CellInfo {
+            name: "fixture-cell".into(), kind: decision.cell_kind, state: CellState::Running,
+            vcpus: 2, memory_mib: 1024, reserved_memory_mib: 128, disk_gib: 8,
+            ip_address: Some("10.77.0.10".into()), socket_path: "unused".into(), pid: None, process_identity: None,
+            container_count: 1, pending_deployments: Vec::new(), created_at: Utc::now(), last_error: None,
+        });
+        store.containers.insert(req.name.clone(), ContainerInfo {
+            name: req.name.clone(), image: req.image.clone(), cell_name: "fixture-cell".into(),
+            state: "running".into(), ports: Vec::new(), stack: None, memory_mib: 128, vcpus: Some(1),
+            placement: decision, created_at: Utc::now(), last_error: None,
+        });
+        store.spec_hashes.insert(req.name.clone(), recovery::spec_hash(&req).unwrap());
+        store.pending_deployments.insert("pending".into(), workload_admission::PendingDeployment {
+            cell_name: "other-cell".into(), vmm_identity: None,
+            port_intents: vec![PortForwardRule { host_port: 18080, container_port: 8080, protocol: "tcp".into(),
+                cell_name: "other-cell".into(), target_ip: "10.77.0.11".into(), container_name: "pending".into(), active: false }],
+        });
+        let before = serde_json::to_vec(&*store).unwrap();
+        drop(store);
+        let app = build_router(state.clone(), true);
+        let body = serde_json::json!({"containers":[req.clone(),
+            {"name":"pending","image":"alpine"},
+            {"name":"port-clash","image":"alpine","ports":[{"host_port":18080,"container_port":8080}]},
+            {"name":"fits","image":"alpine","placement":{"named":"fixture-cell"}},
+            {"name":"over","image":"alpine","placement":{"named":"fixture-cell"}}
+        ]}).to_string();
+        let response = call(app.clone(), "POST", "/v1/containers/plan", Some("fixture"), &body).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("SECRET_"));
+        let plan: ironcell_core::stack_plan::StackPlan = serde_json::from_slice(&bytes).unwrap();
+        use ironcell_core::stack_plan::PlanAction::*;
+        assert_eq!(plan.entries.iter().map(|e| e.action).collect::<Vec<_>>(), [Match, Conflict, Conflict, Create, Conflict]);
+        assert_eq!(plan.entries[0].registered_cell.as_deref(), Some("fixture-cell"));
+        assert_eq!(plan.entries[1].pending_cell.as_deref(), Some("other-cell"));
+        assert!(plan.entries[2].reason.contains("held by unfinished deployment"));
+        assert_eq!(plan.entries[3].creates_cell, Some(false));
+        assert!(plan.entries[4].reason.contains("vCPUs"));
+        assert_eq!(serde_json::to_vec(&*state.store.read().await).unwrap(), before);
+        let mut changed = req.clone();
+        changed.env.insert("SECRET_KEY".into(), "OTHER_SECRET".into());
+        let response = call(app.clone(), "POST", "/v1/containers/plan", Some("fixture"), &serde_json::json!({"containers":[changed]}).to_string()).await;
+        let plan: ironcell_core::stack_plan::StackPlan = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
+        assert_eq!(plan.entries[0].action, Conflict);
+        state.store.write().await.spec_hashes.clear();
+        let response = call(app, "POST", "/v1/containers/plan", Some("fixture"), &serde_json::json!({"containers":[req]}).to_string()).await;
+        let plan: ironcell_core::stack_plan::StackPlan = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
+        assert_eq!(plan.entries[0].action, Unknown);
     }
 
     #[tokio::test]

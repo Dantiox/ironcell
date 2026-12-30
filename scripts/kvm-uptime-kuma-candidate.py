@@ -220,8 +220,25 @@ def setup(page, username, password):
     page.locator('[data-cy="password-input"]').fill(password)
     page.locator('[data-cy="password-repeat-input"]').fill(password)
     page.locator('[data-cy="submit-setup-form"]').click()
+    # Uptime Kuma 2.5.13 Setup.vue creates the user over Socket.IO and
+    # navigates to "/" only after the nested login callback. A hard
+    # navigation here can abandon authentication before token persistence.
+    page.locator('[data-cy="setup-form"]').wait_for(state="hidden", timeout=60000)
+    wait_for_authenticated_dashboard(page)
     page.goto(APP + "/settings/about")
-    page.get_by_text("2.5.13", exact=False).first.wait_for(timeout=60000)
+    # About.vue renders separate backend and frontend versions; assert
+    # the actual backend "Version" field, not a substring of either.
+    page.get_by_text("Version: 2.5.13", exact=True).wait_for(timeout=60000)
+
+
+def wait_for_authenticated_dashboard(page):
+    # Entry.vue redirects the fresh/default setup to /dashboard.
+    # Layout.vue renders <router-view> only when loggedIn is true;
+    # Dashboard.vue's Add New Monitor link lives inside that view.
+    page.wait_for_url(APP + "/dashboard", timeout=60000)
+    page.get_by_role("link", name="Add New Monitor", exact=True).wait_for(
+        state="visible", timeout=60000
+    )
 
 
 def login(page, username, password):
@@ -231,6 +248,7 @@ def login(page, username, password):
     form.locator("#floatingPassword").fill(password)
     form.locator('button[type="submit"]').click()
     form.wait_for(state="hidden", timeout=60000)
+    wait_for_authenticated_dashboard(page)
 
 
 def add_monitor(page, marker):

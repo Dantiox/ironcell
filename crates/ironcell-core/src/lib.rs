@@ -7,6 +7,7 @@ pub mod auth;
 pub mod capacity;
 pub mod config;
 pub mod credentials;
+pub mod diagnostics;
 pub mod management;
 pub mod metrics;
 pub mod placement;

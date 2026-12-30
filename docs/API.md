@@ -128,3 +128,5 @@ After a detached launch the guest checks Podman state once, after 500 ms. This c
 ## KVM integration
 
 The `IronCell KVM integration` workflow uses a disposable Ubuntu amd64 host, the project guest builder, and the same pinned Cloud Hypervisor binary as the image. It uses a network namespace as an external client. The test publishes the second nginx and Redis ports and explicitly keeps Redis in the shared pool, since publishing its port would raise its isolation score. It checks SQL, Redis, HTTP, an immediate startup failure, and teardown. It does not exercise Anaconda, the installed secureblue host policy, or reboot recovery. Do not run the runner provisioning script on an existing host.
+
+The `ironcellctl support-bundle` command projects existing authenticated metrics and diagnostics into a bounded, minimized [operator support artifact](SUPPORT-BUNDLE.md). It adds no API route or workload mutation.

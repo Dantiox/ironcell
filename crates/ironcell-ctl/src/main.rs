@@ -13,6 +13,7 @@ use std::path::PathBuf;
 
 mod backup;
 mod stack;
+mod support;
 
 #[derive(Parser, Debug)]
 #[command(name = "ironcellctl", about = "IronCell API-driven hypervisor CLI")]
@@ -57,6 +58,8 @@ enum Cmd {
     Metrics,
     /// Inspect read-only node preflight and operational diagnostics.
     Diagnostics,
+    /// Collect a strictly redacted support report as JSON on stdout (no upload).
+    SupportBundle,
     /// Manage Cloud Hypervisor microVM cells.
     Cell {
         #[command(subcommand)]
@@ -365,6 +368,7 @@ async fn main() -> Result<()> {
     let token = cli.token.or_else(|| {
         (cli.api_url == "unix:///run/ironcell/api.sock").then(try_read_local_bootstrap_token).flatten()
     });
+    let is_support = matches!(&cli.cmd, Cmd::SupportBundle);
     let client = ApiClient::new_with_client_identity(
         &cli.api_url,
         token,
@@ -372,9 +376,20 @@ async fn main() -> Result<()> {
         cli.tls_pin.as_deref(),
         cli.client_cert.as_deref(),
         cli.client_key.as_deref(),
-    )?;
+    ).map_err(|error| {
+        if is_support {
+            anyhow::anyhow!("support bundle connection configuration invalid; no report produced")
+        } else {
+            error
+        }
+    })?;
 
     match cli.cmd {
+        Cmd::SupportBundle => {
+            use std::io::Write;
+            let report = support::collect(&client).await?;
+            std::io::stdout().lock().write_all(&report)?;
+        }
         Cmd::Health => {
             let h = client.health().await?;
             println!("{}", serde_json::to_string_pretty(&h)?);

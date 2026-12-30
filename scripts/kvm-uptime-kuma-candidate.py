@@ -249,7 +249,7 @@ def assert_private_publication():
     # plus a fixed loopback connection probe. No route/interface changes.
     target = ["nsenter", "--net=/proc/1/ns/net", "--"]
     for chain in ("prerouting", "published"):
-        result = subprocess.run([*target, "nft", "-n", "list", "chain", "inet", "ironcell", chain],
+        result = subprocess.run([*target, "nft", "list", "chain", "inet", "ironcell", chain],
                                 capture_output=True, timeout=10, check=True, text=True)
         require(private_rule_matches(result.stdout, chain))
     outside = subprocess.run([*target, "curl", "--noproxy", "*", "--connect-timeout", "2",

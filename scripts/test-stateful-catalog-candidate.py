@@ -74,6 +74,22 @@ class ReviewedCandidate(unittest.TestCase):
         self.assertFalse(fixture.private_rule_matches(pre.replace('iifname "ic-host"', 'iifname != "irbr0"'), "prerouting"))
         self.assertFalse(fixture.private_rule_matches(pre + "\n" + pre, "prerouting"))
         self.assertFalse(fixture.private_rule_matches(pub.replace("ct original proto-dst 23001", ""), "published"))
+        # nft's default listing preserves symbolic constants like
+        # ct status dnat and fib daddr type local; -n makes them numeric.
+        with unittest.mock.patch.object(fixture.subprocess, "run", side_effect=[
+            subprocess.CompletedProcess([], 0, stdout=pre),
+            subprocess.CompletedProcess([], 0, stdout=pub),
+            subprocess.CompletedProcess([], 7),
+        ]) as commands:
+            fixture.assert_private_publication()
+        self.assertEqual(commands.call_args_list[0].args[0], [
+            "nsenter", "--net=/proc/1/ns/net", "--", "nft", "list", "chain",
+            "inet", "ironcell", "prerouting",
+        ])
+        self.assertEqual(commands.call_args_list[1].args[0], [
+            "nsenter", "--net=/proc/1/ns/net", "--", "nft", "list", "chain",
+            "inet", "ironcell", "published",
+        ])
         entry = {"name": fixture.NAME, "action": "create", "registered_cell": None,
                  "pending_cell": None, "proposed_cell": fixture.CELL, "creates_cell": True}
         plan = {"mode": "live_registered_preview", "persistence_healthy": True,

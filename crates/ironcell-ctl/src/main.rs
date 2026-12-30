@@ -222,6 +222,17 @@ enum SnapshotCmd {
         #[arg(long)]
         expected_sha256: Option<String>,
     },
+    /// Verify transport digest and encrypted packet framing only; no key/decryption.
+    VerifyEncrypted {
+        /// Absolute path of the private ciphertext archive.
+        archive: PathBuf,
+        /// Independently trusted ciphertext SHA-256 from the encryption receipt.
+        #[arg(long)]
+        expected_sha256: String,
+        /// Maximum ciphertext bytes to read, including archive overhead.
+        #[arg(long, default_value_t = backup::DEFAULT_MAX_CIPHERTEXT_BYTES)]
+        max_bytes: u64,
+    },
     /// Read-only portable restore preflight against operator-declared target identity.
     PlanImport {
         /// Absolute path of the private, decrypted two-file bundle.
@@ -330,6 +341,11 @@ async fn main() -> Result<()> {
             }
             SnapshotCmd::Verify { bundle, max_bytes, expected_sha256 } => {
                 let report = backup::verify(bundle, *max_bytes, expected_sha256.as_deref())?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(());
+            }
+            SnapshotCmd::VerifyEncrypted { archive, expected_sha256, max_bytes } => {
+                let report = backup::verify_encrypted(archive, expected_sha256, *max_bytes)?;
                 println!("{}", serde_json::to_string_pretty(&report)?);
                 return Ok(());
             }
@@ -672,7 +688,7 @@ async fn main() -> Result<()> {
                 }
                 println!("{}", serde_json::to_string_pretty(&client.restore_snapshot(&cell, &id).await?)?);
             }
-            SnapshotCmd::Export { .. } | SnapshotCmd::Verify { .. } | SnapshotCmd::Encrypt { .. } | SnapshotCmd::PlanImport { .. } => unreachable!("offline backup commands handled before API construction"),
+            SnapshotCmd::Export { .. } | SnapshotCmd::Verify { .. } | SnapshotCmd::Encrypt { .. } | SnapshotCmd::PlanImport { .. } | SnapshotCmd::VerifyEncrypted { .. } => unreachable!("offline backup commands handled before API construction"),
             SnapshotCmd::Delete { cell, id, confirm } => {
                 if !confirm {
                     anyhow::bail!("deletion permanently removes this named snapshot; review the snapshot and pass --confirm");

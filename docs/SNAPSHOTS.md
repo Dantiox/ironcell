@@ -401,3 +401,55 @@ specifications or credential reprovisioning information. Existing
 daemon restoration remains restricted to its own stopped-cell snapshot
 tree. Never manually insert a bundle or replace a target disk based on
 this planning receipt.
+
+## Verify encrypted transport without a private key
+
+After encryption or an operator-managed transfer, a remote recovery
+operator can perform a local ciphertext-only check using the ciphertext
+SHA-256 recorded independently from the encryption receipt:
+
+```bash
+ironcellctl snapshot verify-encrypted /mnt/backup/ironcell-encrypted/alpha__before-update.tar.gpg \
+  --expected-sha256 "$TRUSTED_CIPHERTEXT_SHA256"
+```
+
+This command reads only the supplied ciphertext file. The absolute path
+must traverse no symlinks, with a private operator-owned parent directory
+and singly-linked regular private file on the same permitted local
+filesystem types as other backup commands. `--max-bytes` is a ciphertext
+read bound (default 32 GiB plus 1% and 64 MiB/manifest headroom; hard
+maximum 1 TiB plus the same proportional and fixed headroom).
+No destination is created; no GnuPG, keyring, agent, private key,
+passphrase, network, daemon or plaintext is accessed.
+
+The CLI streams ciphertext SHA-256 against the independently supplied
+digest, verifies exactly one bounded public-recipient session key
+packet followed by a complete supported declared AES-256 OCB data
+packet (GnuPG tag 20 version 1 or tag 18 version 2), and rejects
+truncated/extra packets, unsupported framing and indeterminate lengths.
+Definite lengths and finite streaming partial-body chains with
+chunks of at least 512 bytes and a definite terminating length are
+accepted. All file bytes, including packet length headers, are hashed;
+source identity and length are rechecked before reporting. This is
+specific to the IronCell encryption envelope, not a general OpenPGP
+parser. The read bound does not bound kernel-blocked filesystem I/O.
+
+The report labels the algorithm as **declared** rather than proven, and
+always returns `aead_authentication_verified:false`,
+`recipient_key_verified:false`, `plaintext_verified:false`, and
+`restore_authorized:false`. A successful command means that framing
+and an independently supplied ciphertext digest matched, not that any
+AEAD authentication tag is valid or the recipient can decrypt. For
+example, altered ciphertext with its own attacker-supplied digest can
+remain syntactically valid. Do not treat a digest delivered with the
+untrusted archive as independent evidence.
+
+The command does not offer a private-key import or anonymous decryption
+pipeline. Authenticated decryption with the intended recovery key
+must be performed by its authorized holder in a compatible external
+utility and trusted environment (see the encryption section), requiring
+successful authentication before using plaintext. Only after that
+separate recovery step can the exact two-file bundle be validated
+using `snapshot verify` and `snapshot plan-import` with independently
+trusted disk and manifest digests. Neither command authorizes portable
+import or replacing a target disk.

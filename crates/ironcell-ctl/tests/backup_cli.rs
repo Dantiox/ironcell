@@ -231,6 +231,94 @@ fn actual_offline_encryption_uses_public_recipient_and_leaves_no_plaintext_stage
     );
     assert!(!encrypt(true, &recipient, 1024).status.success());
     assert_eq!(fs::read(&output).unwrap(), ciphertext);
+
+    // Exercise the new read-only verification against actual GnuPG output,
+    // preserving the distinction between transport checks and decryption.
+    let trusted = hex::encode(Sha256::digest(&ciphertext));
+    let verify = |file: &Path, expected: &str, max_bytes: u64| {
+        Command::new(env!("CARGO_BIN_EXE_ironcellctl"))
+            .args([
+                "--api-url",
+                "http://127.0.0.1:1",
+                "snapshot",
+                "verify-encrypted",
+            ])
+            .arg(file)
+            .arg("--expected-sha256")
+            .arg(expected)
+            .arg("--max-bytes")
+            .arg(max_bytes.to_string())
+            .env("GNUPGHOME", &fake_home)
+            .output()
+            .unwrap()
+    };
+    let max = 1024 * 1024;
+    let verified = verify(&output, &trusted, max);
+    assert!(
+        verified.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&verified.stdout).unwrap();
+    assert_eq!(
+        envelope["ciphertext_digest_matched_independent_value"],
+        true
+    );
+    assert_eq!(envelope["packet_framing_checked"], true);
+    assert_eq!(envelope["ciphertext_sha256"], trusted);
+    assert_eq!(envelope["ciphertext_bytes"], ciphertext.len());
+    for fact in [
+        "aead_authentication_verified",
+        "recipient_key_verified",
+        "plaintext_verified",
+        "restore_authorized",
+    ] {
+        assert_eq!(envelope[fact], false);
+    }
+    assert!(envelope["declared_encryption"]
+        .as_str()
+        .unwrap()
+        .ends_with("aes256_ocb"));
+    assert!(!verify(&output, &"1".repeat(64), max).status.success());
+    assert!(!verify(&output, &trusted, 1).status.success());
+    let tamper = destination.join("tamper.gpg");
+    let mut altered = ciphertext.clone();
+    *altered.last_mut().unwrap() ^= 1;
+    private_file(&tamper, &altered);
+    assert!(!verify(&tamper, &trusted, max).status.success());
+    // An attacker-supplied recomputed digest does not authenticate AEAD:
+    // correctly framed altered payload can pass this transport check only.
+    let altered_trusted = hex::encode(Sha256::digest(&altered));
+    let framing_only = verify(&tamper, &altered_trusted, max);
+    assert!(framing_only.status.success());
+    let framing_only: serde_json::Value = serde_json::from_slice(&framing_only.stdout).unwrap();
+    assert_eq!(framing_only["aead_authentication_verified"], false);
+    altered.pop();
+    private_file(&tamper, &altered);
+    assert!(
+        !verify(&tamper, &hex::encode(Sha256::digest(&altered)), max)
+            .status
+            .success()
+    );
+    let mut appended = ciphertext.clone();
+    appended.push(0);
+    private_file(&tamper, &appended);
+    assert!(
+        !verify(&tamper, &hex::encode(Sha256::digest(&appended)), max)
+            .status
+            .success()
+    );
+    let alias = destination.join("alias.gpg");
+    std::os::unix::fs::symlink(&output, &alias).unwrap();
+    assert!(!verify(&alias, &trusted, max).status.success());
+    fs::remove_file(&alias).unwrap();
+    fs::hard_link(&output, &alias).unwrap();
+    assert!(!verify(&output, &trusted, max).status.success());
+    fs::remove_file(&alias).unwrap();
+    fs::remove_file(&tamper).unwrap();
+    assert!(fs::read_dir(&fake_home).unwrap().next().is_none());
+    assert_eq!(fs::read_dir(&destination).unwrap().count(), 1);
+    assert_eq!(fs::read(&output).unwrap(), ciphertext);
 }
 
 #[test]

@@ -20,8 +20,10 @@ use std::{
 use uuid::Uuid;
 
 mod encrypt;
+mod envelope;
 mod plan_import;
 pub(super) use encrypt::encrypt;
+pub(super) use envelope::{verify_encrypted, DEFAULT_MAX_CIPHERTEXT_BYTES};
 pub(super) use plan_import::{plan_import, PlanTarget};
 
 pub(super) const DEFAULT_MAX_BYTES: u64 = 32 * (1 << 30);

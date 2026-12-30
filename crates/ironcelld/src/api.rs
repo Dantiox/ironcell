@@ -55,6 +55,9 @@ pub use recovery::restore_on_startup;
 // deserialize away ownership metadata while the data survives on disk.
 const STATE_SCHEMA_VERSION: u32 = 1;
 const VOLUME_STATE_SCHEMA_VERSION: u32 = 2;
+// Bound secret-bearing registry input and output identically. This is a
+// file-format safety limit, not a physical node capacity guarantee.
+const MAX_PERSISTED_STATE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PersistedState {
@@ -126,13 +129,117 @@ pub struct AppState {
     pub persistence_failed: Arc<AtomicBool>,
 }
 
+fn state_owner_uid() -> u32 {
+    // SAFETY: geteuid has no pointer arguments.
+    unsafe { libc::geteuid() }
+}
+
+fn persistent_directory(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+}
+
+fn state_fd_path(file: &std::fs::File) -> std::path::PathBuf {
+    use std::os::fd::AsRawFd;
+    std::path::PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+fn check_missing_state_storage(parent: &std::fs::File) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::os::unix::fs::MetadataExt;
+    // Empty pre-created directories are legitimate on a fresh node. Any
+    // retained or uninspectable child is not safe evidence of a blank node.
+    // Open each directory relative to the already-open state directory;
+    // do not traverse a symbolic link or an unexpected file.
+    for name in ["vms", "snapshots"] {
+        let path = state_fd_path(parent).join(name);
+        let dir = match persistent_directory(&path) {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error).context("state.json missing and retained storage inspection failed; operator recovery required"),
+        };
+        let metadata = dir.metadata()?;
+        anyhow::ensure!(metadata.uid() == state_owner_uid() && metadata.mode() & 0o022 == 0,
+            "state.json missing and retained storage directory is unsafe; operator recovery required");
+        let mut entries = std::fs::read_dir(state_fd_path(&dir))
+            .context("state.json missing and retained storage inspection failed; operator recovery required")?;
+        anyhow::ensure!(entries.next().transpose()?.is_none(),
+            "state.json missing with retained VM/snapshot storage; operator recovery required");
+    }
+    Ok(())
+}
+
+fn same_state_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino() && a.len() == b.len()
+        && a.uid() == b.uid() && a.gid() == b.gid() && a.mode() == b.mode()
+        && a.nlink() == b.nlink() && a.mtime() == b.mtime()
+        && a.mtime_nsec() == b.mtime_nsec() && a.ctime() == b.ctime()
+        && a.ctime_nsec() == b.ctime_nsec()
+}
+
+fn check_state_metadata(metadata: &std::fs::Metadata) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    anyhow::ensure!(metadata.is_file() && metadata.nlink() == 1
+        && metadata.uid() == state_owner_uid() && metadata.mode() & 0o7077 == 0,
+        "persisted IronCell state must be a private, singly linked, daemon-owned regular file");
+    anyhow::ensure!(metadata.len() <= MAX_PERSISTED_STATE_BYTES as u64,
+        "persisted IronCell state exceeds 64 MiB limit");
+    Ok(())
+}
+
 fn read_state(path: &std::path::Path) -> anyhow::Result<PersistedState> {
     use anyhow::Context;
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(PersistedState::default()),
-        Err(e) => return Err(e).context("read persisted IronCell state"),
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let parent_path = path.parent().context("state file has no parent")?;
+    let parent = match persistent_directory(parent_path) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(PersistedState::default()),
+        Err(error) => return Err(error).context("inspect persisted state directory; operator recovery required"),
     };
+    let parent_metadata = parent.metadata()?;
+    anyhow::ensure!(parent_metadata.uid() == state_owner_uid() && parent_metadata.mode() & 0o022 == 0,
+        "persisted state directory must be daemon-owned and not writable by others");
+    let leaf = state_fd_path(&parent).join(path.file_name().context("state file has no name")?);
+    let initial = match std::fs::symlink_metadata(&leaf) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            check_missing_state_storage(&parent)?;
+            // No established-state marker yet: preserve genuinely empty
+            // startup, without treating known retained storage as empty.
+            let current_parent = std::fs::symlink_metadata(parent_path)?;
+            anyhow::ensure!(current_parent.dev() == parent_metadata.dev()
+                && current_parent.ino() == parent_metadata.ino()
+                && matches!(std::fs::symlink_metadata(&leaf), Err(ref e) if e.kind() == std::io::ErrorKind::NotFound),
+                "state directory changed during initial inspection; operator recovery required");
+            return Ok(PersistedState::default());
+        }
+        Err(error) => return Err(error).context("inspect persisted IronCell state"),
+    };
+    check_state_metadata(&initial)?;
+    let mut file = std::fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(&leaf).context("open persisted IronCell state without following links")?;
+    let opened = file.metadata()?;
+    check_state_metadata(&opened)?;
+    anyhow::ensure!(same_state_file(&initial, &opened),
+        "persisted IronCell state changed before reading; operator recovery required");
+    let mut bytes = Vec::new();
+    (&mut file).take(MAX_PERSISTED_STATE_BYTES as u64 + 1).read_to_end(&mut bytes)
+        .context("read bounded persisted IronCell state")?;
+    anyhow::ensure!(bytes.len() <= MAX_PERSISTED_STATE_BYTES,
+        "persisted IronCell state exceeds 64 MiB limit");
+    let current_parent = std::fs::symlink_metadata(parent_path)?;
+    anyhow::ensure!(bytes.len() as u64 == opened.len()
+        && same_state_file(&opened, &file.metadata()?)
+        && same_state_file(&opened, &std::fs::symlink_metadata(&leaf)?)
+        && current_parent.dev() == parent_metadata.dev()
+        && current_parent.ino() == parent_metadata.ino(),
+        "persisted IronCell state changed while reading; operator recovery required");
     let state: PersistedState = serde_json::from_slice(&bytes)
         .context("invalid persisted IronCell state; refusing to initialize empty state")?;
     anyhow::ensure!(matches!(state.schema_version, STATE_SCHEMA_VERSION | VOLUME_STATE_SCHEMA_VERSION),
@@ -189,10 +296,33 @@ fn read_state(path: &std::path::Path) -> anyhow::Result<PersistedState> {
     Ok(state)
 }
 
-fn write_state(path: &std::path::Path, state: &PersistedState) -> anyhow::Result<()> {
+struct BoundedStateBuffer {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl std::io::Write for BoundedStateBuffer {
+    fn write(&mut self, input: &[u8]) -> std::io::Result<usize> {
+        if input.len() > self.limit.saturating_sub(self.bytes.len()) {
+            return Err(std::io::Error::other("persisted IronCell state exceeds file size limit"));
+        }
+        self.bytes.extend_from_slice(input);
+        Ok(input.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
+fn write_state_with_limit(path: &std::path::Path, state: &PersistedState, limit: usize) -> anyhow::Result<()> {
     anyhow::ensure!(!state.has_named_volume_state() || state.schema_version == VOLUME_STATE_SCHEMA_VERSION,
         "named volume state requires the durable v2 downgrade fence");
-    write_private_file(path, &serde_json::to_vec_pretty(state)?)
+    let mut buffer = BoundedStateBuffer { bytes: Vec::new(), limit };
+    serde_json::to_writer_pretty(&mut buffer, state)?;
+    write_private_file(path, &buffer.bytes)
+}
+
+fn write_state(path: &std::path::Path, state: &PersistedState) -> anyhow::Result<()> {
+    write_state_with_limit(path, state, MAX_PERSISTED_STATE_BYTES)
 }
 
 fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> anyhow::Result<()> {
@@ -2183,16 +2313,95 @@ mod persistence_tests {
         let dir = TestDir::new();
         let path = dir.0.join("state.json");
         assert_eq!(read_state(&path).unwrap().schema_version, STATE_SCHEMA_VERSION);
-        std::fs::write(&path, "not json").unwrap();
+        write_private_file(&path, b"not json").unwrap();
         assert!(read_state(&path).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
+    }
+
+    #[test]
+    fn missing_state_allows_empty_directory_but_not_retained_or_unsafe_storage() {
+        let dir = TestDir::new();
+        let state_dir = dir.0.join("state");
+        let path = state_dir.join("state.json");
+        assert!(read_state(&path).is_ok());
+        std::fs::create_dir_all(state_dir.join("vms")).unwrap();
+        std::fs::create_dir(state_dir.join("snapshots")).unwrap();
+        assert!(read_state(&path).is_ok());
+        let retained = state_dir.join("vms/cell");
+        std::fs::create_dir(&retained).unwrap();
+        assert!(read_state(&path).unwrap_err().to_string().contains("retained VM/snapshot"));
+        assert!(!path.exists());
+        std::fs::remove_dir(&retained).unwrap();
+        std::fs::write(state_dir.join("snapshots/.interrupted"), b"retained").unwrap();
+        assert!(read_state(&path).is_err());
+        assert!(!path.exists());
+        std::fs::remove_file(state_dir.join("snapshots/.interrupted")).unwrap();
+        std::fs::remove_dir(state_dir.join("vms")).unwrap();
+        std::os::unix::fs::symlink(dir.0.join("nonexistent"), state_dir.join("vms")).unwrap();
+        assert!(read_state(&path).is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn rejects_nonregular_linked_public_and_oversized_state_without_mutation() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = TestDir::new();
+        let path = dir.0.join("state.json");
+        let other = dir.0.join("other");
+        write_state(&other, &PersistedState::default()).unwrap();
+        let original = std::fs::read(&other).unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        assert!(read_state(&path).is_err());
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(dir.0.join("missing"), &path).unwrap();
+        assert!(read_state(&path).is_err());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::hard_link(&other, &path).unwrap();
+        assert!(read_state(&path).is_err());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(read_state(&path).is_err());
+        std::fs::remove_dir(&path).unwrap();
+        let fifo = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: fifo is a valid NUL-terminated path in the disposable fixture.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(read_state(&path).is_err());
+        std::fs::remove_file(&path).unwrap();
+
+        write_state(&path, &PersistedState::default()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_state(&path).is_err());
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o644);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(read_state(&path).is_ok());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        // Sparse logical file; no 64 MiB buffer or data allocation required.
+        file.set_len(MAX_PERSISTED_STATE_BYTES as u64 + 1).unwrap();
+        assert!(read_state(&path).unwrap_err().to_string().contains("64 MiB"));
+        assert_eq!(file.metadata().unwrap().len(), MAX_PERSISTED_STATE_BYTES as u64 + 1);
+        assert_eq!(std::fs::read(&other).unwrap(), original);
+    }
+
+    #[test]
+    fn write_bound_preserves_existing_complete_state() {
+        let dir = TestDir::new();
+        let path = dir.0.join("state.json");
+        let state = PersistedState::default();
+        write_state(&path, &state).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        assert!(write_state_with_limit(&path, &state, original.len() - 1).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+        write_state_with_limit(&path, &state, original.len()).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), original);
     }
 
     #[test]
     fn legacy_state_migrates_and_unknown_schema_is_rejected() {
         let dir = TestDir::new();
         let path = dir.0.join("state.json");
-        std::fs::write(&path, r#"{"cells":{},"containers":{},"port_forwards":[],"guest_tokens":{}}"#).unwrap();
+        write_private_file(&path, br#"{"cells":{},"containers":{},"port_forwards":[],"guest_tokens":{}}"#).unwrap();
         let mut state = read_state(&path).unwrap();
         assert_eq!(state.schema_version, 1);
         state.schema_version = 999;

@@ -700,7 +700,7 @@ mod tests {
         assert!(!path.exists());
         // Emulate an earlier development build that wrote a valid retained
         // v1 pin, even with no registered container or pending operation.
-        std::fs::write(&path, serde_json::to_vec(&*store).unwrap()).unwrap();
+        super::super::write_private_file(&path, &serde_json::to_vec(&*store).unwrap()).unwrap();
         drop(store);
         let mut migrated = AppState::load_state(&state.cfg).unwrap();
         assert_eq!(migrated.schema_version, 2);

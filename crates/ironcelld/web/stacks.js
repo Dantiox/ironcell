@@ -102,8 +102,14 @@
                 if (Object.hasOwn(item, key) && item[key] !== false) invalid();
             }
             if (item.sensitive && (item.placement === "shared" || record(item.placement))) invalid();
-            for (const key of ["volumes", "devices"]) {
-                if (Object.hasOwn(item, key) && (!Array.isArray(item[key]) || item[key].length !== 0)) invalid();
+            if (Object.hasOwn(item, "devices") && (!Array.isArray(item.devices) || item.devices.length !== 0)) invalid();
+            if (Object.hasOwn(item, "volumes")) {
+                if (!Array.isArray(item.volumes)) invalid();
+                if (item.volumes.length) {
+                    if (!window.ICVolumeClaims) invalid();
+                    try { window.ICVolumeClaims.validate(item.volumes, item.placement); }
+                    catch (error) { throw new Error("Запись №" + (index + 1) + ": " + error.message); }
+                }
             }
             if (item.stack != null && !slug(item.stack)) invalid();
             if (item.user != null && (typeof item.user !== "string" || item.user.length > 256 || /[\u0000\r\n]/.test(item.user))) invalid();
@@ -237,6 +243,9 @@
         const panel = el("section", { className: "card stack" },
             el("h2", {}, "Проверяемое развёртывание группы"),
             el("p", { className: "muted" }, "1–128 нагрузок. До 256 КиБ JSON. Для плана и развёртывания требуется согласие на отправку всего манифеста, включая env и command, в этот узел по HTTPS. Значения не сохраняются панелью. Для проверки без передачи используйте offline CLI."),
+            el("p", { className: "muted", id: "stack-volume-warning" }, window.ICVolumeClaims ?
+                "Тома: volumes — массив NAME:/абсолютный/путь, до 8 на нагрузку, только placement: isolated. " + window.ICVolumeClaims.retentionNotice :
+                "Проверка именованных томов недоступна; манифесты с томами заблокированы."),
             el("label", {}, "Манифест", input),
             el("div", { className: "toolbar" }, preview, apply, clear), status, output);
         container.append(panel);
@@ -319,7 +328,9 @@
             controls();
             try {
                 setState("apply-confirm", "Подтвердите применение проверенного плана.");
-                const confirmed = await IC.confirm("Применить проверенный план: создание " + creates + ", совпадение спецификации без изменений " + matches + "? Будет повторно отправлен весь манифест с env/command. Сервер отклонит устаревший план до развёртывания. Возможен частичный успех, автоматического повтора или отката нет.");
+                const includesVolumes = body.containers.some(item => item.volumes?.length);
+                const confirmed = await IC.confirm("Применить проверенный план: создание " + creates + ", совпадение спецификации без изменений " + matches + "? Будет повторно отправлен весь манифест с env/command. Сервер отклонит устаревший план до развёртывания. Возможен частичный успех, автоматического повтора или отката нет." +
+                    (includesVolumes ? " " + window.ICVolumeClaims.retentionNotice : ""));
                 if (!live(captured, raw)) return;
                 if (!confirmed) { setState("planned-ready", "Применение отменено."); return; }
                 reviewed = null; // Every confirmed attempt consumes its preview.

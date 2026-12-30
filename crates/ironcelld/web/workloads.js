@@ -12,6 +12,62 @@
     const containerPath = name => "/v1/containers/" + segment(name);
     const snapshotPath = (name, id) => cellPath(name) + "/snapshots/" + segment(id);
 
+    // Keep this validator aligned with ironcell-core/src/volumes.rs.
+    // The daemon and guest remain authoritative; this browser check does
+    // not inspect mount state or promise a retained volume will exist.
+    const reservedVolumeTargets = Object.freeze([
+        "/proc", "/sys", "/dev", "/run", "/etc", "/boot", "/usr", "/bin", "/sbin",
+        "/lib", "/lib64", "/var/run", "/var/lock", "/var/lib/containers", "/var/lib/ironcell",
+    ]);
+    const insideVolumePath = (path, parent) => path === parent || path.startsWith(parent + "/");
+    const volumeSlug = value => typeof value === "string" && slugPattern.test(value) && !/[^a-z0-9-]/.test(value);
+    function validateVolumeClaims(claims, placement) {
+        if (!Array.isArray(claims) || claims.length > 8) throw new Error("Допустимо не более восьми именованных томов.");
+        if (claims.length && placement !== "isolated") throw new Error("Именованные тома требуют явного изолированного размещения.");
+        const names = new Set(), targets = [];
+        for (const claim of claims) {
+            if (typeof claim !== "string") throw new Error("Требуется строка NAME:/абсолютный/путь.");
+            const separator = claim.indexOf(":");
+            const name = claim.slice(0, separator), target = claim.slice(separator + 1);
+            if (separator <= 0 || !volumeSlug(name) || !target.startsWith("/") || target.length < 2 || target.length > 256 ||
+                target.slice(1).split("/").some(part => !part || part === "." || part === ".." || /[^A-Za-z0-9._-]/.test(part)) ||
+                reservedVolumeTargets.some(path => insideVolumePath(target, path) || insideVolumePath(path, target))) {
+                throw new Error("Недопустимый именованный том: требуется NAME:/нормализованный/путь внутри контейнера, без опций и системных каталогов.");
+            }
+            if (names.has(name) || targets.some(path => insideVolumePath(target, path) || insideVolumePath(path, target))) {
+                throw new Error("Имена томов должны быть уникальны; монтирования не могут совпадать или пересекаться.");
+            }
+            names.add(name);
+            targets.push(target);
+        }
+        return claims.slice();
+    }
+    const retentionNotice = "Именованные тома находятся внутри диска отдельной микроВМ. При удалении контейнера данные сохраняются и закрепление владельца остаётся; то же имя нагрузки и тома в той же сохранившейся микроВМ может использовать прежние данные. Удаление микроВМ уничтожает её тома. Перечня всех томов, отдельного удаления, общего доступа и миграции нет. Сделайте независимую резервную копию.";
+    // The existing classic scripts load workloads.js before stacks.js.
+    // Export only pure validation/text, never request inputs or credentials.
+    Object.defineProperty(window, "ICVolumeClaims", {
+        value: Object.freeze({ validate: validateVolumeClaims, retentionNotice }),
+        writable: false, configurable: false,
+    });
+    function volumeOwner(cell) {
+        return cell?.volume_owner == null ? null : volumeSlug(cell.volume_owner) ? cell.volume_owner : false;
+    }
+    function volumeOwnerLabel(cell) {
+        const owner = volumeOwner(cell);
+        return owner === null ? "—" : owner === false ? "Владелец не подтверждён" :
+            el("span", { className: "badge", "data-volume-owner": owner }, owner);
+    }
+    function declaredVolumes(workload) {
+        if (workload.volumes === undefined) return [];
+        try { return validateVolumeClaims(workload.volumes, "isolated"); }
+        catch (_) { return null; }
+    }
+    function volumeInventory(workload) {
+        const values = declaredVolumes(workload);
+        return values === null ? "Некорректные данные реестра" : values.length ?
+            el("div", { className: "stack", "data-declared-volumes": String(values.length) }, ...values.map(value => el("code", {}, value))) : "—";
+    }
+
     function identifier(value, label) {
         if (!slugPattern.test(value)) {
             throw new Error(label + ": от 1 до 48 строчных латинских букв, цифр или дефисов, первый символ — буква или цифра.");
@@ -260,7 +316,7 @@
                 disabled: !p.mutable || cell.state !== "running" || !cell.ip_address,
                 title: "Требуются права администратора. Сервер проверяет отсутствие нагрузки.",
                 confirm: "Удалить незавершённую гостевую нагрузку " + name + " в " + cell.name +
-                    "? Данные контейнера могут быть потеряны. МикроВМ целиком не удаляется.",
+                    "? Данные контейнера могут быть потеряны. Именованные тома и закрепление владельца, если они есть, сохраняются на диске микроВМ; микроВМ целиком не удаляется.",
             })
         ]));
         const contents = table(["МикроВМ", "Имя нагрузки", "Приём нагрузок", "Действие"], rows,
@@ -289,7 +345,7 @@
             button("Удалить", () => mutate(cellPath(name), "DELETE", undefined,
                 result => deleted(name, result, "МикроВМ " + name + " удалено.")), {
                 danger: true, disabled: !p.mutable || !stopped, action: "delete",
-                confirm: "Безвозвратно удалить остановленную микроВМ " + name + ", её контейнеры и диск? Снимки не являются полной резервной копией.",
+                confirm: "Безвозвратно удалить остановленную микроВМ " + name + ", её контейнеры и диск, включая все сохранённые именованные тома? Снимки не являются полной резервной копией.",
                 title: stopped ? "Требуются права администратора" : "Остановите микроВМ перед удалением",
             }));
     }
@@ -304,13 +360,13 @@
             stateLabel(cell.kind), badge(cell.state), cell.ip_address,
             String(cell.vcpus),
             cell.reserved_memory_mib + " / " + cell.memory_mib + " МиБ",
-            cell.disk_gib + " ГиБ", String(cell.container_count),
+            cell.disk_gib + " ГиБ", String(cell.container_count), volumeOwnerLabel(cell),
             cellActions(cell, p),
         ]);
         container.append(
             admissionPanel(p),
-            card("Реестр микроВМ", "Состояние из реестра, а не проверка живого процесса. Запуск и остановка требуют прав оператора. Панель предлагает удаление только полностью остановленной микроВМ; нужны права администратора.",
-                el("div", { id: "cell-list" }, table(["Имя", "Тип", "Состояние", "IP гостя", "vCPU", "Зарезервировано / всего ОЗУ", "Диск", "Нагрузки", "Действия"],
+            card("Реестр микроВМ", "Состояние из реестра, а не проверка живого процесса. Запуск и остановка требуют прав оператора. Панель предлагает удаление только полностью остановленной микроВМ; нужны права администратора. Закрепление владельца томов сохраняется даже без зарегистрированной нагрузки.",
+                el("div", { id: "cell-list" }, table(["Имя", "Тип", "Состояние", "IP гостя", "vCPU", "Зарезервировано / всего ОЗУ", "Диск", "Нагрузки", "Владелец сохранённых томов", "Действия"],
                       rows, "МикроВМ пока нет."))),
             pendingPanel(cells, p),
             card("Создать микроВМ", "Создание и запуск микроВМ. Сервер проверяет лимиты узла, KVM и гостевые диски.",
@@ -379,15 +435,25 @@
         const placement = select("placement", [
             ["auto", "Автоматически"], ["shared", "Общий пул"], ["isolated", "Отдельная изолированная микроВМ"], ["named", "Существующая микроВМ по имени"],
         ]);
-        const named = select("named_cell", [["", "Выберите микроВМ"], ...cells
-            .filter(cell => ["running", "stopped"].includes(cell.state) && !pendingNames(cell).length)
-            .map(cell => [cell.name, cell.name + " (" + stateLabel(cell.kind) + ", " + stateLabel(cell.state) +
-                (pendingNames(cell).length ? ", требуется восстановление" : "") + ")"])]);
-        const namedField = field("МикроВМ по имени", named, "Показаны предварительные кандидаты. Сервер дополнительно проверяет ресурсы, совместимость и политику.");
+        const named = select("named_cell", [["", "Выберите микроВМ"]]);
+        const namedField = field("МикроВМ по имени", named, "Показаны предварительные кандидаты. Ячейки с сохранёнными томами доступны только заявленному владельцу; сервер проверяет ресурсы и политику.");
         namedField.hidden = true;
         named.disabled = true;
+        function updateNamedCandidates() {
+            const previous = named.value;
+            const candidates = cells.filter(cell => ["running", "stopped"].includes(cell.state) &&
+                !pendingNames(cell).length && (volumeOwner(cell) === null || volumeOwner(cell) === name.value));
+            named.replaceChildren(el("option", { value: "" }, "Выберите микроВМ"),
+                ...candidates.map(cell => el("option", { value: cell.name },
+                    cell.name + " (" + stateLabel(cell.kind) + ", " + stateLabel(cell.state) +
+                    (volumeOwner(cell) ? ", закреплена за владельцем томов" : "") + ")")));
+            named.value = candidates.some(cell => cell.name === previous) ? previous : "";
+        }
+        name.addEventListener("input", updateNamedCandidates);
+        updateNamedCandidates();
         placement.addEventListener("change", () => {
             const useNamed = placement.value === "named";
+            updateNamedCandidates();
             namedField.hidden = !useNamed;
             named.disabled = !useNamed || !p.admission;
         });
@@ -397,6 +463,9 @@
         const user = textInput("user", { placeholder: "Необязательный UID или пользователь" });
         const ports = el("textarea", { name: "ports", rows: "3", placeholder: "8080:80/tcp\n5353:53/udp", autocomplete: "off" });
         ports.spellcheck = false;
+        const volumes = el("textarea", { id: "container-volume-claims", name: "volumes", rows: "3",
+            maxlength: String(8 * (48 + 1 + 256 + 1)), placeholder: "data:/data", autocomplete: "off", autocapitalize: "off" });
+        volumes.spellcheck = false;
         const environment = el("textarea", { name: "env", rows: "3", placeholder: "KEY=value", autocomplete: "off" });
         environment.spellcheck = false;
         const command = el("textarea", { name: "command", rows: "2", placeholder: '["/bin/sh", "-c", "echo hello"]', autocomplete: "off" });
@@ -416,12 +485,14 @@
                 field("vCPU", cpu), field("Память (МиБ)", memory),
                 field("Пользователь контейнера", user, "Необязательно, передаётся среде выполнения."),
                 field("Опубликованные порты", ports, "По одной записи HOST:CONTAINER[/tcp|udp] на строку. Управляющие порты и конфликты отклоняются."),
+                field("Именованные тома гостя", volumes, "Необязательно, до 8 записей NAME:/абсолютный/путь по одной на строку. Требуется явное размещение в отдельной изолированной микроВМ. Без путей хоста или опций."),
                 field("Переменные окружения", environment, "Необязательно: по одной записи KEY=VALUE на строку. Панель не хранит значения, но диски и журналы нагрузок могут содержать секреты."),
                 field("Аргументы команды", command, "Необязательный массив JSON, не строка shell-команды.")),
+            el("p", { className: "muted", id: "container-volume-warning" }, retentionNotice),
             el("label", {}, sensitive, " Требовать изоляцию чувствительной нагрузки"),
             el("fieldset", {},
                 el("legend", {}, "Необязательные ограниченные полномочия"),
-                el("p", { className: "muted" }, "Поддерживаются только перечисленные полномочия. Привилегированный режим, сеть хоста, проброс устройств и тома не предоставляются."),
+                el("p", { className: "muted" }, "Поддерживаются только перечисленные полномочия. Привилегированный режим, сеть хоста, проброс устройств и произвольные монтирования не предоставляются."),
                 capabilityChoices),
             el("div", { className: "toolbar" }, el("button", { type: "submit", className: "btn" }, "Развернуть контейнер")));
         if (!p.admission) for (const control of form.elements) control.disabled = true;
@@ -434,6 +505,7 @@
                 vcpus: integer(cpu, "vCPU", 1, 64),
                 memory_mib: integer(memory, "Память", 16, 1048576),
                 ports: parsePorts(ports.value),
+                volumes: validateVolumeClaims(volumes.value.split("\n").filter(value => value !== ""), placement.value),
                 command: parseCommand(command.value),
                 env: parseEnvironment(environment.value),
                 sensitive: sensitive.checked,
@@ -448,7 +520,14 @@
                 if (user.value.includes("\u0000") || /[\r\n]/.test(user.value)) throw new Error("Недопустимый пользователь контейнера.");
                 body.user = user.value;
             }
-            await mutate("/v1/containers", "POST", body, result => reportedState(body.name, "running", result, "Контейнер " + body.name + " работает (по данным узла)."));
+            if (body.volumes.length && !(await IC.confirm("Развернуть нагрузку с именованными томами? " + retentionNotice))) return;
+            if (!form.isConnected) return;
+            await mutate("/v1/containers", "POST", body, result => {
+                if (body.volumes.length && JSON.stringify(declaredVolumes(result ?? {})) !== JSON.stringify(body.volumes)) {
+                    throw new Error("Узел не подтвердил точный список заявленных томов. Проверьте обновлённый реестр перед повтором.");
+                }
+                return reportedState(body.name, "running", result, "Контейнер " + body.name + " работает (по данным узла).");
+            });
             environment.value = "";
         });
         return form;
@@ -510,11 +589,14 @@
             if (item.memory_mib !== undefined && item.memory_mib !== null && !whole(item.memory_mib, 16, 1048576)) {
                 invalid("недопустимый объём памяти.");
             }
-            for (const key of ["command", "volumes", "devices", "cap_add"]) {
+            for (const key of ["command", "devices", "cap_add"]) {
                 if (Object.hasOwn(item, key) && (!Array.isArray(item[key]) ||
                     item[key].some(value => typeof value !== "string" || value.includes("\u0000")))) {
                     invalid("недопустимый массив.");
                 }
+            }
+            if (Object.hasOwn(item, "volumes")) {
+                try { validateVolumeClaims(item.volumes, item.placement); } catch (error) { invalid(error.message); }
             }
             if (item.cap_add?.some(value => !["CHOWN", "SETUID", "SETGID", "FOWNER"].includes(value))) {
                 invalid("недопустимое полномочие.");
@@ -556,7 +638,9 @@
         "privileged execution requires a future explicit policy profile": "Привилегированное выполнение не поддерживается",
         "host networking is not supported": "Сеть хоста не поддерживается",
         "device passthrough is not supported": "Проброс устройств не поддерживается",
-        "volume claims are not implemented": "Запросы томов пока не реализованы",
+        "volume claims are not implemented": "Гостевой агент или версия узла не поддерживает тома",
+        "selected cell retains named-volume data for a different or uncertain workload owner": "МикроВМ закреплена за другим или неподтверждённым владельцем сохранённых томов",
+        "named volumes currently require explicit dedicated isolated placement": "Именованные тома требуют явной отдельной изолированной микроВМ",
         "required isolation cannot be overridden by shared or named placement": "Политика требует изоляции; общий пул или явная микроВМ недопустимы",
         "memory_mib must be between 16 and 1048576": "Память должна быть от 16 до 1048576 МиБ",
         "vcpus must be between 1 and 64": "Число vCPU должно быть от 1 до 64",
@@ -772,7 +856,9 @@
             button("Удалить", () => mutate(containerPath(name), "DELETE", undefined,
                 result => deleted(name, result, "Контейнер " + name + " удалено.")), {
                 danger: true, disabled: !p.mutable || !reachable, action: "delete",
-                confirm: "Безвозвратно удалить контейнер " + name + " и его изменяемые данные?",
+                confirm: "Безвозвратно удалить контейнер " + name + " и его изменяемый слой? " +
+                    (volumeOwner(cell) !== null || declaredVolumes(workload)?.length ? "Именованные тома и закрепление владельца останутся на диске микроВМ. " : "") +
+                    "Удаление целой микроВМ уничтожает сохранённые тома.",
                 title: "Требуются права администратора",
             }));
     }
@@ -789,14 +875,15 @@
             workload.memory_mib + " МиБ",
             (workload.ports || []).map(mapping =>
                 mapping.host_port + ":" + mapping.container_port + "/" + mapping.protocol).join(", ") || "—",
+            volumeInventory(workload),
             workload.stack || "—",
             workload.placement?.reason ? placementLabel(workload.placement.reason) : "—",
             containerActions(workload, logPanel, cells.find(cell => cell.name === workload.cell_name), p),
         ]);
         container.append(
             admissionPanel(p),
-            card("Реестр контейнеров", "Состояние нагрузки из реестра, а не живая проверка Podman. Журнал и остановка требуют прав оператора; удаление требует прав администратора и доступного гостя.",
-                table(["Имя", "Образ", "МикроВМ", "Состояние", "Зарезервированные vCPU", "Память", "Пробросы портов", "Стек", "Причина размещения", "Действия"],
+            card("Реестр контейнеров", "Состояние нагрузки и заявленные тома из реестра, а не живая проверка Podman или содержимого тома. Журнал и остановка требуют прав оператора; удаление требует прав администратора и доступного гостя.",
+                table(["Имя", "Образ", "МикроВМ", "Состояние", "Зарезервированные vCPU", "Память", "Пробросы портов", "Заявленные тома", "Стек", "Причина размещения", "Действия"],
                     rows, "Нагрузки пока не развёрнуты.")),
             pendingPanel(cells, p),
             logPanel,

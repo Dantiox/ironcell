@@ -1,0 +1,453 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Administrative views. All server values are rendered as text; bearer
+// credentials are never written to browser storage, logs, URLs or markup.
+(() => {
+  "use strict";
+  const IC = window.IC;
+  const el = (...args) => IC.el(...args);
+  const api = (...args) => IC.api(...args);
+  const notify = (...args) => IC.notify(...args);
+  const confirm = (...args) => IC.confirm(...args);
+  const refresh = () => IC.refresh();
+  const view = (...args) => IC.view(...args);
+  const credentialsPath = "/v1/auth/credentials";
+  const maintenancePath = "/v1/maintenance";
+  const maxTTL = 2592000;
+
+  const txt = (value) => value === null || value === undefined || value === "" ? "—" : String(value);
+  function time(value) {
+    if (!value) return "—";
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? txt(value) : date.toLocaleString();
+  }
+  function button(label, danger = false) {
+    return el("button", { type: "button", className: danger ? "btn danger" : "btn" }, label);
+  }
+  function badge(label) {
+    return el("span", { className: "badge" }, txt(label));
+  }
+  function card(title, description) {
+    return el("section", { className: "card" },
+      el("h2", {}, title),
+      description ? el("p", { className: "muted" }, description) : "");
+  }
+  function messageFor(error, action, admin = false) {
+    const status = Number(error && error.status);
+    if (status === 401) return "Authentication expired or invalid. Sign in again.";
+    if (status === 403) return admin
+      ? "This operation requires an administrator credential."
+      : "Your credential does not permit this operation.";
+    if (status === 404) return action + ": resource no longer exists. Refresh and retry.";
+    if (status === 409) return action + ": the server rejected the current state or limit. Refresh and retry.";
+    if (status === 503) return action + ": service unavailable or persistence/recovery needs attention.";
+    if (status === 400) return action + ": the server rejected the input.";
+    return action + ": request failed. Check node connectivity and retry.";
+  }
+  function errorCard(container, error, action, admin = false) {
+    container.replaceChildren(card(action, messageFor(error, action, admin)));
+  }
+  function table(headers) {
+    const wrapper = el("div", { className: "table-wrap" });
+    const body = el("tbody", {});
+    wrapper.append(el("table", {},
+      el("thead", {}, el("tr", {}, ...headers.map((header) => el("th", { scope: "col" }, header)))),
+      body));
+    return { wrapper, body };
+  }
+  function tableCell(value) { return el("td", {}, txt(value)); }
+  function metadata(record) {
+    if (!record || typeof record.id !== "string" ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(record.id) ||
+        typeof record.label !== "string" || !["viewer", "operator", "admin"].includes(record.role)) {
+      throw new Error("invalid credential metadata");
+    }
+    return {
+      id: record.id, label: record.label, role: record.role,
+      issued_at: record.issued_at, expires_at: record.expires_at
+    };
+  }
+
+  function emptyRow(tbody, columns, label) {
+    const cell = el("td", { className: "muted" }, label);
+    cell.colSpan = columns;
+    tbody.replaceChildren(el("tr", {}, cell));
+  }
+
+  view("maintenance", "Maintenance", "Inspect or control the durable node admission freeze.", async (container) => {
+    const loading = card("Maintenance", "Loading node maintenance status…");
+    container.replaceChildren(loading);
+    let status;
+    try {
+      status = await api(maintenancePath);
+    } catch (error) {
+      if (loading.parentNode === container) errorCard(container, error, "Maintenance status");
+      return;
+    }
+    if (loading.parentNode !== container) return;
+    const panel = card("Admission freeze", "Maintenance prevents new workload admission; entering it does not stop healthy workloads.");
+    panel.id = "maintenance-panel";
+    const enabled = status.enabled === true;
+    const healthy = status.persistence_healthy === true;
+    const deferred = status.recovery_deferred === true;
+    panel.append(
+      el("div", { className: "grid" },
+        el("div", {}, el("h3", {}, "Admission"), badge(enabled ? "Frozen" : "Open")),
+        el("div", {}, el("h3", {}, "Persistence"), badge(healthy ? "Healthy" : "Unhealthy")),
+        el("div", {}, el("h3", {}, "Startup recovery"), badge(deferred ? "Deferred" : "Not deferred"))),
+      el("p", { className: "muted" }, "Last changed: " + time(status.changed_at) + " · " + txt(status.changed_by)));
+    if (!healthy) {
+      panel.append(el("p", {}, "Changes are disabled because persistent state is unhealthy. Reconcile the node before retrying."));
+    }
+    if (deferred) {
+      panel.append(el("p", {}, "Startup recovery was deferred by maintenance. Disabling maintenance can trigger restoration of desired workloads."));
+    }
+    const change = button(enabled ? "Disable maintenance" : "Enable maintenance", !enabled);
+    change.id = "maintenance-toggle";
+    change.disabled = !healthy;
+    panel.append(el("div", { className: "toolbar" }, change,
+      el("span", { className: "muted" }, "Changing maintenance requires an administrator credential.")));
+    container.replaceChildren(panel);
+
+    change.addEventListener("click", async () => {
+      if (change.disabled) return;
+      change.disabled = true;
+      let attempted = false;
+      try {
+        const accepted = await confirm(enabled
+          ? "Disable maintenance? New workload admission will resume, and any deferred startup recovery may run."
+          : "Enable maintenance? New cell/workload admission and start operations will be frozen until an administrator disables it. Running workloads are not stopped.");
+        if (!accepted) return;
+        attempted = true;
+        await api(maintenancePath, { method: "POST", body: { enabled: !enabled } });
+        notify(enabled ? "Maintenance disabled." : "Maintenance enabled.", "success");
+      } catch (error) {
+        notify(messageFor(error, "Maintenance change", true), "error");
+      } finally {
+        if (attempted && panel.isConnected) {
+          // A failed deferred recovery can leave maintenance disabled. Read
+          // authoritative state instead of guessing whether the change stuck.
+          try {
+            await refresh();
+          } catch (_error) {
+            notify("Could not reload maintenance status. Refresh the view before retrying.", "error");
+          }
+        }
+        change.disabled = !healthy;
+      }
+    });
+  });
+
+  view("credentials", "Credentials", "Manage finite-lifetime, node-scoped bearer credentials.", async (container) => {
+    const loading = card("Scoped credentials", "Loading credential metadata…");
+    container.replaceChildren(loading);
+    let records;
+    try {
+      records = await api(credentialsPath);
+      if (!Array.isArray(records)) throw new Error("invalid credential list");
+      records = records.map(metadata);
+    } catch (error) {
+      if (loading.parentNode === container) errorCard(container, error, "Scoped credentials", true);
+      return;
+    }
+    if (loading.parentNode !== container) return;
+
+    const issuePanel = card("Issue a scoped credential", "Choose the least privilege needed. The token is returned once and cannot be retrieved from the credential list.");
+    const listPanel = card("Issued credentials", "Server metadata only. Expired entries may be pruned when new credentials are issued.");
+    issuePanel.id = "credential-issue-panel";
+    listPanel.id = "credential-list";
+    const revealSlot = el("div", {});
+    revealSlot.id = "credential-reveal-slot";
+    const label = el("input", { name: "label", type: "text", placeholder: "e.g. monitoring-readonly" });
+    label.id = "credential-label";
+    label.required = true;
+    label.maxLength = 64;
+    label.pattern = "[A-Za-z0-9._\\-]{1,64}";
+    label.autocomplete = "off";
+    const role = el("select", { name: "role" },
+      el("option", { value: "viewer" }, "Viewer — status and inventory"),
+      el("option", { value: "operator" }, "Operator — workload lifecycle"),
+      el("option", { value: "admin" }, "Admin — credential and node management"));
+    role.id = "credential-role";
+    const ttl = el("input", { name: "ttl_seconds", type: "number" });
+    ttl.id = "credential-ttl";
+    ttl.min = "1";
+    ttl.max = String(maxTTL);
+    ttl.step = "1";
+    ttl.value = "3600";
+    ttl.required = true;
+    const issue = el("button", { type: "submit", className: "btn" }, "Issue credential");
+    issue.id = "credential-issue";
+    const form = el("form", { className: "form-grid" },
+      el("label", {}, "Label", label),
+      el("label", {}, "Role", role),
+      el("label", {}, "Lifetime in seconds (1–2,592,000)", ttl),
+      el("div", { className: "toolbar" }, issue));
+    form.id = "credential-issue-form";
+    const { wrapper, body } = table(["Label / ID", "Role", "Issued", "Expires", "State", "Action"]);
+    body.id = "credential-list-body";
+    issuePanel.append(form, revealSlot);
+    listPanel.append(wrapper);
+    container.replaceChildren(issuePanel, listPanel);
+
+    let busy = false;
+    let activeReveal = false;
+    let revokeButtons = [];
+    function syncControls() {
+      const disabled = busy || activeReveal;
+      issue.disabled = disabled;
+      label.disabled = disabled;
+      role.disabled = disabled;
+      ttl.disabled = disabled;
+      for (const control of revokeButtons) control.disabled = disabled;
+    }
+    function renderList() {
+      body.replaceChildren();
+      revokeButtons = [];
+      if (records.length === 0) {
+        emptyRow(body, 6, "No scoped credentials returned.");
+      }
+      for (const record of records) {
+        const expiry = Date.parse(record.expires_at);
+        const expiryState = Number.isNaN(expiry) ? "Unknown" : expiry <= Date.now() ? "Expired" : "Active";
+        const revoke = button("Revoke", true);
+        revokeButtons.push(revoke);
+        const id = txt(record.id);
+        revoke.dataset.credentialId = id;
+        const labelText = txt(record.label);
+        const row = el("tr", {},
+          el("td", {}, el("strong", {}, labelText), el("div", { className: "muted" }, id)),
+          tableCell(record.role), tableCell(time(record.issued_at)), tableCell(time(record.expires_at)),
+          el("td", {}, badge(expiryState)), el("td", {}, revoke));
+        row.dataset.credentialId = id;
+        body.append(row);
+        revoke.addEventListener("click", async () => {
+          if (busy || activeReveal) return;
+          busy = true;
+          syncControls();
+          try {
+            if (!await confirm("Revoke credential '" + labelText + "' (" + id + ")? It will stop authenticating immediately. If you are signed in with this credential, you will lose access.")) return;
+            await api(credentialsPath + "/" + encodeURIComponent(id), { method: "DELETE" });
+            records = records.filter((candidate) => candidate.id !== record.id);
+            renderList();
+            notify("Credential revoked.", "success");
+          } catch (error) {
+            notify(messageFor(error, "Credential revocation", true), "error");
+          } finally {
+            busy = false;
+            syncControls();
+          }
+        });
+      }
+      syncControls();
+    }
+
+    function showIssuedToken(tokenValue) {
+      if (typeof tokenValue !== "string" || tokenValue.length === 0) {
+        notify("The issuance response did not contain a usable token. Review the credential list before trying again.", "error");
+        return;
+      }
+      const reveal = card("Save this token now", "This is the only time the token is returned. Copy it to an approved secure location, then dismiss this reveal. It is not stored by this page.");
+      reveal.id = "credential-reveal";
+      const tokenText = el("code", {}, tokenValue);
+      tokenValue = "";
+      tokenText.id = "issued-token";
+      const copy = button("Copy token");
+      copy.id = "credential-copy";
+      const dismiss = button("Dismiss token");
+      dismiss.id = "credential-dismiss";
+      reveal.append(el("p", {}, tokenText), el("div", { className: "toolbar" }, copy, dismiss));
+      revealSlot.replaceChildren(reveal);
+      activeReveal = true;
+      syncControls();
+
+      // Retain the secret only in the visible local DOM. Dismissal, page
+      // navigation (including browser back/forward cache), or view teardown
+      // removes the text and all references owned by this reveal.
+      let observer;
+      const dispose = () => {
+        tokenText.textContent = "";
+        reveal.remove();
+        if (observer) observer.disconnect();
+        window.removeEventListener("pagehide", dispose);
+        activeReveal = false;
+        syncControls();
+      };
+      observer = new MutationObserver(() => {
+        if (!reveal.isConnected) dispose();
+      });
+      observer.observe(document.documentElement, { childList: true, subtree: true });
+      window.addEventListener("pagehide", dispose, { once: true });
+      dismiss.addEventListener("click", dispose);
+      copy.addEventListener("click", async () => {
+        copy.disabled = true;
+        try {
+          if (!tokenText.textContent) return;
+          if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") throw new Error("clipboard unavailable");
+          await navigator.clipboard.writeText(tokenText.textContent);
+          notify("Token copied. Keep your clipboard private.", "success");
+        } catch (_error) {
+          // Explicit user copy action, never an automatic copy. If the
+          // browser lacks clipboard access, select the token for manual copy.
+          if (tokenText.isConnected && tokenText.textContent) {
+            const selection = window.getSelection();
+            if (selection) {
+              const range = document.createRange();
+              range.selectNodeContents(tokenText);
+              selection.removeAllRanges();
+              selection.addRange(range);
+            }
+            notify("Clipboard access unavailable. Copy the selected token manually.", "info");
+          }
+        } finally {
+          copy.disabled = false;
+        }
+      });
+      // Do not retain the issued token in records, API requests, notifications,
+      // storage, or a long-lived application object.
+    }
+
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (busy || activeReveal) return;
+      const name = label.value.trim();
+      const selectedRole = role.value;
+      const seconds = Number(ttl.value);
+      if (!/^[A-Za-z0-9._-]{1,64}$/.test(name) ||
+          !["viewer", "operator", "admin"].includes(selectedRole) ||
+          !Number.isSafeInteger(seconds) || seconds < 1 || seconds > maxTTL) {
+        notify("Use 1–64 letters, digits or ._- for the label, a valid role and a lifetime of 1–2,592,000 whole seconds.", "error");
+        return;
+      }
+      busy = true;
+      syncControls();
+      try {
+        if (!await confirm("Issue a " + selectedRole + " credential named '" + name + "' for " + seconds + " seconds? " +
+          (selectedRole === "admin" ? "This grants node-wide administrative privileges. " : "") +
+          "You will need to save the one-time token securely.")) return;
+        let response = await api(credentialsPath, { method: "POST", body: {
+          label: name, role: selectedRole, ttl_seconds: seconds
+        }});
+        if (!issuePanel.isConnected) {
+          notify("A credential was issued after you left the view; its token is no longer visible. Review and revoke it if needed.", "info");
+          return;
+        }
+        if (response && response.credential) {
+          // Keep the new credential metadata, never its secret.
+          records = records.filter((record) => record.id !== response.credential.id);
+          records.push(metadata(response.credential));
+        }
+        renderList();
+        let issuedToken = response && response.token;
+        response = null;
+        showIssuedToken(issuedToken);
+        issuedToken = "";
+        label.value = "";
+        notify("Credential issued.", "success");
+        // The server prunes expired credentials during issuance. Refresh just
+        // the metadata while preserving the explicit one-time reveal.
+        try {
+          const updated = await api(credentialsPath);
+          if (Array.isArray(updated) && listPanel.isConnected) {
+            records = updated.map(metadata);
+            renderList();
+          }
+        } catch (_error) {
+          if (listPanel.isConnected) notify("Credential issued; metadata refresh failed. Refresh after saving the token.", "info");
+        }
+      } catch (error) {
+        notify(messageFor(error, "Credential issuance", true), "error");
+      } finally {
+        busy = false;
+        syncControls();
+      }
+    });
+    renderList();
+  });
+
+  view("audit", "Audit log", "Review bounded node audit events using the authenticated API.", async (container) => {
+    const panel = card("Audit events", "Newest retained events returned by the node. This local audit log is bounded and not independently tamper-proof.");
+    panel.id = "audit-panel";
+    const limit = el("select", { name: "limit" },
+      ...[50, 100, 250, 500].map((number) => el("option", { value: String(number) }, String(number))));
+    limit.id = "audit-limit";
+    limit.value = "100";
+    const outcome = el("select", { name: "outcome" },
+      el("option", { value: "" }, "All outcomes"),
+      el("option", { value: "success" }, "Success"),
+      el("option", { value: "denied" }, "Denied"),
+      el("option", { value: "failure" }, "Failure"));
+    outcome.id = "audit-outcome";
+    const search = el("input", { name: "search", type: "search", placeholder: "Actor, action, target, request ID…" });
+    search.id = "audit-search";
+    search.autocomplete = "off";
+    const reload = button("Reload");
+    reload.id = "audit-reload";
+    const summary = el("p", { className: "muted" }, "Loading audit events…");
+    summary.id = "audit-summary";
+    const { wrapper, body } = table(["Time", "Outcome", "Actor / source", "Action / target", "Request ID", "Detail"]);
+    body.id = "audit-events";
+    panel.append(
+      el("div", { className: "toolbar" },
+        el("label", {}, "Fetch latest ", limit),
+        el("label", {}, "Filter ", outcome),
+        el("label", {}, "Search ", search), reload),
+      summary, wrapper);
+    container.replaceChildren(panel);
+
+    let events = [];
+    let loaded = false;
+    let pending = false;
+    function applyFilters() {
+      if (!loaded) return;
+      const needle = search.value.trim().toLowerCase();
+      const filtered = events.filter((entry) => {
+        if (outcome.value && entry.outcome !== outcome.value) return false;
+        return !needle || [entry.ts, entry.outcome, entry.actor, entry.source, entry.action, entry.target, entry.request_id, entry.detail]
+          .some((value) => txt(value).toLowerCase().includes(needle));
+      });
+      summary.textContent = "Showing " + filtered.length + " of " + events.length + " fetched events. Filters apply only to this fetched set.";
+      body.replaceChildren();
+      if (!filtered.length) {
+        emptyRow(body, 6, events.length ? "No events match these filters." : "No events were returned by the audit API.");
+      }
+      for (const entry of filtered) {
+        body.append(el("tr", {},
+          tableCell(time(entry.ts)),
+          el("td", {}, badge(entry.outcome)),
+          el("td", {}, el("strong", {}, txt(entry.actor)), el("div", { className: "muted" }, txt(entry.source))),
+          el("td", {}, el("strong", {}, txt(entry.action)), el("div", { className: "muted" }, txt(entry.target))),
+          tableCell(entry.request_id), tableCell(entry.detail)));
+      }
+    }
+    async function loadEvents() {
+      if (pending) return;
+      pending = true;
+      reload.disabled = true;
+      limit.disabled = true;
+      summary.textContent = "Loading audit events…";
+      try {
+        const selected = Number(limit.value);
+        const count = [50, 100, 250, 500].includes(selected) ? selected : 100;
+        const result = await api("/v1/audit?limit=" + count);
+        if (!Array.isArray(result)) throw new Error("invalid audit response");
+        events = result;
+        loaded = true;
+        applyFilters();
+      } catch (error) {
+        loaded = false;
+        events = [];
+        body.replaceChildren();
+        summary.textContent = messageFor(error, "Audit log", true);
+      } finally {
+        pending = false;
+        reload.disabled = false;
+        limit.disabled = false;
+      }
+    }
+    reload.addEventListener("click", loadEvents);
+    limit.addEventListener("change", loadEvents);
+    outcome.addEventListener("change", applyFilters);
+    search.addEventListener("input", applyFilters);
+    await loadEvents();
+  });
+})();

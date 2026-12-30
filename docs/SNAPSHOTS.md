@@ -214,7 +214,9 @@ are rejected before invoking GnuPG. A valid encryption subkey is selected
 by GnuPG; its existing validity and supported algorithms are required.
 Do not provide a private key, even an encrypted one. The recipient must
 retain its corresponding private key and be able to recover on a trusted
-machine; these commands never access that key.
+machine. The CLI inspects the supplied file bytes and rejects secret-key
+packet classes before invoking GnuPG; no private key is loaded or used by
+GnuPG.
 
 Using a private local destination directory and a public-only recipient
 file obtained independently from the recovery recipient:
@@ -234,7 +236,8 @@ allowlist and logical input byte bound as export/verify apply
 key locally; recipient files are limited to 256 KiB and must be regular,
 singly linked and not writable by others.
 
-Required utilities: locally installed, system-owned GNU tar at
+Optional utilities needed only for this encryption command: locally
+installed, system-owned GNU tar at
 `/usr/bin/tar` and GnuPG 2.4-series or newer at `/usr/bin/gpg`, with
 `--force-aead` and `--aead-algo OCB` support (fail closed otherwise).
 This mode was tested with GnuPG 2.4.9, not every older 2.4 build; verify recipient-side interoperability
@@ -254,9 +257,14 @@ tar produces exactly the two fixed archive members `manifest.json` and
 isolated temporary private home with options, default keyrings, key lookup,
 automatic imports and network key services disabled. The public recipient
 and verified manifest are passed via sealed anonymous memory descriptors.
-No user keyring or private key is read. The encrypted stream has a finite
+No user keyring is read by GnuPG. The encrypted stream has a finite
 write bound (logical input plus manifest, 1% and 64 MiB archive/AEAD headroom);
-the complete ciphertext is synced and independently hashed before atomic
+the pipeline fails if no ciphertext is emitted or the utilities do not
+exit within five minutes of the last ciphertext progress. Only its owned
+child processes are killed and reaped on failure; no global utility
+processes are affected. This idle limit is not a total transfer timeout
+and does not bound kernel-blocked filesystem I/O.
+The complete ciphertext is synced and independently hashed before atomic
 no-overwrite publication.
 
 Output: `<destination>/<cell>__<snapshot>.tar.gpg`, mode 0600. The JSON

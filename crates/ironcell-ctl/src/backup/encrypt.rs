@@ -4,11 +4,15 @@
 
 use super::*;
 use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 const RECIPIENT_LIMIT: u64 = 256 * 1024;
 const CIPHERTEXT: &str = "bundle.tar.gpg";
 const GPG: &str = "/usr/bin/gpg";
 const TAR: &str = "/usr/bin/tar";
+const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const CHILD_POLL: Duration = Duration::from_millis(100);
+const PROCESS_FAILED: &str = "archive/encryption process failed; requires GnuPG supporting forced AES-256 OCB AEAD and a usable public encryption recipient";
 
 #[derive(Debug, Serialize)]
 pub(in super::super) struct EncryptionReport {
@@ -240,6 +244,88 @@ impl Drop for ChildGuard {
     }
 }
 
+/// Check both owned children without blocking. A failed consumer must not
+/// leave a producer blocked on the archive pipe (and vice versa).
+fn children_done(tar: &mut ChildGuard, gpg: &mut ChildGuard) -> Result<bool> {
+    let gpg_status = gpg.0.try_wait()?;
+    let tar_status = tar.0.try_wait()?;
+    ensure!(
+        gpg_status.is_none_or(|status| status.success())
+            && tar_status.is_none_or(|status| status.success()),
+        "{PROCESS_FAILED}"
+    );
+    Ok(gpg_status.is_some() && tar_status.is_some())
+}
+
+fn drain_ciphertext(
+    mut encrypted: std::process::ChildStdout,
+    tar: &mut ChildGuard,
+    gpg: &mut ChildGuard,
+    output: &mut impl Write,
+    max_ciphertext: u64,
+    idle_timeout: Duration,
+) -> Result<(u64, String)> {
+    let mut bytes = 0u64;
+    let mut digest = Sha256::new();
+    let mut buffer = vec![0u8; 1024 * 1024];
+    let mut progress = Instant::now();
+    loop {
+        children_done(tar, gpg)?;
+        let remaining = idle_timeout
+            .checked_sub(progress.elapsed())
+            .context("archive/encryption process idle timeout (no ciphertext progress)")?;
+        let mut descriptor = libc::pollfd {
+            fd: encrypted.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // One reader owns the pipe. POLLIN or HUP means read returns
+        // bytes or EOF without waiting. Interrupted poll is retried
+        // against the same deadline, not a new one.
+        let millis = remaining.min(CHILD_POLL).as_millis().max(1) as libc::c_int;
+        let ready = unsafe { libc::poll(&mut descriptor, 1, millis) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error.into());
+        }
+        if ready == 0 {
+            continue;
+        }
+        ensure!(
+            descriptor.revents & (libc::POLLERR | libc::POLLNVAL) == 0,
+            "encrypted output pipe failed"
+        );
+        let n = encrypted.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        bytes = bytes
+            .checked_add(n as u64)
+            .context("encrypted size overflow")?;
+        ensure!(
+            bytes <= max_ciphertext,
+            "encrypted archive exceeds bounded output size"
+        );
+        digest.update(&buffer[..n]);
+        output.write_all(&buffer[..n])?;
+        progress = Instant::now();
+    }
+    drop(encrypted);
+    // Even after stdout EOF, a utility could still hang. Keep the
+    // existing idle deadline and never block in Child::wait on success.
+    while !children_done(tar, gpg)? {
+        let remaining = idle_timeout
+            .checked_sub(progress.elapsed())
+            .context("archive/encryption process idle timeout waiting for utility exit")?;
+        std::thread::sleep(remaining.min(CHILD_POLL));
+    }
+    ensure!(bytes > 0, "empty encrypted archive");
+    Ok((bytes, hex::encode(digest.finalize())))
+}
+
 fn reviewed_command(binary: &str) -> Result<Command> {
     let metadata = std::fs::metadata(binary)
         .with_context(|| format!("required local utility unavailable: {binary}"))?;
@@ -337,45 +423,21 @@ fn encrypt_stream(
     drop(command);
     let mut gpg = ChildGuard(spawned_gpg.context("start isolated GnuPG AEAD encryption")?);
     let mut output = stage.dir.new_file(CIPHERTEXT)?;
-    let mut encrypted = gpg
+    let encrypted = gpg
         .0
         .stdout
         .take()
         .context("missing encrypted output stream")?;
-    let mut bytes = 0u64;
-    let mut digest = Sha256::new();
-    let mut buffer = vec![0u8; 1024 * 1024];
-    loop {
-        let n = encrypted.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        bytes = bytes
-            .checked_add(n as u64)
-            .context("encrypted size overflow")?;
-        ensure!(
-            bytes <= max_ciphertext,
-            "encrypted archive exceeds bounded output size"
-        );
-        digest.update(&buffer[..n]);
-        output.write_all(&buffer[..n])?;
-    }
-    drop(encrypted);
-    let gpg_status = gpg.0.wait()?;
-    if !gpg_status.success() {
-        // A malformed/unusable recipient can cause an early encryption
-        // failure before GnuPG consumes the archive. Reap the producer
-        // explicitly instead of waiting indefinitely for a blocked pipe.
-        let _ = tar.0.kill();
-        let _ = tar.0.wait();
-        bail!("encryption failed; requires GnuPG supporting forced AES-256 OCB AEAD and a usable public encryption recipient");
-    }
-    let tar_status = tar.0.wait()?;
-    ensure!(tar_status.success(),
-        "archive/encryption process failed; requires GnuPG supporting forced AES-256 OCB AEAD and a usable public encryption recipient");
-    ensure!(bytes > 0, "empty encrypted archive");
+    let result = drain_ciphertext(
+        encrypted,
+        &mut tar,
+        &mut gpg,
+        &mut output,
+        max_ciphertext,
+        IDLE_TIMEOUT,
+    )?;
     output.sync_all()?;
-    Ok((bytes, hex::encode(digest.finalize())))
+    Ok(result)
 }
 
 /// Independently reject MDC/plaintext or unexpected recipient packet layout.
@@ -566,6 +628,73 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             "manifest.json\nrootfs.ext4\n"
         );
+    }
+
+    // Actual child processes, not a mocked clock. exec avoids leaving
+    // shell descendants behind when the guard kills its owned child.
+    fn sleeper(close_stdout: bool) -> ChildGuard {
+        let script = if close_stdout {
+            "exec 1>&-; exec /usr/bin/sleep 30"
+        } else {
+            "exec /usr/bin/sleep 30"
+        };
+        ChildGuard(
+            Command::new("/bin/sh")
+                .args(["-c", script])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn idle_pipeline_times_out_with_open_or_closed_stdout() {
+        for close_stdout in [false, true] {
+            let mut tar = sleeper(false);
+            let mut gpg = sleeper(close_stdout);
+            let encrypted = gpg.0.stdout.take().unwrap();
+            let start = Instant::now();
+            let error = drain_ciphertext(
+                encrypted,
+                &mut tar,
+                &mut gpg,
+                &mut Vec::new(),
+                1024,
+                Duration::from_millis(150),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("idle timeout"), "{error:#}");
+            drop(gpg);
+            drop(tar);
+            assert!(start.elapsed() < Duration::from_secs(3));
+        }
+    }
+
+    #[test]
+    fn early_consumer_failure_does_not_wait_for_producer() {
+        let mut tar = sleeper(false);
+        let mut gpg = ChildGuard(
+            Command::new("/bin/sh")
+                .args(["-c", "exit 1"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let encrypted = gpg.0.stdout.take().unwrap();
+        let start = Instant::now();
+        let error = drain_ciphertext(
+            encrypted,
+            &mut tar,
+            &mut gpg,
+            &mut Vec::new(),
+            1024,
+            Duration::from_secs(10),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("process failed"), "{error:#}");
+        drop(gpg);
+        drop(tar);
+        assert!(start.elapsed() < Duration::from_secs(3));
     }
 
     #[test]

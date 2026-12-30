@@ -151,7 +151,19 @@ fn validate_guest_fields(
     if !matches!(vcpus.unwrap_or(1), 1..=64) {
         return Err(ValidationError::InvalidWorkload("vcpus must be between 1 and 64"));
     }
-    for key in env.keys() { validate_env_key(key)?; }
+    for (key, value) in env {
+        validate_env_key(key)?;
+        // Podman --env-file has a line-delimited KEY=VALUE format. Reject
+        // unsupported embedded record delimiters before any host mutation;
+        // never include the secret value in the error.
+        if value.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n')) {
+            return Err(ValidationError::InvalidWorkload("environment values cannot contain NUL, CR or LF"));
+        }
+        // Keep well below Podman's line scanner limit, accounting for the key.
+        if key.len() + 1 + value.len() > 32 * 1024 {
+            return Err(ValidationError::InvalidWorkload("environment entry exceeds 32 KiB"));
+        }
+    }
     let mut host_ports = BTreeSet::new();
     for port in ports {
         validate_port_mapping(port, reserved_api_port)?;
@@ -233,6 +245,27 @@ image = "alpine""#).unwrap();
         assert!(validate_guest_request(&guest, 9444).is_err());
         guest.privileged = false;
         assert!(validate_guest_request(&guest, 9444).is_ok());
+    }
+
+    #[test]
+    fn rejects_unrepresentable_environment_values_at_host_and_guest() {
+        let cfg = PlacementConfig::default();
+        let mut req = workload();
+        let mut guest: GuestRunRequest = toml::from_str("name = \"example\"\nimage = \"alpine\"").unwrap();
+        for value in ["secret\nINJECT=true".to_string(), "secret\r".into(), "secret\0".into(), "s".repeat(32 * 1024)] {
+            req.env.insert("SECRET".into(), value.clone());
+            guest.env.insert("SECRET".into(), value.clone());
+            let host = validate_deploy_request(&req, &cfg, 9443, 9444).unwrap_err().to_string();
+            let inner = validate_guest_request(&guest, 9444).unwrap_err().to_string();
+            assert_eq!(host, inner);
+            assert!(!host.contains(&value));
+        }
+        for value in ["", "  value=with=equals  ", "#not-a-comment", "ü字"] {
+            req.env.insert("SECRET".into(), value.into());
+            guest.env.insert("SECRET".into(), value.into());
+            assert!(validate_deploy_request(&req, &cfg, 9443, 9444).is_ok());
+            assert!(validate_guest_request(&guest, 9444).is_ok());
+        }
     }
 
     #[test]

@@ -83,12 +83,33 @@ with tempfile.TemporaryDirectory() as tmp:
         script = work / name
         script.write_text(f"#!{shutil.which('sh')}\n" + 'printf "%s\\n" "$@" >> "$TRACE"\n')
         if name == "podman":
-            with script.open("a") as out:
-                out.write('if [ "$2" = inspect ]; then echo running; fi\n')
+            # Use a real child process to check procfd transport, without
+            # launching any host containers or changing host configuration.
+            script.write_text(f"#!{sys.executable}\n" + """
+import os
+from pathlib import Path
+import stat
+import sys
+args = sys.argv[1:]
+with open(os.environ["TRACE"], "a") as trace:
+    trace.write("\\n".join(args) + "\\n")
+if args[:1] == ["run"]:
+    path = Path(args[args.index("--env-file") + 1])
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert path.read_text() == "DEMO=  sample-secret=with-spaces  \\nLD_PRELOAD=#workload-only\\n"
+    assert "LD_PRELOAD" not in os.environ and "DEMO" not in os.environ
+    if "broken" in args:
+        print("sample-secret=with-spaces", file=sys.stderr)
+        sys.exit(42)
+if args[:2] == ["container", "inspect"]:
+    print("running")
+""")
         script.chmod(0o700)
 
     trace = work / "args"
     env = dict(os.environ, PATH=tmp, TRACE=str(trace))
+    for key in ("DEMO", "LD_PRELOAD"):
+        env.pop(key, None)
     fake_command("systemctl")
     subprocess.run([bins / "ironcell-setup", "--import", path, "--config", work / "import.toml"],
                    check=True, env=env, capture_output=True, timeout=5)
@@ -162,16 +183,38 @@ else:
                 time.sleep(0.05)
         for host_port in (8080, 8081):
             body = json.dumps(dict(name=f"web-{host_port}", image="nginx",
+                                   env={"DEMO": "  sample-secret=with-spaces  ", "LD_PRELOAD": "#workload-only"},
                                    ports=[dict(host_port=host_port, container_port=80)]))
             conn.request("POST", "/guest/v1/containers", body,
                          {"Content-Type": "application/json", "Authorization": "Bearer guest-test"})
             response = conn.getresponse()
             assert response.status == 201, response.read()
             response.read()
-        conn.close()
         args = trace.read_text().splitlines()
         assert "8080:80/tcp" in args and "8081:80/tcp" in args
         assert args.count("--network=pasta") == 2
+        assert args.count("--env-file") == 2
+        assert all("sample-secret" not in arg and "LD_PRELOAD" not in arg for arg in args)
+        before = trace.read_text()
+        # Invalid multiline values must be rejected before invoking Podman.
+        body = json.dumps(dict(name="invalid", image="nginx", env={"DEMO": "sample-secret\nINJECT=true"}))
+        conn.request("POST", "/guest/v1/containers", body,
+                     {"Content-Type": "application/json", "Authorization": "Bearer guest-test"})
+        response = conn.getresponse()
+        assert response.status == 400
+        assert b"sample-secret" not in response.read()
+        assert trace.read_text() == before
+        # A subprocess can echo a secret on failure; never expose that output
+        # to host API responses or audit logs.
+        body = json.dumps(dict(name="broken", image="nginx",
+                               env={"DEMO": "  sample-secret=with-spaces  ", "LD_PRELOAD": "#workload-only"}))
+        conn.request("POST", "/guest/v1/containers", body,
+                     {"Content-Type": "application/json", "Authorization": "Bearer guest-test"})
+        response = conn.getresponse()
+        assert response.status == 500
+        error = response.read()
+        assert b"sample-secret" not in error and b"output withheld" in error and b"exit status: 42" in error
+        conn.close()
         print("Setup and guest command smoke tests passed")
     finally:
         guest.terminate()

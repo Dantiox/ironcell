@@ -15,6 +15,11 @@ use ironcell_core::validate::{
     validate_container_name, validate_guest_request,
 };
 use ironcell_core::{GuestContainerSummary, GuestLogsResponse, GuestRunRequest};
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{self, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::process::Command;
@@ -139,10 +144,7 @@ async fn list_containers(
         .await
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("podman ps failed: {e}")))?;
     if !output.status.success() {
-        return Err(err_resp(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            String::from_utf8_lossy(&output.stderr).into_owned(),
-        ));
+        return Err(command_failed(StatusCode::INTERNAL_SERVER_ERROR, "podman ps", output.status));
     }
     let items: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap_or_default();
     let summaries = items
@@ -175,6 +177,50 @@ async fn list_containers(
     Ok(Json(summaries))
 }
 
+/// Transfer validated environment values without putting them in Podman's argv
+/// or process environment. The anonymous file has no on-disk name and is
+/// closed on every return path, including cancellation of the HTTP handler.
+/// Podman reads it through the agent's procfd while the owner is alive.
+struct EnvironmentFile(File);
+
+impl EnvironmentFile {
+    fn new(env: &BTreeMap<String, String>) -> io::Result<Self> {
+        // MFD_CLOEXEC keeps the fd out of the child process. The child opens
+        // a read handle through /proc, and no secret values become argv.
+        let fd = unsafe {
+            libc::memfd_create(
+                c"ironcell-workload-env".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: successful memfd_create transfers ownership of a new fd.
+        let mut file = unsafe { File::from_raw_fd(fd) };
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        for (key, value) in env {
+            writeln!(file, "{key}={value}")?;
+        }
+        // No later writer can change the data under Podman while it parses.
+        let seals = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(file))
+    }
+
+    fn path(&self) -> String {
+        format!("/proc/{}/fd/{}", std::process::id(), self.0.as_raw_fd())
+    }
+}
+
+/// Operational subprocess output may contain workload secrets. Keep errors
+/// useful without returning raw stdout/stderr into API and durable audit logs.
+fn command_failed(status: StatusCode, operation: &str, exit: std::process::ExitStatus) -> Response {
+    err_resp(status, format!("{operation} failed: {exit}; subprocess output withheld"))
+}
+
 async fn run_container(
     headers: HeaderMap,
     State(state): State<AppState>,
@@ -195,8 +241,15 @@ async fn run_container(
     if let Some(user) = &req.user { cmd.arg(format!("--user={user}")); }
     cmd.arg(format!("--memory={}m", req.memory_mib.unwrap_or(128)));
     cmd.arg(format!("--cpus={}", req.vcpus.unwrap_or(1)));
-    for (k, v) in &req.env {
-        cmd.arg("-e").arg(format!("{k}={v}"));
+    let env_file = if req.env.is_empty() {
+        None
+    } else {
+        Some(EnvironmentFile::new(&req.env).map_err(|e| {
+            err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("secure environment transport failed: {e}"))
+        })?)
+    };
+    if let Some(file) = &env_file {
+        cmd.arg("--env-file").arg(file.path());
     }
     for p in &req.ports {
         // Two services in one VM may both listen on the same container port.
@@ -209,14 +262,14 @@ async fn run_container(
     }
 
     let output = cmd
+        .kill_on_drop(true)
         .output()
         .await
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("podman run failed: {e}")))?;
+    // Podman has already parsed the environment at this point.
+    drop(env_file);
     if !output.status.success() {
-        return Err(err_resp(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        ));
+        return Err(command_failed(StatusCode::INTERNAL_SERVER_ERROR, "podman run", output.status));
     }
     verify_running(&req.name).await?;
     Ok((
@@ -238,8 +291,12 @@ async fn verify_running(name: &str) -> std::result::Result<(), Response> {
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("inspect failed: {e}")))?;
     let status = String::from_utf8_lossy(&inspected.stdout);
     if !inspected.status.success() || status.trim() != "running" {
+        let known_status = match status.trim() {
+            "configured" | "created" | "paused" | "exited" | "stopped" | "stopping" | "removing" => status.trim(),
+            _ => "unknown",
+        };
         return Err(err_resp(StatusCode::BAD_GATEWAY,
-            format!("container {} failed startup (status: {})", name, status.trim())));
+            format!("container {name} failed startup (status: {known_status})")));
     }
     Ok(())
 }
@@ -261,10 +318,7 @@ async fn start_container(
         .await
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("podman start failed: {e}")))?;
     if !output.status.success() {
-        return Err(err_resp(
-            StatusCode::BAD_GATEWAY,
-            String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        ));
+        return Err(command_failed(StatusCode::BAD_GATEWAY, "podman start", output.status));
     }
     verify_running(&name).await?;
     Ok(Json(serde_json::json!({"status": "running", "name": name})))
@@ -277,10 +331,10 @@ async fn quiesce(
 ) -> std::result::Result<Json<serde_json::Value>, Response> {
     check_auth(&headers, &state)?;
     for (bin, args) in [("podman", &["stop", "--all", "--time", "12"][..]), ("sync", &[][..])] {
-        let status = Command::new(bin).args(args).kill_on_drop(true).status().await
+        let output = Command::new(bin).args(args).kill_on_drop(true).output().await
             .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        if !status.success() {
-            return Err(err_resp(StatusCode::BAD_GATEWAY, format!("{bin} failed: {status}")));
+        if !output.status.success() {
+            return Err(command_failed(StatusCode::BAD_GATEWAY, bin, output.status));
         }
     }
     Ok(Json(serde_json::json!({"synced": true})))
@@ -300,10 +354,7 @@ async fn stop_container(
         .await
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("podman stop failed: {e}")))?;
     if !output.status.success() {
-        return Err(err_resp(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        ));
+        return Err(command_failed(StatusCode::INTERNAL_SERVER_ERROR, "podman stop", output.status));
     }
     Ok(Json(serde_json::json!({"status": "stopped", "name": name})))
 }
@@ -322,10 +373,7 @@ async fn remove_container(
         .await
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("podman rm failed: {e}")))?;
     if !output.status.success() {
-        return Err(err_resp(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        ));
+        return Err(command_failed(StatusCode::INTERNAL_SERVER_ERROR, "podman rm", output.status));
     }
     Ok(Json(serde_json::json!({"status": "deleted", "name": name})))
 }
@@ -343,6 +391,9 @@ async fn container_logs(
         .output()
         .await
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("podman logs failed: {e}")))?;
+    if !output.status.success() {
+        return Err(command_failed(StatusCode::BAD_GATEWAY, "podman logs", output.status));
+    }
     let combined = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
@@ -363,6 +414,32 @@ fn err_resp(status: StatusCode, msg: String) -> Response {
 mod tests {
     use super::*;
     use ironcell_core::auth::hash_token;
+
+    #[tokio::test]
+    async fn environment_file_is_private_sealed_and_readable_by_child() {
+        let env = BTreeMap::from([
+            ("EMPTY".into(), "".into()),
+            ("LD_PRELOAD".into(), "#fixture".into()),
+            ("PASSWORD".into(), "  a=b ü  ".into()),
+        ]);
+        let file = EnvironmentFile::new(&env).unwrap();
+        let path = file.path();
+        let meta = std::fs::metadata(&path).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        let seals = unsafe { libc::fcntl(file.0.as_raw_fd(), libc::F_GET_SEALS) };
+        assert_eq!(seals & libc::F_SEAL_WRITE, libc::F_SEAL_WRITE);
+        assert!(file.0.try_clone().unwrap().write_all(b"tamper").is_err());
+        let child = Command::new("cat").arg(&path).output().await.unwrap();
+        assert!(child.status.success());
+        assert_eq!(child.stdout, "EMPTY=\nLD_PRELOAD=#fixture\nPASSWORD=  a=b ü  \n".as_bytes());
+        // After dropping the owner's descriptor, this inode is no longer
+        // reachable, even if a concurrent task reuses the numbered fd.
+        use std::os::unix::fs::MetadataExt;
+        drop(file);
+        if let Ok(after) = std::fs::metadata(&path) {
+            assert_ne!(after.ino(), meta.ino());
+        }
+    }
 
     #[tokio::test]
     async fn readiness_requires_provisioned_guest_identity() {

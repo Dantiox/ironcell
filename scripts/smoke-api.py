@@ -127,11 +127,13 @@ with tempfile.TemporaryDirectory() as tmp:
             assert plan["mode"] == "live_registered_preview" and not plan["live_guest_checked"]
             assert plan["persistence_healthy"] and not plan["maintenance_enabled"]
             assert plan["entries"][0]["action"] == "create" and plan["entries"][0]["name"] == "planned-app"
-            assert "403" in cli(url, "stack", stack, "--plan", secret=viewer, success=False)
+            assert "operator credentials" in cli(url, "stack", stack, "--plan", secret=viewer, success=False)
             assert json.loads(cli(url, "cell", "list", secret=viewer)) == []
         preview = {"containers": [{"name": "planned-app", "image": "docker.io/library/alpine:latest"}]}
         code, plan_headers, _ = https_request("POST", "/v1/containers/plan", operator, body=preview)
         assert code == 200 and "no-store" in plan_headers["cache-control"]
+        assert https_request("POST", "/v1/containers/plan", viewer, body=preview)[0] == 403
+        credential_request("POST", "/v1/containers/plan", preview, viewer, 403)
         audit_page = json.loads(cli(remote, "audit", "--export", "--limit", "1"))
         assert set(audit_page) == {"events", "next_cursor"} and len(audit_page["events"]) == 1
         assert isinstance(audit_page["next_cursor"], str)

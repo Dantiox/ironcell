@@ -28,6 +28,7 @@
         maintenance_required: "Для изменения системы требуется включить режим обслуживания.",
         workloads_not_stopped: "Не все ячейки и нагрузки безопасно остановлены.",
         persistence_unhealthy: "Узел не подтвердил исправность хранилища состояния.",
+        schema_compatibility_unverified: "Состояние узла использует схему v2 или новее. Совместимость с целевым образом ОС не подтверждена: подготовка обновления и откат заблокированы. Проверка обновлений доступна.",
         staged_or_rollback_queued: "Уже подготовлено изменение следующей загрузки.",
         no_rollback: "Предыдущий образ не доступен для выбора.",
         operation_failed: "Операция завершилась ошибкой; требуется проверить фактическое состояние.",
@@ -57,7 +58,8 @@
             booted: slot(raw.booted), staged: slot(raw.staged),
             rollback: slot(raw.rollback), candidate: slot(raw.update_candidate),
             bootOrder: raw.boot_order, reboot: raw.reboot_required,
-            check: raw.can_check, stage: raw.can_stage, revert: raw.can_rollback,
+            check: raw.can_check, stage: raw.can_stage && raw.reason !== "schema_compatibility_unverified",
+            revert: raw.can_rollback && raw.reason !== "schema_compatibility_unverified",
             maintenance: raw.maintenance_enabled,
         };
     }
@@ -83,14 +85,16 @@
                 el("p", { className: "muted" }, value ? "Хеш не предоставлен." : "Образ не указан узлом."));
     }
     function describe(model) {
-        const reboot = model.reboot === true ? "Требуется отдельная плановая перезагрузка для применения выбранного образа." :
+        const reboot = model.reboot === true && model.reason === "schema_compatibility_unverified"
+            ? "Изменение следующей загрузки уже подготовлено. Не перезагружайте узел до локальной проверки совместимости целевого образа с текущей схемой состояния."
+            : model.reboot === true ? "Требуется отдельная плановая перезагрузка для применения выбранного образа." :
             model.reboot === false ? "По текущим сведениям перезагрузка для обновления не требуется." :
             "Узел не сообщил, требуется ли перезагрузка.";
         const order = model.bootOrder === "default" ? "Обычная последовательность" :
             model.bootOrder === "rollback" ? "Выбран предыдущий образ" : "Неизвестно";
         return [
             el("div", { className: "toolbar" }, el("span", { className: "badge", "data-update-state": model.state }, stateLabels[model.state])),
-            el("p", { className: "muted" }, Object.hasOwn(reasonLabels, model.reason) ? reasonLabels[model.reason] : stateLabels[model.state] + ". Дополнительные сведения проверьте на узле."),
+            el("p", { className: model.reason === "schema_compatibility_unverified" ? "error" : "muted" }, Object.hasOwn(reasonLabels, model.reason) ? reasonLabels[model.reason] : stateLabels[model.state] + ". Дополнительные сведения проверьте на узле."),
             el("div", { className: "grid cols-2" },
                 deployment("Загруженный образ", model.booted),
                 deployment("Подготовленный образ", model.staged),

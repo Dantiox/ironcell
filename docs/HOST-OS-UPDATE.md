@@ -47,6 +47,29 @@ configuration and workload data, before changes. A rollback to a prior OS
 deployment can revert `/etc`; `/var` data is not rolled back. Check schema
 compatibility and have local recovery access before reboot.
 
+### Named-volume state compatibility fence
+
+Persisted schema v2 and later carry sticky named-volume ownership semantics.
+The previous daemon cannot safely read this state. Until IronCell has trusted
+**exact target-image schema compatibility evidence** and an installed
+upgrade/rollback compatibility test, the management API refuses stage and
+rollback for schema v2+ with HTTP 409, before contacting the root helper.
+The status reports `schema_compatibility_unverified` when the helper would
+otherwise be ready; metadata check and status remain available subject to
+their existing trust, authorization and health prerequisites. Schema v1
+retains the previous updater behavior. This is a conservative temporary
+restriction, not an assertion that v2 updates or rollback are supported.
+
+The fence does not cancel a deployment already queued before the node first
+persisted v2, nor control external root commands or a manually selected boot
+entry. If status shows such a queued change, **do not reboot into it** until
+the exact target's schema compatibility has been independently established.
+Manually booting an older image against new volume state is unsupported;
+the old daemon should fail closed rather than use that state. Backups and
+local recovery access remain essential. A future release must verify signed
+exact-target schema metadata and installed A→B→A compatibility, and prevent
+first v2 activation while an incompatible target is already queued.
+
 The socket helper accepts only four precise line-delimited fixed verbs,
 uses absolute command paths, fixed environment, bounded output and execution
 time, and no shell. The daemon checks the socket's root ownership, private

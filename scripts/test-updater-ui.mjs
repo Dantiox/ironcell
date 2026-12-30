@@ -141,3 +141,22 @@ test("malformed fields fail closed; unknown reason and unsafe version are never 
     v = await render({ ...ready(), reason: "unknown_secret", booted: { digest: digest("a"), version: "<DO_NOT_SHOW>" } });
     assert.ok(!text(v.root).includes("unknown_secret") && !text(v.root).includes("DO_NOT_SHOW"));
 });
+
+test("schema v2 compatibility fence keeps status/check and blocks boot changes including queued image", async () => {
+    const v = await render({
+        ...ready(), reason: "schema_compatibility_unverified", can_stage: false, can_rollback: false,
+        staged: { digest: digest("d") }, reboot_required: true,
+    });
+    assert.ok(!v.refresh.disabled && !v.check.disabled && v.stage.disabled && v.rollback.disabled);
+    assert.match(text(v.summary), /схему v2/);
+    assert.match(text(v.summary), /Совместимость с целевым образом ОС не подтверждена/);
+    assert.match(text(v.summary), /Не перезагружайте узел/);
+    await v.stage.click(); await v.rollback.click();
+    assert.equal(v.calls.length, 1);
+    // Defensive UI behavior even if a contradictory server response
+    // advertised mutation flags alongside the compatibility fence.
+    v.scenario.actionResponse = {...ready(), reason: "schema_compatibility_unverified"};
+    await v.check.click();
+    assert.equal(v.calls[1].path, "/v1/os-update/check");
+    assert.ok(!v.check.disabled && v.stage.disabled && v.rollback.disabled);
+});

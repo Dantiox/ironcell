@@ -273,8 +273,33 @@ fn disable_all(status: &mut HostUpdateStatus) {
     status.can_rollback = false;
 }
 
+const SCHEMA_COMPATIBILITY_UNVERIFIED: &str = "schema_compatibility_unverified";
+
+fn schema_blocks_boot_change(schema_version: u32, action: Action) -> bool {
+    // v2 contains sticky named-volume ownership semantics. No trusted exact
+    // target image/schema compatibility evidence is available yet. Never
+    // assume a newer or previous signed image can read this state.
+    schema_version >= 2 && action.changes_boot()
+}
+
+fn schema_fence(status: &mut HostUpdateStatus, schema_version: u32) -> bool {
+    if !schema_blocks_boot_change(schema_version, Action::Stage) {
+        return false;
+    }
+    status.can_stage = false;
+    status.can_rollback = false;
+    // Preserve more fundamental helper/recovery errors when unavailable.
+    // For an otherwise valid status, surface the reason even if a change
+    // is already queued. Its deployment/reboot observation stays truthful.
+    if status.state == "ready" {
+        status.reason = SCHEMA_COMPATIBILITY_UNVERIFIED.into();
+    }
+    true
+}
+
 async fn constrain(state: &AppState, mut status: HostUpdateStatus) -> HostUpdateStatus {
     status.maintenance_enabled = state.maintenance.read().await.enabled();
+    let schema_version = state.store.read().await.schema_version;
     if recovery_blocked(state) {
         if status.state != "busy" {
             status.state = "recovery_required".into();
@@ -284,7 +309,9 @@ async fn constrain(state: &AppState, mut status: HostUpdateStatus) -> HostUpdate
     } else if state.persistence_failed.load(Ordering::Acquire) {
         status.reason = "persistence_unhealthy".into();
         disable_all(&mut status);
-    } else if status.can_stage || status.can_rollback {
+    } else if !schema_fence(&mut status, schema_version)
+        && (status.can_stage || status.can_rollback)
+    {
         if !status.maintenance_enabled {
             if status.reason == "ok" {
                 status.reason = "maintenance_required".into();
@@ -383,6 +410,15 @@ async fn perform(
     state: &AppState,
     action: Action,
 ) -> Result<HostUpdateStatus, (StatusCode, &'static str)> {
+    // Middleware holds the global mutation lock; the sticky schema cannot
+    // be upgraded by another workload reservation after this check. Reject
+    // before contacting the helper, checking its status or writing markers.
+    if schema_blocks_boot_change(state.store.read().await.schema_version, action) {
+        return Err((
+            StatusCode::CONFLICT,
+            "host OS target schema compatibility is unverified; stage and rollback blocked",
+        ));
+    }
     if !state.cfg.api.host_update_enabled {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "host updater disabled"));
     }
@@ -475,6 +511,102 @@ mod tests {
             "can_check":true,"can_stage":true,"can_rollback":false,
             "reboot_required":false,"operation_performed":false,
         })
+    }
+
+    #[test]
+    fn schema_fence_blocks_only_boot_changes_and_preserves_queued_observation() {
+        let (ready, _) = serde_json::from_value::<HelperReply>(fixture_reply())
+            .unwrap()
+            .checked(Action::Status)
+            .unwrap();
+        let mut v1 = ready.clone();
+        assert!(!schema_fence(&mut v1, 1));
+        assert_eq!(v1, ready);
+        for version in [2, 3, u32::MAX] {
+            assert!(schema_blocks_boot_change(version, Action::Stage));
+            assert!(schema_blocks_boot_change(version, Action::Rollback));
+            assert!(!schema_blocks_boot_change(version, Action::Status));
+            assert!(!schema_blocks_boot_change(version, Action::Check));
+            let mut status = ready.clone();
+            assert!(schema_fence(&mut status, version));
+            assert!(status.can_check && !status.can_stage && !status.can_rollback);
+            assert_eq!(status.reason, SCHEMA_COMPATIBILITY_UNVERIFIED);
+            assert_eq!(status.state, "ready");
+        }
+        let mut queued = ready.clone();
+        queued.staged = queued.booted.clone();
+        queued.reboot_required = Some(true);
+        queued.can_stage = false;
+        queued.can_rollback = false;
+        assert!(schema_fence(&mut queued, 2));
+        assert_eq!(queued.reboot_required, Some(true));
+        assert!(queued.staged.is_some());
+        assert_eq!(queued.reason, SCHEMA_COMPATIBILITY_UNVERIFIED);
+    }
+
+    #[tokio::test]
+    async fn schema_fence_constrain_and_perform_reject_before_helper_or_marker() {
+        use crate::api::{MaintenanceStore, PersistedState};
+        use crate::audit::AuditLog;
+        use std::{sync::Arc, time::Instant};
+        use tokio::sync::RwLock;
+        let parent =
+            std::env::temp_dir().join(format!("ironcell-update-schema-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&parent).unwrap();
+        let cfg = ironcell_core::Config {
+            state_dir: parent.clone(),
+            audit_log_path: parent.join("audit.jsonl"),
+            ..Default::default()
+        };
+        write_private_file(&parent.join("maintenance.json"), br#"{"version":1,"enabled":true,"changed_at":"2026-01-01T00:00:00Z","changed_by":"fixture"}"#).unwrap();
+        let maintenance = MaintenanceStore::load(&cfg).unwrap();
+        let mut state = AppState {
+            audit: Arc::new(AuditLog::new(cfg.audit_log_path.clone())),
+            cfg: Arc::new(cfg),
+            started_at: Instant::now(),
+            tls_fingerprint: Arc::new(None),
+            token_hash: Default::default(),
+            credentials: Default::default(),
+            maintenance: Arc::new(RwLock::new(maintenance)),
+            store: Arc::new(RwLock::new(PersistedState {
+                schema_version: 1,
+                ..Default::default()
+            })),
+            rate_limiter: Default::default(),
+            request_metrics: Default::default(),
+            mutation_lock: Default::default(),
+            persistence_failed: Default::default(),
+        };
+        // Config remains disabled for this constrain test; neither branch
+        // checks the real helper socket or host marker.
+        let (ready, _) = serde_json::from_value::<HelperReply>(fixture_reply())
+            .unwrap()
+            .checked(Action::Status)
+            .unwrap();
+        let old = constrain(&state, ready.clone()).await;
+        assert!(old.can_check && old.can_stage && old.maintenance_enabled);
+        assert_eq!(old.reason, "ok");
+        state.store.write().await.schema_version = 2;
+        let new = constrain(&state, ready).await;
+        assert!(new.can_check && !new.can_stage && !new.can_rollback);
+        assert_eq!(new.reason, SCHEMA_COMPATIBILITY_UNVERIFIED);
+        // Check is not fenced: with the fixture opt-out it returns the
+        // normal disabled response without contacting any real helper.
+        let err = perform(&state, Action::Check).await.unwrap_err();
+        assert_eq!(
+            err,
+            (StatusCode::SERVICE_UNAVAILABLE, "host updater disabled")
+        );
+        // Opt in only for the two boot-change calls. The schema check must
+        // return before the helper path/status, maintenance check or marker.
+        Arc::make_mut(&mut state.cfg).api.host_update_enabled = true;
+        for action in [Action::Stage, Action::Rollback] {
+            let err = perform(&state, action).await.unwrap_err();
+            assert_eq!(err.0, StatusCode::CONFLICT);
+            assert!(err.1.contains("schema compatibility is unverified"));
+            assert!(path_absent(&marker(&state)));
+        }
+        fs::remove_dir_all(parent).unwrap();
     }
 
     #[test]

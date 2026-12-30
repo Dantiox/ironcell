@@ -2,11 +2,11 @@
 //! Fixed, authenticated host OS update endpoints. No arbitrary bootc
 //! arguments, local helper access, automatic retry or reboot.
 
-use anyhow::{anyhow, ensure, Result};
+use anyhow::{Result, anyhow, ensure};
 use clap::Subcommand;
 use ironcell_client::ApiClient;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::time::Duration;
 
 const RESPONSE_BYTES: usize = 32 * 1024;
@@ -101,6 +101,7 @@ const REASONS: &[&str] = &[
     "maintenance_required",
     "workloads_not_stopped",
     "persistence_unhealthy",
+    "schema_compatibility_unverified",
     "staged_or_rollback_queued",
     "no_rollback",
     "operation_failed",
@@ -114,6 +115,10 @@ impl Status {
         // arbitrary version labels. Do not silently accept malformed digests.
         if !REASONS.contains(&self.reason.as_str()) {
             self.reason = "unknown".into();
+        }
+        if self.reason == "schema_compatibility_unverified" {
+            self.can_stage = false;
+            self.can_rollback = false;
         }
         for item in [
             &mut self.booted,
@@ -184,13 +189,19 @@ pub(super) async fn execute(client: &ApiClient, action: OsUpdateCmd) -> Result<(
         }
     };
     if state_change {
-        eprintln!("Requesting next-boot configuration change. Back up application data and configuration. Rollback reverts /etc, not /var or workload data. No automatic reboot. If interrupted, check current status and reconcile the node before any retry.");
+        eprintln!(
+            "Requesting next-boot configuration change. Back up application data and configuration. Rollback reverts /etc, not /var or workload data. No automatic reboot. If interrupted, check current status and reconcile the node before any retry."
+        );
     }
     let failure = || {
         if state_change {
-            anyhow!("host update outcome unconfirmed; do not retry automatically. Read os-update status and verify locally if uncertain; administrator permission and safe stopped-workload maintenance are required")
+            anyhow!(
+                "host update outcome unconfirmed; do not retry automatically. Read os-update status and verify locally if uncertain; administrator permission and safe stopped-workload maintenance are required"
+            )
         } else {
-            anyhow!("host update status or check unavailable; verify administrator permission, node configuration and connectivity")
+            anyhow!(
+                "host update status or check unavailable; verify administrator permission, node configuration and connectivity"
+            )
         }
     };
     let reply = tokio::time::timeout(

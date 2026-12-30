@@ -56,6 +56,7 @@ jobs:
           node --version
           node --test scripts/test-updater-ui.mjs
           node scripts/test-checked-stack-ui.js
+          node scripts/test-store-checked-ui.js
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo test --workspace --locked
           python3 -B scripts/test-api-benchmark.py

@@ -146,10 +146,14 @@ templates for quick homelab deployment. It lists settings supported by the
 real deployment API, not an external app store or an image registry. Select
 a template, choose a unique instance name, vCPU/memory and optionally
 publish its declared port, then review the authenticated read-only live
-stack plan. A separate affirmative confirmation is required to deploy.
-Existing names, admission blockers and an uncertain plan never authorize
-an implicit deployment. The API makes the actual placement, policy and
-resource decision; the plan is not a reservation or guarantee.
+stack plan. A separate affirmative confirmation submits its exact digest
+and single typed workload to the checked apply API. Only a new isolated
+cell and workload may be created: an existing workload or orphan cell is
+not reused, modified or restarted. An expired, consumed or stale plan does
+not authorize deployment. A partial or uncertain result requires inventory
+inspection and a new review, with no automatic retry or rollback and no
+fallback to unchecked deployment. The API makes the actual placement,
+policy and resource decision; the plan is not a reservation or guarantee.
 
 Images are third-party references, not verified or endorsed by IronCell;
 a tag can change. Inspect the image reference and service exposure before

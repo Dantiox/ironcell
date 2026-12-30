@@ -314,6 +314,34 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
             cdp.wait(exists('#store-deploy-form[data-state="ready"]'), "review preserved after cancellation")
             assert writes_since(start) == [], "cancelled catalog deployment issued a mutation"
             assert store_inventory() == baseline
+            # Deliberately change the registered state of the existing
+            # disposable cell after review. No guest assets are available;
+            # only this existing cell changes, not a catalog deployment.
+            assert len(baseline["cells"]) == 1 and baseline["cells"][0][0] == "stack-frontend", baseline
+            original_state = baseline["cells"][0][1]
+            assert original_state in ("stopped", "degraded")
+            assert baseline["containers"] == [] and baseline["ports"] == []
+            start = mark()
+            if original_state == "stopped":
+                assert cdp.evaluate("IC.api('/v1/cells/stack-frontend/start', {method:'POST'}).then(()=>false,e=>e.status===503)")
+                wait_http(start, "POST", "/v1/cells/stack-frontend/start", 503)
+                changed_state = "degraded"
+            else:
+                assert cdp.evaluate("IC.api('/v1/cells/stack-frontend/stop', {method:'POST'}).then(c=>c.name==='stack-frontend' && c.state==='stopped')")
+                wait_http(start, "POST", "/v1/cells/stack-frontend/stop", 200)
+                changed_state = "stopped"
+            changed = store_inventory()
+            assert changed == {**baseline, "cells": [["stack-frontend", changed_state, *baseline["cells"][0][2:]]]}, changed
+            start = mark()
+            click("[data-action=deploy-template]")
+            accept()
+            wait_http(start, "POST", "/v1/containers/apply", 409)
+            cdp.wait(exists('#store-deploy-form[data-state="stale"]'), "stale checked catalog rejected")
+            localized("#store-status", "localized stale catalog outcome")
+            assert writes_since(start) == [{"method":"POST", "path":"/v1/containers/apply", "status":409}], writes_since(start)
+            assert cdp.evaluate("document.querySelector('[data-action=deploy-template]').disabled && "
+                                "!document.querySelector('[data-action=review-template]').disabled")
+            assert store_inventory() == changed, "stale checked catalog changed inventory"
             cdp.call("Emulation.setDeviceMetricsOverride", width=390, height=844,
                      deviceScaleFactor=1, mobile=True)
             cdp.wait("document.documentElement.scrollWidth <= window.innerWidth + 2",

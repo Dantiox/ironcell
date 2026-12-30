@@ -4,16 +4,21 @@
 
 This proves SHA-256 consistency with a supplied manifest. An optional digest
 pin must come from an independently trusted source; the bundled manifest
-cannot authenticate itself. No signatures, keys, or network access are used.
+cannot authenticate itself. No signatures or keys are used; optional CI
+release lookup is read-only and requires explicit repository/tag and token.
 """
 import argparse
 import contextlib
 import hashlib
 import hmac
+import json
 import os
 from pathlib import Path
 import re
 import stat
+import urllib.error
+import urllib.parse
+import urllib.request
 
 ISO = "ironcell-beta-x86_64.iso"
 MANIFEST = "SHA256SUMS.txt"
@@ -152,7 +157,7 @@ def digest_asset(directory: int, name: str, info: os.stat_result, combined) -> s
     return hasher.hexdigest()
 
 
-def verify(directory_path: Path, expected_manifest_sha256: str | None = None) -> tuple[str, int, int]:
+def verify(directory_path: Path, expected_manifest_sha256: str | None = None, source_manifest_sha256: str | None = None) -> tuple[str, int, int, set[str]]:
     if expected_manifest_sha256 is not None and not SHA256.fullmatch(expected_manifest_sha256):
         raise VerificationError("trusted manifest pin must be 64 lowercase hexadecimal characters")
     # Open only the selected directory, never paths named by a checksum line.
@@ -172,6 +177,14 @@ def verify(directory_path: Path, expected_manifest_sha256: str | None = None) ->
         ):
             raise VerificationError("manifest SHA-256 does not match the independently supplied pin")
         entries = parse_manifest(raw)
+        if source_manifest_sha256 is not None:
+            # Release packaging appends part digests to the exact original
+            # one-line manifest. Bind that combined ISO entry to the build pin.
+            original = f"{entries[ISO]}  {ISO}\n".encode("ascii")
+            if (not SHA256.fullmatch(source_manifest_sha256)
+                    or not raw.startswith(original)
+                    or not hmac.compare_digest(hashlib.sha256(original).hexdigest(), source_manifest_sha256)):
+                raise VerificationError("combined ISO manifest entry does not match the pinned original")
         assets = ordered_assets(entries, names)
         split = assets != [ISO]
         limit = MAX_PART_BYTES if split else MAX_ISO_BYTES
@@ -202,9 +215,79 @@ def verify(directory_path: Path, expected_manifest_sha256: str | None = None) ->
         opened = os.fstat(directory)
         if (selected.st_dev, selected.st_ino) != (opened.st_dev, opened.st_ino):
             raise VerificationError("bundle directory changed during verification")
-        return manifest_digest, total, len(assets) if split else 0
+        return manifest_digest, total, len(assets) if split else 0, names
     finally:
         os.close(directory)
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None  # Never forward the workflow token to another URL.
+
+
+def github_get(path: str, token: str):
+    request = urllib.request.Request(
+        "https://api.github.com" + path,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "IronCell-release-verifier",
+        },
+    )
+    try:
+        with urllib.request.build_opener(NoRedirect()).open(request, timeout=10) as response:
+            if response.status != 200:
+                raise VerificationError("unexpected GitHub API response")
+            raw = response.read(2 * 1024 * 1024 + 1)
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            return 404, None
+        raise VerificationError("GitHub release lookup failed") from None
+    except (OSError, ValueError):
+        raise VerificationError("GitHub release lookup unavailable") from None
+    if len(raw) > 2 * 1024 * 1024:
+        raise VerificationError("GitHub API response exceeds verification limit")
+    try:
+        return 200, json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        raise VerificationError("invalid GitHub API response") from None
+
+
+def check_release_assets(repository: str, tag: str, local_names: set[str], get) -> None:
+    if (not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository)
+            or any(part in (".", "..") for part in repository.split("/"))
+            or not 1 <= len(tag) <= 256 or any(ord(char) < 32 for char in tag)):
+        raise VerificationError("invalid repository or release tag")
+    base = f"/repos/{repository}"
+    # A missing repository or inaccessible API must not be mistaken for an
+    # absent release. Confirm repository access before accepting tag 404.
+    status, repo = get(base)
+    if status != 200 or not isinstance(repo, dict) or str(repo.get("full_name", "")).lower() != repository.lower():
+        raise VerificationError("could not verify repository access")
+    status, release = get(base + "/releases/tags/" + urllib.parse.quote(tag, safe=""))
+    if status == 404:
+        print("No existing release at this tag; no stale assets detected.")
+        return
+    if (status != 200 or not isinstance(release, dict) or release.get("tag_name") != tag
+            or type(release.get("id")) is not int or not 0 < release["id"] < 2**63):
+        raise VerificationError("could not verify existing release identity")
+    seen = set()
+    for page in range(1, 11):
+        status, assets = get(base + f"/releases/{release['id']}/assets?per_page=100&page={page}")
+        if status != 200 or not isinstance(assets, list) or len(assets) > 100:
+            raise VerificationError("could not verify existing release assets")
+        for asset in assets:
+            name = asset.get("name") if isinstance(asset, dict) else None
+            if not isinstance(name, str) or not name or len(name) > 255 or name in seen:
+                raise VerificationError("invalid or duplicate existing release asset")
+            seen.add(name)
+            if (name == ISO or name == MANIFEST or name.startswith(ISO + ".part.")) and name not in local_names:
+                raise VerificationError("existing release contains stale installer bundle assets; refusing publication")
+        if len(assets) < 100:
+            print("Existing release has no stale installer bundle asset names.")
+            return
+    raise VerificationError("existing release asset lookup exceeds verification limit")
 
 
 def main() -> None:
@@ -214,9 +297,20 @@ def main() -> None:
         "--manifest-sha256",
         help="optional SHA-256 pin acquired independently from a trusted source (lowercase hex)",
     )
+    parser.add_argument("--source-manifest-sha256", help="pin of the original complete-ISO one-line manifest before split packaging")
+    parser.add_argument("--release-repository", help="optional GitHub owner/repository for read-only stale-release check")
+    parser.add_argument("--release-tag", help="optional exact GitHub release tag")
     args = parser.parse_args()
     try:
-        digest, size, parts = verify(args.directory, args.manifest_sha256)
+        if bool(args.release_repository) != bool(args.release_tag):
+            raise VerificationError("repository and release tag must be supplied together")
+        digest, size, parts, names = verify(args.directory, args.manifest_sha256, args.source_manifest_sha256)
+        if args.release_repository:
+            token = os.environ.get("GITHUB_TOKEN")
+            if not token or not args.source_manifest_sha256:
+                raise VerificationError("release lookup requires workflow token and pinned source manifest")
+            check_release_assets(args.release_repository, args.release_tag, names,
+                                 lambda path: github_get(path, token))
     except VerificationError as error:
         parser.exit(1, f"installer integrity: {error}\n")
     except OSError:
@@ -225,6 +319,8 @@ def main() -> None:
     label = f"{parts} contiguous parts and combined ISO" if parts else "complete ISO"
     print(f"Verified SHA-256 integrity: {label} ({size} bytes)")
     print(f"Manifest SHA-256: {digest}")
+    if args.source_manifest_sha256 is not None:
+        print("Original combined ISO manifest entry matches the build digest pin.")
     if args.manifest_sha256 is None:
         print("No independent manifest pin supplied; authenticity is not established.")
     else:

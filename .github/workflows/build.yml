@@ -213,6 +213,9 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+    concurrency:
+      group: ironcell-publish-${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'beta-latest' }}
+      cancel-in-progress: false
     steps:
       # Same reviewed source version as the build. Do not retain GitHub credentials.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -232,6 +235,10 @@ jobs:
 
       - name: Prepare Release Assets (handle GitHub 2 GiB per-file limit)
         if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        env:
+          EXPECTED_MANIFEST_SHA256: ${{ needs.build-image-and-iso.outputs.iso_manifest_sha256 }}
+          RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'beta-latest' }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p release_assets
           ISO_PATH="release/${{ env.ISO_NAME }}"
@@ -246,7 +253,9 @@ jobs:
           fi
           ls -lh release_assets/
           # Read every final asset and the combined split stream before publication.
-          python3 scripts/verify-release-assets.py release_assets
+          python3 scripts/verify-release-assets.py release_assets \
+            --source-manifest-sha256 "$EXPECTED_MANIFEST_SHA256" \
+            --release-repository "$GITHUB_REPOSITORY" --release-tag "$RELEASE_TAG"
 
       - name: Publish GitHub Release (beta prerelease)
         if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))

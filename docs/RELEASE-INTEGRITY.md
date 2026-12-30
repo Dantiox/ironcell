@@ -96,3 +96,12 @@ a signed update is available, or alter bootc policy. Do not weaken inherited
 signature checks to make an update succeed. Signed release provenance,
 verified OCI updates with existing trust roots, installed-host upgrade /
 rollback, Secure Boot and encrypted state acceptance remain independent gates.
+
+The publication job also rechecks the combined ISO's original one-line
+manifest digest after splitting and performs a bounded, authenticated read-only
+lookup of the exact destination GitHub release. When a reused tag already has
+installer asset names absent from the freshly verified local bundle (old whole
+ISO, old parts or extra parts), publication fails closed. It does not delete
+or reconcile remote assets. Same-name replacements remain allowed by the
+existing publication policy. Publish jobs for the same tag are serialized;
+manual changes outside that workflow can still race its final check.

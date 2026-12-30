@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// No DOM/network dependencies and no real host operations. Exercise the
+// classic-script view with a minimal event/DOM and an explicit mock API.
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+
+const source = readFileSync(new URL("../crates/ironcelld/web/updater.js", import.meta.url), "utf8");
+class Element {
+    constructor(tag, attrs, children) {
+        this.tag = tag;
+        this.attrs = { ...attrs };
+        this.children = children;
+        this.handlers = {};
+        this.disabled = Boolean(attrs.disabled);
+        this.isConnected = true;
+        this.textContent = "";
+    }
+    append(...children) { this.children.push(...children); }
+    replaceChildren(...children) { this.children = children; }
+    setAttribute(key, value) { this.attrs[key] = value; }
+    addEventListener(key, callback) { this.handlers[key] = callback; }
+    async click() { return this.handlers.click?.(); }
+}
+function find(el, id) {
+    if (!(el instanceof Element)) return null;
+    if (el.attrs.id === id) return el;
+    for (const child of el.children) {
+        const found = find(child, id);
+        if (found) return found;
+    }
+    return null;
+}
+function text(el) {
+    if (!(el instanceof Element)) return String(el ?? "");
+    return el.textContent + el.children.map(text).join(" ");
+}
+const digest = value => "sha256:" + value.repeat(64);
+function ready() {
+    return {
+        state: "ready", reason: "ok", booted: { digest: digest("a") }, staged: null,
+        rollback: { digest: digest("b") }, update_candidate: { digest: digest("c") },
+        boot_order: "default", reboot_required: false, can_check: true, can_stage: true,
+        can_rollback: true, maintenance_enabled: true,
+    };
+}
+async function render(model, error = null) {
+    const scenario = { calls: [], confirms: [], statusResponse: model, actionResponse: model, error };
+    let renderer;
+    const IC = {
+        el: (tag, attrs = {}, ...children) => new Element(tag, attrs, children),
+        view: (id, _t, _d, fn) => { assert.equal(id, "host-update"); renderer = fn; },
+        confirm: async () => scenario.confirms.shift() ?? true,
+        api: async (path, opts) => {
+            scenario.calls.push({ path, opts: structuredClone(opts) });
+            if (scenario.error) throw scenario.error;
+            return structuredClone(path === "/v1/os-update" ? scenario.statusResponse : scenario.actionResponse);
+        },
+    };
+    new Function("window", "IC", source)({ IC }, IC);
+    const root = new Element("main", {}, []);
+    await renderer(root);
+    for (const key of ["status", "summary", "refresh", "check", "stage", "rollback"]) {
+        scenario[key] = find(root, "host-update-" + key);
+        assert.ok(scenario[key], key);
+    }
+    return { ...scenario, root, scenario };
+}
+
+test("unavailable status is read-only and viewer denial is redacted", async () => {
+    let v = await render({
+        ...ready(), state: "unavailable", reason: "not_bootc", can_check: false,
+        can_stage: false, can_rollback: false, booted: null, rollback: null,
+        update_candidate: null, reboot_required: null, boot_order: null,
+    });
+    assert.equal(v.status.attrs["data-state"], "unavailable");
+    assert.ok(v.check.disabled && v.stage.disabled && v.rollback.disabled && !v.refresh.disabled);
+    await v.refresh.click();
+    assert.ok(v.calls.every(call => call.path === "/v1/os-update"));
+    v = await render(ready(), { status: 403, message: "DO_NOT_SHOW" });
+    assert.equal(v.status.attrs["data-state"], "denied");
+    assert.ok(v.check.disabled && v.refresh.disabled);
+    assert.ok(!text(v.root).includes("DO_NOT_SHOW"));
+});
+
+test("maintenance gates mutations; cancel sends nothing; stage and rollback are confirmed", async () => {
+    let v = await render({ ...ready(), maintenance_enabled: false });
+    assert.ok(v.stage.disabled && v.rollback.disabled && !v.check.disabled);
+    v = await render(ready());
+    v.confirms.push(false);
+    await v.stage.click();
+    assert.equal(v.calls.length, 1);
+    assert.ok(!v.stage.disabled);
+    v.scenario.actionResponse = {
+        ...ready(), staged: { digest: digest("d"), version: "0.1.1" },
+        can_stage: false, can_rollback: false, reboot_required: true,
+    };
+    await v.stage.click();
+    assert.deepEqual(v.calls[1], { path: "/v1/os-update/stage", opts: { method: "POST", body: { confirm: true }, responseLimit: 32768 } });
+    assert.ok(v.stage.disabled && v.rollback.disabled && text(v.summary).includes(digest("d")));
+    assert.ok(text(v.summary).includes("0.1.1"));
+    await v.check.click();
+    assert.equal(v.calls[2].path, "/v1/os-update/check");
+    assert.deepEqual(v.calls[2].opts.body, {});
+    v = await render(ready());
+    v.scenario.actionResponse = {
+        ...ready(), boot_order: "rollback", reboot_required: true, can_stage: false, can_rollback: false,
+    };
+    await v.rollback.click();
+    assert.equal(v.calls[1].path, "/v1/os-update/rollback");
+    assert.deepEqual(v.calls[1].opts.body, { confirm: true });
+    assert.ok(v.rollback.disabled);
+});
+
+test("lost mutation outcome disables actions until explicit status; recovery latch still blocks", async () => {
+    const v = await render(ready());
+    v.scenario.error = { status: 503, message: "DO_NOT_SHOW" };
+    await v.stage.click();
+    assert.equal(v.status.attrs["data-state"], "uncertain");
+    assert.ok(v.stage.disabled && v.rollback.disabled && v.check.disabled && !v.refresh.disabled);
+    assert.ok(!text(v.root).includes("DO_NOT_SHOW"));
+    await v.stage.click(); // even a programmatic click cannot repeat the mutation
+    assert.equal(v.calls.length, 2);
+    v.scenario.error = null;
+    v.scenario.statusResponse = { ...ready(), state: "recovery_required", reason: "outcome_unconfirmed" };
+    await v.refresh.click();
+    assert.equal(v.status.attrs["data-state"], "recovery_required");
+    assert.ok(v.stage.disabled);
+});
+
+test("malformed fields fail closed; unknown reason and unsafe version are never reflected", async () => {
+    let v = await render({ ...ready(), booted: { digest: "DO_NOT_SHOW" } });
+    assert.equal(v.status.attrs["data-state"], "error");
+    assert.ok(v.stage.disabled && !text(v.root).includes("DO_NOT_SHOW"));
+    v = await render({ ...ready(), reason: "unknown_secret", booted: { digest: digest("a"), version: "<DO_NOT_SHOW>" } });
+    assert.ok(!text(v.root).includes("unknown_secret") && !text(v.root).includes("DO_NOT_SHOW"));
+});

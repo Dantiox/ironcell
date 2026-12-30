@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Host OS updates use the daemon's fixed, authenticated bootc endpoints.
+// No arbitrary image, tag, command, credential, reboot or polling controls.
+(() => {
+    "use strict";
+    const { el, api, view } = window.IC;
+    const BASE = "/v1/os-update";
+    const LIMIT = 32 * 1024;
+    const record = value => value !== null && typeof value === "object" && !Array.isArray(value);
+    const digest = value => typeof value === "string" && /^sha256:[a-f0-9]{64}$/.test(value) && !/[\r\n]/.test(value);
+    const stateLabels = Object.freeze({
+        ready: "Готово к проверке условий",
+        unavailable: "Недоступно",
+        busy: "Операция выполняется",
+        recovery_required: "Требуется локальная проверка",
+    });
+    const reasonLabels = Object.freeze({
+        disabled: "Управление обновлением ОС через API не включено администратором.",
+        ok: "Состояние получено от узла. Доступность действий определяется проверками демона.",
+        helper_unavailable: "Не найден поддерживаемый локальный механизм обновления ОС.",
+        not_bootc: "Узел не подтвердил запуск из поддерживаемого bootc-образа.",
+        unsupported_status: "Формат статуса обновления ОС не поддерживается.",
+        unsupported_source: "Текущий источник системного образа не входит в разрешённые источники IronCell.",
+        untrusted_policy: "Узел не подтвердил требуемую политику проверки подписи.",
+        native_updates_enabled: "Действует другой автоматический механизм обновления; требуется локальная настройка.",
+        operation_busy: "Узел сообщил, что операция уже выполняется.",
+        recovery_required: "Необходимо проверить состояние загрузки локально перед следующей операцией.",
+        maintenance_required: "Для изменения системы требуется включить режим обслуживания.",
+        workloads_not_stopped: "Не все ячейки и нагрузки безопасно остановлены.",
+        persistence_unhealthy: "Узел не подтвердил исправность хранилища состояния.",
+        staged_or_rollback_queued: "Уже подготовлено изменение следующей загрузки.",
+        no_rollback: "Предыдущий образ не доступен для выбора.",
+        operation_failed: "Операция завершилась ошибкой; требуется проверить фактическое состояние.",
+        outcome_unconfirmed: "Результат операции не подтверждён; требуется локальная проверка.",
+        no_update: "Узел не сообщил о новом доступном обновлении.",
+    });
+    function slot(value) {
+        if (value === null) return null;
+        if (!record(value) || !(value.digest === null || digest(value.digest))) throw new Error("invalid deployment slot");
+        const version = typeof value.version === "string" && /^[A-Za-z0-9._+:-]{1,80}$/.test(value.version) && !/[\r\n]/.test(value.version)
+            ? value.version : null;
+        return { digest: value.digest, version };
+    }
+    function project(raw) {
+        if (!record(raw) || !Object.hasOwn(stateLabels, raw.state) ||
+            typeof raw.reason !== "string" || raw.reason.length > 128 ||
+            !/^[a-z0-9_-]+$/.test(raw.reason) ||
+            !(raw.boot_order === null || ["default", "rollback"].includes(raw.boot_order)) ||
+            !(raw.reboot_required === null || typeof raw.reboot_required === "boolean") ||
+            !["can_check", "can_stage", "can_rollback", "maintenance_enabled"].every(key => typeof raw[key] === "boolean")) {
+            throw new Error("invalid host update status");
+        }
+        // Only project exact fields and digest format. Never reflect a
+        // free-form daemon/subprocess error, reason code or image reference.
+        return {
+            state: raw.state, reason: raw.reason,
+            booted: slot(raw.booted), staged: slot(raw.staged),
+            rollback: slot(raw.rollback), candidate: slot(raw.update_candidate),
+            bootOrder: raw.boot_order, reboot: raw.reboot_required,
+            check: raw.can_check, stage: raw.can_stage, revert: raw.can_rollback,
+            maintenance: raw.maintenance_enabled,
+        };
+    }
+    function errorMessage(error) {
+        if (error?.status === 401) return "Необходима повторная авторизация.";
+        if (error?.status === 403) return "Для обновления ОС требуется роль администратора.";
+        if (error?.status === 404 || error?.status === 405) return "Эта версия узла не предоставляет API обновления ОС.";
+        if (error?.status === 409) return "Узел отклонил операцию из-за текущего состояния или ограничений.";
+        if (error?.status === 503) return "Служба обновления ОС недоступна на узле.";
+        return "Не удалось получить подтверждённый ответ сервера.";
+    }
+    function card(title, description, ...content) {
+        return el("section", { className: "card stack" },
+            el("h2", {}, title), el("p", { className: "muted" }, description), ...content);
+    }
+    function info(label, value) {
+        return el("div", { className: "stack" }, el("strong", {}, label), value);
+    }
+    function deployment(label, value) {
+        return el("div", { className: "card stack" }, el("h3", {}, label),
+            value?.version ? el("p", { className: "muted" }, "Версия: " + value.version) : null,
+            value?.digest ? el("code", {}, value.digest) :
+                el("p", { className: "muted" }, value ? "Хеш не предоставлен." : "Образ не указан узлом."));
+    }
+    function describe(model) {
+        const reboot = model.reboot === true ? "Требуется отдельная плановая перезагрузка для применения выбранного образа." :
+            model.reboot === false ? "По текущим сведениям перезагрузка для обновления не требуется." :
+            "Узел не сообщил, требуется ли перезагрузка.";
+        const order = model.bootOrder === "default" ? "Обычная последовательность" :
+            model.bootOrder === "rollback" ? "Выбран предыдущий образ" : "Неизвестно";
+        return [
+            el("div", { className: "toolbar" }, el("span", { className: "badge", "data-update-state": model.state }, stateLabels[model.state])),
+            el("p", { className: "muted" }, Object.hasOwn(reasonLabels, model.reason) ? reasonLabels[model.reason] : stateLabels[model.state] + ". Дополнительные сведения проверьте на узле."),
+            el("div", { className: "grid cols-2" },
+                deployment("Загруженный образ", model.booted),
+                deployment("Подготовленный образ", model.staged),
+                deployment("Предыдущий образ", model.rollback),
+                deployment("Доступный кандидат", model.candidate)),
+            el("div", { className: "grid cols-2" },
+                info("Режим обслуживания", el("span", { className: "badge" }, model.maintenance ? "Включён" : "Выключен")),
+                info("Очередность загрузки", el("span", {}, order))),
+            el("p", { className: model.reboot === true ? "error" : "muted" }, reboot),
+        ];
+    }
+
+    view("host-update", "Обновление ОС", "Проверка и подготовка обновления хостовой системы IronCell без автоматической перезагрузки.", async container => {
+        const summary = el("div", { id: "host-update-summary", className: "stack" });
+        const status = el("p", { id: "host-update-status", className: "muted", role: "status",
+            "aria-live": "polite", "data-state": "loading" }, "Читаем состояние обновления ОС…");
+        const refresh = el("button", { id: "host-update-refresh", type: "button", className: "btn" }, "Обновить статус");
+        const check = el("button", { id: "host-update-check", type: "button", className: "btn" }, "Проверить обновления");
+        const stage = el("button", { id: "host-update-stage", type: "button", className: "btn primary" }, "Подготовить обновление");
+        const rollback = el("button", { id: "host-update-rollback", type: "button", className: "btn danger" }, "Выбрать предыдущий образ");
+        const panel = card("Хостовая система",
+            "Управление только подписанным, отслеживаемым образом IronCell, через механизм обновления узла. Панель не устанавливает произвольные пакеты, образы или каналы.",
+            summary,
+            el("p", { className: "muted" }, "Подготовка обновления и выбор предыдущего образа требуют включённого режима обслуживания и безопасной остановки всех ячеек и нагрузок. Включение режима обслуживания само по себе нагрузки не останавливает. Демон проверяет эти условия ещё раз; панель не перезагружает узел."),
+            el("div", { className: "toolbar" }, refresh, check, stage, rollback), status);
+        container.append(panel);
+        let model = null, busy = false, uncertain = false, denied = false;
+        const live = () => panel.isConnected;
+        function setState(value, message) {
+            status.setAttribute("data-state", value);
+            status.textContent = message;
+        }
+        function controls() {
+            if (!live()) return;
+            refresh.disabled = busy || denied;
+            const enabled = !busy && !uncertain && !denied && model?.state === "ready";
+            check.disabled = !enabled || !model?.check;
+            stage.disabled = !enabled || !model?.maintenance || !model?.stage;
+            rollback.disabled = !enabled || !model?.maintenance || !model?.revert;
+        }
+        function render(raw, message) {
+            const next = project(raw);
+            model = next;
+            uncertain = false;
+            summary.replaceChildren(...describe(next));
+            setState(next.state, message ?? (next.state === "ready" ? "Статус получен." : stateLabels[next.state] + "."));
+        }
+        async function readStatus() {
+            if (busy || denied) return;
+            busy = true;
+            controls();
+            setState("loading", "Читаем состояние обновления ОС…");
+            try {
+                const raw = await api(BASE, { responseLimit: LIMIT });
+                if (!live()) return;
+                render(raw);
+            } catch (error) {
+                if (!live() || error?.name === "AbortError") return;
+                if (error?.status === 403) denied = true;
+                model = null;
+                summary.replaceChildren(el("p", { className: "muted" }, "Текущее состояние образов не подтверждено."));
+                setState(denied ? "denied" : uncertain ? "uncertain" : [404, 405, 503].includes(error?.status) ? "unavailable" : "error",
+                    errorMessage(error) + (uncertain ? " Результат предыдущего действия неизвестен; проверьте узел локально." : ""));
+            } finally {
+                busy = false;
+                controls();
+            }
+        }
+        async function run(action) {
+            const control = action === "check" ? check : action === "stage" ? stage : rollback;
+            if (busy || control.disabled || !model) return;
+            busy = true;
+            controls();
+            let attempted = false;
+            try {
+                if (action !== "check") {
+                    setState("confirming", "Подтвердите изменение следующей загрузки.");
+                    const caution = action === "stage"
+                        ? "Подготовить обновление ОС из подписанного отслеживаемого источника? Бинарный образ может измениться между проверкой и запуском; демон разрешает только свой фиксированный источник. Текущий загруженный образ останется активным до отдельной перезагрузки."
+                        : "Выбрать предыдущий системный образ для следующей загрузки? Это не восстанавливает данные ячеек из резервных копий. Текущий загруженный образ не заменяется до отдельной перезагрузки.";
+                    if (!(await IC.confirm(caution))) {
+                        if (live()) setState(model.state, "Действие отменено.");
+                        return;
+                    }
+                    if (!live()) return;
+                }
+                attempted = true;
+                setState("operating", action === "check" ? "Узел проверяет наличие обновления…" :
+                    "Запрос отправлен узлу. Дождитесь ответа, не закрывая страницу; не повторяйте операцию.");
+                const raw = await api(BASE + "/" + action, {
+                    method: "POST", body: action === "check" ? {} : { confirm: true }, responseLimit: LIMIT,
+                });
+                if (!live()) return;
+                render(raw, action === "check" ? "Узел вернул состояние после проверки." :
+                    "Узел вернул состояние после запроса. Проверьте подготовленный образ и необходимость отдельной перезагрузки.");
+            } catch (error) {
+                if (!live() || error?.name === "AbortError") return;
+                if (error?.status === 403) denied = true;
+                // A failed/lost response may follow a real bootc transition.
+                // Discard stale status and disable further operations until
+                // the operator explicitly reads the daemon's current state.
+                if (attempted) {
+                    uncertain = true;
+                    model = null;
+                    summary.replaceChildren(el("p", { className: "error" }, "Состояние после запроса не подтверждено."));
+                }
+                setState(denied ? "denied" : attempted ? "uncertain" : "error",
+                    errorMessage(error) + (attempted ? " Не повторяйте запрос. Обновите статус вручную; при необходимости проверьте узел локально." : ""));
+            } finally {
+                busy = false;
+                controls();
+            }
+        }
+        refresh.addEventListener("click", readStatus);
+        check.addEventListener("click", () => run("check"));
+        stage.addEventListener("click", () => run("stage"));
+        rollback.addEventListener("click", () => run("rollback"));
+        controls();
+        await readStatus();
+    });
+})();

@@ -13,6 +13,7 @@ const WORKLOADS: &[u8] = include_bytes!("../../web/workloads.js");
 const SETTINGS: &[u8] = include_bytes!("../../web/settings.js");
 const STORE: &[u8] = include_bytes!("../../web/store.js");
 const STACKS: &[u8] = include_bytes!("../../web/stacks.js");
+const UPDATER: &[u8] = include_bytes!("../../web/updater.js");
 
 fn static_response(content_type: &'static str, bytes: &'static [u8]) -> Response {
     Response::builder()
@@ -49,6 +50,10 @@ async fn stacks() -> Response {
     static_response("text/javascript; charset=utf-8", STACKS)
 }
 
+async fn updater() -> Response {
+    static_response("text/javascript; charset=utf-8", UPDATER)
+}
+
 /// Explicit route allowlist: there is intentionally no directory server,
 /// wildcard, fallback to HTML, or user-supplied path.
 pub(super) fn routes<S>() -> Router<S>
@@ -64,6 +69,7 @@ where
         .route("/admin/settings.js", get(settings))
         .route("/admin/store.js", get(store))
         .route("/admin/stacks.js", get(stacks))
+        .route("/admin/updater.js", get(updater))
 }
 
 #[cfg(test)]
@@ -141,7 +147,7 @@ mod tests {
             .unwrap()
     }
 
-    const ASSETS: [(&str, &str, &[u8]); 8] = [
+    const ASSETS: [(&str, &str, &[u8]); 9] = [
         ("/admin", "text/html; charset=utf-8", INDEX),
         ("/admin/", "text/html; charset=utf-8", INDEX),
         ("/admin/style.css", "text/css; charset=utf-8", STYLE),
@@ -158,6 +164,7 @@ mod tests {
         ),
         ("/admin/store.js", "text/javascript; charset=utf-8", STORE),
         ("/admin/stacks.js", "text/javascript; charset=utf-8", STACKS),
+        ("/admin/updater.js", "text/javascript; charset=utf-8", UPDATER),
     ];
 
     #[tokio::test]

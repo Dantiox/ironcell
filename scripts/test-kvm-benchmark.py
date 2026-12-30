@@ -228,13 +228,23 @@ class BenchmarkArtifactTests(unittest.TestCase):
                         script.index("scripts/kvm-benchmark.py write --acceptance-passed"))
         subprocess.run(["bash", "-n", str(ROOT / "scripts/kvm-test.sh")], check=True)
         workflow = (ROOT / ".github/workflows/kvm.yml").read_text()
-        self.assertLess(workflow.index("timeout 900 bash scripts/kvm-test.sh"),
+        # Normal runs remain bounded to 900s. Only explicit hosted dispatch
+        # can extend the deadline for the separate app acceptance; complete
+        # normal timing is written before that independently failing gate.
+        self.assertIn("deadline=900", workflow)
+        self.assertIn("deadline=1800", workflow)
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.stateful_candidate", workflow)
+        self.assertLess(workflow.index('timeout "$deadline" bash scripts/kvm-test.sh'),
                         workflow.index("scripts/kvm-benchmark.py verify"))
+        self.assertLess(script.index("scripts/kvm-benchmark.py write --acceptance-passed"),
+                        script.index('scripts/kvm-uptime-kuma-candidate.py'))
+        self.assertIn("steps.kvm.outcome == 'success' || steps.kvm.outcome == 'failure'", workflow)
         self.assertLess(workflow.index("scripts/kvm-benchmark.py verify"),
                         workflow.index("Upload complete KVM timing evidence"))
         upload = workflow.split("Upload complete KVM timing evidence", 1)[1].split(
             "Summarize verified behavior", 1)[0]
         self.assertIn("if-no-files-found: error", upload)
+        self.assertIn("!cancelled() && steps.timing_evidence.outcome == 'success'", upload)
         self.assertNotIn("always()", upload)
         self.assertNotIn("continue-on-error", upload)
 

@@ -6,7 +6,11 @@ and authorization rules as ironcellctl and the TUI; it does not create a
 separate management endpoint or grant privileges that the supplied bearer
 credential does not already have. The interface is localized in Russian by
 default; wire-level fields, image references, request IDs and operational
-values remain unchanged.
+values remain unchanged. The visual theme uses the neutral dark
+[Omarchy Solitude palette by HANCORE-linux](https://github.com/HANCORE-linux/omarchy-solitude-theme/blob/main/colors.toml):
+background `#101315`, foreground `#cacccc`, accent `#798186` and active
+border `#a8adb0`. Layered surfaces and semantic status colors are
+contrast-aware adaptations; no external theme assets are loaded.
 
 In the existing `[api]` section of `/etc/ironcell/config.toml`, enable the
 remote listener and web UI:
@@ -44,7 +48,8 @@ deployment's independent management-network protections.
   clipboard is separate from application memory.
 - Use the least privileged role required. Viewing maintenance status is a
   viewer operation; changing maintenance mode, viewing/revoking/issuing
-  credentials, and reading and exporting audit pages require an admin credential.
+  credentials, reading and exporting audit pages, and host OS update status,
+  check, stage and rollback require an admin credential.
   The API, not the web controls, enforces permissions.
 
 The Maintenance view controls the existing durable admission freeze. Entering
@@ -69,6 +74,70 @@ The node's bounded local audit log is not independently tamper-proof.
 - **Ports:** inspect published mappings and their active state. Port publication is associated with workload deployment.
 - **Snapshots:** list and create offline snapshots of stopped cells, and restore an existing snapshot to the same cell after explicit confirmation, or explicitly delete a named snapshot without touching the live disk/recovery copy. See [snapshot limitations](SNAPSHOTS.md).
 - **Maintenance, Credentials, Audit:** the management operations described above.
+- **OS updates:** administrator-only bootc status, metadata check, stage and queued rollback on an explicitly enabled node; never an automatic reboot.
+
+### Host operating system updates
+
+The OS update view is a client of the dedicated administrator-only host
+update API. It is not a general shell or package manager. The opt-in
+`[api] host_update_enabled` setting controls access: the configuration
+schema and development example default to false; the installed appliance
+explicitly enables it in its shipped configuration. Set it to false to
+disable updater access from this daemon. Enabling the web UI alone is not
+sufficient. The separately confined root-only, socket-activated updater
+service and its private local socket must be available; the web-facing daemon
+does not acquire arbitrary host mutation privileges.
+
+- **Status / Check:** inspect observed booted, staged and rollback
+  deployments and fetch metadata for the currently tracked image. Check
+  can run without enabling maintenance; it does not stage an update.
+- **Stage:** after reviewing the candidate, explicitly enable maintenance,
+  stop all managed cells and workloads, confirm that durable state is healthy
+  and that no live guest handles, active publications, pending deployments
+  or desired cell restart intent remain, then confirm the staging action.
+  Stage resolves the existing trusted signed channel again; a prior check
+  is advisory and does not pin the digest that will be staged.
+- **Rollback:** the same explicit confirmation and maintenance/stopped-workload
+  safeguards apply. With no change already queued, it selects a previous
+  signed same-channel deployment for the next boot. It is not a workload,
+  snapshot or data rollback.
+
+Only the existing trusted signed IronCell repository channel is eligible
+(`ghcr.io/dantiox/ironcell:home-beta` or `:latest`, with the effective
+`containerPolicy`/`sigstoreSigned` policy and pinned shipped public key).
+The API cannot select an arbitrary image, command, channel, trust key or
+signature bypass. Missing trust, updater availability or unsafe state is
+reported instead of silently switching sources or relaxing policy. A
+reported or cached digest is not independent proof of a release signature.
+
+None of these operations reboots the machine, applies an update live, starts
+or stops workloads, or changes maintenance automatically. Review the actual
+queued deployment before arranging a separate local operator-controlled
+reboot. Maintain local console/bootloader recovery access. An uncertain
+operation requires local inspection and reconciliation; the UI has no
+remote marker-clear or recovery bypass.
+
+Understand [bootc filesystem semantics](https://github.com/bootc-dev/bootc/blob/main/docs/src/bootc-filesystem.7.md)
+before updating. With the normal deployment model, upgrades merge local
+`/etc` configuration into new deployments; a rollback returns to the
+previous deployment's `/etc`, so subsequent changes may not carry over.
+`/var` is shared and persists across deployments: IronCell's default stored
+state, workload disks and application data there are not reverted by an OS
+rollback.
+Independently verify configuration and data backups, compatibility of
+persistent state with the prior OS, and the recovery path before rebooting.
+
+The same operations are available through the authenticated CLI:
+`ironcellctl os-update status`, `ironcellctl os-update check`,
+`ironcellctl os-update stage --yes` and
+`ironcellctl os-update rollback --yes`. See the
+[operator update guide](OS-UPDATE.md),
+[host OS update API and helper safeguards](HOST-OS-UPDATE.md) and
+[signed release/channel promotion guide](SIGNED-UPDATES.md) for precise
+configuration, commands and trust requirements. The helper is integrated
+with the real bootc command path, but fixture/browser verification is not
+a signed release, a real installed-node upgrade or an A→B→A reboot/rollback
+acceptance result. Those gates remain open.
 
 ### Homelab catalog (Магазин приложений)
 
@@ -142,3 +211,8 @@ instance in an isolated network namespace and exercises browser sign-in,
 viewer denial, maintenance changes, navigation, cell deletion/cancellation,
 one-time credentials, audit role denial, page traversal, actual JSON download, mobile layout and reload logout. The
 existing KVM workflow separately verifies actual VMM and workload operations.
+Run `python3 -B scripts/test-web-palette.py` for the targeted Solitude token,
+text and control-contrast regression checks (not a complete accessibility
+audit). Browser and helper tests do not establish that an independently
+signed release has been published, or that a real installed host can boot
+A, stage and boot B, and then roll back to A with compatible state.

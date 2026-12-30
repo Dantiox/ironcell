@@ -123,6 +123,60 @@
         };
     }
 
+    function planReason(entry) {
+        // Treat the daemon reason as an opaque classification hint, never as
+        // display text. A future/unknown reason deliberately gets a fixed
+        // fallback; neither arbitrary strings nor interpolated values leak.
+        if (entry.action === "create") return "Новый экземпляр укладывается в расчётные логические лимиты.";
+        if (entry.action === "match") return "Сохранённый запрос уже существует; магазин не изменяет существующие экземпляры.";
+        const reason = entry.reason;
+        if (entry.action === "unknown") {
+            if (reason.startsWith("legacy workload lacks recorded request digest")) return "Для старого экземпляра нет сохранённой спецификации.";
+            if (reason.startsWith("recorded request matches but its cell is missing")) return "Сохранённая ячейка экземпляра отсутствует.";
+            return "Зарегистрированное состояние не позволяет подтвердить возможность создания.";
+        }
+        if (reason.startsWith("unfinished deployment") || reason.startsWith("cell has unfinished deployment") ||
+            (reason.startsWith("host port ") && reason.endsWith(" held by unfinished deployment"))) {
+            return "Незавершённое развёртывание удерживает имя, ячейку или порт; сначала требуется восстановление состояния.";
+        }
+        if (reason.startsWith("host port ") && reason.endsWith(" already reserved")) return "Запрошенный порт уже зарезервирован.";
+        if (reason.startsWith("node capacity exceeded")) return "Превышен настроенный лимит ресурсов узла.";
+        if (reason.startsWith("cell lacks unreserved workload") || reason.startsWith("cell reached its configured workload count")) {
+            return "В выбранной ячейке недостаточно свободных логических ресурсов или мест для приложений.";
+        }
+        if (reason.startsWith("recorded request differs")) return "Имя занято экземпляром с другой сохранённой спецификацией.";
+        if (reason.startsWith("selected cell has incompatible type") || reason.startsWith("invalid selected cell")) {
+            return "Выбранная ячейка несовместима или не готова.";
+        }
+        if (reason.startsWith("no guest IP available")) return "В настроенной сети нет свободного гостевого IP-адреса.";
+        if (reason.startsWith("cell reservation counters") || reason.startsWith("cell includes legacy workloads") ||
+            reason.startsWith("invalid recorded workload reservation") || reason.startsWith("workload reservation counter")) {
+            return "Данные резервирования ячейки требуют проверки администратором.";
+        }
+        if (reason.includes("reserved port") || reason.includes("reserved guest port") ||
+            reason.startsWith("guest agent port is reserved") || reason.startsWith("too many port publication intents")) {
+            return "Запрошенный порт недопустим или зарезервирован системой.";
+        }
+        return "Параметры или текущее состояние узла препятствуют созданию экземпляра.";
+    }
+
+    function validDeploymentResult(result, body) {
+        // POST /v1/containers returns ContainerInfo (not a job/status wrapper).
+        // Verify the exact reviewed workload identity/resources/publication
+        // intent before claiming a registered deployment.
+        return result && result.name === body.name && result.image === body.image &&
+            slug(result.cell_name) && result.vcpus === body.vcpus && result.memory_mib === body.memory_mib &&
+            result.placement?.cell_name === result.cell_name && result.placement?.cell_kind === "isolated" &&
+            typeof result.state === "string" &&
+            (result.last_error == null || typeof result.last_error === "string") &&
+            Array.isArray(result.ports) && result.ports.length === body.ports.length &&
+            result.ports.every((port, index) => {
+                const expected = body.ports[index];
+                return port && port.host_port === expected.host_port &&
+                    port.container_port === expected.container_port && port.protocol === expected.protocol;
+            });
+    }
+
     function templateForm(template, setCatalogBusy, isLive) {
         const name = el("input", {
             id: "store-instance-name", name: "name", type: "text", required: true,
@@ -248,7 +302,7 @@
                 if (!plan.persistence) notices.push("Хранилище состояния недоступно.");
                 output.append(
                     el("p", {}, badge(actionLabels[entry.action])),
-                    el("p", { className: "muted" }, entry.reason),
+                    el("p", { className: "muted" }, planReason(entry)),
                     el("p", {}, "Предполагаемая ячейка: " + (entry.proposed_cell || "неизвестно") +
                         (entry.creates_cell === true ? " (новая)" : entry.creates_cell === false ? " (существующая)" : "")),
                     notices.length ? el("p", { className: "error", role: "alert" }, notices.join(" ")) : null,
@@ -299,7 +353,7 @@
                 state("deploying", "Запрос отправляется узлу. Загрузка образа и запуск могут занять время…");
                 const result = await api("/v1/containers", { method: "POST", body, responseLimit: 256 * 1024 });
                 if (!live() || selected.generation !== generation) return;
-                if (!result || result.name !== body.name || !slug(result.cell_name)) {
+                if (!validDeploymentResult(result, body)) {
                     throw new Error("invalid deployment response");
                 }
                 const confirmed = result.state === "running" && !result.last_error;

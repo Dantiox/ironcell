@@ -196,3 +196,35 @@ test("local observation distinguishes download-only from signed availability; ol
         assert.ok(!text(v.root).includes("DO_NOT_SHOW"));
     }
 });
+
+test("download-only and legacy staged status never promise a queued boot", async () => {
+    const staged = { digest: digest("d") };
+    let v = await render({
+        ...ready(), reason: "staged_or_rollback_queued", staged,
+        tracked_channel: "home-beta", next_boot_state: "download_only",
+        candidate_evidence: "advisory_local_cache", release_signature_verified_here: false,
+        can_stage: false, can_rollback: false,
+    });
+    assert.match(text(v.summary), /Образ скачан, но не выбран для следующей загрузки/);
+    assert.ok(!text(v.summary).includes("Уже подготовлено изменение следующей загрузки"));
+    assert.ok(!text(v.summary).includes("Требуется отдельная плановая перезагрузка"));
+    assert.ok(v.stage.disabled && v.rollback.disabled);
+
+    v = await render({
+        ...ready(), reason: "staged_or_rollback_queued", staged, reboot_required: true,
+        can_stage: false, can_rollback: false,
+    });
+    assert.match(text(v.summary), /не уточнил его выбор для следующей загрузки/);
+    assert.match(text(v.summary), /до перезагрузки проверьте локальный статус bootc/);
+    assert.ok(!text(v.summary).includes("Уже подготовлено изменение следующей загрузки"));
+    assert.ok(!text(v.summary).includes("Требуется отдельная плановая перезагрузка"));
+    assert.ok(v.stage.disabled && v.rollback.disabled);
+
+    v = await render({
+        ...ready(), reason: "schema_compatibility_unverified", staged, reboot_required: true,
+        can_stage: false, can_rollback: false,
+    });
+    assert.match(text(v.summary), /Выбор подготовленного образа для следующей загрузки не уточнён/);
+    assert.match(text(v.summary), /Не перезагружайте узел/);
+    assert.ok(v.stage.disabled && v.rollback.disabled);
+});

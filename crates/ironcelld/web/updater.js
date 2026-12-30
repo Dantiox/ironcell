@@ -108,10 +108,18 @@
                 el("p", { className: "muted" }, value ? "Хеш не предоставлен." : "Образ не указан узлом."));
     }
     function describe(model) {
+        const legacyStagedUnknown = model.staged !== null && model.nextBoot === null;
+        const reason = model.reason === "staged_or_rollback_queued" && model.nextBoot === "download_only"
+            ? "Образ скачан, но не выбран для следующей загрузки. Действия изменения ОС заблокированы."
+            : model.reason === "staged_or_rollback_queued" && legacyStagedUnknown
+                ? "Узел сообщил о подготовленном образе, но не уточнил его выбор для следующей загрузки. Проверьте состояние локально."
+                : Object.hasOwn(reasonLabels, model.reason) ? reasonLabels[model.reason] : stateLabels[model.state] + ". Дополнительные сведения проверьте на узле.";
         const reboot = model.reboot === true && model.reason === "schema_compatibility_unverified"
-            ? "Изменение следующей загрузки уже подготовлено. Не перезагружайте узел до локальной проверки совместимости целевого образа с текущей схемой состояния."
+            ? (legacyStagedUnknown ? "Выбор подготовленного образа для следующей загрузки не уточнён. " : "Изменение следующей загрузки уже подготовлено. ")
+                + "Не перезагружайте узел до локальной проверки совместимости целевого образа с текущей схемой состояния."
             : model.nextBoot === "download_only"
                 ? "Образ только скачан и не выбран для следующей загрузки. Панель не активирует такой образ автоматически."
+                : legacyStagedUnknown ? "Выбор подготовленного образа не уточнён; до перезагрузки проверьте локальный статус bootc."
                 : model.reboot === true ? "Требуется отдельная плановая перезагрузка для применения выбранного образа."
                 : model.reboot === false ? "По текущим сведениям перезагрузка для обновления не требуется."
                 : "Узел не сообщил, требуется ли перезагрузка.";
@@ -128,7 +136,7 @@
             : "Наличие кандидата в локальном кеше не уточнено узлом.";
         return [
             el("div", { className: "toolbar" }, el("span", { className: "badge", "data-update-state": model.state }, stateLabels[model.state])),
-            el("p", { className: model.reason === "schema_compatibility_unverified" ? "error" : "muted" }, Object.hasOwn(reasonLabels, model.reason) ? reasonLabels[model.reason] : stateLabels[model.state] + ". Дополнительные сведения проверьте на узле."),
+            el("p", { className: model.reason === "schema_compatibility_unverified" ? "error" : "muted" }, reason),
             el("div", { className: "grid cols-2" },
                 deployment("Загруженный образ", model.booted),
                 deployment("Подготовленный образ", model.staged),

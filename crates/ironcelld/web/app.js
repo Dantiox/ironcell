@@ -132,7 +132,7 @@
     resetScope();
   }
 
-  async function api(path, { method = "GET", body } = {}) {
+  async function api(path, { method = "GET", body, responseLimit } = {}) {
     if (!token) throw new ApiError(401, "Connect to the node before making a request.");
     if (typeof path !== "string" || !path.startsWith("/v1/") || /[\\\u0000-\u001f\u007f]/.test(path)) {
       throw new ApiError(0, "Invalid management API path.");
@@ -180,10 +180,35 @@
         throw new ApiError(0, "Could not encode the supplied request.");
       }
     }
+    if (responseLimit !== undefined && (!Number.isSafeInteger(responseLimit) || responseLimit < 1 || responseLimit > 1048576)) {
+      throw new ApiError(0, "Invalid management API response limit.");
+    }
     let response, raw;
     try {
       response = await fetch(url.pathname + url.search, options);
-      raw = response.status === 204 || response.status === 205 || verb === "HEAD" ? "" : await response.text();
+      if (response.status === 204 || response.status === 205 || verb === "HEAD") {
+        raw = "";
+      } else if (responseLimit !== undefined && response.body) {
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder("utf-8", { fatal: true });
+        let received = 0;
+        raw = "";
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            received += value.byteLength;
+            if (received > responseLimit) {
+              await reader.cancel();
+              throw new ApiError(0, "Management API response exceeded the size limit.");
+            }
+            raw += decoder.decode(value, { stream: true });
+          }
+          raw += decoder.decode();
+        } finally { reader.releaseLock(); }
+      } else {
+        raw = await response.text();
+      }
     } catch {
       if (!live()) throw interrupted();
       setConnection(false);

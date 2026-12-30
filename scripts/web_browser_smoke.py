@@ -198,8 +198,37 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     navigate("metrics", "#metrics-allocation")
     cdp.wait(exists('[data-resource="cells"]'), "logical capacity rendered")
     cdp.wait(exists('#metrics-host [data-host-metric="memory_available_bytes"]'), "measured host telemetry rendered")
+    cdp.wait(exists('#metrics-api-requests [data-api-counter="completed"]'), "API request telemetry rendered")
+    cdp.wait(exists('#metrics-api-requests [data-api-latency="p95"]'), "latency bound rendered")
     navigate("diagnostics", "#diagnostics-checks")
     cdp.wait(exists("[data-check-id]"), "node preflight checks rendered")
+    assert cdp.evaluate("document.querySelector('#support-download').disabled")
+    click("#support-prepare")
+    cdp.wait("!document.querySelector('#support-download')?.disabled && "
+             "document.querySelector('#support-status')?.textContent.includes('Report prepared')",
+             "redacted support report prepared")
+    cdp.evaluate("document.querySelector('#support-download').scrollIntoView({block:'center'})")
+    position = cdp.evaluate("(()=>{const r=document.querySelector('#support-download').getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2]})()")
+    assert cdp.evaluate(f"document.elementFromPoint({position[0]},{position[1]})?.id === 'support-download'")
+    cdp.call("Input.dispatchMouseEvent", type="mousePressed", x=position[0], y=position[1],
+             button="left", clickCount=1)
+    cdp.call("Input.dispatchMouseEvent", type="mouseReleased", x=position[0], y=position[1],
+             button="left", clickCount=1)
+    support = downloads / "ironcell-support.json"
+    deadline = time.monotonic() + 15
+    while not support.is_file() and time.monotonic() < deadline:
+        time.sleep(.15)
+    assert support.is_file(), "browser support JSON download absent"
+    raw = support.read_text()
+    assert len(raw.encode()) <= 16384 and admin_token not in raw and viewer_token not in raw
+    assert "ironcell-node" not in raw and str(downloads.parent) not in raw
+    report = json.loads(raw)
+    assert set(report) == {"schema", "captured_at_utc", "metrics", "diagnostics", "omissions"}
+    assert report["schema"] == 1
+    assert set(report["metrics"]) == {"allocation", "cells", "containers", "ports", "uptime_secs",
+                                      "persistence_healthy", "maintenance_enabled", "host"}
+    assert len(report["diagnostics"]["checks"]) == 16
+    assert all(set(check) == {"id", "status"} for check in report["diagnostics"]["checks"])
     navigate("credentials", "#view-content")
     cdp.wait("document.querySelector('#view-content')?.innerText.includes('requires an administrator credential')",
              "viewer denied credential administration")

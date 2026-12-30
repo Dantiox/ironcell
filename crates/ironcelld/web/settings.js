@@ -173,6 +173,62 @@
     return panel;
   }
 
+  function requestTelemetry(source) {
+    const panel = card("Management API requests",
+      "Aggregate completed responses, cancellations and latency since daemon start. Includes authenticated API denials and scrape traffic; not end-to-end VM boot/deploy timing.");
+    panel.id = "metrics-api-requests";
+    if (!source || typeof source !== "object" || Array.isArray(source)) {
+      panel.append(el("p", { className: "muted", id: "metrics-api-unavailable" }, "API request telemetry unavailable on this node."));
+      return panel;
+    }
+    const fields = [
+      ["started", "Started", source.started],
+      ["completed", "Completed", source.completed],
+      ["aborted", "Aborted", source.aborted],
+      ["in_flight", "In flight", source.in_flight],
+      ["success", "2xx responses", source.responses?.success],
+      ["client_error", "4xx responses", source.responses?.client_error],
+      ["server_error", "5xx responses", source.responses?.server_error],
+      ["unauthorized", "401 responses", source.selected_status?.unauthorized],
+      ["forbidden", "403 responses", source.selected_status?.forbidden],
+      ["rate_limited", "429 responses", source.selected_status?.rate_limited],
+    ];
+    panel.append(el("dl", { className: "operation-counts" },
+      ...fields.map(([key, label, value]) => el("div", {},
+        el("dt", {}, label), el("dd", { "data-api-counter": key }, count(value))))));
+    const latency = source.latency;
+    let valid = validCount(latency?.count) && Number.isFinite(latency?.sum_seconds) &&
+      latency.sum_seconds >= 0 && Array.isArray(latency?.buckets) && latency.buckets.length > 0 &&
+      latency.buckets.length <= 32;
+    let previous = 0, lastCount = 0;
+    if (valid) for (const bucket of latency.buckets) {
+      if (!Number.isFinite(bucket?.le_seconds) || bucket.le_seconds <= previous ||
+          !validCount(bucket?.count) || bucket.count < lastCount || bucket.count > latency.count) {
+        valid = false; break;
+      }
+      previous = bucket.le_seconds;
+      lastCount = bucket.count;
+    }
+    function bucketBound(fraction) {
+      if (!valid || latencyEmpty()) return "Unknown";
+      const rank = Math.ceil(latency.count * fraction);
+      const bucket = latency.buckets.find(item => item.count >= rank);
+      return bucket ? "≤ " + (bucket.le_seconds * 1000).toLocaleString() + " ms"
+        : "> " + (previous * 1000).toLocaleString() + " ms";
+    }
+    function latencyEmpty() { return latency.count === 0; }
+    const mean = valid && !latencyEmpty()
+      ? measuredValue((latency.sum_seconds / latency.count) * 1000, "ms") : "Unknown";
+    panel.append(el("p", { className: "muted" },
+      "Percentile values are cumulative histogram bucket bounds, not exact measured quantiles."),
+      el("dl", { className: "operation-counts" },
+        el("div", {}, el("dt", {}, "Mean"), el("dd", { "data-api-latency": "mean" }, mean)),
+        el("div", {}, el("dt", {}, "p50 bound"), el("dd", { "data-api-latency": "p50" }, bucketBound(.50))),
+        el("div", {}, el("dt", {}, "p95 bound"), el("dd", { "data-api-latency": "p95" }, bucketBound(.95))),
+        el("div", {}, el("dt", {}, "p99 bound"), el("dd", { "data-api-latency": "p99" }, bucketBound(.99)))));
+    return panel;
+  }
+
   view("metrics", "Capacity and metrics", "Inspect logical allocations, measured host resources, inventory states, and daemon health.", async (container) => {
     const metrics = await api("/v1/metrics");
     if (!metrics || typeof metrics !== "object" || Array.isArray(metrics)) {
@@ -206,7 +262,7 @@
     const ports = countGroup("metrics-ports", "Port publication", metrics.ports, [
       ["total", "Recorded"], ["active", "Active"],
     ]);
-    container.replaceChildren(allocationPanel, measuredHost(metrics.host), runtime, el("div", { className: "grid cols-3" }, cells, workloads, ports));
+    container.replaceChildren(allocationPanel, measuredHost(metrics.host), requestTelemetry(metrics.api_requests), runtime, el("div", { className: "grid cols-3" }, cells, workloads, ports));
   });
 
   const diagnosticStates = Object.freeze({
@@ -249,6 +305,127 @@
       el("td", {}, el("p", {}, summary), el("p", { className: "muted" }, appearance.action)));
   }
 
+  const supportOmissions = Object.freeze([
+    "node and workload identifiers, addresses, ports and paths",
+    "credentials, tokens, certificates and keys",
+    "raw diagnostic summaries, unknown diagnostic identifiers and error bodies",
+    "configuration files, environment, commands, logs and audit history",
+    "container images, volumes, filesystem contents and snapshots",
+  ]);
+
+  function supportReport(metrics, diagnostics) {
+    // Whitelist the schema explicitly. Never serialize the raw API result,
+    // free-form diagnostics summaries, future fields, resource names or logs.
+    // Reject malformed numeric values rather than encoding them as fake zeros.
+    function integer(value) {
+      if (!validCount(value)) throw new Error("invalid support counter");
+      return value;
+    }
+    function boolean(value) {
+      if (typeof value !== "boolean") throw new Error("invalid support flag");
+      return value;
+    }
+    const group = (value, fields) => Object.fromEntries(fields.map(key => [key, integer(value?.[key])]));
+    const allocation = Object.fromEntries(["cells", "vcpus", "memory_mib", "disk_gib"]
+      .map(key => [key, group(metrics?.allocation?.[key], ["used", "limit"])]));
+    function telemetry(value, preciseInteger) {
+      if (value === undefined || value === null) return null;
+      if (preciseInteger) return integer(value);
+      if (typeof value !== "number" || !Number.isFinite(value) || value < 0) throw new Error("invalid support sample");
+      return value;
+    }
+    if (metrics?.host !== undefined && (!metrics.host || typeof metrics.host !== "object" || Array.isArray(metrics.host))) throw new Error("invalid host telemetry");
+    const host = Object.fromEntries([
+      ["load_1m", false], ["load_5m", false], ["load_15m", false],
+      ["memory_total_bytes", true], ["memory_available_bytes", true],
+      ["state_filesystem_total_bytes", true], ["state_filesystem_available_bytes", true],
+    ].map(([key, whole]) => [key, telemetry(metrics?.host?.[key], whole)]));
+    const known = Object.keys(diagnosticLabels);
+    const statuses = new Map();
+    if (!Array.isArray(diagnostics?.checks) || diagnostics.checks.length > 128) {
+      throw new Error("invalid diagnostics response");
+    }
+    for (const check of diagnostics.checks) {
+      if (!check || !known.includes(check.id)) continue;
+      if (statuses.has(check.id)) throw new Error("duplicate known diagnostic");
+      if (!Object.hasOwn(diagnosticStates, check.status)) throw new Error("invalid diagnostic status");
+      statuses.set(check.id, check.status);
+    }
+    return {
+      schema: 1,
+      captured_at_utc: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
+      metrics: {
+        allocation,
+        cells: group(metrics?.cells, ["total", "running", "stopped", "degraded", "starting", "other"]),
+        containers: group(metrics?.containers, ["total", "running", "stopped", "other"]),
+        ports: group(metrics?.ports, ["total", "active"]),
+        uptime_secs: integer(metrics?.uptime_secs),
+        persistence_healthy: boolean(metrics?.persistence_healthy),
+        maintenance_enabled: boolean(metrics?.maintenance_enabled),
+        host,
+      },
+      diagnostics: {
+        reported_ready_for_workloads: boolean(diagnostics.ready_for_workloads),
+        checks: known.map(id => ({ id, status: statuses.get(id) || "unknown" })),
+      },
+      omissions: supportOmissions,
+    };
+  }
+
+  function supportPanel() {
+    const panel = card("Redacted support report",
+      "Prepare a small JSON report containing only allowlisted aggregate metrics and preflight status codes. No logs, credentials, resource identities, addresses or configured paths are saved. Review the report before sharing it.");
+    panel.id = "support-bundle";
+    const prepare = button("Prepare report");
+    prepare.id = "support-prepare";
+    const download = button("Download support JSON");
+    download.id = "support-download";
+    download.disabled = true;
+    const status = el("p", { className: "muted", "aria-live": "polite", id: "support-status" }, "No report prepared.");
+    let report = null;
+    panel.append(el("div", { className: "toolbar" }, prepare, download), status);
+    prepare.addEventListener("click", async () => {
+      if (prepare.disabled) return;
+      prepare.disabled = true;
+      download.disabled = true;
+      report = null;
+      status.textContent = "Reading node metrics and preflight…";
+      try {
+        const metrics = await api("/v1/metrics", { responseLimit: 32768 });
+        const diagnostics = await api("/v1/diagnostics", { responseLimit: 32768 });
+        if (!panel.isConnected) return;
+        const candidate = supportReport(metrics, diagnostics);
+        if (new TextEncoder().encode(JSON.stringify(candidate, null, 2) + "\n").byteLength > 16384) {
+          throw new Error("support report too large");
+        }
+        report = candidate;
+        status.textContent = "Report prepared at " + report.captured_at_utc + ". Review before sharing.";
+        download.disabled = false;
+      } catch (error) {
+        if (panel.isConnected) status.textContent = messageFor(error, "Support report");
+      } finally {
+        prepare.disabled = false;
+      }
+    });
+    download.addEventListener("click", () => {
+      if (!panel.isConnected || !report) return;
+      let url;
+      try {
+        url = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2) + "\n"], { type: "application/json" }));
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = "ironcell-support.json";
+        panel.append(link);
+        try { link.click(); } finally { link.remove(); }
+      } catch (_error) {
+        notify("Download failed. Retry or use the authenticated CLI support-bundle command.", "error");
+      } finally {
+        if (url) setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+    });
+    return panel;
+  }
+
   view("diagnostics", "Diagnostics", "Read node workload readiness and individual preflight checks.", async (container) => {
     const diagnostic = await api("/v1/diagnostics");
     const checks = Array.isArray(diagnostic?.checks) ? diagnostic.checks : [];
@@ -272,7 +449,7 @@
       body.append(...checks.map(diagnosticRow));
       panel.append(wrapper);
     }
-    container.replaceChildren(summary, panel);
+    container.replaceChildren(summary, panel, supportPanel());
   });
 
   view("maintenance", "Maintenance", "Inspect or control the durable node admission freeze.", async (container) => {

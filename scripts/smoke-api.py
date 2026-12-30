@@ -149,6 +149,15 @@ with tempfile.TemporaryDirectory() as tmp:
             assert checks and len({c["id"] for c in checks}) == len(checks)
             assert all(c["status"] in ("pass", "warn", "fail", "unknown") and c["summary"] for c in checks)
             assert tmp not in json.dumps(diagnostics) and viewer not in json.dumps(diagnostics)
+            raw = cli(url, "support-bundle", secret=viewer)
+            assert len(raw.encode()) <= 16384 and tmp not in raw and viewer not in raw and token not in raw
+            report = json.loads(raw)
+            assert set(report) == {"schema", "captured_at_utc", "metrics", "diagnostics", "omissions"}
+            assert report["schema"] == 1 and len(report["diagnostics"]["checks"]) == 16
+            assert set(report["metrics"]) == {"allocation", "cells", "containers", "ports", "uptime_secs",
+                                              "persistence_healthy", "maintenance_enabled", "host"}
+            assert all(set(check) == {"id", "status"} for check in report["diagnostics"]["checks"])
+            assert "401" in cli(url, "support-bundle", secret="invalid", success=False)
             assert "401" in cli(url, "metrics", secret="invalid", success=False)
             assert "401" in cli(url, "diagnostics", secret="invalid", success=False)
             assert "403" in cli(url, "snapshot", "delete", "nonexistent", "snapshot", "--confirm",

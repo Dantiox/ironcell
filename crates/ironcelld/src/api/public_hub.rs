@@ -661,6 +661,48 @@ pub(super) async fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Optional public metadata transport probe. Normal cargo test never
+    /// makes an upstream request; this test is explicitly ignored.
+    #[tokio::test]
+    #[ignore = "explicit anonymous Docker Hub metadata-only network probe"]
+    async fn live_anonymous_public_hub_metadata() {
+        let search = tokio::time::timeout(
+            TIMEOUT,
+            get_json::<HubSearch>("/v2/search/repositories/?query=nginx&page=1&page_size=20"),
+        )
+        .await;
+        let Ok(Ok(search)) = search else {
+            panic!("anonymous public search transport unavailable");
+        };
+        let Some(search) = search_receipt(search, "nginx".into(), 1) else {
+            panic!("anonymous public search response unsupported");
+        };
+        assert!(
+            search
+                .results
+                .iter()
+                .any(|row| row.repository == "library/nginx"),
+            "known public result not observed"
+        );
+        let tag = tokio::time::timeout(
+            TIMEOUT,
+            get_json::<HubTag>("/v2/namespaces/library/repositories/nginx/tags/alpine"),
+        )
+        .await;
+        let Ok(Ok(tag)) = tag else {
+            panic!("anonymous public tag transport unavailable");
+        };
+        let Some(tag) = resolve_receipt(tag, "library/nginx".into(), "alpine".into()) else {
+            panic!("public registry did not report a unique supported active amd64 child");
+        };
+        assert!(valid_digest(&tag.manifest_digest));
+        assert_eq!(
+            tag.image_reference,
+            format!("docker.io/library/nginx@{}", tag.manifest_digest)
+        );
+        assert_eq!(tag.verification, "registry_reported_unverified");
+    }
+
     #[test]
     fn search_is_bounded_and_normalized_without_provider_links() {
         assert_eq!(normalize_query("  Next  CLOUD "), Some("next cloud".into()));

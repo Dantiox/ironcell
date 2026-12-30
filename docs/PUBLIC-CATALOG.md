@@ -117,3 +117,20 @@ running receipt is not an application health or network availability test.
 The local API/core tests prove the fixed request and denial behavior;
 real KVM validation of an exact public install must still pass on the
 target guest/runtime build before making any runtime compatibility claim.
+
+## Optional live metadata probe
+
+Normal tests are deterministic and never contact Docker Hub. To explicitly
+verify anonymous DNS, TLS with system trust, bounded HTTP framing and the
+same typed search/child-digest projection against Docker Hub, run this
+ignored test on a development or disposable CI machine:
+
+```sh
+cargo test --locked -p ironcelld live_anonymous_public_hub_metadata -- --ignored
+```
+
+It performs only two fixed public metadata GET requests (nginx search and
+the nginx:alpine tag); it starts no daemon, sends no account credentials,
+downloads no image layers, and deploys nothing. A provider outage, schema
+change or rate limit can make the opt-in test fail; it is deliberately not
+part of ordinary CI or installed-node readiness.

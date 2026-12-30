@@ -42,7 +42,7 @@ jobs:
           # GitHub's Ubuntu runners can restrict unprivileged user namespaces.
           # Keep the actual daemon/firewall smoke test in a disposable netns.
           sudo apt-get update -qq
-          sudo apt-get install -y nftables iproute2
+          sudo apt-get install -y nftables iproute2 openssl
           sudo unshare -n env IRONCELL_OUTER_NETNS="$(readlink /proc/self/ns/net)" python3 scripts/smoke-api.py
       - name: Prepare Cloud Hypervisor and Fedora guest
         run: |

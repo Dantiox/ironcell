@@ -33,6 +33,7 @@
 - [docs/MAINTENANCE.md](docs/MAINTENANCE.md) — admission freeze and deferred recovery.
 - [docs/SNAPSHOTS.md](docs/SNAPSHOTS.md) — offline same-cell disk snapshots.
 - [docs/AUDIT.md](docs/AUDIT.md) — bounded local audit retention and privacy.
+- [docs/MTLS.md](docs/MTLS.md) — optional management client-certificate authentication.
 
 ## Quick Start (after installing the ISO)
 

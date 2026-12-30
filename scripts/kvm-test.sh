@@ -494,9 +494,13 @@ echo "Named volume exact bytes retained after workload recreation and cell resta
 # Mandatory privilege regression, deliberately outside all 13 timing
 # windows. Use the same already-reviewed pinned BusyBox image, no new app
 # template or privileged/host setting. A successful HTTP response is emitted
-# only after actual in-workload /proc/self/status and UID checks pass.
+# only after actual in-workload /proc/self/status, UID and cgroup v2
+# pids.max checks pass. No fork bomb, process-count stress or configuration
+# mutation is used; both existing workloads must observe exactly 512.
 cap_awk=$(<scripts/kvm-capability-status.awk)
-cap_script='test "$(id -u)" = "$1"; awk -v expected="$2" "$3" /proc/self/status; mkdir -p /tmp/ironcell-cap-test; printf "ironcell-capability-profile-verified\n" >/tmp/ironcell-cap-test/index.html; exec /bin/busybox httpd -f -p "$4" -h /tmp/ironcell-cap-test'
+cap_script=$(<scripts/kvm-pids-limit-check.sh)
+cap_script+=$'\n'
+cap_script+='test "$(id -u)" = "$1"; awk -v expected="$2" "$3" /proc/self/status; check_pids_limit /proc/self/cgroup /sys/fs/cgroup; mkdir -p /tmp/ironcell-cap-test; printf "ironcell-capability-profile-verified\n" >/tmp/ironcell-cap-test/index.html; exec /bin/busybox httpd -f -p "$4" -h /tmp/ironcell-cap-test'
 cap_probe() {
   local host_port=$1
   ip netns exec client curl --noproxy '*' --retry 5 --retry-connrefused --max-time 10 \
@@ -535,7 +539,7 @@ if nft list chain inet ironcell prerouting | grep -Eq 'dport (18100|18101) '; th
   echo "Capability fixture left a stale DNAT rule" >&2
   exit 1
 fi
-echo "Guest zero-cap non-root high-port and explicit NET_BIND_SERVICE low-port profiles verified with NoNewPrivs and real HTTP"
+echo "Guest zero-cap non-root high-port and explicit NET_BIND_SERVICE low-port profiles verified with NoNewPrivs, pids.max=512 and real HTTP"
 
 if [[ -n "$benchmark_log" ]]; then
   python3 -B scripts/kvm-benchmark.py write --acceptance-passed \

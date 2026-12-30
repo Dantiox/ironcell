@@ -32,6 +32,7 @@ pub struct SnapshotMetadata {
     pub created_at: DateTime<Utc>,
     pub disk_bytes: u64,
     pub sha256: String,
+    pub cell_config_sha256: String,
     pub workloads: Vec<SnapshotWorkload>,
 }
 

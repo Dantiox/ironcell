@@ -520,6 +520,7 @@ fn minimize(mut event: AuditEvent) -> AuditEvent {
                 | "insufficient role"
                 | "missing or invalid bearer token"
                 | "previous token invalidated"
+                | "maintenance admission freeze"
                 | "details omitted"
         )
     }) {
@@ -539,6 +540,7 @@ fn route_template(path: &str) -> &'static str {
         parts.next(),
     ) {
         (Some(""), Some("v1"), Some("status"), None, None, None) => "/v1/status",
+        (Some(""), Some("v1"), Some("maintenance"), None, None, None) => "/v1/maintenance",
         (Some(""), Some("v1"), Some("health"), None, None, None) => "/v1/health",
         (Some(""), Some("v1"), Some("audit"), None, None, None) => "/v1/audit",
         (Some(""), Some("v1"), Some("ports"), None, None, None) => "/v1/ports",
@@ -549,6 +551,16 @@ fn route_template(path: &str) -> &'static str {
         }
         (Some(""), Some("v1"), Some("cells"), Some(_), Some("stop"), None) => {
             "/v1/cells/{name}/stop"
+        }
+        (Some(""), Some("v1"), Some("cells"), Some(_), Some("snapshots"), None) => {
+            "/v1/cells/{name}/snapshots"
+        }
+        (Some(""), Some("v1"), Some("cells"), Some(_), Some("snapshots"), Some(_)) => {
+            match (parts.next(), parts.next()) {
+                (None, None) => "/v1/cells/{name}/snapshots/{snapshot}",
+                (Some("restore"), None) => "/v1/cells/{name}/snapshots/{snapshot}/restore",
+                _ => "/unknown",
+            }
         }
         (Some(""), Some("v1"), Some("containers"), None, None, None) => "/v1/containers",
         (Some(""), Some("v1"), Some("containers"), Some("batch"), None, None) => {

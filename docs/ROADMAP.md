@@ -107,6 +107,9 @@ These are release blockers. Prioritize a correct single node over multi-node or 
 - IC-04: Finite node-wide hard logical allocations for cell count, vCPU, memory and disk; reservations include stopped and failed cells, and existing cells are not double counted. Concurrent admission and lowered-cap denial tested. Host headroom, physical storage quotas, cgroups and per-project limits remain open; see [capacity](CAPACITY.md).
 - IC-11: Persistent admission freeze, read-only viewer status, admin-only enable/disable, manual stop while frozen, retained desired state and explicit deferred recovery. Linux file persistence, restart simulation, racing admission and real API/CLI role checks passed. Coordinated drain, break-glass and installed-node recovery remain open; see [maintenance](MAINTENANCE.md).
 
+- IC-10: Admin-only offline same-cell snapshots with sparse copy, SHA-256, atomic restore and retained previous disk; guards reject active workloads, changed identities, symlinks, interrupted recovery and corrupt copies. Full KVM PostgreSQL restore acceptance is scripted and pending; off-node encrypted backups and retention remain open. See [snapshots](SNAPSHOTS.md).
+- IC-12: Bounded durable local JSONL audit rotation (default 40 MiB), nofollow/ownership validation, fsync, minimized details and URL templates. Remote protected log collection, metrics and job history remain open; see [audit](AUDIT.md).
+
 **Alpha exit:** IC-00–06 accepted on a clean host. Document exact supported hardware, risk model and remaining limitations. The existing alpha may remain available as experimental; do not describe it as production-safe.
 
 ## Phase 1 — hardened single-node beta (P1; depends on Phase 0)

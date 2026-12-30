@@ -34,7 +34,7 @@ Use a GET (omit the body and content-type) to inspect, or change the boolean to 
 ## While enabled
 
 - Create/start cell, deploy container or batch (including reapplication of an existing deployment) is rejected with HTTP 503 before workload effects. New mutating routes are frozen unless explicitly reviewed.
-- Existing workloads and publications are not automatically stopped or withdrawn on entry. Read-only inspection, authorized stop operations, Admin deletion and credential management remain available. No role is allowed to bypass the admission freeze. Normal role permissions still apply.
+- Existing workloads and publications are not automatically stopped or withdrawn on entry. Read-only inspection, authorized stop operations, Admin deletion, offline snapshots/restores and credential management remain available. No role is allowed to bypass the admission freeze. Normal role permissions still apply.
 - In-flight mutations finish before the freeze can commit; a queued mutation rechecks the flag after acquiring the mutation lock.
 - For a stopped cell whose VMM runtime resources are verified absent, stopping a deferred container can clear that container's startup intent without booting the cell. Explicit stops and deletes update desired state as usual. A stopped cell retains individual workload intents for a future deliberate cell start.
 

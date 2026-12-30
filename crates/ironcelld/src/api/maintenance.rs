@@ -137,6 +137,8 @@ pub(super) fn allows_while_frozen(method: &Method, matched_path: &str) -> bool {
                     | "/v1/auth/rotate"
                     | "/v1/auth/credentials"
                     | "/v1/cells/{name}/stop"
+                    | "/v1/cells/{name}/snapshots/{snapshot}"
+                    | "/v1/cells/{name}/snapshots/{snapshot}/restore"
                     | "/v1/containers/{name}/stop"
             )
             | (
@@ -603,7 +605,10 @@ mod tests {
         assert!(stored.desired_containers.contains(&container));
         assert!(!MaintenanceStore::load(&state.cfg).unwrap().enabled());
         let audit = std::fs::read_to_string(&state.cfg.audit_log_path).unwrap();
-        assert!(audit.contains("existing cell disk missing"));
+        assert!(!audit.contains("existing cell disk missing"));
+        assert!(audit.lines().filter_map(|line| serde_json::from_str::<AuditEvent>(line).ok())
+            .any(|event| event.action == "cell.restore" &&
+                event.outcome == AuditOutcome::Failure && event.detail.as_deref() == Some("details omitted")));
     }
 
     #[tokio::test]

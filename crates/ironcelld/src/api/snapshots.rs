@@ -1061,6 +1061,7 @@ mod tests {
             tls_fingerprint: Arc::new(None),
             token_hash: Arc::new(RwLock::new(hash_token("admin-test"))),
             credentials: Arc::new(RwLock::new(CredentialStore::default())),
+            maintenance: Default::default(),
             store: Arc::new(RwLock::new(store)),
             rate_limiter: Arc::new(RwLock::new(HashMap::new())),
             mutation_lock: Arc::new(Mutex::new(())),

@@ -31,6 +31,8 @@
 - [docs/MANAGEMENT-CLI.md](docs/MANAGEMENT-CLI.md) — scoped credentials, maintenance, and offline snapshot commands.
 - [docs/CAPACITY.md](docs/CAPACITY.md) — node allocation budgets.
 - [docs/MAINTENANCE.md](docs/MAINTENANCE.md) — admission freeze and deferred recovery.
+- [docs/SNAPSHOTS.md](docs/SNAPSHOTS.md) — offline same-cell disk snapshots.
+- [docs/AUDIT.md](docs/AUDIT.md) — bounded local audit retention and privacy.
 
 ## Quick Start (after installing the ISO)
 

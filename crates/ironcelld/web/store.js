@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Static local catalog. No registry calls, external assets, arbitrary image,
-// command, secret, device or arbitrary volume input. The node remains authoritative.
+// Curated local templates and separate public Docker Hub metadata discovery.
+// No direct browser registry calls, external assets, automatic pull or deploy.
 (() => {
     "use strict";
     const IC = window.IC;
@@ -480,7 +480,277 @@
         return form;
     }
 
-    view("store", "Магазин приложений", "Подборка простых приложений для домашней лаборатории с проверкой и явным развёртыванием.", async container => {
+    // Only the node's fixed Docker Hub metadata routes are used here.
+    // The browser never follows provider links or contacts registries itself.
+    const poolPath = "/v1/catalog/public";
+    const canonicalQuery = value => typeof value === "string" && !/[^A-Za-z0-9._/ -]/.test(value) ?
+        value.replace(/^ +| +$/g, "").replace(/ +/g, " ").toLowerCase() : "";
+    const publicQuery = value => typeof value === "string" && /^[a-z0-9][a-z0-9._/ -]{0,62}[a-z0-9]$/.test(value);
+    const repoSegment = value => typeof value === "string" && !/[\r\n]/.test(value) && /^[a-z0-9]+(?:[._-][a-z0-9]+)*$/.test(value);
+    function publicRepository(value) {
+        if (typeof value !== "string" || value.length > 193) return false;
+        const parts = value.split("/");
+        return parts.length === 2 && parts[0].length <= 64 && parts[1].length <= 128 && parts.every(repoSegment);
+    }
+    const publicTag = value => typeof value === "string" && !/[\r\n]/.test(value) && /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/.test(value);
+    const exactKeys = (value, names) => record(value) && Object.keys(value).length === names.length && names.every(key => Object.hasOwn(value, key));
+    const timestamp = value => typeof value === "string" && value.length <= 40 && !/[\r\n]/.test(value) &&
+        /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|\+00:00)$/.test(value) && Number.isFinite(Date.parse(value));
+    function checkedSearch(payload, query, page) {
+        if (!exactKeys(payload, ["registry", "source", "query", "page", "has_more", "results", "observed_at"]) ||
+            payload.registry !== "docker.io" || payload.source !== "docker_hub_search" || payload.query !== query ||
+            payload.page !== page || typeof payload.has_more !== "boolean" || !timestamp(payload.observed_at) ||
+            !Array.isArray(payload.results) || payload.results.length > 20) return null;
+        const seen = new Set();
+        for (const result of payload.results) {
+            if (!exactKeys(result, ["repository", "description", "official", "stars", "pulls"]) ||
+                !publicRepository(result.repository) || seen.has(result.repository) ||
+                typeof result.description !== "string" || [...result.description].length > 256 ||
+                typeof result.official !== "boolean" || !whole(result.stars, 0, Number.MAX_SAFE_INTEGER) ||
+                !whole(result.pulls, 0, Number.MAX_SAFE_INTEGER)) return null;
+            seen.add(result.repository);
+        }
+        // Never render upstream descriptions: even bounded text can include
+        // links, instructions, or markup unrelated to the operator's query.
+        return payload.results.map(item => ({ repository: item.repository, official: item.official,
+            stars: item.stars, pulls: item.pulls }));
+    }
+    function checkedResolution(payload, repository, tag) {
+        if (!exactKeys(payload, ["registry", "source", "repository", "tag", "platform", "manifest_digest",
+                "image_reference", "verification", "observed_at"]) ||
+            payload.registry !== "docker.io" || payload.source !== "docker_hub_tag_metadata" ||
+            payload.repository !== repository || payload.tag !== tag || payload.platform !== "linux/amd64" ||
+            payload.verification !== "registry_reported_unverified" || !timestamp(payload.observed_at) ||
+            typeof payload.manifest_digest !== "string" || payload.manifest_digest.length !== 71 || !/^sha256:[0-9a-f]{64}$/.test(payload.manifest_digest)) return null;
+        const expected = "docker.io/" + repository + "@" + payload.manifest_digest;
+        return payload.image_reference === expected ? expected : null;
+    }
+    function discoveryError(error, resolving) {
+        if (error?.status === 401) return ["denied", "Требуется заново авторизоваться."];
+        if (error?.status === 403) return ["denied", "Недостаточно прав для поиска публичных образов."];
+        if (error?.status === 404) return ["unsupported", resolving ?
+            "Тег не найден или эта версия IronCell не поддерживает проверку тега." :
+            "Эта версия IronCell не поддерживает публичный поиск."];
+        if ([405, 501].includes(error?.status)) return ["unsupported", "Эта версия IronCell не поддерживает публичный поиск образов."];
+        if (error?.status === 429) return ["rate-limited", "Слишком много запросов. Повторите позже вручную."];
+        if ([400, 413, 422].includes(error?.status)) return ["invalid", "Узел отклонил параметры. Проверьте поисковый запрос, репозиторий и тег."];
+        if ([502, 503, 504].includes(error?.status)) return ["unavailable", resolving ?
+            "Docker Hub недоступен либо не подтверждён единственный образ linux/amd64 для этого тега." :
+            "Публичный поиск Docker Hub сейчас недоступен."];
+        return ["unavailable", "Не удалось получить подтверждённый ответ сервера. Повторите запрос вручную."];
+    }
+
+    function publicDiscoveryPanel() {
+        const scopeCurrent = IC.captureScope();
+        const query = el("input", { id: "public-oci-query", type: "search", maxlength: "64",
+            placeholder: "nginx", autocomplete: "off", spellcheck: "false" });
+        const search = el("button", { id: "public-oci-search", className: "btn primary", type: "submit", disabled: true }, "Найти");
+        const previous = el("button", { id: "public-oci-prev", className: "btn", type: "button", disabled: true }, "Предыдущая");
+        const next = el("button", { id: "public-oci-next", className: "btn", type: "button", disabled: true }, "Следующая");
+        const searchStatus = el("p", { id: "public-oci-search-status", role: "status", "aria-live": "polite",
+            "data-state": "idle", className: "muted" }, "Введите запрос; поиск не запускается автоматически.");
+        const results = el("div", { id: "public-oci-results", className: "stack" });
+        const cancel = el("button", { id: "public-oci-cancel", className: "btn", type: "button", disabled: true }, "Отменить ожидание");
+        const searchForm = el("form", { id: "public-oci-search-form", className: "stack", autocomplete: "off" },
+            field("Поиск по публичному Docker Hub", query, "2–64 латинских символа, цифры, пробелы или ._-/; не вводите токены и пароли."),
+            el("div", { className: "toolbar" }, search, previous, next, cancel),
+            searchStatus, results);
+        const repository = el("input", { id: "public-oci-repository", type: "text", readonly: true, autocomplete: "off" });
+        const tag = el("input", { id: "public-oci-tag", type: "text", maxlength: "128", placeholder: "например, stable-alpine",
+            autocomplete: "off", spellcheck: "false", disabled: true });
+        const resolve = el("button", { id: "public-oci-resolve", className: "btn primary", type: "submit", disabled: true },
+            "Проверить тег linux/amd64");
+        const resolveStatus = el("p", { id: "public-oci-resolve-status", role: "status", "aria-live": "polite",
+            "data-state": "idle", className: "muted" }, "Выберите репозиторий из результатов поиска.");
+        const reference = el("input", { id: "public-oci-reference", type: "text", readonly: true, autocomplete: "off", disabled: true });
+        const copy = el("button", { id: "public-oci-copy", type: "button", className: "btn", disabled: true }, "Копировать точную ссылку");
+        const copyStatus = el("p", { id: "public-oci-copy-status", role: "status", "aria-live": "polite", className: "muted" });
+        const resolveForm = el("form", { id: "public-oci-resolve-form", className: "stack", autocomplete: "off" },
+            el("div", { className: "form-grid" }, field("Выбранный репозиторий", repository), field("Тег (обязателен)", tag)),
+            el("div", { className: "toolbar" }, resolve), resolveStatus,
+            field("Точная ссылка OCI по digest", reference, "Ссылка не является разрешением на запуск; сначала отдельно проверьте образ и требования к изоляции и полномочиям."),
+            el("div", { className: "toolbar" }, copy), copyStatus);
+        const panel = el("section", { id: "public-oci-panel", className: "card stack" },
+            el("h2", {}, "Публичные образы Docker Hub"),
+            el("p", { className: "muted" }, "Отдельный поиск публичных репозиториев Docker Hub (docker.io), не всех OCI-реестров. По явному запросу узел обращается к Docker Hub за метаданными. Не вводите приватные данные."),
+            el("p", { className: "error" }, "Непроверенные публичные образы. Метка Docker Official Image, число скачиваний и digest из метаданных не доказывают безопасность, подпись, уязвимости, совместимость или непривилегированный запуск. Здесь нет загрузки образа, установки приложения или изменения контейнеров."),
+            searchForm, resolveForm);
+        let generation = 0, busy = null, selected = null, pageInfo = null, pinned = null, resultButtons = [];
+        const live = () => scopeCurrent() && panel.isConnected;
+        function setStatus(element, state, message) {
+            element.setAttribute("data-state", state);
+            element.textContent = message;
+        }
+        function clearReference() {
+            pinned = null;
+            reference.value = "";
+            copyStatus.textContent = "";
+        }
+        function resetSelection() {
+            selected = null;
+            repository.value = "";
+            tag.value = "";
+            clearReference();
+            setStatus(resolveStatus, "idle", "Выберите репозиторий из результатов поиска.");
+        }
+        function syncControls() {
+            const validQuery = publicQuery(canonicalQuery(query.value));
+            search.disabled = Boolean(busy) || !validQuery;
+            previous.disabled = Boolean(busy) || !pageInfo || pageInfo.page <= 1;
+            next.disabled = Boolean(busy) || !pageInfo || pageInfo.page >= 5 || !pageInfo.hasMore;
+            cancel.disabled = !busy;
+            for (const button of resultButtons) button.disabled = Boolean(busy);
+            tag.disabled = !selected;
+            resolve.disabled = Boolean(busy) || !selected || !publicTag(tag.value);
+            reference.disabled = pinned === null;
+            copy.disabled = Boolean(busy) || pinned === null;
+            panel.setAttribute("aria-busy", String(Boolean(busy)));
+        }
+        function queryChanged() {
+            generation++;
+            pageInfo = null;
+            resultButtons = [];
+            results.replaceChildren();
+            resetSelection();
+            setStatus(searchStatus, "idle", "Введите допустимый запрос и нажмите «Найти».");
+            syncControls();
+        }
+        query.addEventListener("input", queryChanged);
+        tag.addEventListener("input", () => {
+            generation++;
+            clearReference();
+            setStatus(resolveStatus, "idle", "Тег изменён. Нажмите «Проверить тег linux/amd64».");
+            syncControls();
+        });
+        function choose(repo) {
+            if (!live() || busy || !pageInfo || pageInfo.query !== canonicalQuery(query.value)) return;
+            generation++;
+            resetSelection();
+            selected = repo;
+            repository.value = repo;
+            setStatus(resolveStatus, "idle", "Репозиторий выбран. Введите точный тег и отдельно запросите метаданные.");
+            syncControls();
+        }
+        function renderResults(items) {
+            resultButtons = [];
+            if (!items.length) {
+                results.replaceChildren(el("p", { className: "muted" }, "Поиск не вернул репозиториев на этой странице."));
+                return;
+            }
+            const rows = items.map(item => {
+                const select = el("button", { className: "btn", type: "button", "data-public-repository": item.repository }, "Выбрать");
+                select.addEventListener("click", () => choose(item.repository));
+                resultButtons.push(select);
+                return el("tr", {},
+                    el("td", {}, el("code", {}, "docker.io/" + item.repository),
+                        el("p", { className: "muted" }, "Непроверенный публичный образ")),
+                    el("td", {}, item.official ? "Метка Official Image от Docker Hub" : "Нет метки Official Image"),
+                    el("td", {}, String(item.stars)),
+                    el("td", {}, String(item.pulls)), el("td", {}, select));
+            });
+            results.replaceChildren(el("div", { className: "table-wrap" }, el("table", {},
+                el("thead", {}, el("tr", {}, ...["Репозиторий", "Метка реестра", "Звёзды", "Скачивания", ""].map(title =>
+                    el("th", { scope: "col" }, title)))),
+                el("tbody", {}, ...rows))));
+        }
+        async function runSearch(page) {
+            const term = canonicalQuery(query.value);
+            if (!live() || busy || !publicQuery(term) || !whole(page, 1, 5)) return;
+            const captured = ++generation;
+            busy = "search";
+            pageInfo = null;
+            resetSelection();
+            resultButtons = [];
+            results.replaceChildren();
+            setStatus(searchStatus, "loading", "Запрашиваем публичные метаданные Docker Hub…");
+            syncControls();
+            try {
+                const payload = await api(poolPath + "/search?q=" + encodeURIComponent(term) + "&page=" + page,
+                    { method: "GET", responseLimit: 65536 });
+                if (!live() || captured !== generation || canonicalQuery(query.value) !== term) return;
+                const items = checkedSearch(payload, term, page);
+                if (items === null) {
+                    setStatus(searchStatus, "invalid-response", "Не удалось подтвердить формат ответа публичного поиска.");
+                    return;
+                }
+                pageInfo = { query: term, page, hasMore: payload.has_more };
+                renderResults(items);
+                setStatus(searchStatus, "ready", "Страница " + page + " из доступных не более 5. Результатов: " + items.length +
+                    ". Метаданные получены " + payload.observed_at + ".");
+            } catch (error) {
+                if (live() && captured === generation && error?.name !== "AbortError")
+                    setStatus(searchStatus, ...discoveryError(error, false));
+            } finally {
+                busy = null;
+                if (live()) syncControls();
+            }
+        }
+        async function runResolve() {
+            const repo = selected, requestedTag = tag.value;
+            if (!live() || busy || !pageInfo || pageInfo.query !== canonicalQuery(query.value) || !publicRepository(repo) || !publicTag(requestedTag)) return;
+            const captured = ++generation;
+            busy = "resolve";
+            clearReference();
+            setStatus(resolveStatus, "loading", "Запрашиваем digest тега для linux/amd64…");
+            syncControls();
+            try {
+                const payload = await api(poolPath + "/resolve?repository=" + encodeURIComponent(repo) +
+                    "&tag=" + encodeURIComponent(requestedTag), { method: "GET", responseLimit: 8192 });
+                if (!live() || captured !== generation || !pageInfo || pageInfo.query !== canonicalQuery(query.value) || selected !== repo || tag.value !== requestedTag) return;
+                const checked = checkedResolution(payload, repo, requestedTag);
+                if (checked === null) {
+                    setStatus(resolveStatus, "invalid-response", "Не удалось подтвердить формат ответа или точную ссылку образа.");
+                    return;
+                }
+                pinned = { repo, tag: requestedTag, image: checked };
+                reference.value = checked;
+                setStatus(resolveStatus, "ready", "Docker Hub сообщил digest для linux/amd64 (" + requestedTag + ") на " +
+                    payload.observed_at + ". Это непроверенный публичный образ; подписи, OCI-байты и права запуска не проверялись.");
+            } catch (error) {
+                if (live() && captured === generation && error?.name !== "AbortError")
+                    setStatus(resolveStatus, ...discoveryError(error, true));
+            } finally {
+                busy = null;
+                if (live()) syncControls();
+            }
+        }
+        searchForm.addEventListener("submit", async event => { event.preventDefault(); await runSearch(1); });
+        resolveForm.addEventListener("submit", async event => { event.preventDefault(); await runResolve(); });
+        previous.addEventListener("click", async () => {
+            if (pageInfo && pageInfo.query === canonicalQuery(query.value) && pageInfo.page > 1) await runSearch(pageInfo.page - 1);
+        });
+        next.addEventListener("click", async () => {
+            if (pageInfo && pageInfo.query === canonicalQuery(query.value) && pageInfo.page < 5 && pageInfo.hasMore) await runSearch(pageInfo.page + 1);
+        });
+        cancel.addEventListener("click", () => {
+            if (!live() || !busy) return;
+            generation++;
+            clearReference();
+            setStatus(busy === "search" ? searchStatus : resolveStatus, "cancelled",
+                "Ожидание отменено; ответ будет отброшен. Запрос мог уже уйти. Дождитесь его завершения перед новым запросом.");
+            // Do not start overlapping requests while the old one drains.
+            syncControls();
+        });
+        copy.addEventListener("click", async () => {
+            const snapshot = pinned;
+            if (!live() || busy || !snapshot || !pageInfo || pageInfo.query !== canonicalQuery(query.value) || snapshot.repo !== selected || snapshot.tag !== tag.value) return;
+            const captured = generation;
+            try {
+                if (typeof navigator.clipboard?.writeText !== "function") throw new Error("clipboard unavailable");
+                await navigator.clipboard.writeText(snapshot.image);
+                if (live() && generation === captured && pinned === snapshot) copyStatus.textContent = "Точная ссылка скопирована; ничего не запущено.";
+            } catch (_) {
+                if (!live() || generation !== captured || pinned !== snapshot) return;
+                reference.focus();
+                reference.select();
+                copyStatus.textContent = "Буфер обмена недоступен. Скопируйте выделенную ссылку вручную.";
+            }
+        });
+        syncControls();
+        return panel;
+    }
+
+    view("store", "Магазин приложений", "Публичный поиск метаданных Docker Hub и отдельный каталог подготовленных шаблонов.", async container => {
         const list = el("div", { id: "store-catalog", className: "store-catalog" });
         const panel = el("section", { id: "store-config", className: "card stack" },
             el("h2", {}, "Настройка приложения"),
@@ -518,7 +788,7 @@
                 el("p", { className: "muted" }, template.cpu + " vCPU · " + template.memory + " МиБ · TCP " + template.port),
                 select));
         }
-        container.append(el("section", { className: "card stack" },
+        container.append(publicDiscoveryPanel(), el("section", { className: "card stack" },
             el("h2", {}, "Локальный каталог шаблонов"),
             el("p", {}, "Шаблоны со стандартными образами и параметрами из документации проектов. IronCell не проверяет их подписи, происхождение и уязвимости; теги могут измениться. Совместимость с конкретной версией гостя не гарантируется: эти образы не проверены на вашем узле."),
             el("p", { id: "store-persistence-notice", className: "muted" },

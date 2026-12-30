@@ -645,6 +645,8 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     exercise_named_volume_panel(cdp, navigate, click, mark, writes_since, wait_http)
     exercise_store(viewer=False)
     exercise_kuma_store(viewer=False)
+    from web_public_oci_browser_smoke import exercise_public_oci
+    exercise_public_oci(cdp, navigate, click, mark, writes_since, wait_http)
     exercise_stacks(viewer=False)
     exercise_host_update(viewer=False)
 

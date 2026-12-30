@@ -17,6 +17,8 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
         addEventListener(event, callback) { this.handlers[event] = callback; }
         setAttribute(name, value) { this.attrs[name] = value; }
         removeAttribute(name) { delete this.attrs[name]; }
+        focus() {}
+        select() { this.selected = true; }
         get valueAsNumber() { return this.value === "" ? NaN : Number(this.value); }
     }
     const nodes = element => [element, ...element.children.flatMap(item => item instanceof Element ? nodes(item) : [])];
@@ -42,8 +44,8 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
             registered_cell:await expected(body.name),registered_state:"running",pending_cell:null,failure_status:null,
         }]};
     }
-    async function fixture(planReply = plan, applyReply = success) {
-        const calls = [], confirms = [], views = new Map(), confirmationText = [];
+    async function fixture(planReply = plan, applyReply = success, publicReply = null) {
+        const calls = [], confirms = [], views = new Map(), confirmationText = [], clipboardWrites = [];
         let scope = 0;
         const IC = {
             el:(tag,attrs,...children)=>new Element(tag,attrs,children),
@@ -56,10 +58,12 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
                 if(path === "/v1/containers/apply") return applyReply(opts.body.containers[0]);
                 if(path === "/v1/catalog/uptime-kuma/plan") return planReply(opts.body);
                 if(path === "/v1/catalog/uptime-kuma/apply") return applyReply(opts.body);
+                if(path.startsWith("/v1/catalog/public/") && publicReply) return publicReply(path,opts);
                 throw Error("unexpected request");
             },
         };
-        new Function("window","globalThis","TextEncoder",source)({IC},{crypto:cryptoProvider},Encoder);
+        new Function("window","globalThis","TextEncoder","navigator",source)({IC},{crypto:cryptoProvider},Encoder,
+            {clipboard:{writeText:async value=>clipboardWrites.push(value)}});
         const host = new Element("div",{},[]);
         await views.get("store")(host);
         const byId = id => nodes(host).find(n=>n.attrs.id===id);
@@ -68,7 +72,7 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
         function change(id,value) { const field=byId(id); field.value=String(value); field.handlers.input(); }
         async function review() { await byId("store-deploy-form").handlers.submit({preventDefault(){}}); }
         async function deploy() { await byAction("deploy-template").handlers.click(); }
-        return {host,calls,confirms,confirmationText,byId,byAction,select,change,review,deploy,invalidateScope:()=>scope++,state:()=>byId("store-deploy-form").dataset.state};
+        return {host,calls,confirms,confirmationText,clipboardWrites,byId,byAction,select,change,review,deploy,invalidateScope:()=>scope++,state:()=>byId("store-deploy-form").dataset.state};
     }
 
     // Preserve all six fixed template inputs, including unpublished defaults
@@ -223,6 +227,139 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
     f.invalidateScope();await release();await pending;
     assert.equal(f.state(),"checking");assert.ok(f.byAction("deploy-template").disabled);
     assert.deepEqual(f.calls.map(c=>c.path),[kumaPlan]);
+
+    // Public discovery is a separate, bounded, explicitly read-only flow.
+    const searchPath="/v1/catalog/public/search", resolvePath="/v1/catalog/public/resolve";
+    const time="2026-12-30T12:00:00Z", repo="library/nginx", tag="Stable-Alpine";
+    const image="docker.io/"+repo+"@sha256:"+D;
+    const searchReply=(page=1,query="nginx alpine")=>({registry:"docker.io",source:"docker_hub_search",
+        query,page,has_more:page<5,observed_at:time,results:[{repository:repo,description:"PRIVATE_RAW <b> https://evil.invalid",official:true,stars:5,pulls:100}]});
+    const resolveReply=()=>({registry:"docker.io",source:"docker_hub_tag_metadata",repository:repo,tag,
+        platform:"linux/amd64",manifest_digest:"sha256:"+D,image_reference:image,
+        verification:"registry_reported_unverified",observed_at:time});
+    const currentState=(f,id)=>f.byId(id).attrs["data-state"];
+    const searchUi=async f=>f.byId("public-oci-search-form").handlers.submit({preventDefault(){}});
+    const resolveUi=async f=>f.byId("public-oci-resolve-form").handlers.submit({preventDefault(){}});
+    const choose=f=>nodes(f.host).find(n=>n.attrs["data-public-repository"]===repo).handlers.click();
+    let resolvePayload=resolveReply();
+    let searchPayload=null;
+    const discovery=async(path,opts)=>{
+        assert.equal(opts.method,"GET");
+        assert.ok(!Object.hasOwn(opts,"body"));
+        if(path.startsWith(searchPath+"?")) {
+            assert.equal(opts.responseLimit,65536);
+            if(searchPayload instanceof Error) throw searchPayload;
+            return searchPayload || searchReply(Number(path.slice(path.lastIndexOf("=")+1)));
+        }
+        assert.equal(path,resolvePath+"?repository=library%2Fnginx&tag=Stable-Alpine");
+        assert.equal(opts.responseLimit,8192);
+        if(resolvePayload instanceof Error) throw resolvePayload;
+        return resolvePayload;
+    };
+    f=await fixture(plan,success,discovery);
+    assert.equal(f.calls.length,0);
+    for(const invalid of ["x"," https://evil.invalid ","-nginx","nginx!","nginx\n","nginx-"]) {
+        f.change("public-oci-query",invalid);
+        assert.ok(f.byId("public-oci-search").disabled);
+        await searchUi(f);
+    }
+    assert.equal(f.calls.length,0);
+    f.change("public-oci-query","  NGINX   Alpine  ");
+    assert.ok(!f.byId("public-oci-search").disabled);
+    await searchUi(f);
+    assert.equal(f.calls[0].path,searchPath+"?q=nginx%20alpine&page=1");
+    assert.equal(currentState(f,"public-oci-search-status"),"ready");
+    assert.ok(visible(f.byId("public-oci-results")).includes("Непроверенный публичный образ"));
+    assert.ok(!visible(f.host).includes("PRIVATE_RAW") && !visible(f.host).includes("evil.invalid"));
+    assert.ok(f.byId("public-oci-prev").disabled && !f.byId("public-oci-next").disabled);
+    for(let page=2;page<=5;page++){
+        await f.byId("public-oci-next").handlers.click();
+        assert.equal(f.calls.at(-1).path,searchPath+"?q=nginx%20alpine&page="+page);
+    }
+    assert.ok(f.byId("public-oci-next").disabled);
+    await f.byId("public-oci-next").handlers.click(); assert.equal(f.calls.length,5);
+    await f.byId("public-oci-prev").handlers.click();
+    assert.equal(f.calls.at(-1).path,searchPath+"?q=nginx%20alpine&page=4");
+    choose(f);
+    assert.equal(f.calls.length,6);
+    assert.ok(f.byId("public-oci-resolve").disabled);
+    for(const invalid of ["",":tag","tag/part","tag\n"]){
+        f.change("public-oci-tag",invalid);
+        assert.ok(f.byId("public-oci-resolve").disabled);
+        await resolveUi(f);
+    }
+    assert.equal(f.calls.length,6);
+    f.change("public-oci-tag",tag);
+    await resolveUi(f);
+    assert.equal(f.byId("public-oci-reference").value,image);
+    assert.equal(currentState(f,"public-oci-resolve-status"),"ready");
+    assert.ok(!f.byId("public-oci-copy").disabled);
+    assert.equal(f.clipboardWrites.length,0);
+    await f.byId("public-oci-copy").handlers.click();
+    assert.deepEqual(f.clipboardWrites,[image]);
+    f.change("public-oci-tag","changed");assert.ok(f.byId("public-oci-copy").disabled);
+    assert.equal(f.byId("public-oci-reference").value,"");
+    f.change("public-oci-tag",tag);
+    for(const invalid of [
+        {...resolveReply(),image_reference:"https://evil.invalid"},
+        {...resolveReply(),repository:"other/repo"},
+        {...resolveReply(),tag:"wrong-tag"},
+        {...resolveReply(),platform:"linux/arm64"},
+        {...resolveReply(),manifest_digest:"sha256:"+D+"\n"},
+        {...resolveReply(),verification:"verified"},
+        {...resolveReply(),provider_url:"https://evil.invalid"},
+    ]){
+        resolvePayload=invalid;await resolveUi(f);
+        assert.equal(currentState(f,"public-oci-resolve-status"),"invalid-response");
+        assert.equal(f.byId("public-oci-reference").value,"");
+        assert.ok(f.byId("public-oci-copy").disabled);
+    }
+    for(const [code,state] of [[400,"invalid"],[403,"denied"],[404,"unsupported"],[429,"rate-limited"],
+        [502,"unavailable"],[504,"unavailable"]]){
+        resolvePayload=Object.assign(new Error("RAW_SECRET"),{status:code});
+        await resolveUi(f);assert.equal(currentState(f,"public-oci-resolve-status"),state);
+        assert.ok(!visible(f.host).includes("RAW_SECRET"));
+    }
+    for(const invalid of [
+        {...searchReply(),query:"other"}, {...searchReply(),page:2},
+        {...searchReply(),registry:"evil.invalid"},
+        {...searchReply(),results:[{...searchReply().results[0],repository:"library/nginx\n"}]},
+        {...searchReply(),results:[{...searchReply().results[0],pulls:Infinity}]},
+        {...searchReply(),results:[searchReply().results[0],searchReply().results[0]]},
+        {...searchReply(),url:"https://evil.invalid"},
+    ]){
+        searchPayload=invalid;await searchUi(f);
+        assert.equal(currentState(f,"public-oci-search-status"),"invalid-response");
+        assert.ok(!visible(f.byId("public-oci-results")).includes("docker.io/"));
+    }
+    assert.ok(f.calls.every(c=>c.opts.method==="GET" && c.path.startsWith("/v1/catalog/public/")));
+
+    // Delayed requests canceled or edited cannot restore old data. No
+    // overlapping retries are allowed while the canceled one drains.
+    let finish;
+    f=await fixture(plan,success,()=>new Promise(resolve=>{finish=resolve;}));
+    f.change("public-oci-query","nginx alpine");
+    const pendingSearch=searchUi(f);
+    assert.equal(currentState(f,"public-oci-search-status"),"loading");
+    f.byId("public-oci-cancel").handlers.click();
+    assert.equal(currentState(f,"public-oci-search-status"),"cancelled");
+    assert.ok(f.byId("public-oci-search").disabled);
+    await searchUi(f);assert.equal(f.calls.length,1);
+    finish(searchReply());await pendingSearch;
+    assert.equal(currentState(f,"public-oci-search-status"),"cancelled");
+    assert.ok(!visible(f.byId("public-oci-results")).includes("docker.io/"));
+
+    f=await fixture(plan,success,path=>path.startsWith(searchPath)?searchReply():new Promise(resolve=>{finish=resolve;}));
+    f.change("public-oci-query","nginx alpine");await searchUi(f);choose(f);
+    f.change("public-oci-tag",tag);
+    const pendingResolve=resolveUi(f);
+    assert.equal(currentState(f,"public-oci-resolve-status"),"loading");
+    f.change("public-oci-tag","changed");
+    finish(resolveReply());await pendingResolve;
+    assert.equal(f.byId("public-oci-reference").value,"");assert.ok(f.byId("public-oci-copy").disabled);
+    f.change("public-oci-tag",tag);
+    const late=resolveUi(f);f.invalidateScope();finish(resolveReply());await late;
+    assert.equal(f.byId("public-oci-reference").value,"");assert.ok(f.byId("public-oci-copy").disabled);
 }
 
 // NODE_CLI
@@ -230,5 +367,5 @@ if (require.main === module) {
     const fs=require("node:fs"), path=require("node:path");
     testStore(fs.readFileSync(path.join(__dirname,"../crates/ironcelld/web/store.js"),"utf8"),
         require("node:assert/strict"),require("node:crypto").webcrypto,TextEncoder)
-        .then(()=>console.log("Checked stateless and stateful store UI fixtures passed"),e=>{console.error(e);process.exitCode=1;});
+        .then(()=>console.log("Checked stateless/stateful store and public OCI metadata UI fixtures passed"),e=>{console.error(e);process.exitCode=1;});
 }

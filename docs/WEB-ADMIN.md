@@ -193,6 +193,34 @@ initial user ownership, or a portable import. The held Uptime Kuma
 candidate remains outside the shipping store until its own dedicated KVM
 gate; see [candidate acceptance](STATEFUL-CATALOG-CANDIDATES.md).
 
+### Public Docker Hub discovery
+
+The store's separate **Публичные образы Docker Hub** section is a
+read-only, manually initiated search of public repositories on **docker.io**
+only, not a universal OCI registry browser. The daemon sends normalized
+search text to Docker Hub; do not enter credentials or private queries.
+Results are bounded to twenty repositories per page and five pages,
+with explicit pagination. The browser presents canonical repository
+names and registry-reported metadata, not upstream HTML, descriptions,
+provider links, or application installation recommendations.
+
+Select a result, enter an explicit tag, and request its linux/amd64 digest
+metadata. If confirmed, the browser shows the exact digest reference
+`docker.io/namespace/repository@sha256:…` for explicit copy only.
+The tag and digest are reported by Docker Hub; IronCell does not verify
+OCI manifest bytes, signatures, vulnerabilities, runtime privileges or
+compatibility through this feature. A Docker Official Image marker and
+pull counts are upstream metadata, not an endorsement. Neither searching,
+selecting, resolving nor copying pulls or starts an image; no container
+deployment or generic apply action is available from the explorer.
+
+Invalid inputs, older daemons, unavailable/ambiguous results and request
+throttling are reported without raw provider errors. Editing the input,
+changing selection/view/session or cancelling the wait discards any
+stale result; cancellation does not guarantee that the server's outbound
+metadata request was interrupted. New requests are not sent automatically.
+The curated catalog below remains a separate checked installation flow.
+
 ### Homelab catalog (Магазин приложений)
 
 The bundled local catalog contains a curated set of single-workload OCI

@@ -42,6 +42,7 @@ jobs:
           /usr/bin/tar --version
       - name: Run tests
         run: |
+          python3 scripts/test-login-prompt.py
           python3 scripts/test-guest-assets.py
           python3 scripts/test-release-assets.py
           python3 -B scripts/test-host-build-evidence.py
@@ -196,6 +197,14 @@ jobs:
             /usr/bin/cloud-hypervisor --version
             echo "PASS: QEMU absent, Cloud Hypervisor ready."
           '
+
+      - name: Verify ordinary login prompt inside built image
+        run: |
+          # Run a real Bash login without any installed user's home or credentials.
+          sudo podman run --rm --network=none --pull=never --read-only \
+            --user 65534:65534 --env HOME=/tmp --env TERM=dumb \
+            --entrypoint /bin/bash "${{ env.IMAGE_NAME }}:${{ env.CHANNEL }}" \
+            --login -ic 'test "$EUID" != 0 && [[ "$PS1" == *"\u@\h"* ]]'
 
       - name: Capture and verify observed host image build evidence
         timeout-minutes: 10

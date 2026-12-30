@@ -63,6 +63,30 @@ ISO собран через `bootc-image-builder --type anaconda-iso`:
 
 ## 4. Первый вход и мастер `ironcell-setup` (в духе `archinstall`)
 
+При обычном интерактивном входе в Bash системный профиль IronCell
+использует стандартное приглашение Fedora `[user@hostname directory]$`,
+если Bash всё ещё показывает своё исходное `bash-5.x$`.
+Личные настройки `~/.bash_profile` и `~/.bashrc`, собственный
+`PS1`/`PROMPT_COMMAND`, приглашение root и неинтерактивные сеансы
+не изменяются. Системный fallback находится в
+`/etc/profile.d/90-ironcell-login-prompt.sh`; он применяется при
+следующем обычном входе после обновления образа.
+
+Если в установленной системе по-прежнему видно `bash-5.x$`, проверь
+в текущей оболочке, не запущена ли она без системных startup-файлов:
+
+```bash
+printf 'Bash: %s\n' "${BASH_VERSION:-not-bash}"
+shopt -q login_shell && printf 'login shell\n'
+printf 'PS1: %q\n' "${PS1-}"
+ls -l /etc/profile /etc/profile.d/90-ironcell-login-prompt.sh
+```
+
+Эта настройка не меняет имя узла и не требует редактирования домашних
+каталогов. Если оболочка явно запущена с `--noprofile`, системный
+профиль не будет загружен; обычный повторный вход (или
+`exec bash --login`) загружает его при наличии файла.
+
 После первой загрузки и логина выполни:
 
 ```bash

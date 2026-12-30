@@ -106,6 +106,7 @@ COPY config/ironcell.example.toml /usr/share/doc/ironcell/ironcell.example.toml
 COPY config/stack.example.toml /usr/share/doc/ironcell/stack.example.toml
 COPY docs/ /usr/share/doc/ironcell/
 COPY rootfs/etc/motd /etc/motd
+COPY --chmod=0644 rootfs/etc/profile.d/90-ironcell-login-prompt.sh /etc/profile.d/90-ironcell-login-prompt.sh
 COPY rootfs/etc/sysctl.d/90-ironcell-kvm.conf /etc/sysctl.d/90-ironcell-kvm.conf
 COPY rootfs/etc/modules-load.d/ironcell-kvm.conf /etc/modules-load.d/ironcell-kvm.conf
 

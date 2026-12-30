@@ -146,7 +146,9 @@ sudo ironcellctl snapshot verify /mnt/backup/ironcell/alpha__before-update
 
 The two-file bundle is published under `<destination>/<cell>__<snapshot>`.
 The destination must be an existing absolute, private root-owned directory
-outside the daemon state tree; no symlink component is accepted. The default
+outside the daemon state tree; no symlink component is accepted. Mount topology
+is trusted: do not use a bind mount aliasing an IronCell state descendant or
+change mounts while exporting. The default
 source state directory is `/var/lib/ironcell`; if the daemon uses a different
 local state directory, specify `--state-dir /absolute/path`. Export requires
 effective UID 0 and explicit `--confirm`. Verification needs only the local

@@ -125,9 +125,11 @@ exported even while its original cell is running or after deletion.
 
 **The exported bundle is plaintext and highly sensitive.** Use trusted,
 private local staging storage; encrypt the complete bundle with approved
-backup/encryption tooling **before it leaves trusted storage or is transferred
-off-node**. The CLI does not implement encryption, upload, retention,
-off-node scheduling, remote storage or recovery-key management. Do not select
+backup/encryption tooling, including the explicit local encryption command
+below, **before it leaves trusted storage or is transferred off-node**.
+The export itself never encrypts automatically. The CLI does not implement
+upload, off-node retention/scheduling, remote storage, decryption or
+recovery-key management. Do not select
 an untrusted or network-backed block device as a staging location. The CLI
 rejects unknown/network/FUSE filesystem formats at the source and destination;
 supported Linux staging formats are ext2/3/4, Btrfs, XFS, F2FS, tmpfs and
@@ -195,6 +197,93 @@ state-inventory restoration or disaster-recovery workflow yet. Export
 preparation does not authorize manually inserting a bundle into a daemon's
 private snapshot tree; existing same-cell restoration remains separate.
 
+## Explicit local authenticated encryption
+
+`ironcellctl snapshot encrypt` prepares an encrypted archive of a private
+version-1 snapshot bundle. It requires an existing **trusted public
+OpenPGP recipient** provided by the operator. There is no default recipient,
+key creation, private-key import, keyring lookup, passphrase prompt,
+decryption or automatic transfer. Verify that the recipient public key
+fingerprint/digest belongs to the intended recovery recipient through an
+independent trusted channel before running the command.
+
+Provide a binary transferable public key export, containing exactly one
+primary public key and its public signatures/subkeys. ASCII-armored,
+multiple-primary-key, secret-key/subkey and non-public packet classes
+are rejected before invoking GnuPG. A valid encryption subkey is selected
+by GnuPG; its existing validity and supported algorithms are required.
+Do not provide a private key, even an encrypted one. The recipient must
+retain its corresponding private key and be able to recover on a trusted
+machine; these commands never access that key.
+
+Using a private local destination directory and a public-only recipient
+file obtained independently from the recovery recipient:
+
+```bash
+sudo install -d -m 0700 /mnt/backup/ironcell-encrypted
+sudo ironcellctl snapshot encrypt /mnt/backup/ironcell/alpha__before-update \
+  --recipient-file /root/recovery-recipient-public.gpg \
+  --destination /mnt/backup/ironcell-encrypted --confirm
+```
+
+The operator must own the source bundle, public recipient file and private
+destination. Absolute paths without symlinks are required, and destination
+must be outside the input bundle. The same local filesystem format
+allowlist and logical input byte bound as export/verify apply
+(`--max-bytes`, default 32 GiB, hard maximum 1 TiB). Provide the public
+key locally; recipient files are limited to 256 KiB and must be regular,
+singly linked and not writable by others.
+
+Required utilities: locally installed, system-owned GNU tar at
+`/usr/bin/tar` and GnuPG 2.4-series or newer at `/usr/bin/gpg`, with
+`--force-aead` and `--aead-algo OCB` support (fail closed otherwise).
+This mode was tested with GnuPG 2.4.9, not every older 2.4 build; verify recipient-side interoperability
+and recovery with disposable data before relying on it. The output uses
+AES-256 OCB authenticated encryption; the CLI independently checks that
+GnuPG emitted an AEAD packet rather than CFB/MDC or plaintext.
+GnuPG's AEAD data format (including its tag-20 format) is not universally
+supported by all OpenPGP implementations. Unsupported options, algorithms,
+keys/filesystems, or unexpected output fail closed, never falling back to
+unencrypted output.
+
+The CLI binds reads to validated open file descriptors, verifies the source
+disk checksum and rechecks the input bundle identity after streaming. GNU
+tar produces exactly the two fixed archive members `manifest.json` and
+`rootfs.ext4` (sparse POSIX archive). The archive is streamed into GnuPG;
+**no additional plaintext tar file is staged on disk**. GnuPG runs in an
+isolated temporary private home with options, default keyrings, key lookup,
+automatic imports and network key services disabled. The public recipient
+and verified manifest are passed via sealed anonymous memory descriptors.
+No user keyring or private key is read. The encrypted stream has a finite
+write bound (logical input plus manifest, 1% and 64 MiB archive/AEAD headroom);
+the complete ciphertext is synced and independently hashed before atomic
+no-overwrite publication.
+
+Output: `<destination>/<cell>__<snapshot>.tar.gpg`, mode 0600. The JSON
+receipt contains source cell/snapshot identity, source SHA-256, public
+recipient file SHA-256, ciphertext SHA-256 and size, encryption format
+and archive path. It contains no disk contents or private key data. Save
+the ciphertext digest independently for checking transport corruption.
+The receipt confirms the verified source, successful utility execution,
+AEAD packet form and ciphertext bytes; **it does not prove possession of
+the corresponding private key, successful recipient decryption, signer
+identity or disaster recovery.** No signer key is used. At the trusted
+recipient, verify the ciphertext digest, perform authenticated decryption
+with a compatible external utility under that operator's own key handling,
+require decryption success before using any plaintext, safely extract only
+the two expected fixed archive members into a private directory, and use
+`snapshot verify` on the recovered bundle with the trusted source digest.
+There is no automated encrypted import or restore.
+
+The original plaintext snapshot bundle remains unchanged; manage its
+retention and secure storage separately. An interrupted encryption can leave
+a private `.ironcell-encrypt-*` directory holding incomplete ciphertext
+and GnuPG transient random-seed state. Never treat it as a valid backup;
+inspect after confirming no encryption process is running. Published
+ciphertext is never overwritten, and a final sync error leaves the named
+archive for explicit inspection. Off-node transfer remains a separate
+operator action; do not transfer the original plaintext.
+
 ## Explicit deletion and interrupted cleanup
 
 An Admin can explicitly delete a named snapshot through the DELETE endpoint
@@ -236,5 +325,10 @@ explicit delete without current/prior disk mutation, interrupted deletion
 tombstones, and real router role, orphan and runtime-state gates.
 Local export tests cover exact private copy, logical byte bounds, checksum
 failure, symlink/hardlink refusal, no-overwrite, concurrent unpublish
-identity checks and the actual offline CLI entry point. Full KVM application
+identity checks and the actual offline CLI entry point. Encryption tests
+use an existing public-only dummy-data test recipient (never private key
+material), check packet framing, fixed tar member names, rejected secret/
+multiple-key packet inputs, actual GnuPG AEAD execution, bounded/corrupt
+source failures, isolated home cleanup and no overwrite. Recipient
+decryption and recovery remain separate acceptance work. Full KVM application
 recovery evidence is a separate acceptance requirement.

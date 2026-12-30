@@ -19,6 +19,9 @@ use std::{
 };
 use uuid::Uuid;
 
+mod encrypt;
+pub(super) use encrypt::encrypt;
+
 pub(super) const DEFAULT_MAX_BYTES: u64 = 32 * (1 << 30);
 const HARD_MAX_BYTES: u64 = 1 << 40;
 const MAX_MANIFEST_BYTES: u64 = 256 * 1024;

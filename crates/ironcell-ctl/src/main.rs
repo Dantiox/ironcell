@@ -216,6 +216,23 @@ enum SnapshotCmd {
         #[arg(long)]
         expected_sha256: Option<String>,
     },
+    /// Encrypt a verified local bundle to an existing public OpenPGP recipient (GnuPG AEAD).
+    Encrypt {
+        /// Absolute, private exported bundle containing manifest.json and rootfs.ext4.
+        bundle: PathBuf,
+        /// Existing binary transferable OpenPGP public key (one primary key); never secret keys.
+        #[arg(long)]
+        recipient_file: PathBuf,
+        /// Existing private local destination directory; no overwrite.
+        #[arg(long)]
+        destination: PathBuf,
+        /// Confirm this public recipient and creation of an encrypted archive.
+        #[arg(long)]
+        confirm: bool,
+        /// Maximum logical disk bytes, default 32 GiB; hard maximum 1 TiB.
+        #[arg(long, default_value_t = backup::DEFAULT_MAX_BYTES)]
+        max_bytes: u64,
+    },
     /// Permanently delete a named local snapshot only. Does not remove the cell disk.
     Delete {
         cell: String,
@@ -275,6 +292,12 @@ async fn main() -> Result<()> {
             }
             SnapshotCmd::Verify { bundle, max_bytes, expected_sha256 } => {
                 let report = backup::verify(bundle, *max_bytes, expected_sha256.as_deref())?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(());
+            }
+            SnapshotCmd::Encrypt { bundle, recipient_file, destination, confirm, max_bytes } => {
+                anyhow::ensure!(*confirm, "confirm the trusted public recipient and encrypted archive destination with --confirm");
+                let report = backup::encrypt(bundle, recipient_file, destination, *max_bytes)?;
                 println!("{}", serde_json::to_string_pretty(&report)?);
                 return Ok(());
             }
@@ -576,7 +599,7 @@ async fn main() -> Result<()> {
                 }
                 println!("{}", serde_json::to_string_pretty(&client.restore_snapshot(&cell, &id).await?)?);
             }
-            SnapshotCmd::Export { .. } | SnapshotCmd::Verify { .. } => unreachable!("offline backup commands handled before API construction"),
+            SnapshotCmd::Export { .. } | SnapshotCmd::Verify { .. } | SnapshotCmd::Encrypt { .. } => unreachable!("offline backup commands handled before API construction"),
             SnapshotCmd::Delete { cell, id, confirm } => {
                 if !confirm {
                     anyhow::bail!("deletion permanently removes this named snapshot; review the snapshot and pass --confirm");

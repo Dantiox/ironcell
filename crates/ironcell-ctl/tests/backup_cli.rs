@@ -131,3 +131,104 @@ fn offline_cli_verifies_without_api_and_requires_local_root_and_confirmation_for
         assert!(fs::read_dir(&destination).unwrap().next().is_none());
     }
 }
+
+#[test]
+fn actual_offline_encryption_uses_public_recipient_and_leaves_no_plaintext_stage() {
+    // Pre-existing public-only key fixture; no private key or key creation.
+    const PUBLIC: &[u8] = include_bytes!("fixtures/bacula-test-public.gpg");
+    let dir = TestDir::new();
+    let bundle = dir.0.join("bundle");
+    let destination = dir.0.join("encrypted");
+    private_dir(&bundle);
+    private_dir(&destination);
+    let bytes = b"dummy application data for encryption regression only";
+    let digest = hex::encode(Sha256::digest(bytes));
+    private_file(&bundle.join("rootfs.ext4"), bytes);
+    let manifest = serde_json::json!({
+        "schema_version":1, "cell_name":"alpha", "snapshot_id":"first",
+        "cell_created_at":"2026-01-01T00:00:00Z", "created_at":"2026-01-02T00:00:00Z",
+        "disk_bytes":bytes.len(), "sha256":digest, "workloads":[],
+        "cell_config_sha256":"a".repeat(64)
+    })
+    .to_string();
+    private_file(&bundle.join("manifest.json"), manifest.as_bytes());
+    let recipient = dir.0.join("public.gpg");
+    private_file(&recipient, PUBLIC);
+    let fake_home = dir.0.join("must-not-use-default-keyring");
+    private_dir(&fake_home);
+
+    let encrypt = |confirm: bool, key: &Path, max_bytes: u64| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ironcellctl"));
+        cmd.args(["--api-url", "http://127.0.0.1:1", "snapshot", "encrypt"])
+            .arg(&bundle)
+            .arg("--recipient-file")
+            .arg(key)
+            .arg("--destination")
+            .arg(&destination)
+            .arg("--max-bytes")
+            .arg(max_bytes.to_string())
+            .env("GNUPGHOME", &fake_home)
+            .env("TAR_OPTIONS", "--invalid-test-option");
+        if confirm {
+            cmd.arg("--confirm");
+        }
+        cmd.output().unwrap()
+    };
+    assert!(!encrypt(false, &recipient, 1024).status.success());
+    assert!(!encrypt(true, &recipient, 1).status.success());
+    let multiple = dir.0.join("multiple.gpg");
+    private_file(&multiple, &[PUBLIC, PUBLIC].concat());
+    assert!(!encrypt(true, &multiple, 1024).status.success());
+    let malformed = dir.0.join("malformed-public.gpg");
+    // Structurally one public packet, but not a usable encryption key.
+    // GnuPG must fail closed; this is dummy bytes, not private material.
+    private_file(&malformed, &[0xc6, 1, 0]);
+    assert!(!encrypt(true, &malformed, 1024).status.success());
+    let symlink_recipient = dir.0.join("recipient-link");
+    std::os::unix::fs::symlink(&recipient, &symlink_recipient).unwrap();
+    assert!(!encrypt(true, &symlink_recipient, 1024).status.success());
+    let mut corrupt = bytes.to_vec();
+    corrupt[0] ^= 1;
+    private_file(&bundle.join("rootfs.ext4"), &corrupt);
+    assert!(!encrypt(true, &recipient, 1024).status.success());
+    private_file(&bundle.join("rootfs.ext4"), bytes);
+    assert!(fs::read_dir(&destination).unwrap().next().is_none());
+
+    let encrypted = encrypt(true, &recipient, 1024);
+    assert!(
+        encrypted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&encrypted.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&encrypted.stdout).unwrap();
+    assert_eq!(report["encrypted"], true);
+    assert_eq!(report["source_verified"], true);
+    assert_eq!(report["source_sha256"], digest);
+    assert_eq!(
+        report["recipient_file_sha256"],
+        hex::encode(Sha256::digest(PUBLIC))
+    );
+    let output = destination.join("alpha__first.tar.gpg");
+    let ciphertext = fs::read(&output).unwrap();
+    assert_eq!(
+        report["ciphertext_sha256"],
+        hex::encode(Sha256::digest(&ciphertext))
+    );
+    assert_eq!(report["ciphertext_bytes"], ciphertext.len());
+    assert!(!ciphertext
+        .windows(bytes.len())
+        .any(|window| window == bytes));
+    assert_eq!(
+        fs::metadata(&output).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(fs::read_dir(&destination).unwrap().count(), 1);
+    assert!(fs::read_dir(&fake_home).unwrap().next().is_none());
+    assert_eq!(fs::read(bundle.join("rootfs.ext4")).unwrap(), bytes);
+    assert_eq!(
+        fs::read_to_string(bundle.join("manifest.json")).unwrap(),
+        manifest
+    );
+    assert!(!encrypt(true, &recipient, 1024).status.success());
+    assert_eq!(fs::read(&output).unwrap(), ciphertext);
+}

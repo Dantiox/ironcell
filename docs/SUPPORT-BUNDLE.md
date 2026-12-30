@@ -25,7 +25,9 @@ The schema is versioned as `schema: 1` and contains:
   configuration, environment, commands, logs and audit history; image,
   volume, filesystem and snapshot contents.
 
-The output includes no node or workload names, raw configuration fields,
+Unselected additions to the metrics API (including request instrumentation) are
+ignored regardless of shape; fields included in support schema v1 still require
+their declared types. The output includes no node or workload names, raw configuration fields,
 token values, endpoint addresses, or arbitrary server text. Each API read is
 bounded to 32 KiB including HTTP framing; the final JSON including newline is
 bounded to 16 KiB. Metrics collection is limited to 10 seconds, and diagnostics

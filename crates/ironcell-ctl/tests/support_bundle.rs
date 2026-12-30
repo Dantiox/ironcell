@@ -225,6 +225,35 @@ fn actual_cli_rejects_beyond_limit_and_ambiguous_checks_without_partial_output()
 }
 
 #[test]
+fn actual_cli_excluded_metrics_are_ignored_regardless_of_supported_api_shape() {
+    // api_requests is a real additive field in the current API. Support v1
+    // neither validates nor exports it, even if the API shape evolves.
+    for field in [
+        json!({"started": 42, "future": PRIVATE}),
+        json!(PRIVATE),
+        Value::Null,
+    ] {
+        let mut response = metrics();
+        response["api_requests"] = field;
+        let output = cli(
+            vec![
+                json_reply("/v1/metrics", 200, response),
+                json_reply("/v1/diagnostics", 200, diagnostics()),
+            ],
+            false,
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(report["metrics"].get("api_requests").is_none());
+        assert!(!String::from_utf8_lossy(&output.stdout).contains(PRIVATE));
+    }
+}
+
+#[test]
 fn actual_cli_missing_optional_telemetry_maps_null_but_malformed_known_metrics_fail() {
     let mut old = metrics();
     old.as_object_mut().unwrap().remove("host");

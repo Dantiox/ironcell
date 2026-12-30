@@ -56,19 +56,22 @@ pub struct ApiConfig {
     pub max_body_bytes: usize,
     /// Max requests per minute per source IP on TCP API.
     pub rate_limit_per_min: u32,
+    /// Maximum number of concurrent remote connections, including TLS handshake.
+    pub max_tcp_connections: usize,
 }
 
 impl Default for ApiConfig {
     fn default() -> Self {
         Self {
             unix_socket: PathBuf::from("/run/ironcell/api.sock"),
-            listen_tcp: true,
-            tcp_addr: format!("0.0.0.0:{DEFAULT_API_PORT}"),
+            listen_tcp: false,
+            tcp_addr: format!("127.0.0.1:{DEFAULT_API_PORT}"),
             tls_cert: PathBuf::from("/etc/ironcell/tls/cert.pem"),
             tls_key: PathBuf::from("/etc/ironcell/tls/key.pem"),
             info_file: PathBuf::from("/run/ironcell/api.info"),
             max_body_bytes: 1024 * 1024,
             rate_limit_per_min: 180,
+            max_tcp_connections: 128,
         }
     }
 }
@@ -222,5 +225,22 @@ impl Config {
 
     pub fn to_toml_pretty(&self) -> Result<String, String> {
         toml::to_string_pretty(self).map_err(|e| format!("failed to serialize config: {e}"))
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn management_is_local_until_enabled() {
+        let cfg = Config::default();
+        assert!(!cfg.api.listen_tcp);
+        assert!(cfg.api.tcp_addr.starts_with("127.0.0.1:"));
+        assert!(!cfg.auth.trust_unix_socket);
+        assert_eq!(cfg.api.max_tcp_connections, 128);
+        let shipped: Config = toml::from_str(include_str!("../../../config/config.toml")).unwrap();
+        assert!(!shipped.api.listen_tcp);
+        assert!(!shipped.auth.trust_unix_socket);
     }
 }

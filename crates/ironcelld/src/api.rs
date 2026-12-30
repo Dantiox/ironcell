@@ -91,28 +91,27 @@ fn read_state(path: &std::path::Path) -> anyhow::Result<PersistedState> {
 }
 
 fn write_state(path: &std::path::Path, state: &PersistedState) -> anyhow::Result<()> {
+    write_private_file(path, &serde_json::to_vec_pretty(state)?)
+}
+
+fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> anyhow::Result<()> {
     use anyhow::Context;
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let parent = path.parent().context("state path has no parent")?;
+    let parent = path.parent().context("private file has no parent")?;
     std::fs::create_dir_all(parent)?;
-    let bytes = serde_json::to_vec_pretty(state)?;
-    let tmp = parent.join(format!(".state-{}.tmp", uuid::Uuid::new_v4()));
+    let tmp = parent.join(format!(".ironcell-{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| -> anyhow::Result<()> {
-        // Set restrictive permissions before the first byte is written. Create
-        // exclusively to avoid collision, then publish via same-filesystem rename.
         let mut file = std::fs::OpenOptions::new()
             .write(true).create_new(true).mode(0o600).open(&tmp)?;
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         std::fs::rename(&tmp, path)?;
         std::fs::File::open(parent)?.sync_all()?;
         Ok(())
     })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result.context("durably publish IronCell state")
+    if result.is_err() { let _ = std::fs::remove_file(&tmp); }
+    result.context("durably publish private file")
 }
 
 impl AppState {
@@ -170,6 +169,21 @@ struct RequestMeta {
     actor: String,
 }
 
+const MAX_RATE_SOURCES: usize = 4096;
+const RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn rate_limit_allows(entries: &mut HashMap<String, (Instant, u32)>, source: &str, now: Instant, max: u32) -> bool {
+    if !entries.contains_key(source) && entries.len() >= MAX_RATE_SOURCES {
+        entries.retain(|_, entry| now.saturating_duration_since(entry.0) < RATE_WINDOW);
+        if entries.len() >= MAX_RATE_SOURCES { return false; }
+    }
+    let entry = entries.entry(source.to_owned()).or_insert((now, 0));
+    if now.saturating_duration_since(entry.0) >= RATE_WINDOW { *entry = (now, 0); }
+    if entry.1 >= max { return false; }
+    entry.1 = entry.1.saturating_add(1);
+    true
+}
+
 async fn auth_and_ratelimit(
     State((state, is_unix)): State<(AppState, bool)>,
     mut req: Request<Body>,
@@ -189,12 +203,9 @@ async fn auth_and_ratelimit(
     if !is_unix {
         let mut rl = state.rate_limiter.write().await;
         let now = Instant::now();
-        let entry = rl.entry(source.clone()).or_insert((now, 0));
-        if now.duration_since(entry.0).as_secs() >= 60 {
-            *entry = (now, 0);
-        }
-        entry.1 += 1;
-        if entry.1 > state.cfg.api.rate_limit_per_min {
+        let allowed = rate_limit_allows(&mut rl, &source, now, state.cfg.api.rate_limit_per_min);
+        drop(rl);
+        if !allowed {
             state
                 .audit
                 .record(&AuditEvent::new(
@@ -999,21 +1010,11 @@ async fn ensure_cell_exists_and_start(
 }
 
 pub async fn write_secret_file(path: &std::path::Path, contents: &str) -> std::result::Result<(), String> {
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
-    }
-    tokio::fs::write(path, contents.as_bytes())
-        .await
-        .map_err(|e| format!("write {}: {e}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("chmod 0600 {}: {e}", path.display()))?;
-    }
-    Ok(())
+    let path = path.to_path_buf();
+    let bytes = contents.as_bytes().to_vec();
+    tokio::task::spawn_blocking(move || write_private_file(&path, &bytes))
+        .await.map_err(|e| format!("secret write task failed: {e}"))?
+        .map_err(|e| e.to_string())
 }
 
 fn json_err(status: StatusCode, msg: &str, request_id: &str) -> Response {
@@ -1043,6 +1044,86 @@ mod persistence_tests {
     }
     impl Drop for TestDir {
         fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+
+    fn fixture_state(dir: &TestDir) -> AppState {
+        let cfg = Config {
+            state_dir: dir.0.join("state"),
+            audit_log_path: dir.0.join("audit.jsonl"),
+            ..Config::default()
+        };
+        AppState {
+            audit: Arc::new(AuditLog::new(cfg.audit_log_path.clone())),
+            cfg: Arc::new(cfg),
+            started_at: Instant::now(),
+            tls_fingerprint: Arc::new(None),
+            token_hash: Arc::new(RwLock::new(hash_token("fixture"))),
+            store: Arc::new(RwLock::new(PersistedState::default())),
+            rate_limiter: Arc::new(RwLock::new(HashMap::new())),
+            mutation_lock: Arc::new(Mutex::new(())),
+            persistence_failed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    async fn call(app: Router, method: &str, path: &str, token: Option<&str>, body: &str) -> Response {
+        use tower::ServiceExt;
+        let mut builder = Request::builder().method(method).uri(path)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(token) = token { builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}")); }
+        app.oneshot(builder.body(Body::from(body.to_owned())).unwrap()).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn router_auth_and_workload_policy_precede_side_effects() {
+        let dir = TestDir::new();
+        let state = fixture_state(&dir);
+        let app = build_router(state.clone(), true);
+        let body = r#"{"name":"test","image":"alpine","privileged":true}"#;
+        assert_eq!(call(app.clone(), "GET", "/v1/health", None, "").await.status(), StatusCode::OK);
+        assert_eq!(call(app.clone(), "GET", "/v1/cells", None, "").await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(call(app.clone(), "GET", "/v1/cells", Some("fixture"), "").await.status(), StatusCode::OK);
+        assert_eq!(call(app.clone(), "POST", "/v1/containers", None, body).await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(call(app, "POST", "/v1/containers", Some("fixture"), body).await.status(), StatusCode::BAD_REQUEST);
+        assert!(state.store.read().await.cells.is_empty());
+        assert!(!state.cfg.state_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn persistence_failure_blocks_real_mutating_routes_but_preserves_reads() {
+        let dir = TestDir::new();
+        let state = fixture_state(&dir);
+        std::fs::write(&state.cfg.state_dir, "not a directory").unwrap();
+        assert!(state.save_state().await.is_err());
+        assert!(state.persistence_failed.load(Ordering::Acquire));
+        let app = build_router(state, true);
+        assert_eq!(call(app.clone(), "GET", "/v1/cells", Some("fixture"), "").await.status(), StatusCode::OK);
+        assert_eq!(call(app, "POST", "/v1/containers",
+            Some("fixture"), r#"{"name":"test","image":"alpine"}"#).await.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn request_source_limit_is_bounded_and_expires() {
+        let now = Instant::now();
+        let mut entries = HashMap::new();
+        assert!(rate_limit_allows(&mut entries, "existing", now, 1));
+        assert!(!rate_limit_allows(&mut entries, "existing", now, 1));
+        for n in 1..MAX_RATE_SOURCES {
+            assert!(rate_limit_allows(&mut entries, &n.to_string(), now, 1));
+        }
+        assert!(!rate_limit_allows(&mut entries, "new", now, 1));
+        assert_eq!(entries.len(), MAX_RATE_SOURCES);
+        assert!(rate_limit_allows(&mut entries, "new", now + RATE_WINDOW, 1));
+        assert_eq!(entries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn secret_file_is_private_on_replacement() {
+        let dir = TestDir::new();
+        let path = dir.0.join("token");
+        write_secret_file(&path, "test-one").await.unwrap();
+        write_secret_file(&path, "test-two").await.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "test-two");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
     #[test]

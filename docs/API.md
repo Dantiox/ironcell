@@ -3,11 +3,11 @@
 All management interfaces (`ironcellctl`, `ironcell-tui`, and remote host clients) communicate exclusively through this API.
 
 - **Local socket:** `unix:///run/ironcell/api.sock` (mode `0660`)
-- **Remote HTTPS:** `https://<host>:9443` (TLS 1.2/1.3 via `rustls`, non-standard port `9443`)
+- **Remote HTTPS (explicitly enabled during commissioning):** `https://<host>:9443` (TLS 1.2/1.3 via `rustls`, non-standard port `9443`)
 
 ## Authentication & Transport Security
 
-1. **TLS:** On first boot, `ironcelld` generates a self-signed ECDSA P-256 certificate (`/etc/ironcell/tls/cert.pem`, key `0600`) and writes its SHA-256 fingerprint to `/run/ironcell/api.info`.
+1. **TLS:** When HTTPS is enabled, `ironcelld` generates a self-signed ECDSA P-256 certificate (`/etc/ironcell/tls/cert.pem`, key `0600`) and writes its SHA-256 fingerprint to `/run/ironcell/api.info`.
    - Remote clients verify either a trusted CA (`--ca-cert`) or the pinned SHA-256 fingerprint (`--tls-pin`).
 2. **Bearer Token:** Every endpoint except `GET /v1/health` requires:
    ```http
@@ -16,7 +16,7 @@ All management interfaces (`ironcellctl`, `ironcell-tui`, and remote host client
    - Only the **SHA-256 hash** is stored in `/etc/ironcell/auth/token.sha256` (`0600`).
    - Verification uses constant-time comparison (`subtle::ConstantTimeEq`).
    - On initial boot only, the plaintext token is written once to `/etc/ironcell/auth/bootstrap-token` (`0600`). Rotate it with `POST /v1/auth/rotate` (`ironcellctl token rotate`) to remove the bootstrap file and invalidate the initial token.
-3. **Abuse Controls:** Per-source-IP rate limit on TCP (`api.rate_limit_per_min`, default `180/min`) and body size cap (`api.max_body_bytes`, default `1 MiB`).
+3. **Abuse Controls:** Per-source-IP rate limit on TCP (`api.rate_limit_per_min`, default `180/min`) and body size cap (`api.max_body_bytes`, default `1 MiB`). The source table is bounded and remote connections are limited (default 128), with a 10-second TLS handshake deadline.
 
 ## Endpoints
 

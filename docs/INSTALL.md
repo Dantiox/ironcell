@@ -72,7 +72,7 @@ sudo ironcell-setup
 Мастер пошагово проведёт по настройке:
 1. **Preflight-проверка:** наличие `/dev/kvm`, `cloud-hypervisor`, гостевого ядра `vmlinux`, `rootfs.ext4`, `hypervisor-fw` и **отсутствие `qemu-system-x86_64`**.
 2. **Имя ноды (`node_name`).**
-3. **Удалённый HTTPS API:** включение слушателя и нестандартный порт (по умолчанию **`9443`**).
+3. **Удалённый HTTPS API:** явное включение слушателя (по умолчанию выключен) и нестандартный порт (по умолчанию **`9443`**).
 4. **Параметры авто-размещения:** RAM для общей microVM (`shared_memory_mib`, дефолт `1024`) и максимум контейнеров на одну общую ячейку (`shared_max_containers`, дефолт `6`).
 5. **Авто-проброс портов `nftables`:** вкл/выкл (`auto_port_forward`).
 6. Запись `/etc/ironcell/config.toml` с правами `0600` и запуск `ironcelld.service`.
@@ -106,6 +106,8 @@ sudo ironcellctl container deploy \
 ---
 
 ## 6. Подключение с хоста к проброшенному API (`:9443`)
+
+При настройке явно включи HTTPS и выбери IP доверенного интерфейса управления; по умолчанию доступ только через Unix-сокет.
 
 1. Внутри VM узнай `tls_fingerprint_sha256` и токен:
    ```bash
@@ -152,8 +154,8 @@ sudo ironcell-setup --import /path/to/ironcell.toml
 | `state_dir` | path | `"/var/lib/ironcell"` | Хранилище дисков microVM и `state.json`. |
 | `audit_log_path` | path | `"/var/log/ironcell/audit.jsonl"` | Путь к JSONL-журналу аудита (NIST AU-2/AU-3). |
 | `api.unix_socket` | path | `"/run/ironcell/api.sock"` | Локальный Unix-сокет (`0660`). |
-| `api.listen_tcp` | bool | `true` | Включить ли HTTPS-слушатель для удалённого доступа. |
-| `api.tcp_addr` | string | `"0.0.0.0:9443"` | Адрес и нестандартный порт HTTPS API. |
+| `api.listen_tcp` | bool | `false` | Включить ли HTTPS-слушатель для удалённого доступа. |
+| `api.tcp_addr` | string | `"127.0.0.1:9443"` | Адрес и нестандартный порт HTTPS API. |
 | `api.tls_cert` / `api.tls_key` | path | `/etc/ironcell/tls/{cert,key}.pem` | Автогенерируемые ECDSA P-256 сертификат и ключ (`0600`). |
 | `api.max_body_bytes` | int | `1048576` | Макс. размер HTTP-тела запроса (1 MiB). |
 | `api.rate_limit_per_min` | int | `180` | Лимит запросов в минуту на IP (только TCP). |

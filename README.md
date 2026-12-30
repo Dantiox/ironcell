@@ -17,7 +17,7 @@
   - Every successfully published port is automatically mapped via `nftables` DNAT (`table inet ironcell`).
 - **API-first management (no web UI in alpha):**
   - Local Unix socket: `unix:///run/ironcell/api.sock` (`0660`).
-  - Remote HTTPS API: non-standard port **`:9443`** with auto-generated TLS cert (SHA-256 fingerprint pinning supported), 256-bit CSPRNG Bearer token (stored as SHA-256 hash, verified in constant time), per-IP rate limiting, request body limits, and append-only JSONL audit logs.
+  - Remote HTTPS API (opt-in): non-standard port **`:9443`** with auto-generated TLS cert (SHA-256 fingerprint pinning supported), 256-bit CSPRNG Bearer token (stored as SHA-256 hash, verified in constant time), per-IP rate limiting, request body limits, and append-only JSONL audit logs.
   - `ironcell-tui` and `ironcellctl` talk **strictly** to the REST API — the same TUI works inside the VM and remotely from your host.
 - **License:** [AGPL-3.0-only](LICENSE).
 

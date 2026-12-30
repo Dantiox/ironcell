@@ -136,15 +136,18 @@ async fn main() -> Result<()> {
             "listening on HTTPS API"
         );
         let tcp_app = build_router(state.clone(), false);
+        let connections = Arc::new(tokio::sync::Semaphore::new(cfg.api.max_tcp_connections.clamp(1, 4096)));
         Some(tokio::spawn(async move {
             loop {
                 let Ok((stream, peer_addr)) = listener.accept().await else {
                     continue;
                 };
+                let Ok(permit) = connections.clone().try_acquire_owned() else { continue; };
                 let acceptor = acceptor.clone();
                 let app = tcp_app.clone();
                 tokio::spawn(async move {
-                    let Ok(tls_stream) = acceptor.accept(stream).await else {
+                    let _permit = permit;
+                    let Ok(Ok(tls_stream)) = tokio::time::timeout(std::time::Duration::from_secs(10), acceptor.accept(stream)).await else {
                         return;
                     };
                     let io = TokioIo::new(tls_stream);
@@ -179,17 +182,30 @@ async fn ensure_bootstrap_token(cfg: &Config) -> Result<String> {
         if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Ok(hash);
         }
-        warn!("existing token hash file malformed; regenerating");
+        anyhow::bail!("existing API token hash is malformed; refusing to replace credentials");
     }
 
-    let token = generate_token().map_err(|e| anyhow::anyhow!("generate CSPRNG API token: {e}"))?;
+    // If initialization was interrupted after the bootstrap file was published,
+    // reuse it rather than creating a different credential. Existing corrupt
+    // credentials must be dealt with explicitly by the operator.
+    let token = match tokio::fs::read_to_string(&cfg.auth.bootstrap_token_file).await {
+        Ok(value) => {
+            let value = value.trim().to_owned();
+            anyhow::ensure!(value.starts_with("ic_") && value.len() == 67 && value[3..].bytes().all(|b| b.is_ascii_hexdigit()),
+                "existing bootstrap credential is malformed");
+            value
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let token = generate_token().map_err(|e| anyhow::anyhow!("generate CSPRNG API token: {e}"))?;
+            write_secret_file(&cfg.auth.bootstrap_token_file, &format!("{token}\n"))
+                .await.map_err(anyhow::Error::msg)?;
+            token
+        }
+        Err(e) => return Err(e).context("read bootstrap credential"),
+    };
     let hash = hash_token(&token);
     write_secret_file(&cfg.auth.token_hash_file, &format!("{hash}\n"))
-        .await
-        .map_err(anyhow::Error::msg)?;
-    write_secret_file(&cfg.auth.bootstrap_token_file, &format!("{token}\n"))
-        .await
-        .map_err(anyhow::Error::msg)?;
+        .await.map_err(anyhow::Error::msg)?;
     info!(
         bootstrap_token_file = %cfg.auth.bootstrap_token_file.display(),
         "generated initial API token (stored as SHA-256 hash; plaintext written once with mode 0600)"
@@ -198,7 +214,10 @@ async fn ensure_bootstrap_token(cfg: &Config) -> Result<String> {
 }
 
 async fn load_or_generate_tls(cfg: &Config) -> Result<(TlsAcceptor, String)> {
-    if !cfg.api.tls_cert.exists() || !cfg.api.tls_key.exists() {
+    let cert_exists = cfg.api.tls_cert.exists();
+    let key_exists = cfg.api.tls_key.exists();
+    anyhow::ensure!(cert_exists == key_exists, "incomplete TLS identity; operator recovery required");
+    if !cert_exists {
         let san = vec![
             "localhost".to_string(),
             cfg.node_name.clone(),

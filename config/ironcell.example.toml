@@ -7,14 +7,15 @@ state_dir = "/var/lib/ironcell"
 
 [api]
 unix_socket = "/run/ironcell/api.sock"
-listen_tcp = true
+listen_tcp = false
 # Non-standard HTTPS port for remote TUI / API access.
-tcp_addr = "0.0.0.0:9443"
+tcp_addr = "127.0.0.1:9443"
 tls_cert = "/etc/ironcell/tls/cert.pem"
 tls_key = "/etc/ironcell/tls/key.pem"
 info_file = "/run/ironcell/api.info"
 max_body_bytes = 1048576
 rate_limit_per_min = 120
+max_tcp_connections = 128
 
 [auth]
 token_hash_file = "/etc/ironcell/auth/token.sha256"

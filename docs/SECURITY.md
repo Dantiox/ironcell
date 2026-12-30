@@ -28,6 +28,12 @@ The guest requests Podman CPU and memory limits even when omitted by the caller;
 hardware-backed cgroup enforcement remains an acceptance test, not a claim.
 The guest readiness endpoint also requires its bearer credential.
 
+Remote HTTPS is disabled in fresh defaults; explicitly enable it on a trusted
+management address. Existing configured listeners are not silently changed.
+Malformed persisted token hashes or partial certificate identities stop startup
+rather than replacing operator trust. Remote connection and per-IP rate-state
+limits provide bounded admission, not full DoS protection.
+
 ## Known Alpha Limitations (Do Not Expose Directly to the Internet)
 
 - **No RBAC / multi-user accounts yet:** single admin Bearer token.

@@ -296,3 +296,33 @@ async fn container_logs(
 fn err_resp(status: StatusCode, msg: String) -> Response {
     (status, Json(serde_json::json!({"error": msg}))).into_response()
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ironcell_core::auth::hash_token;
+
+    #[tokio::test]
+    async fn readiness_requires_provisioned_guest_identity() {
+        let state = AppState { token_hash: Arc::new(Some(hash_token("fixture"))), listen_port: 9444 };
+        let mut headers = HeaderMap::new();
+        assert_eq!(health(headers.clone(), State(state.clone())).await.status(), StatusCode::UNAUTHORIZED);
+        headers.insert(axum::http::header::AUTHORIZATION, "Bearer fixture".parse().unwrap());
+        assert_eq!(health(headers.clone(), State(state)).await.status(), StatusCode::OK);
+        let missing = AppState { token_hash: Arc::new(None), listen_port: 9444 };
+        assert_eq!(health(headers, State(missing)).await.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn privileged_workload_rejected_before_podman_invocation() {
+        let state = AppState { token_hash: Arc::new(Some(hash_token("fixture"))), listen_port: 9444 };
+        let mut headers = HeaderMap::new();
+        headers.insert(axum::http::header::AUTHORIZATION, "Bearer fixture".parse().unwrap());
+        let request: GuestRunRequest = serde_json::from_value(serde_json::json!({
+            "name":"test", "image":"alpine", "privileged": true
+        })).unwrap();
+        let result = run_container(headers, State(state), Json(request)).await;
+        assert!(matches!(result, Err(response) if response.status() == StatusCode::BAD_REQUEST));
+    }
+}

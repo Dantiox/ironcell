@@ -40,7 +40,7 @@ fn main() -> Result<()> {
 
     print_hardware_preflight();
 
-    let mut cfg = Config::load_or_default(&args.config).unwrap_or_default();
+    let mut cfg = Config::load_or_default(&args.config).map_err(anyhow::Error::msg)?;
 
     cfg.node_name = prompt_default("1/5 Node hostname/label", &cfg.node_name)?;
     let enable_tcp = prompt_yes_no("2/5 Enable remote HTTPS API listener for host TUI testing?", cfg.api.listen_tcp)?;
@@ -48,7 +48,7 @@ fn main() -> Result<()> {
     if enable_tcp {
         let port_str = prompt_default("    HTTPS API port (non-standard recommended)", &DEFAULT_API_PORT.to_string())?;
         let port: u16 = port_str.parse().unwrap_or(DEFAULT_API_PORT);
-        let bind_ip = prompt_default("    Bind address", "0.0.0.0")?;
+        let bind_ip = prompt_default("    Bind address (choose management interface explicitly for remote access)", "127.0.0.1")?;
         cfg.api.tcp_addr = format!("{bind_ip}:{port}");
     }
 

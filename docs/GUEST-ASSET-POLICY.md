@@ -42,9 +42,13 @@ text selects a filesystem object.
 
 ## Spawn and caching behavior
 
-On the first VM spawn, SHA-256 is streamed over every manifest artifact.
+On the first VM spawn or authenticated diagnostics check, SHA-256 is streamed over every manifest artifact.
 One blocking verifier is permitted at a time; the spawn waits at most
-90 seconds, and any timed-out task retains its slot until it exits. No VM,
+90 seconds, and any timed-out task retains its slot until it exits. Diagnostics
+reports unknown while a separate verification holds the slot, and false workload
+readiness until the current bundle has passed. A matching rejected stamp is
+reported as failed without repeated hashing; a deliberate spawn may retry. A
+spawn waiting for the diagnostic worker uses the same 90-second total deadline. No VM,
 TAP or disk clone is created before verification succeeds. Admission may
 retain a degraded cell reservation and surface HTTP 503; deletion/recovery
 procedures remain explicit. A missing, unsupported or corrupt bundle never

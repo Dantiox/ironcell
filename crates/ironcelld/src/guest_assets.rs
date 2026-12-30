@@ -35,7 +35,19 @@ const FILES: [(&str, u64); 5] = [
 ];
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(90);
 static VERIFY_SLOT: Semaphore = Semaphore::const_new(1);
-static CACHE: Mutex<Option<VerifiedBundle>> = Mutex::new(None);
+static CACHE: Mutex<Option<CacheEntry>> = Mutex::new(None);
+
+struct CacheEntry {
+    bundle: VerifiedBundle,
+    verified: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Readiness {
+    Verified,
+    Invalid,
+    Pending,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Stamp {
@@ -65,7 +77,7 @@ impl From<Metadata> for Stamp {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct VerifiedBundle {
     directory: PathBuf,
     kernel_pin: String,
@@ -288,7 +300,7 @@ fn evidence(bytes: &[u8], pinned_kernel: &str, rootfs_size: u64) -> Result<()> {
     Ok(())
 }
 
-fn verify_directory(directory: &Path, kernel_pin: &str) -> Result<VerifiedBundle> {
+fn inspect_directory(directory: &Path, kernel_pin: &str) -> Result<VerifiedBundle> {
     let directory_stamp = stamp_directory(directory)?;
     let mut files = BTreeMap::new();
     for (name, limit) in FILES {
@@ -300,10 +312,14 @@ fn verify_directory(directory: &Path, kernel_pin: &str) -> Result<VerifiedBundle
         directory_stamp,
         files,
     };
+    Ok(bundle)
+}
+
+fn inspect_evidence(bundle: &VerifiedBundle) -> Result<BTreeMap<String, String>> {
     let raw = bundle.small(MANIFEST)?;
     let entries = manifest(&raw)?;
     ensure!(
-        entries[KERNEL] == kernel_pin,
+        entries[KERNEL] == bundle.kernel_pin,
         "guest kernel checksum violates pinned kernel policy"
     );
     let metadata = bundle.small(BUILD)?;
@@ -311,27 +327,41 @@ fn verify_directory(directory: &Path, kernel_pin: &str) -> Result<VerifiedBundle
         hex::encode(Sha256::digest(&metadata)) == entries[BUILD],
         "guest checksum mismatch: {BUILD}"
     );
-    evidence(&metadata, kernel_pin, bundle.files[ROOTFS].size)?;
+    evidence(&metadata, &bundle.kernel_pin, bundle.files[ROOTFS].size)?;
+    bundle.unchanged()?;
+    Ok(entries.into_iter().map(|(key, value)| (key.to_owned(), value.to_owned())).collect())
+}
+
+fn verify_bundle(bundle: &VerifiedBundle) -> Result<()> {
+    let entries = inspect_evidence(bundle)?;
     for name in [KERNEL, ROOTFS, RPMS] {
         ensure!(
             bundle.digest(name)? == entries[name],
             "guest checksum mismatch: {name}"
         );
     }
-    bundle.unchanged()?;
+    bundle.unchanged()
+}
+
+#[cfg(test)]
+fn verify_directory(directory: &Path, kernel_pin: &str) -> Result<VerifiedBundle> {
+    let bundle = inspect_directory(directory, kernel_pin)?;
+    verify_bundle(&bundle)?;
     Ok(bundle)
 }
 
 fn verify_cached_in(
     directory: &Path,
     kernel_pin: &str,
-    cache: &Mutex<Option<VerifiedBundle>>,
+    cache: &Mutex<Option<CacheEntry>>,
 ) -> Result<VerifiedBundle> {
     let mut cache = cache
         .lock()
         .map_err(|_| anyhow::anyhow!("guest verification cache unavailable"))?;
-    if let Some(bundle) = cache.as_ref() {
-        if bundle.directory == directory
+    if let Some(entry) = cache.as_ref() {
+        let bundle = &entry.bundle;
+        if entry.verified
+            && bundle.directory == directory
             && bundle.kernel_pin == kernel_pin
             && bundle.unchanged().is_ok()
         {
@@ -339,23 +369,94 @@ fn verify_cached_in(
         }
     }
     *cache = None;
-    let verified = verify_directory(directory, kernel_pin)?;
-    *cache = Some(verified.clone());
-    Ok(verified)
+    let bundle = inspect_directory(directory, kernel_pin)?;
+    let result = verify_bundle(&bundle);
+    // Keep an unchanged rejected stamp for diagnostics, but never trust or
+    // short-circuit a failed spawn verification: transient I/O may recover.
+    if bundle.unchanged().is_ok() {
+        *cache = Some(CacheEntry {
+            bundle: bundle.clone(),
+            verified: result.is_ok(),
+        });
+    }
+    result?;
+    Ok(bundle)
+}
+
+fn readiness_in(
+    directory: &Path,
+    kernel_pin: &str,
+    cache: &Mutex<Option<CacheEntry>>,
+) -> Readiness {
+    // At most the small evidence files are read. The diagnostic endpoint
+    // never hashes large payloads, waits for a running verifier, nor changes
+    // the spawn verifier's cache.
+    let Ok(bundle) = inspect_directory(directory, kernel_pin) else {
+        return Readiness::Invalid;
+    };
+    if inspect_evidence(&bundle).is_err() {
+        return Readiness::Invalid;
+    }
+    let Ok(cache) = cache.try_lock() else {
+        return Readiness::Pending;
+    };
+    match cache.as_ref().filter(|entry| entry.bundle == bundle) {
+        Some(entry) if entry.verified => Readiness::Verified,
+        Some(_) => Readiness::Invalid,
+        None => Readiness::Pending,
+    }
+}
+
+pub(crate) fn readiness(cfg: &RuntimeConfig) -> Readiness {
+    match configured_directory(cfg) {
+        Ok(directory) => readiness_in(&directory, KERNEL_SHA256, &CACHE),
+        Err(_) => Readiness::Invalid,
+    }
+}
+
+/// A first explicit diagnostics request may establish readiness without a
+/// workload boot. Existing unchanged results, including rejection, are reused;
+/// competing diagnostics never queue a hash. The same worker and bounds are
+/// used as spawn, and timed-out work retains its slot until it really exits.
+pub(crate) async fn verify_for_diagnostics(cfg: &RuntimeConfig) -> Readiness {
+    let Ok(directory) = configured_directory(cfg) else {
+        return Readiness::Invalid;
+    };
+    let Ok(permit) = VERIFY_SLOT.try_acquire() else {
+        return Readiness::Pending;
+    };
+    let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let status = readiness_in(&directory, KERNEL_SHA256, &CACHE);
+        match status {
+            Readiness::Pending => match verify_cached_in(&directory, KERNEL_SHA256, &CACHE) {
+                Ok(bundle) if bundle.unchanged().is_ok() => Readiness::Verified,
+                Ok(_) | Err(_) => Readiness::Invalid,
+            },
+            _ => status,
+        }
+    });
+    match tokio::time::timeout(VERIFY_TIMEOUT, task).await {
+        Ok(Ok(status)) => status,
+        _ => Readiness::Pending,
+    }
 }
 
 pub(crate) async fn verify_for_spawn(cfg: &RuntimeConfig) -> Result<VerifiedBundle> {
     let directory = configured_directory(cfg).context("guest asset policy")?;
-    // A timed-out hashing task retains the slot until it exits. No guest
-    // starts while verification is incomplete and no unbounded task queue.
-    let permit = VERIFY_SLOT
-        .try_acquire()
-        .map_err(|_| anyhow::anyhow!("guest asset policy: verifier busy"))?;
+    // A timed-out hashing task retains the slot until it exits. Mutations
+    // serialize spawn requests; they wait for a single diagnostic flight
+    // within the same total deadline and reuse its successful result.
+    let deadline = tokio::time::Instant::now() + VERIFY_TIMEOUT;
+    let permit = tokio::time::timeout_at(deadline, VERIFY_SLOT.acquire())
+        .await
+        .map_err(|_| anyhow::anyhow!("guest asset policy: verifier busy"))?
+        .map_err(|_| anyhow::anyhow!("guest asset policy: verifier unavailable"))?;
     let task = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         verify_cached_in(&directory, KERNEL_SHA256, &CACHE)
     });
-    let outcome = tokio::time::timeout(VERIFY_TIMEOUT, task).await;
+    let outcome = tokio::time::timeout_at(deadline, task).await;
     match outcome {
         Ok(Ok(result)) => result.map_err(|error| anyhow::anyhow!("guest asset policy: {error}")),
         Ok(Err(_)) => bail!("guest asset policy: verification task failed"),
@@ -515,7 +616,7 @@ mod tests {
         put(&f.directory.join(ROOTFS), &vec![8u8; MIB as usize]);
         assert!(verified.unchanged().is_err());
         assert!(verify_cached_in(&f.directory, &f.pin, &cache).is_err());
-        assert!(cache.lock().unwrap().is_none());
+        assert!(!cache.lock().unwrap().as_ref().unwrap().verified);
         put(&f.directory.join(ROOTFS), &vec![7u8; MIB as usize]);
         let verified = verify_cached_in(&f.directory, &f.pin, &cache).unwrap();
         let old = f.root.join("old-directory");
@@ -528,6 +629,40 @@ mod tests {
         assert!(verified.unchanged().is_err());
         put(&f.directory.join(KERNEL), b"changed kernel bytes");
         assert!(verify_cached_in(&f.directory, &f.pin, &cache).is_err());
+    }
+
+    #[test]
+    fn diagnostics_require_shared_current_verification_and_reject_bad_evidence() {
+        let f = Fixture::new();
+        let cache = Mutex::new(None);
+        let status = || readiness_in(&f.directory, &f.pin, &cache);
+        assert_eq!(status(), Readiness::Pending);
+        {
+            let _guard = cache.lock().unwrap();
+            assert_eq!(status(), Readiness::Pending);
+        }
+        let manifest_before = fs::read(f.directory.join(MANIFEST)).unwrap();
+        fs::remove_file(f.directory.join(MANIFEST)).unwrap();
+        assert_eq!(status(), Readiness::Invalid);
+        put(&f.directory.join(MANIFEST), b"malformed\n");
+        assert_eq!(status(), Readiness::Invalid);
+        put(&f.directory.join(MANIFEST), &manifest_before);
+        assert_eq!(status(), Readiness::Pending);
+        verify_cached_in(&f.directory, &f.pin, &cache).unwrap();
+        assert_eq!(status(), Readiness::Verified);
+        put(&f.directory.join(ROOTFS), &vec![8u8; MIB as usize]);
+        assert_eq!(status(), Readiness::Pending); // a new stamp needs a fresh full hash
+        assert!(verify_cached_in(&f.directory, &f.pin, &cache).is_err());
+        assert_eq!(status(), Readiness::Invalid); // unchanged rejected content
+        put(&f.directory.join(ROOTFS), &vec![7u8; MIB as usize]);
+        assert_eq!(status(), Readiness::Pending);
+        verify_cached_in(&f.directory, &f.pin, &cache).unwrap();
+        assert_eq!(status(), Readiness::Verified);
+        let build = fs::read_to_string(f.directory.join(BUILD)).unwrap();
+        put(&f.directory.join(BUILD), build.replace("schema=1", "schema=2").as_bytes());
+        assert_eq!(status(), Readiness::Invalid);
+        f.manifest();
+        assert_eq!(status(), Readiness::Invalid); // self-consistent unsupported evidence
     }
 
     #[test]

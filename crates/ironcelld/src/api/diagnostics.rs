@@ -3,6 +3,7 @@
 //! inspect arbitrary files for content or return host paths/raw OS errors.
 
 use super::AppState;
+use crate::guest_assets::{self, Readiness as GuestReadiness};
 use axum::{extract::State, http::header, response::IntoResponse, Json};
 use ironcell_core::{
     capacity::AllocationUsage,
@@ -284,6 +285,7 @@ struct Facts {
     vmm: Probe<u64>,
     kernel: Probe<u64>,
     rootfs: Probe<u64>,
+    guest_policy: GuestReadiness,
     firmware: Probe<u64>,
     nft: Probe<()>,
     qemu: Probe<()>,
@@ -299,6 +301,7 @@ impl Facts {
             vmm: Probe::Unknown,
             kernel: Probe::Unknown,
             rootfs: Probe::Unknown,
+            guest_policy: GuestReadiness::Pending,
             firmware: Probe::Unknown,
             nft: Probe::Unknown,
             qemu: Probe::Unknown,
@@ -315,6 +318,7 @@ impl Facts {
             vmm: file_probe(&cfg.runtime.cloud_hypervisor_bin, true),
             kernel: file_probe(&cfg.runtime.guest_kernel, false),
             rootfs: file_probe(&cfg.runtime.guest_rootfs, false),
+            guest_policy: guest_assets::readiness(&cfg.runtime),
             firmware: file_probe(&cfg.runtime.firmware_path, false),
             nft: path.executable("nft"),
             qemu: path.qemu_presence(),
@@ -402,6 +406,12 @@ fn host_checks(report: &mut Report, facts: Facts, default_disk_gib: u64) {
         "Guest root filesystem",
         "Guest root filesystem is a nonempty readable file",
     );
+    let (status, summary) = match facts.guest_policy {
+        GuestReadiness::Verified => (Pass, "Current packaged guest bundle passed the VM spawn integrity and supported-build policy; not a signature check"),
+        GuestReadiness::Invalid => (Fail, "Packaged guest bundle is missing, invalid, or rejected by the integrity policy; restore and verify the supported guest bundle"),
+        GuestReadiness::Pending => (Unknown, "Guest evidence has not yet been fully verified for the current bundle; spawn performs bounded verification before boot"),
+    };
+    report.add("guest_asset_policy", true, status, summary);
     file_check(
         report,
         "firmware",
@@ -543,7 +553,10 @@ async fn collect_host(cfg: std::sync::Arc<Config>) -> Facts {
 
 pub(super) async fn get(State(state): State<AppState>) -> impl IntoResponse {
     let mut report = Report::new();
-    let facts = collect_host(state.cfg.clone()).await;
+    let mut facts = collect_host(state.cfg.clone()).await;
+    if facts.guest_policy == GuestReadiness::Pending {
+        facts.guest_policy = guest_assets::verify_for_diagnostics(&state.cfg.runtime).await;
+    }
     host_checks(&mut report, facts, state.cfg.placement.default_disk_gib);
     // Never queue a preflight behind a slow state write or maintenance change.
     let usage = match state.store.try_read() {
@@ -633,6 +646,7 @@ mod tests {
             vmm: Probe::Present(1),
             kernel: Probe::Present(GIB),
             rootfs: Probe::Present(2 * GIB),
+            guest_policy: GuestReadiness::Verified,
             firmware: Probe::Missing,
             nft: Probe::Present(()),
             qemu: Probe::Missing,
@@ -713,6 +727,17 @@ mod tests {
         let report = host_report(healthy_facts(), u64::MAX);
         assert_eq!(check(&report, "default_disk").status, Fail);
         assert_eq!(check(&report, "state_filesystem").status, Unknown);
+    }
+
+    #[test]
+    fn guest_integrity_is_a_required_readiness_check() {
+        for (policy, expected) in [(GuestReadiness::Pending, Unknown), (GuestReadiness::Invalid, Fail)] {
+            let mut facts = healthy_facts();
+            facts.guest_policy = policy;
+            let report = host_report(facts, 8);
+            assert!(!report.ready_for_workloads);
+            assert_eq!(check(&report, "guest_asset_policy").status, expected);
+        }
     }
 
     #[test]
@@ -850,6 +875,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn actual_router_fails_missing_or_corrupt_manifest_with_present_guest_files() {
+        let dir = TestDir::new();
+        let mut state = fixture(&dir);
+        let guest = dir.0.join("guest-assets-private-location");
+        fs::create_dir(&guest).unwrap();
+        fs::write(guest.join("vmlinux"), b"kernel").unwrap();
+        fs::write(guest.join("rootfs.ext4"), b"rootfs").unwrap();
+        fs::write(guest.join("GUEST-BUILD.txt"), b"unsupported").unwrap();
+        fs::write(guest.join("GUEST-RPMS.txt"), b"podman").unwrap();
+        let mut config = (*state.cfg).clone();
+        config.runtime.guest_kernel = guest.join("vmlinux");
+        config.runtime.guest_rootfs = guest.join("rootfs.ext4");
+        state.cfg = Arc::new(config);
+        let app = build_router(state, true);
+        for malformed in [false, true] {
+            if malformed {
+                fs::write(guest.join("SHA256SUMS.txt"), b"corrupt-manifest-private-content").unwrap();
+            }
+            let response = call(app.clone(), "GET", "/v1/diagnostics", Some("private-admin-credential"), "").await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = data(response).await;
+            let text = std::str::from_utf8(&bytes).unwrap();
+            assert!(!text.contains("guest-assets-private-location"));
+            assert!(!text.contains("corrupt-manifest-private-content"));
+            let report: NodeDiagnostics = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(check(&report, "guest_kernel").status, Pass);
+            assert_eq!(check(&report, "guest_rootfs").status, Pass);
+            assert_eq!(check(&report, "guest_asset_policy").status, Fail);
+            assert!(!report.ready_for_workloads);
+        }
+    }
+
+    #[tokio::test]
     async fn actual_router_viewer_access_is_read_only_redacted_and_handles_frozen_state() {
         let dir = TestDir::new();
         let state = fixture(&dir);
@@ -899,6 +957,7 @@ mod tests {
         let report: NodeDiagnostics = serde_json::from_slice(&bytes).unwrap();
         assert!(!report.ready_for_workloads); // configured VMM and assets are missing
         assert_eq!(check(&report, "cloud_hypervisor").status, Fail);
+        assert_eq!(check(&report, "guest_asset_policy").status, Fail);
         assert_eq!(check(&report, "persistence").status, Pass);
         assert_eq!(check(&report, "maintenance").status, Pass);
         assert!(state.store.read().await.cells.is_empty());

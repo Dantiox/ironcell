@@ -563,16 +563,21 @@ async fn create_cell(
 }
 
 async fn boot_existing(state: &AppState, name: &str) -> Result<CellInfo, (StatusCode, String)> {
-    let (mut cell, token) = {
+    let (mut cell, token, allow_disk_initialization) = {
         let mut store = state.store.write().await;
-        if !store.cells.contains_key(name) {
-            return Err((StatusCode::NOT_FOUND, "cell not found".into()));
-        }
+        let existing = store.cells.get(name)
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "cell not found".into()))?;
         // Starting an existing reservation does not allocate another cell,
         // but a lowered cap blocks new boot side effects until reconciled.
         checked_node_usage(&state.cfg, &store)?;
         let token = store.guest_tokens.get(name).cloned();
-        if store.containers.values().any(|c| c.cell_name == name)
+        // An owner pin outlives its workload record. A pending admission
+        // may also have already created persistent guest state. Neither
+        // permits fresh disk initialization when the established disk is lost.
+        let allow_disk_initialization = existing.volume_owner.is_none()
+            && !store.containers.values().any(|c| c.cell_name == name)
+            && !store.pending_deployments.values().any(|pending| pending.cell_name == name);
+        if !allow_disk_initialization
             && !crate::vmm::cell_disk_path(&state.cfg, name).is_file()
         {
             return Err((StatusCode::SERVICE_UNAVAILABLE, "existing cell disk missing; refusing reinitialization".into()));
@@ -586,10 +591,10 @@ async fn boot_existing(state: &AppState, name: &str) -> Result<CellInfo, (Status
             .map_err(|e| (StatusCode::CONFLICT, e.to_string()))?;
         let token = token.ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "missing guest token".into()))?;
         cell.state = CellState::Starting;
-        (cell.clone(), token)
+        (cell.clone(), token, allow_disk_initialization)
     };
     state.save_state().await?;
-    if let Err(e) = start_microvm(&state.cfg, &mut cell, &token).await {
+    if let Err(e) = start_microvm(&state.cfg, &mut cell, &token, allow_disk_initialization).await {
         cell.state = CellState::Degraded;
         cell.last_error = Some(e.to_string());
     }
@@ -1433,7 +1438,7 @@ async fn ensure_cell_exists_and_start(
     };
 
     state.save_state().await?;
-    if let Err(e) = start_microvm(&state.cfg, &mut cell, &guest_token).await {
+    if let Err(e) = start_microvm(&state.cfg, &mut cell, &guest_token, true).await {
         cell.state = CellState::Degraded;
         cell.last_error = Some(e.to_string());
     }
@@ -1541,6 +1546,73 @@ mod persistence_tests {
         assert_eq!(call(app.clone(), "GET", "/v1/cells", Some("fixture"), "").await.status(), StatusCode::OK);
         assert_eq!(call(app, "POST", "/v1/containers",
             Some("fixture"), r#"{"name":"test","image":"alpine"}"#).await.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn lost_disk_with_retained_owner_or_pending_admission_refuses_before_boot() {
+        // Owner-only models a deleted workload whose volumes still belong to
+        // the surviving cell. Pending variants cover an ambiguous guest POST.
+        for (owner, pending, named_volumes) in [
+            (true, false, false),
+            (true, true, true),
+            (false, true, false),
+        ] {
+            let dir = TestDir::new();
+            let mut state = fixture_state(&dir);
+            let cfg = Arc::make_mut(&mut state.cfg);
+            cfg.runtime.run_dir = dir.0.join("fixture-run");
+            cfg.runtime.guest_kernel = dir.0.join("missing-kernel");
+            cfg.runtime.guest_rootfs = dir.0.join("missing-rootfs");
+            let name = "fixture-cell";
+            {
+                let mut store = state.store.write().await;
+                if owner {
+                    store.schema_version = VOLUME_STATE_SCHEMA_VERSION;
+                }
+                store.cells.insert(name.into(), CellInfo {
+                    name: name.into(), kind: ironcell_core::CellKind::Isolated,
+                    state: CellState::Stopped, vcpus: 2, memory_mib: 1024,
+                    reserved_memory_mib: 0, disk_gib: 8,
+                    ip_address: Some("10.77.0.10".into()),
+                    socket_path: "unused".into(), pid: None, process_identity: None,
+                    container_count: 0, pending_deployments: vec![],
+                    volume_owner: owner.then(|| "owner".into()),
+                    created_at: Utc::now(), last_error: None,
+                });
+                store.guest_tokens.insert(name.into(), "fixture-guest-token".into());
+                if pending {
+                    store.pending_deployments.insert("owner".into(), workload_admission::PendingDeployment {
+                        cell_name: name.into(), vmm_identity: None,
+                        named_volumes, port_intents: vec![],
+                    });
+                }
+            }
+            state.save_state().await.unwrap();
+            let state_path = state.cfg.state_dir.join("state.json");
+            let disk_path = crate::vmm::cell_disk_path(&state.cfg, name);
+            let durable_before = std::fs::read(&state_path).unwrap();
+            let before = serde_json::to_vec(&*state.store.read().await).unwrap();
+            let response = call(build_router(state.clone(), true), "POST",
+                "/v1/cells/fixture-cell/start", Some("fixture"), "").await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+            let error: ApiErrorBody = serde_json::from_slice(&body).unwrap();
+            assert_eq!(error.error, "existing cell disk missing; refusing reinitialization");
+            assert_eq!(serde_json::to_vec(&*state.store.read().await).unwrap(), before);
+            assert_eq!(std::fs::read(&state_path).unwrap(), durable_before);
+            assert!(!state.cfg.runtime.run_dir.exists());
+            assert!(!disk_path.parent().unwrap().exists());
+            assert!(!state.persistence_failed.load(Ordering::Acquire));
+
+            // Independently exercise the lower-level launch gate: callers
+            // cannot fall through to a fresh image when the disk has been lost.
+            let mut cell = state.store.read().await.cells[name].clone();
+            let failure = start_microvm(&state.cfg, &mut cell, "fixture", false)
+                .await.unwrap_err();
+            assert!(failure.to_string().contains("existing cell disk missing"));
+            assert!(!state.cfg.runtime.run_dir.exists());
+            assert!(!disk_path.parent().unwrap().exists());
+        }
     }
 
     async fn issue_scoped(app: Router, issuer: &str, role: &str, ttl_seconds: u64) -> (String, String) {

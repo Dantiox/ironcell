@@ -60,7 +60,11 @@ pub async fn start_microvm(
     cfg: &Config,
     cell: &mut CellInfo,
     guest_token: &str,
+    allow_disk_initialization: bool,
 ) -> Result<()> {
+    let disk_path = cell_disk_path(cfg, &cell.name);
+    anyhow::ensure!(allow_disk_initialization || disk_path.is_file(),
+        "existing cell disk missing; refusing reinitialization");
     // No disk cloning, TAP or VMM side effects before the complete
     // packaged guest bundle passes integrity and version policy.
     let verified_guest = crate::guest_assets::verify_for_spawn(&cfg.runtime).await?;
@@ -89,8 +93,11 @@ pub async fn start_microvm(
     tokio::fs::create_dir_all(&vm_dir).await?;
     tokio::fs::create_dir_all(&cfg.runtime.run_dir).await?;
 
-    let disk_path = cell_disk_path(cfg, &cell.name);
     if !disk_path.exists() {
+        // Recheck at the clone boundary in case an established disk vanished
+        // after the caller's initial validation. Never replace retained data.
+        anyhow::ensure!(allow_disk_initialization,
+            "existing cell disk missing; refusing reinitialization");
         // Only publish a complete image. Never truncate an existing guest disk.
         let tmp = vm_dir.join("rootfs.ext4.new");
         let size = cell.disk_gib.checked_mul(1 << 30).context("disk size overflow")?;

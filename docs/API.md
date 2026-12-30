@@ -41,6 +41,7 @@ All management interfaces (`ironcellctl`, `ironcell-tui`, and remote host client
 | `DELETE` | `/v1/cells/{name}/snapshots/{snapshot}` | Admin | Explicitly remove only the named snapshot (`204`), not the active disk or recovery copy. See [snapshots](SNAPSHOTS.md). |
 | `GET` | `/v1/containers` | Viewer | List deployed containers and their placement explanation. |
 | `POST` | `/v1/containers` | Operator | Deploy a single container (triggers auto-placement + VM boot + DNAT). |
+| `POST` | `/v1/containers/plan` | Operator | Read-only registered stack preview, no reservation or guest contact; see [stack preflight](STACK-PREFLIGHT.md). |
 | `POST` | `/v1/containers/batch` | Operator | Deploy a batch of containers (`{"containers": [...]}`). |
 | `POST` | `/v1/containers/{name}/stop` | Operator | Stop container inside its microVM. |
 | `DELETE` | `/v1/containers/{name}` | Admin | Remove container and tear down its nftables rules. |

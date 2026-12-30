@@ -114,6 +114,24 @@ with tempfile.TemporaryDirectory() as tmp:
             assert "403" in cli(url, "audit", secret=viewer, success=False)
             assert "403" in cli(url, "audit", "--export", "--limit", "1",
                                 secret=viewer, success=False)
+        operator = credential_request("POST", "/v1/auth/credentials",
+                                      {"label": "smoke-operator", "role": "operator", "ttl_seconds": 300},
+                                      expected=201)["token"]
+        stack = work / "preview.toml"
+        stack.write_text("[[containers]]\nname='planned-app'\nimage='docker.io/library/alpine:latest'\n"
+                         "command=['SMOKE_PREVIEW_COMMAND']\n[containers.env]\nSECRET='SMOKE_PREVIEW_VALUE'\n")
+        for url in (local, remote):
+            raw = cli(url, "stack", stack, "--plan", secret=operator)
+            assert "SMOKE_PREVIEW_" not in raw
+            plan = json.loads(raw)
+            assert plan["mode"] == "live_registered_preview" and not plan["live_guest_checked"]
+            assert plan["persistence_healthy"] and not plan["maintenance_enabled"]
+            assert plan["entries"][0]["action"] == "create" and plan["entries"][0]["name"] == "planned-app"
+            assert "403" in cli(url, "stack", stack, "--plan", secret=viewer, success=False)
+            assert json.loads(cli(url, "cell", "list", secret=viewer)) == []
+        preview = {"containers": [{"name": "planned-app", "image": "docker.io/library/alpine:latest"}]}
+        code, plan_headers, _ = https_request("POST", "/v1/containers/plan", operator, body=preview)
+        assert code == 200 and "no-store" in plan_headers["cache-control"]
         audit_page = json.loads(cli(remote, "audit", "--export", "--limit", "1"))
         assert set(audit_page) == {"events", "next_cursor"} and len(audit_page["events"]) == 1
         assert isinstance(audit_page["next_cursor"], str)
@@ -172,6 +190,9 @@ with tempfile.TemporaryDirectory() as tmp:
         assert "403" in cli(remote, "maintenance", "enable", secret=viewer, success=False)
         assert json.loads(cli(remote, "maintenance", "enable"))["enabled"]
         assert json.loads(cli(local, "maintenance", "status", secret=viewer))["enabled"]
+        code, _, raw = https_request("POST", "/v1/containers/plan", operator, body=preview)
+        assert code == 200 and json.loads(raw)["maintenance_enabled"]
+
         assert json.loads(cli(local, "metrics", secret=viewer))["maintenance_enabled"]
         assert json.loads(cli(local, "diagnostics", secret=viewer))["ready_for_workloads"] is False
         assert "503" in cli(local, "cell", "create", "frozen", success=False)

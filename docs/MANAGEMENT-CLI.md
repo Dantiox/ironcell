@@ -62,6 +62,20 @@ The server verifies the snapshot and same-cell metadata before replacing it.
 Do not start a cell until you have checked the restore result and retained
 recovery information.
 
+For an independent locally staged copy, use an existing private root-owned
+directory on trusted local storage. Both export and verification are offline
+and do not use API credentials:
+
+```sh
+sudo ironcellctl snapshot export my-cell before-update --destination /mnt/backup/ironcell --confirm
+sudo ironcellctl snapshot verify /mnt/backup/ironcell/my-cell__before-update
+```
+
+Save the reported SHA-256 in separate trusted storage, and encrypt the data
+before transferring it off-node. This is export preparation, not cross-node
+import or automated disaster recovery. See [snapshot export requirements](SNAPSHOTS.md).
+
+
 
 ## Node metrics and diagnostics
 

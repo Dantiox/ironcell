@@ -121,6 +121,12 @@ These are release blockers. Prioritize a correct single node over multi-node or 
 - IC-11/07: Authenticated read-only preflight exposes bounded host readiness checks, persistence, maintenance, filesystem headroom and SELinux status. CLI, TUI and web display results, including unknown checks; this is not cryptographic update verification or installed-host acceptance. See [diagnostics](DIAGNOSTICS.md).
 - [KVM run 52777457013](https://github.com/Dantiox/ironcell/actions/runs/52777457013) for commit `6652d64`: actual snapshot quota rejection, PostgreSQL restoration followed by safe snapshot deletion while running, aggregate API metrics and browser workflows passed.
 
+### Release integrity and measured operations wave
+
+- IC-07: Strict offline verification of a whole or split installer ISO verifies each part and combined SHA-256, rejects unexpected artifacts and optionally checks a separately trusted manifest digest. CI verifies before artifact upload and existing publication gates. This is digest integrity, not a signed release, verified boot or upgrade/rollback acceptance; see [release integrity](RELEASE-INTEGRITY.md).
+- IC-12: Authenticated measured Linux load averages, host-visible memory and state filesystem availability complement logical allocation metrics; unknown samples remain null/absent. CLI/TUI/web expose both scopes distinctly. Eleven optional Prometheus alert rules have time-series tests for degradation, persistence, scraping, quotas and physical headroom; see [alert rules](PROMETHEUS-ALERTS.md). Per-workload consumption, latency, throughput and remote audit sinks remain open.
+- IC-10: Local root-only confirmed snapshot export stages a sparse, integrity-checked independent copy without changing the daemon or live disk; an owner can verify offline with an independently retained expected SHA-256. Strict bounds, atomic no-overwrite publication and local-filesystem/privacy guards are tested. This is preparation for off-node backup, not automatic encrypted transfer or independent-node restore; see [snapshot export](SNAPSHOTS.md).
+
 **Alpha exit:** IC-00–06 accepted on a clean host. Document exact supported hardware, risk model and remaining limitations. The existing alpha may remain available as experimental; do not describe it as production-safe.
 
 ## Phase 1 — hardened single-node beta (P1; depends on Phase 0)

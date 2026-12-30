@@ -95,6 +95,11 @@ if ctl snapshot create iso-db quota-test >/tmp/ironcell-snapshot-limit.json 2>/t
 fi
 grep -q '409' /tmp/ironcell-snapshot-limit.err
 ctl snapshot list iso-db | jq -e 'length == 1 and .[0].snapshot_id == "data-test"'
+# Explicit local, offline export; no daemon path write or network transfer.
+backup_dir=$(mktemp -d /tmp/ironcell-exports.XXXXXX)
+snapshot_digest=$(ctl snapshot list iso-db | jq -er '.[0].sha256')
+ctl snapshot export iso-db data-test --destination "$backup_dir" --confirm |
+  jq -e --arg digest "$snapshot_digest" '.verified and .exported and .snapshot_id == "data-test" and .sha256 == $digest'
 ctl cell start iso-db
 for i in {1..30}; do
   ip netns exec client pg_isready -h 192.0.2.1 -p 5432 && break
@@ -116,6 +121,10 @@ echo "Offline snapshot and restore recovered PostgreSQL data"
 # retained recovery copy. Verify the running database before proceeding.
 ctl snapshot delete iso-db data-test --confirm | jq -e '.deleted == true'
 ctl snapshot list iso-db | jq -e 'length == 0'
+# The independently staged offline copy still verifies after original deletion.
+ctl snapshot verify "$backup_dir/iso-db__data-test" --expected-sha256 "$snapshot_digest" |
+  jq -e --arg digest "$snapshot_digest" '.verified and (.exported | not) and .snapshot_id == "data-test" and .sha256 == $digest'
+rm -r -- "$backup_dir"
 test -f /var/lib/ironcell/vms/iso-db/recovery-*/rootfs.ext4
 db_query 'SELECT value FROM recovery_test' | grep -x 42
 ctl metrics | jq -e '.allocation.cells.used == 3 and .cells.running == 3 and .containers.running == 4 and .ports.active == 4'

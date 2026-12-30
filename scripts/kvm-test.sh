@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# Run only on a fresh disposable amd64 runner.
+set -euo pipefail
+test "${GITHUB_ACTIONS:-}" = true
+test ! -e /var/lib/ironcell
+mkdir -p /etc/ironcell /var/log/ironcell /run/ironcell
+sed -e "s|/usr/bin/cloud-hypervisor|$PWD/dist/bin/cloud-hypervisor|" \
+    -e "s|/usr/bin/ch-remote|$PWD/dist/bin/ch-remote|" \
+    -e "s|/usr/share/ironcell/guest|$PWD/dist/guest|g" \
+    -e 's/0.0.0.0:9443/127.0.0.1:9443/;s/listen_tcp = false/listen_tcp = true/' config/config.toml >/etc/ironcell/config.toml
+# Exercise prerouting from an isolated peer, without publishing any service externally.
+ip netns add client
+ip link add ic-host type veth peer name ic-peer netns client
+ip addr add 192.0.2.1/30 dev ic-host
+ip link set ic-host up
+ip netns exec client ip addr add 192.0.2.2/30 dev ic-peer
+ip netns exec client ip link set ic-peer up
+sed -i 's/external_interface = ""/external_interface = "ic-host"/' /etc/ironcell/config.toml
+iptables -I FORWARD -i irbr0 -j ACCEPT
+iptables -I FORWARD -o irbr0 -j ACCEPT
+target/debug/ironcelld >/tmp/ironcelld.log 2>&1 &
+daemon=$!
+trap 'kill "$daemon" 2>/dev/null || true' EXIT
+ctl() { target/debug/ironcellctl --json "$@"; }
+for i in {1..50}; do test -S /run/ironcell/api.sock && break; sleep .2; done
+ctl status
+export IRONCELL_TLS_PIN=$(jq -r .tls_fingerprint_sha256 /run/ironcell/api.info)
+IRONCELL_TOKEN=$(cat /etc/ironcell/auth/bootstrap-token) ctl --api-url https://127.0.0.1:9443 status
+# Exposing Redis raises its risk score: auto placement must isolate it.
+sed '/name = "web-b"/a ports = [{host_port=8081, container_port=80}]
+     /name = "cache"/,/memory_mib/ {
+       /name = "cache"/a ports = [{host_port=6379, container_port=6379}]
+     }' config/stack.example.toml >/tmp/stack.toml
+cat >>/tmp/stack.toml <<'TOML'
+[[containers.ports]]
+host_port = 5432
+container_port = 5432
+TOML
+ctl stack /tmp/stack.toml || failed=1
+ctl cell list
+ctl ports
+sleep 3
+while read -r name ip; do
+  token=$(jq -r --arg name "$name" '.guest_tokens[$name]' /var/lib/ironcell/state.json)
+  curl -fsS --max-time 5 -H "Authorization: Bearer $token" "http://$ip:9444/guest/v1/containers" | jq -e 'length > 0 and all(.status == "running")' || failed=1
+done < <(ctl cell list | jq -r '.[] | select(.state == "running") | [.name,.ip_address] | @tsv')
+curl -fsS --max-time 5 http://10.77.0.10:8080/ | grep -i nginx || true
+for name in web-a web-b cache db; do ctl container logs "$name" || true; done
+test "${failed:-0}" = 0
+ctl container list | jq -e 'length == 4 and all(.state == "running")'
+ctl cell list | jq -e 'length == 3 and all(.state == "running")'
+ctl ports | jq -e 'length == 4 and all(.active)'
+for port in 8080 8081; do
+  ip netns exec client curl --retry 5 --retry-connrefused --max-time 10 -fsS "http://192.0.2.1:$port/" | grep -i nginx
+done
+ip netns exec client python3 - <<'PY'
+import socket
+with socket.create_connection(("192.0.2.1", 6379), timeout=5) as conn:
+    conn.sendall(b"PING\r\n")
+    assert conn.makefile("rb").readline() == b"+PONG\r\n"
+    print("Redis PONG")
+PY
+for i in {1..20}; do
+  ip netns exec client pg_isready -h 192.0.2.1 -p 5432 && break
+  sleep 1
+done
+ip netns exec client pg_isready -h 192.0.2.1 -p 5432
+ip netns exec client env PGPASSWORD=change-me-in-lab psql -h 192.0.2.1 -U postgres -Atc "SELECT 42" | grep -x 42
+# Replay must preserve database contents and avoid multiplying DNAT rules.
+db_query() {
+  ip netns exec client env PGPASSWORD=change-me-in-lab PGCONNECT_TIMEOUT=3 psql -X -v ON_ERROR_STOP=1 -h 192.0.2.1 -U postgres -Atc "$1"
+}
+db_query 'CREATE TABLE recovery_test AS SELECT 42 AS value'
+ctl cell stop iso-db
+ctl cell start iso-db
+for i in {1..30}; do
+  ip netns exec client pg_isready -h 192.0.2.1 -p 5432 && break
+  sleep 1
+done
+db_query 'SELECT value FROM recovery_test' | grep -x 42
+ctl stack /tmp/stack.toml
+ctl ports | jq -e 'length == 4 and all(.active)'
+ctl container list | jq -e 'length == 4 and all(.state == "running")'
+db_query 'SELECT value FROM recovery_test' | grep -x 42
+# Podman may report a container ID before its entrypoint exits. Verify the
+# API rejects an immediate exit and leaves both inventory and DNAT unchanged.
+cat >/tmp/exit.toml <<'TOML'
+[[containers]]
+name = "exit-test"
+image = "docker.io/library/nginx:alpine"
+stack = "frontend"
+command = ["/bin/sh", "-c", "exit 42"]
+ports = [{host_port=8082, container_port=80}]
+TOML
+if ctl stack /tmp/exit.toml >/tmp/exit.json; then
+  echo "Immediate exit reported as a successful deployment" >&2
+  exit 1
+fi
+jq -e '.deployed == [] and (.errors[0].error | contains("failed startup"))' /tmp/exit.json
+ctl container list | jq -e 'length == 4 and all(.name != "exit-test")'
+ctl ports | jq -e 'all(.host_port != 8082)'
+ctl container stop web-a
+ctl container delete web-a
+ctl ports | jq -e 'all(.host_port != 8080)'
+if nft list chain inet ironcell prerouting | grep -q 'dport 8080 '; then exit 1; fi
+ip netns exec client curl -fsS --max-time 5 http://192.0.2.1:8081/ | grep -i nginx
+for cell in stack-frontend iso-cache iso-db; do ctl cell delete "$cell"; done
+ctl status | jq -e '.cells_total == 0 and .containers_total == 0 and .port_forwards_total == 0'

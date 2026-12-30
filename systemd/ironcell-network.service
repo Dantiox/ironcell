@@ -1,12 +1,14 @@
 [Unit]
 Description=IronCell Cloud Hypervisor bridge and nftables bootstrap
-After=network-online.target
+After=network-online.target firewalld.service
 Wants=network-online.target
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/local/libexec/ironcell-network-up
+ExecStart=/usr/libexec/ironcell-network-up
+ExecStartPost=/usr/bin/ironcell-setup --sync-firewall
+ExecReload=/usr/bin/ironcell-setup --sync-firewall
 
 [Install]
 WantedBy=multi-user.target

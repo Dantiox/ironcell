@@ -123,8 +123,8 @@ pub struct RuntimeConfig {
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
-            cloud_hypervisor_bin: PathBuf::from("/usr/local/bin/cloud-hypervisor"),
-            ch_remote_bin: PathBuf::from("/usr/local/bin/ch-remote"),
+            cloud_hypervisor_bin: PathBuf::from("/usr/bin/cloud-hypervisor"),
+            ch_remote_bin: PathBuf::from("/usr/bin/ch-remote"),
             guest_kernel: PathBuf::from("/usr/share/ironcell/guest/vmlinux"),
             guest_rootfs: PathBuf::from("/usr/share/ironcell/guest/rootfs.ext4"),
             firmware_path: PathBuf::from("/usr/share/ironcell/firmware/hypervisor-fw"),

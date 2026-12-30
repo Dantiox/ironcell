@@ -64,8 +64,10 @@ async fn main() -> Result<()> {
     };
 
     let app = Router::new()
+        .route("/guest/v1/quiesce", post(quiesce))
         .route("/guest/v1/health", get(health))
         .route("/guest/v1/containers", get(list_containers).post(run_container))
+        .route("/guest/v1/containers/{name}/start", post(start_container))
         .route("/guest/v1/containers/{name}/stop", post(stop_container))
         .route("/guest/v1/containers/{name}", delete(remove_container))
         .route("/guest/v1/containers/{name}/logs", get(container_logs))
@@ -183,22 +185,23 @@ async fn run_container(
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
 
     let mut cmd = Command::new("podman");
-    // Never replace an unrelated existing container as an implicit create.
-    cmd.arg("run").arg("-d");
+    // No implicit replacement; preserve beta's pasta and log-driver.
+    cmd.arg("run").arg("-d").arg("--log-driver=k8s-file").arg("--network=pasta");
     cmd.arg("--name").arg(&req.name);
     cmd.arg("--security-opt=no-new-privileges");
     cmd.arg("--cap-drop=ALL");
     cmd.arg("--cap-add=NET_BIND_SERVICE");
+    for cap in &req.cap_add { cmd.arg(format!("--cap-add={}", cap.as_str())); }
+    if let Some(user) = &req.user { cmd.arg(format!("--user={user}")); }
     cmd.arg(format!("--memory={}m", req.memory_mib.unwrap_or(128)));
     cmd.arg(format!("--cpus={}", req.vcpus.unwrap_or(1)));
     for (k, v) in &req.env {
         cmd.arg("-e").arg(format!("{k}={v}"));
     }
     for p in &req.ports {
-        // Expose container port on the microVM interface matching the container port so
-        // host nftables DNAT forwards host_port -> vm_ip:container_port cleanly.
+        // Two services in one VM may both listen on the same container port.
         cmd.arg("-p")
-            .arg(format!("{}:{}/{}", p.container_port, p.container_port, p.protocol));
+            .arg(format!("{}:{}/{}", p.host_port, p.container_port, p.protocol));
     }
     cmd.arg(&req.image);
     for arg in &req.command {
@@ -215,6 +218,7 @@ async fn run_container(
             String::from_utf8_lossy(&output.stderr).trim().to_string(),
         ));
     }
+    verify_running(&req.name).await?;
     Ok((
         StatusCode::CREATED,
         Json(GuestContainerSummary {
@@ -223,6 +227,63 @@ async fn run_container(
             status: "running".to_string(),
         }),
     ))
+}
+
+async fn verify_running(name: &str) -> std::result::Result<(), Response> {
+    // A detached run can succeed even when the entrypoint immediately exits.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let inspected = Command::new("podman")
+        .args(["container", "inspect", "--format", "{{.State.Status}}", name])
+        .output().await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("inspect failed: {e}")))?;
+    let status = String::from_utf8_lossy(&inspected.stdout);
+    if !inspected.status.success() || status.trim() != "running" {
+        return Err(err_resp(StatusCode::BAD_GATEWAY,
+            format!("container {} failed startup (status: {})", name, status.trim())));
+    }
+    Ok(())
+}
+
+// Reuse the existing Podman container, including its writable layer and volumes.
+// Podman start on a running container is a no-op. Never pull, run or replace here.
+async fn start_container(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> std::result::Result<Json<serde_json::Value>, Response> {
+    check_auth(&headers, &state)?;
+    validate_container_name(&name)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let output = Command::new("podman")
+        .args(["start", &name])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("podman start failed: {e}")))?;
+    if !output.status.success() {
+        return Err(err_resp(
+            StatusCode::BAD_GATEWAY,
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        ));
+    }
+    verify_running(&name).await?;
+    Ok(Json(serde_json::json!({"status": "running", "name": name})))
+}
+
+// Stop the workloads and flush the guest disk before the VMM powers off.
+async fn quiesce(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+) -> std::result::Result<Json<serde_json::Value>, Response> {
+    check_auth(&headers, &state)?;
+    for (bin, args) in [("podman", &["stop", "--all", "--time", "12"][..]), ("sync", &[][..])] {
+        let status = Command::new(bin).args(args).kill_on_drop(true).status().await
+            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if !status.success() {
+            return Err(err_resp(StatusCode::BAD_GATEWAY, format!("{bin} failed: {status}")));
+        }
+    }
+    Ok(Json(serde_json::json!({"synced": true})))
 }
 
 async fn stop_container(

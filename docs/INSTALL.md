@@ -6,13 +6,9 @@
 
 ## 1. Где взять готовый `amd64` ISO
 
-Готовый установочный образ собирается автоматически в GitHub Actions:
-- Открой репозиторий `https://github.com/Dantiox/ironcell`.
-- **Вариант А (целый ISO сразу):** вкладка **Actions** → последний зелёный run → artifact **`ironcell-iso-x86_64`** (или через CLI: `gh run download -R Dantiox/ironcell -n ironcell-iso-x86_64`).
-- **Вариант Б (Releases, без срока хранения):** вкладка **Releases** → `alpha-latest`. Так как ISO (~2.5 GiB) превышает лимит GitHub Releases в 2 GiB на один файл, он выложен частями `.part.00`, `.part.01` + `SHA256SUMS.txt`. Склей и проверь:
+Используйте ISO из ветки `beta` и сопутствующий файл SHA256SUMS.txt. Старые артефакты ветки main могут содержать альфу. Перед установкой прочтите [ограничения беты](BETA.md) и [инструкцию Secure Boot](SECUREBOOT.md).
 
 ```bash
-cat ironcell-alpha-x86_64.iso.part.* > ironcell-alpha-x86_64.iso
 sha256sum -c SHA256SUMS.txt
 ```
 
@@ -38,10 +34,10 @@ qemu-img create -f qcow2 ironcell-disk.qcow2 30G
 
 qemu-system-x86_64 \
   -enable-kvm -cpu host -smp 4 -m 6192 \
-  -cdrom ironcell-alpha-x86_64.iso \
+  -cdrom ironcell-beta-x86_64.iso \
   -drive file=ironcell-disk.qcow2,if=virtio,format=qcow2 \
   -boot order=d \
-  -nic user,model=virtio-net-pci,hostfwd=tcp::9443-:9443,hostfwd=tcp::2222-:22,hostfwd=tcp::8080-:8080 \
+  -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:9443-:9443,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:8080-:8080 \
   -nographic
 ```
 
@@ -66,7 +62,7 @@ ISO собран через `bootc-image-builder --type anaconda-iso`:
 После первой загрузки и логина выполни:
 
 ```bash
-sudo ironcell-setup
+run0 ironcell-setup
 ```
 
 Мастер пошагово проведёт по настройке:
@@ -85,21 +81,22 @@ sudo ironcell-setup
 
 ```bash
 # Статус ноды, проверки KVM и отсутствия QEMU
-sudo ironcellctl status
+run0 ironcellctl status
 
 # Посмотреть SHA-256 fingerprint сертификата и первичный bootstrap-токен
-sudo ironcellctl token info
+run0 ironcellctl token info
 
 # Запустить TUI-админку (работает строго через REST API)
-sudo ironcell-tui
+run0 ironcell-tui
 
 # Закинуть пачку контейнеров — microVM и DNAT-пробросы поднимутся сами
-sudo ironcellctl stack /usr/share/doc/ironcell/stack.example.toml
+run0 ironcellctl stack /usr/share/doc/ironcell/stack.example.toml
 
 # Или одиночный контейнер с автоопределением размещения:
-sudo ironcellctl container deploy \
+run0 ironcellctl container deploy \
   --name web \
   --image docker.io/library/nginx:alpine \
+  --cap-add CHOWN,SETUID,SETGID,FOWNER \
   --port 8080:80/tcp
 ```
 
@@ -111,7 +108,7 @@ sudo ironcellctl container deploy \
 
 1. Внутри VM узнай `tls_fingerprint_sha256` и токен:
    ```bash
-   sudo ironcellctl token info
+   run0 ironcellctl token info
    ```
 2. На хосте (где проброшен порт `9443`):
    ```bash
@@ -129,7 +126,7 @@ sudo ironcellctl container deploy \
    ```
 4. После успешной проверки рекомендуется ротировать первичный bootstrap-токен (старый файл удалится, на диске останется только SHA-256 хеш):
    ```bash
-   sudo ironcellctl token rotate
+   run0 ironcellctl token rotate
    ```
 
 ---
@@ -143,7 +140,7 @@ sudo ironcellctl container deploy \
 Можно применить сразу командой:
 
 ```bash
-sudo ironcell-setup --import /path/to/ironcell.toml
+run0 ironcell-setup --import /path/to/ironcell.toml
 ```
 
 Полный шаблон: [config/ironcell.example.toml](../config/ironcell.example.toml).
@@ -162,7 +159,7 @@ sudo ironcell-setup --import /path/to/ironcell.toml
 | `auth.token_hash_file` | path | `"/etc/ironcell/auth/token.sha256"` | SHA-256 хеш активного Bearer-токена (`0600`). |
 | `auth.bootstrap_token_file` | path | `"/etc/ironcell/auth/bootstrap-token"` | Одноразовый файл с токеном первого запуска (`0600`). |
 | `auth.trust_unix_socket` | bool | `false` | Если `true`, доверяет правам `0660` Unix-сокета без Bearer-токена. TCP **всегда** требует токен. |
-| `runtime.cloud_hypervisor_bin` | path | `"/usr/local/bin/cloud-hypervisor"` | Статический бинарник Cloud Hypervisor. |
+| `runtime.cloud_hypervisor_bin` | path | `"/usr/bin/cloud-hypervisor"` | Статический бинарник Cloud Hypervisor. |
 | `runtime.guest_kernel` | path | `"/usr/share/ironcell/guest/vmlinux"` | Гостевое ядро для microVM. |
 | `runtime.guest_rootfs` | path | `"/usr/share/ironcell/guest/rootfs.ext4"` | Базовый образ rootfs с `podman` и `ironcell-guestd`. |
 | `network.bridge_name` | string | `"irbr0"` | Хостовый мост для microVM. |
@@ -182,3 +179,10 @@ sudo ironcell-setup --import /path/to/ironcell.toml
 - Укажи свой диск (`ignoredisk --only-use=vda`), при желании включи LUKS (`--encrypted --passphrase=...`), подставь свой SSH-ключ (`sshkey --username=admin "..."`) и параметры `/etc/ironcell/config.toml` в блоке `%post`.
 - **Не добавляй** `ostreecontainer` вручную — `bootc-image-builder` подставляет его сам.
 - Запусти workflow сборки ISO в GitHub Actions (или локально на x86_64 Linux с `podman`).
+
+## Диагностика первого запуска
+
+- Проверяйте `run0 ironcellctl cell list` и `run0 ironcellctl container list` после запуска стека. При ошибке загрузки VM останется в списке со статусом `degraded`. Для повторной попытки после устранения причины выполните `run0 ironcellctl cell stop ИМЯ` и `run0 ironcellctl cell start ИМЯ`.
+- Вывод Cloud Hypervisor пишется в `/var/lib/ironcell/vms/ИМЯ/console.log`, последовательная консоль гостя — в `serial.log` рядом с ним. Новый диск расширяется до `disk_gib` при создании. Существующие диски сохраняют прежний размер и версию агента.
+- Для проверки проброса на машине, с которой запускается тестовая VM, выполните `curl -f http://127.0.0.1:8080/` после запуска веб-контейнера и настройки NAT. Внутри гостя используется `pasta`, поскольку в [конфигурации ядра](https://github.com/cloud-hypervisor/linux/blob/ch-release-v7.2.8-20261223/arch/x86/configs/ch_defconfig) отключены bridge и Netfilter.
+- Применение настроек перезапускает службу и может остановить работающие VM. Автовосстановления контейнеров после перезагрузки пока нет. При смене порта API отдельно проверьте правила firewalld и проброс порта на внешнем хосте.

@@ -3,10 +3,10 @@
  |_ _|_ __ ___  _ __  / ___|___| | |
   | || '__/ _ \| '_ \| |   / _ \ | |
   | || | | (_) | | | | |__|  __/ | |
- |___|_|  \___/|_| |_|\____\___|_|_|  (alpha — QEMU-free)
+ |___|_|  \___/|_| |_|\____\___|_|_|  (beta.1 — Cloud Hypervisor)
 
   Base: secureblue IoT + Cloud Hypervisor (rust-vmm) + Podman microVMs
-  API:  HTTPS :9443 (TLS + Bearer token) | unix:///run/ironcell/api.sock
+  API:  Optional HTTPS :9443 (TLS + Bearer token) | unix:///run/ironcell/api.sock
 
   Quick commands:
     ironcell-setup              Guided first-boot setup wizard

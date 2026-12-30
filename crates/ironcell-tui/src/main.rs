@@ -53,7 +53,13 @@ const TABS: [&str; 5] = ["Overview", "Cells", "Containers", "Ports", "Audit"];
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    if args.api_url.starts_with("http://") {
+        anyhow::bail!("remote administration requires HTTPS");
+    }
     let token = args.token.or_else(|| {
+        if args.api_url != "unix:///run/ironcell/api.sock" {
+            return None;
+        }
         std::fs::read_to_string("/etc/ironcell/auth/bootstrap-token")
             .ok()
             .map(|s| s.trim().to_string())
@@ -159,6 +165,13 @@ async fn main() -> Result<()> {
                             placement: PlacementMode::Auto,
                             memory_mib: Some(128),
                             vcpus: Some(1),
+                            user: None,
+                            cap_add: vec![
+                                ironcell_core::ContainerCapability::Chown,
+                                ironcell_core::ContainerCapability::Setuid,
+                                ironcell_core::ContainerCapability::Setgid,
+                                ironcell_core::ContainerCapability::Fowner,
+                            ],
                             privileged: false,
                             host_network: false,
                             sensitive: false,
@@ -308,7 +321,7 @@ fn render_ports(f: &mut ratatui::Frame<'_>, area: ratatui::layout::Rect, snap: &
         Row::new(vec![
             Cell::from(r.protocol.clone()),
             Cell::from(r.host_port.to_string()),
-            Cell::from(format!("{}:{}", r.target_ip, r.container_port)),
+            Cell::from(format!("{}:{}", r.target_ip, r.host_port)),
             Cell::from(r.cell_name.clone()),
             Cell::from(r.container_name.clone()),
             Cell::from(if r.active { "active" } else { "pending" }),

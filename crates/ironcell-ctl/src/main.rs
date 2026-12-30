@@ -113,6 +113,12 @@ enum ContainerCmd {
         /// Memory request in MiB.
         #[arg(long)]
         memory_mib: Option<u64>,
+        /// Run as this user inside the container.
+        #[arg(long)]
+        user: Option<String>,
+        /// Allow a startup capability (CHOWN, SETUID, SETGID or FOWNER).
+        #[arg(long, value_delimiter = ',')]
+        cap_add: Vec<String>,
         /// Mark workload sensitive to force isolation in auto mode.
         #[arg(long)]
         sensitive: bool,
@@ -136,7 +142,12 @@ enum TokenCmd {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let token = cli.token.or_else(try_read_local_bootstrap_token);
+    if cli.api_url.starts_with("http://") {
+        anyhow::bail!("remote administration requires HTTPS");
+    }
+    let token = cli.token.or_else(|| {
+        (cli.api_url == "unix:///run/ironcell/api.sock").then(try_read_local_bootstrap_token).flatten()
+    });
     let client = ApiClient::new(
         &cli.api_url,
         token,
@@ -184,7 +195,7 @@ async fn main() -> Result<()> {
                 } else if cells.is_empty() {
                     println!("No cells yet.");
                 } else {
-                    println!("{:<18} {:<10} {:<10} {:<14} {:<6} {:<8} {}", "NAME", "KIND", "STATE", "IP", "VCPU", "RAM(M)", "CONTAINERS");
+                    println!("{:<18} {:<10} {:<10} {:<14} {:<6} {:<8} CONTAINERS", "NAME", "KIND", "STATE", "IP", "VCPU", "RAM(M)");
                     for c in cells {
                         println!(
                             "{:<18} {:<10} {:<10} {:<14} {:<6} {:<8} {}",
@@ -237,7 +248,7 @@ async fn main() -> Result<()> {
                 } else if items.is_empty() {
                     println!("No containers yet.");
                 } else {
-                    println!("{:<18} {:<16} {:<10} {:<24} {}", "NAME", "CELL", "STATE", "IMAGE", "PLACEMENT");
+                    println!("{:<18} {:<16} {:<10} {:<24} PLACEMENT", "NAME", "CELL", "STATE", "IMAGE");
                     for c in items {
                         println!(
                             "{:<18} {:<16} {:<10} {:<24} {}",
@@ -254,6 +265,8 @@ async fn main() -> Result<()> {
                 ports,
                 memory_mib,
                 sensitive,
+                user,
+                cap_add,
                 privileged,
             } => {
                 let parsed_ports = ports
@@ -272,6 +285,10 @@ async fn main() -> Result<()> {
                     placement: mode,
                     memory_mib,
                     vcpus: None,
+                    user,
+                    cap_add: cap_add.into_iter().map(|name| {
+                        serde_json::from_value(serde_json::Value::String(name.to_ascii_uppercase()))
+                    }).collect::<serde_json::Result<_>>()?,
                     privileged,
                     host_network: false,
                     sensitive,
@@ -279,6 +296,9 @@ async fn main() -> Result<()> {
                 };
                 let res = client.deploy_container(&req).await?;
                 println!("{}", serde_json::to_string_pretty(&res)?);
+                if let Some(error) = res.last_error {
+                    anyhow::bail!("{error}");
+                }
             }
             ContainerCmd::Stop { name } => {
                 let res = client.stop_container(&name).await?;
@@ -300,6 +320,10 @@ async fn main() -> Result<()> {
                 .with_context(|| format!("parse TOML stack {}", file.display()))?;
             let res = client.deploy_batch(&req).await?;
             println!("{}", serde_json::to_string_pretty(&res)?);
+            let failed = res.errors.len() + res.deployed.iter().filter(|c| c.last_error.is_some()).count();
+            if failed > 0 {
+                anyhow::bail!("{failed} stack entries failed or have networking errors");
+            }
         }
         Cmd::Ports => {
             let rules = client.list_ports().await?;
@@ -311,7 +335,7 @@ async fn main() -> Result<()> {
                 for r in rules {
                     println!(
                         "{}:{} -> {}:{} ({}, cell={}, container={}, active={})",
-                        r.protocol, r.host_port, r.target_ip, r.container_port, r.protocol, r.cell_name, r.container_name, r.active
+                        r.protocol, r.host_port, r.target_ip, r.host_port, r.protocol, r.cell_name, r.container_name, r.active
                     );
                 }
             }

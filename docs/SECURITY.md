@@ -1,15 +1,15 @@
-# IronCell Security Model & NIST Alignment (Alpha)
+# IronCell Security Model & NIST Alignment (Beta)
 
 IronCell inherits **`secureblue` IoT** hardening (SELinux enforcing, `hardened_malloc`, reduced attack surface, hardened sysctls) and layers basic controls mapped to NIST SP 800-53, SP 800-190 (Container Security), and SP 800-207 (Zero Trust) as an architectural foundation for future hardening.
 
-## Control Mapping (Alpha Baseline)
+## Control Mapping (Beta Baseline)
 
 | Area | Control Reference | Current Implementation |
 |---|---|---|
 | Hardware isolation | NIST SP 800-190 (4.3, 4.5) | Container workloads run inside KVM microVMs via `cloud-hypervisor` instead of directly sharing the host kernel. |
-| Least privilege (containers) | NIST SP 800-53 AC-6 | `ironcell-guestd` runs non-privileged Podman containers with `--security-opt=no-new-privileges`, `--cap-drop=ALL`, `--cap-add=NET_BIND_SERVICE`. |
+| Least privilege (containers) | NIST SP 800-53 AC-6 | `ironcell-guestd` runs non-privileged Podman containers with `--security-opt=no-new-privileges`, `--cap-drop=ALL`, `--cap-add=NET_BIND_SERVICE` by default. The example nginx and Redis entrypoints also request CHOWN, SETUID, SETGID and FOWNER inside the container. |
 | Least privilege (daemon) | NIST SP 800-53 AC-6 | `ironcelld.service` applies `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, restricted address families, and minimal capabilities. |
-| Transport protection | NIST SP 800-53 SC-8 / SC-13 | Remote API listens strictly over TLS 1.2/1.3 (`rustls` + `ring`) on non-standard port `9443` with SHA-256 cert pinning support. |
+| Transport protection | NIST SP 800-53 SC-8 / SC-13 | Remote API listens strictly over TLS 1.2/1.3 (`rustls` + `aws-lc-rs`) on non-standard port `9443` with SHA-256 cert pinning support. |
 | Authentication | NIST SP 800-53 IA-2 / IA-5 | 256-bit CSPRNG Bearer token (`ic_...`), stored only as SHA-256 hash (`0600`), verified with `subtle::ConstantTimeEq`. |
 | Per-VM trust boundary | NIST SP 800-207 | Each microVM receives its own unique CSPRNG token (`ironcell.token_hash=...` passed on kernel cmdline) for `ironcell-guestd`. |
 | Audit logging | NIST SP 800-53 AU-2 / AU-3 / AU-9 | Append-only JSONL audit log (`/var/log/ironcell/audit.jsonl`, `0600`) with UTC timestamp, `request_id`, actor, source, action, target, outcome, and detail. |
@@ -33,8 +33,7 @@ management address. Existing configured listeners are not silently changed.
 A VMM created on the development branch records Linux boot ID and process
 start time; stop uses a pidfd rather than a numeric PID. A legacy running cell
 without process identity or stale runtime resources requires operator
-reconciliation before stop/start. The system does not yet automatically
-reconcile surviving VMMs across daemon restart.
+reconciliation before stop/start. Beta workload recovery now uses this process identity; unresolved legacy or stale identities require operator reconciliation.
 
 Malformed persisted token hashes or partial certificate identities stop startup
 rather than replacing operator trust. Remote connection and per-IP rate-state
@@ -43,15 +42,14 @@ limits provide bounded admission, not full DoS protection.
 The development branch initializes a single owned nft table, isolates TAP
 bridge ports, rejects new guest-to-host inbound traffic, and restricts new
 ingress to explicitly published ports. The initial policy closes previous
-publications at daemon restart rather than trusting persisted status; automated
-republication/reconciliation is still outstanding. It does not erase unrelated
-firewall tables or automatically open the management port in firewalld.
+publications at daemon restart rather than trusting persisted status; beta recovery republishes only after confirming the workload is running. It does not erase unrelated
+firewall tables. The explicitly commissioned management firewall rule remains managed by the beta setup workflow.
 The disposable Linux network-namespace fixture exercises actual nftables, isolated bridge ports and six allowed/denied TCP paths. Real Cloud Hypervisor guest packet tests remain required before release. Run `bash scripts/test-network-namespace.sh` on a Linux development host with unprivileged user namespaces.
 
-## Known Alpha Limitations (Do Not Expose Directly to the Internet)
+## Known Beta Limitations (Do Not Expose Directly to the Internet)
 
 - **No RBAC / multi-user accounts yet:** single admin Bearer token.
-- **No mTLS yet:** remote API uses server TLS + Bearer token (mTLS client certificates planned for beta).
+- **No mTLS yet:** remote API uses server TLS + Bearer token (mTLS client certificates planned for a later release).
 - **Private guest bridge uses HTTP + per-VM token:** `10.77.0.0/24` is internal to the host bridge; upgrading host↔guest to `vsock` + TLS is planned.
-- **Bootstrap token plaintext file:** created once at `/etc/ironcell/auth/bootstrap-token` (`0600`) for alpha usability; delete or rotate via `ironcellctl token rotate` immediately after onboarding.
+- **Bootstrap token plaintext file:** created once at `/etc/ironcell/auth/bootstrap-token` (`0600`) for first login; delete or rotate via `ironcellctl token rotate` immediately after onboarding.
 - **Guest rootfs/kernel updates:** built as a single bootc OS artifact; separate signed guest image channel planned.

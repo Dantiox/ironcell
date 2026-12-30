@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # SPDX-License-Identifier: AGPL-3.0-only
-# IronCell OS (alpha) — hardened QEMU-free hypervisor built on secureblue IoT.
+# IronCell OS (beta) — hardened QEMU-free hypervisor built on secureblue IoT.
 
 ARG BASE_IMAGE=ghcr.io/secureblue/iot-main-hardened:latest
 FROM ${BASE_IMAGE}
@@ -16,6 +16,7 @@ ARG EDK2_SHA256=dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624
 # Install only minimal host networking and diagnostics tooling (strictly no QEMU).
 RUN set -euo pipefail \
     && dnf install -y --setopt=install_weak_deps=False \
+        python3 \
         nftables \
         iproute \
         tmux \
@@ -60,15 +61,15 @@ RUN set -euo pipefail \
 
 # Fetch and SHA256-verify Cloud Hypervisor static binaries and Rust VMM firmware.
 RUN set -euo pipefail \
-    && mkdir -p /usr/local/bin /usr/share/ironcell/firmware /usr/share/ironcell/guest /usr/share/doc/ironcell \
-    && curl -fsSL -o /usr/local/bin/cloud-hypervisor \
+    && mkdir -p /usr/bin /usr/share/ironcell/firmware /usr/share/ironcell/guest /usr/share/doc/ironcell \
+    && curl -fsSL -o /usr/bin/cloud-hypervisor \
          "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/${CH_VERSION}/cloud-hypervisor-static" \
-    && echo "${CH_SHA256}  /usr/local/bin/cloud-hypervisor" | sha256sum -c - \
-    && chmod 0755 /usr/local/bin/cloud-hypervisor \
-    && curl -fsSL -o /usr/local/bin/ch-remote \
+    && echo "${CH_SHA256}  /usr/bin/cloud-hypervisor" | sha256sum -c - \
+    && chmod 0755 /usr/bin/cloud-hypervisor \
+    && curl -fsSL -o /usr/bin/ch-remote \
          "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/${CH_VERSION}/ch-remote-static" \
-    && echo "${CH_REMOTE_SHA256}  /usr/local/bin/ch-remote" | sha256sum -c - \
-    && chmod 0755 /usr/local/bin/ch-remote \
+    && echo "${CH_REMOTE_SHA256}  /usr/bin/ch-remote" | sha256sum -c - \
+    && chmod 0755 /usr/bin/ch-remote \
     && curl -fsSL -o /usr/share/ironcell/firmware/hypervisor-fw \
          "https://github.com/cloud-hypervisor/rust-hypervisor-firmware/releases/download/${HVF_VERSION}/hypervisor-fw" \
     && echo "${HVF_SHA256}  /usr/share/ironcell/firmware/hypervisor-fw" | sha256sum -c - \
@@ -77,15 +78,23 @@ RUN set -euo pipefail \
     && echo "${EDK2_SHA256}  /usr/share/ironcell/firmware/CLOUDHV.fd" | sha256sum -c -
 
 # Install IronCell binaries compiled in CI (x86_64-unknown-linux-gnu).
-COPY dist/bin/ironcelld /usr/local/bin/ironcelld
-COPY dist/bin/ironcellctl /usr/local/bin/ironcellctl
-COPY dist/bin/ironcell-tui /usr/local/bin/ironcell-tui
-COPY dist/bin/ironcell-setup /usr/local/bin/ironcell-setup
-RUN chmod 0755 /usr/local/bin/ironcelld /usr/local/bin/ironcellctl /usr/local/bin/ironcell-tui /usr/local/bin/ironcell-setup
+COPY dist/bin/ironcelld /usr/bin/ironcelld
+COPY dist/bin/ironcellctl /usr/bin/ironcellctl
+COPY dist/bin/ironcell-tui /usr/bin/ironcell-tui
+COPY dist/bin/ironcell-setup /usr/bin/ironcell-setup
+RUN chmod 0755 /usr/bin/ironcelld /usr/bin/ironcellctl /usr/bin/ironcell-tui /usr/bin/ironcell-setup
 
 # Install guest microVM kernel & rootfs (containing podman + ironcell-guestd).
 COPY dist/guest/vmlinux /usr/share/ironcell/guest/vmlinux
 COPY dist/guest/rootfs.ext4 /usr/share/ironcell/guest/rootfs.ext4
+
+# Add one signed repository without replacing secureblue's default policy.
+COPY rootfs/usr/share/pki/containers/ironcell-home.pub /usr/share/pki/containers/
+COPY rootfs/usr/share/containers/registries.d/ironcell.yaml /usr/share/containers/registries.d/
+COPY scripts/update-policy.py /tmp/ironcell-policy.py
+RUN python3 /tmp/ironcell-policy.py /usr/share/containers/policy.json > /tmp/ironcell-policy.json \
+    && install -m 0644 /tmp/ironcell-policy.json /usr/share/containers/policy.json \
+    && unlink /tmp/ironcell-policy.py && unlink /tmp/ironcell-policy.json
 
 # Install default configs, examples, docs, and MOTD.
 COPY config/config.toml /etc/ironcell/config.toml
@@ -97,8 +106,8 @@ COPY rootfs/etc/sysctl.d/90-ironcell-kvm.conf /etc/sysctl.d/90-ironcell-kvm.conf
 COPY rootfs/etc/modules-load.d/ironcell-kvm.conf /etc/modules-load.d/ironcell-kvm.conf
 
 # Install systemd units, helper scripts, and tmpfiles rules.
-COPY scripts/ironcell-network-up.sh /usr/local/libexec/ironcell-network-up
-RUN chmod 0755 /usr/local/libexec/ironcell-network-up
+COPY scripts/ironcell-network-up.sh /usr/libexec/ironcell-network-up
+RUN chmod 0755 /usr/libexec/ironcell-network-up
 COPY systemd/ironcelld.service /usr/lib/systemd/system/ironcelld.service
 COPY systemd/ironcell-network.service /usr/lib/systemd/system/ironcell-network.service
 COPY rootfs/usr/lib/tmpfiles.d/ironcell.conf /usr/lib/tmpfiles.d/ironcell.conf
@@ -113,7 +122,7 @@ RUN set -euo pipefail \
     && mkdir -p /etc/ironcell/auth /etc/ironcell/tls /var/lib/ironcell/vms /var/log/ironcell /run/ironcell/vms \
     && chmod 0700 /etc/ironcell/auth /etc/ironcell/tls \
     && grep -vE '^(NAME|ID|ID_LIKE|PRETTY_NAME|HOME_URL|VARIANT|VARIANT_ID)=' /usr/lib/os-release > /tmp/os-release.new \
-    && printf 'NAME="IronCell OS"\nID=fedora\nID_LIKE="secureblue fedora"\nVARIANT="IronCell OS"\nVARIANT_ID=ironcell\nPRETTY_NAME="IronCell OS 0.1.0-alpha.1 (secureblue IoT + Cloud Hypervisor)"\nHOME_URL="https://github.com/Dantiox/ironcell"\n' >> /tmp/os-release.new \
+    && printf 'NAME="IronCell OS"\nID=fedora\nID_LIKE="secureblue fedora"\nVARIANT="IronCell OS"\nVARIANT_ID=ironcell\nPRETTY_NAME="IronCell OS 0.1.0-beta.1 (secureblue IoT + Cloud Hypervisor)"\nHOME_URL="https://github.com/Dantiox/ironcell"\n' >> /tmp/os-release.new \
     && mv /tmp/os-release.new /usr/lib/os-release \
     && cat /etc/os-release
 

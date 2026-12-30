@@ -58,6 +58,7 @@ curl -sk \
     "name": "hello-web",
     "image": "docker.io/library/nginx:alpine",
     "stack": "frontend",
+    "cap_add": ["CHOWN", "SETUID", "SETGID", "FOWNER"],
     "placement": "auto",
     "memory_mib": 128,
     "ports": [{"host_port": 8080, "container_port": 80, "protocol": "tcp"}]
@@ -66,3 +67,24 @@ curl -sk \
 ```
 
 > Prefer `--cacert /path/to/cert.pem` or `ironcellctl --tls-pin <SHA256>` over `-k` outside quick local smoke tests.
+
+## Deployment results and retries
+
+A failed VM boot returns HTTP 503. The cell remains visible for diagnosis and can be stopped and started again. A guest runtime failure returns HTTP 502. Neither failure registers a new container or installs port forwards. Batch requests report failures per item in `errors`. Check `deployed[].last_error` for partial networking failures. The CLI exits with a nonzero status in either case.
+
+Container names must be unique. Delete an existing container before reusing its name. TCP port 9444 (or the configured guest agent port) is reserved. The guest publishes the host port and maps it to the container port, so two containers in one VM can both serve port 80 on distinct host ports. The API rejects `host_network`, `devices` and `volumes` until the guest supports them.
+
+## Local verification
+
+Run `cargo build --workspace --locked` and `python3 scripts/smoke-api.py`. The test uses temporary state, loopback HTTPS and a Unix socket. It substitutes recording scripts for systemctl and Podman and hides the VMM and host networking tools. Boot and packet forwarding require a separate KVM test.
+
+
+## Container startup
+
+Use `user` (CLI `--user`) to select an account inside the image. The PostgreSQL example runs as `postgres`. For entrypoints that initialize directories and then switch accounts, `cap_add` accepts a list drawn from `CHOWN`, `SETUID`, `SETGID`, and `FOWNER`. Omit this list unless your image needs it. The CLI accepts `--cap-add CHOWN,SETUID,SETGID,FOWNER`.
+
+After a detached launch the guest checks Podman state once, after 500 ms. This catches immediate exits. A successful response does not guarantee application readiness or monitor later exits. Use the application's own health check before sending traffic.
+
+## KVM integration
+
+The `IronCell KVM integration` workflow uses a disposable Ubuntu amd64 host, the project guest builder, and the same pinned Cloud Hypervisor binary as the image. It uses a network namespace as an external client. The test publishes the second nginx and Redis ports and explicitly keeps Redis in the shared pool, since publishing its port would raise its isolation score. It checks SQL, Redis, HTTP, an immediate startup failure, and teardown. It does not exercise Anaconda, the installed secureblue host policy, or reboot recovery. Do not run the runner provisioning script on an existing host.

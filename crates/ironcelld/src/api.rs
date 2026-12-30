@@ -32,6 +32,8 @@ use tokio::sync::{Mutex, RwLock};
 use tower_http::limit::RequestBodyLimitLayer;
 use tracing::{info, warn};
 
+mod recovery;
+pub use recovery::restore_on_startup;
 const STATE_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -43,6 +45,15 @@ pub struct PersistedState {
     pub port_forwards: Vec<PortForwardRule>,
     /// Per-VM CSPRNG tokens kept strictly in daemon memory/root-only state (0600).
     pub guest_tokens: BTreeMap<String, String>,
+    /// Intent survives a reboot, unlike observed process state. A cell stop
+    /// suspends its workloads without clearing their individual intent.
+    #[serde(default)]
+    desired_cells: BTreeSet<String>,
+    #[serde(default)]
+    desired_containers: BTreeSet<String>,
+    /// Hash the typed request, never store plaintext environment variables.
+    #[serde(default)]
+    spec_hashes: BTreeMap<String, String>,
 }
 
 fn state_schema_version() -> u32 {
@@ -57,6 +68,9 @@ impl Default for PersistedState {
             containers: BTreeMap::new(),
             port_forwards: Vec::new(),
             guest_tokens: BTreeMap::new(),
+            desired_cells: BTreeSet::new(),
+            desired_containers: BTreeSet::new(),
+            spec_hashes: BTreeMap::new(),
         }
     }
 }
@@ -115,7 +129,7 @@ fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> anyhow::Result<()
 }
 
 impl AppState {
-    pub async fn save_state(&self) -> Result<(), String> {
+    pub async fn save_state(&self) -> Result<(), (StatusCode, String)> {
         let state_path = self.cfg.state_dir.join("state.json");
         // Mutations hold mutation_lock. Do not retain the store guard across
         // asynchronous work or let another request publish stale state.
@@ -124,7 +138,7 @@ impl AppState {
         if let Err(e) = result {
             self.persistence_failed.store(true, Ordering::Release);
             tracing::error!(error = %e, "state persistence failed: mutations disabled");
-            return Err("state persistence failed; mutations disabled until operator recovery".to_string());
+            return Err((StatusCode::SERVICE_UNAVAILABLE, "state persistence failed; mutations disabled until operator recovery".to_string()));
         }
         Ok(())
     }
@@ -369,9 +383,48 @@ async fn create_cell(
 
     state.audit.record(&AuditEvent::new(
         &meta.request_id, &meta.actor, &meta.source, "cell.create", &cell.name,
-        AuditOutcome::Success, Some(format!("state={:?} ip={:?}", cell.state, cell.ip_address)),
+        if cell.state == CellState::Running && cell.last_error.is_none() { AuditOutcome::Success } else { AuditOutcome::Failure },
+        Some(format!("state={:?} ip={:?}", cell.state, cell.ip_address)),
     )).await;
+    if let Some(error) = &cell.last_error {
+        return json_err(StatusCode::SERVICE_UNAVAILABLE, error, &meta.request_id);
+    }
     (StatusCode::CREATED, Json(cell)).into_response()
+}
+
+async fn boot_existing(state: &AppState, name: &str) -> Result<CellInfo, (StatusCode, String)> {
+    let (mut cell, token) = {
+        let mut store = state.store.write().await;
+        let token = store.guest_tokens.get(name).cloned();
+        if store.containers.values().any(|c| c.cell_name == name)
+            && !crate::vmm::cell_disk_path(&state.cfg, name).is_file()
+        {
+            return Err((StatusCode::SERVICE_UNAVAILABLE, "existing cell disk missing; refusing reinitialization".into()));
+        }
+        let cell = store.cells.get_mut(name)
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "cell not found".into()))?;
+        if cell.pid.is_some() || matches!(cell.state, CellState::Running | CellState::Starting) {
+            return Err((StatusCode::CONFLICT, "stop the active cell first".into()));
+        }
+        let token = token.ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "missing guest token".into()))?;
+        cell.state = CellState::Starting;
+        (cell.clone(), token)
+    };
+    state.save_state().await?;
+    if let Err(e) = start_microvm(&state.cfg, &mut cell, &token).await {
+        cell.state = CellState::Degraded;
+        cell.last_error = Some(e.to_string());
+    }
+    if cell.state == CellState::Running {
+        state.store.write().await.desired_cells.insert(name.to_owned());
+        if let Err(message) = recovery::restore_workloads(state, &cell, &token).await {
+            // The VM itself is healthy. Surface workload failures separately.
+            cell.last_error = Some(message);
+        }
+    }
+    state.store.write().await.cells.insert(name.to_owned(), cell.clone());
+    state.save_state().await?;
+    Ok(cell)
 }
 
 async fn start_cell(
@@ -383,49 +436,59 @@ async fn start_cell(
     if let Err(e) = validate_cell_name(&name) {
         return json_err(StatusCode::BAD_REQUEST, &e.to_string(), &meta.request_id);
     }
-    let (mut cell, guest_token) = {
-        let mut store = state.store.write().await;
-        let Some(c) = store.cells.get(&name).cloned() else {
-            return json_err(StatusCode::NOT_FOUND, "cell not found", &meta.request_id);
-        };
-        if c.state == CellState::Running || c.state == CellState::Starting {
-            return Json(c).into_response();
-        }
-        if c.pid.is_some() {
-            return json_err(StatusCode::CONFLICT, "cell has an unresolved VMM process; reconcile it before starting", &meta.request_id);
-        }
-        let tok = match store.guest_tokens.get(&name) {
-            Some(tok) => tok.clone(),
-            None => match generate_token() {
-                Ok(tok) => {
-                    store.guest_tokens.insert(name.clone(), tok.clone());
-                    tok
-                }
-                Err(_) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, "secure token generation failed", &meta.request_id),
-            },
-        };
-        (c, tok)
+    let cell = match boot_existing(&state, &name).await {
+        Ok(cell) => cell,
+        Err((code, message)) => return json_err(code, &message, &meta.request_id),
     };
-    if let Err(e) = state.save_state().await {
-        return json_err(StatusCode::SERVICE_UNAVAILABLE, &e, &meta.request_id);
-    }
-    if let Err(e) = start_microvm(&state.cfg, &mut cell, &guest_token).await {
-        cell.state = CellState::Degraded;
-        cell.last_error = Some(e.to_string());
-    }
-    {
-        let mut store = state.store.write().await;
-        store.cells.insert(name.clone(), cell.clone());
-    }
-    if let Err(e) = state.save_state().await {
-        return json_err(StatusCode::SERVICE_UNAVAILABLE, &e, &meta.request_id);
-    }
     state.audit.record(&AuditEvent::new(
         &meta.request_id, &meta.actor, &meta.source, "cell.start", &name,
-        if cell.state == CellState::Running { AuditOutcome::Success } else { AuditOutcome::Failure },
+        if cell.state == CellState::Running && cell.last_error.is_none() { AuditOutcome::Success } else { AuditOutcome::Failure },
         cell.last_error.clone(),
     )).await;
+    if let Some(error) = &cell.last_error {
+        return json_err(StatusCode::SERVICE_UNAVAILABLE, error, &meta.request_id);
+    }
     Json(cell).into_response()
+}
+
+async fn quiesce(state: &AppState, cell: &CellInfo) -> anyhow::Result<()> {
+    if !crate::vmm::recover_process_identity(&state.cfg, cell)? {
+        return Ok(());
+    }
+    let store = state.store.read().await;
+    if !store.containers.values().any(|c| c.cell_name == cell.name) {
+        return Ok(());
+    }
+    let token = store.guest_tokens.get(&cell.name).cloned()
+        .ok_or_else(|| anyhow::anyhow!("missing guest credentials"))?;
+    drop(store);
+    let ip = cell.ip_address.as_deref().ok_or_else(|| anyhow::anyhow!("missing guest IP"))?;
+    let client = ApiClient::new(
+        &format!("http://{ip}:{}", state.cfg.runtime.guest_agent_port), Some(token), None, None,
+    )?;
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(30),
+        client.request::<(), serde_json::Value>("POST", "/guest/v1/quiesce", None)).await??;
+    anyhow::ensure!(reply["synced"] == true, "guest did not confirm sync");
+    Ok(())
+}
+
+pub async fn shutdown(state: &AppState) {
+    let _guard = state.mutation_lock.lock().await;
+    let mut tasks = tokio::task::JoinSet::new();
+    for mut cell in state.store.read().await.cells.values().cloned() {
+        let state = state.clone();
+        tasks.spawn(async move {
+            if let Err(e) = quiesce(&state, &cell).await {
+                warn!(cell = %cell.name, error = %e, "guest shutdown incomplete");
+            }
+            if let Err(e) = stop_microvm(&state.cfg, &mut cell).await {
+                warn!(cell = %cell.name, error = %e, "VMM shutdown incomplete");
+            }
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        if let Err(e) = result { warn!(error = %e, "shutdown task failed"); }
+    }
 }
 
 async fn stop_cell(
@@ -444,15 +507,39 @@ async fn stop_cell(
         };
         c
     };
+    if let Err(e) = quiesce(&state, &cell).await {
+        return json_err(StatusCode::SERVICE_UNAVAILABLE, &format!("guest sync failed: {e}"), &meta.request_id);
+    }
     if let Err(e) = stop_microvm(&state.cfg, &mut cell).await {
         return json_err(StatusCode::CONFLICT, &e.to_string(), &meta.request_id);
+    }
+    let rules = {
+        let mut store = state.store.write().await;
+        store.desired_cells.remove(&name);
+        for container in store.containers.values_mut().filter(|c| c.cell_name == name) {
+            container.state = "stopped".into();
+        }
+        store.port_forwards.iter_mut().filter(|r| r.cell_name == name)
+            .map(|r| { r.active = false; r.clone() }).collect::<Vec<_>>()
+    };
+    let mut network_error = None;
+    for rule in rules {
+        if let Err(e) = remove_port_forward(&state.cfg.network, &rule).await {
+            network_error = Some(e.to_string());
+            if let Some(record) = state.store.write().await.port_forwards.iter_mut().find(|r| r.host_port == rule.host_port && r.protocol == rule.protocol) {
+                record.active = true;
+            }
+        }
     }
     {
         let mut store = state.store.write().await;
         store.cells.insert(name.clone(), cell.clone());
     }
-    if let Err(e) = state.save_state().await {
-        return json_err(StatusCode::SERVICE_UNAVAILABLE, &e, &meta.request_id);
+    if let Err((status, message)) = state.save_state().await {
+        return json_err(status, &message, &meta.request_id);
+    }
+    if let Some(message) = network_error {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, &message, &meta.request_id);
     }
     state.audit.record(&AuditEvent::new(
         &meta.request_id, &meta.actor, &meta.source, "cell.stop", &name,
@@ -495,8 +582,8 @@ async fn delete_cell(
         // Keep metadata, credentials and observed stop state if disk cleanup
         // fails, so a later repair/retry does not operate on a phantom cell.
         state.store.write().await.cells.insert(name.clone(), cell);
-        if let Err(save_error) = state.save_state().await {
-            return json_err(StatusCode::SERVICE_UNAVAILABLE, &save_error, &meta.request_id);
+        if let Err((code, message)) = state.save_state().await {
+            return json_err(code, &message, &meta.request_id);
         }
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string(), &meta.request_id);
     }
@@ -504,11 +591,16 @@ async fn delete_cell(
         let mut store = state.store.write().await;
         store.cells.remove(&name);
         store.guest_tokens.remove(&name);
-        store.containers.retain(|_, c| c.cell_name != name);
+        store.desired_cells.remove(&name);
+        let removed: Vec<_> = store.containers.values().filter(|c| c.cell_name == name)
+            .map(|c| c.name.clone()).collect();
+        for container in removed {
+            store.forget_container(&container);
+        }
         store.port_forwards.retain(|r| r.cell_name != name);
     }
-    if let Err(e) = state.save_state().await {
-        return json_err(StatusCode::SERVICE_UNAVAILABLE, &e, &meta.request_id);
+    if let Err((status, message)) = state.save_state().await {
+        return json_err(status, &message, &meta.request_id);
     }
     state.audit.record(&AuditEvent::new(
         &meta.request_id, &meta.actor, &meta.source, "cell.delete", &name,
@@ -569,6 +661,22 @@ async fn deploy_one(
     body: DeployContainerRequest,
     meta: &RequestMeta,
 ) -> std::result::Result<ContainerInfo, (StatusCode, String)> {
+    let name = body.name.clone();
+    let result = deploy_checked(state, body, meta).await;
+    if let Err((_, message)) = &result {
+        state.audit.record(&AuditEvent::new(
+            &meta.request_id, &meta.actor, &meta.source, "container.deploy", &name,
+            AuditOutcome::Failure, Some(message.clone()),
+        )).await;
+    }
+    result
+}
+
+async fn deploy_checked(
+    state: &AppState,
+    body: DeployContainerRequest,
+    meta: &RequestMeta,
+) -> std::result::Result<ContainerInfo, (StatusCode, String)> {
     if state.persistence_failed.load(Ordering::Acquire) {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "persistent state unavailable; operator recovery required".to_string()));
     }
@@ -580,10 +688,12 @@ async fn deploy_one(
     // Check host port conflicts before mutating anything.
     {
         let store = state.store.read().await;
-        if store.containers.contains_key(&body.name) {
-            return Err((StatusCode::CONFLICT, "workload already exists; use its lifecycle operations rather than replacing it implicitly".to_string()));
-        }
+        let mut ports = BTreeSet::new();
         for p in &body.ports {
+            if !ports.insert((p.host_port, &p.protocol)) ||
+                (p.host_port == state.cfg.runtime.guest_agent_port && p.protocol == "tcp") {
+                return Err((StatusCode::BAD_REQUEST, "duplicate or reserved guest port".into()));
+            }
             if let Some(conflict) = store.port_forwards.iter().find(|r| {
                 r.host_port == p.host_port
                     && r.protocol == p.protocol
@@ -600,6 +710,18 @@ async fn deploy_one(
         }
     }
 
+    let digest = recovery::spec_hash(&body)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let existing = state.store.read().await.containers.get(&body.name).cloned();
+    if let Some(info) = existing {
+        let result = recovery::reapply(state, info, &digest).await?;
+        state.audit.record(&AuditEvent::new(
+            &meta.request_id, &meta.actor, &meta.source, "container.reapply", &body.name,
+            AuditOutcome::Success, None,
+        )).await;
+        return Ok(result);
+    }
+
     // Run automatic placement decision engine.
     let decision = {
         let store = state.store.read().await;
@@ -610,7 +732,7 @@ async fn deploy_one(
     {
         let store = state.store.read().await;
         if let Some(cell) = store.cells.get(&decision.cell_name) {
-            if cell.kind != decision.cell_kind || cell.state != CellState::Running {
+            if cell.kind != decision.cell_kind || !matches!(cell.state, CellState::Running | CellState::Stopped) {
                 return Err((StatusCode::CONFLICT, "selected cell has incompatible type or is not ready".to_string()));
             }
             if cell.kind == ironcell_core::CellKind::Isolated && cell.container_count != 0 {
@@ -623,9 +745,7 @@ async fn deploy_one(
                 || cell.vcpus < body.vcpus.unwrap_or(1) {
                 return Err((StatusCode::CONFLICT, "selected cell lacks requested capacity".to_string()));
             }
-            if store.port_forwards.iter().any(|r| r.cell_name == cell.name && body.ports.iter().any(|p| p.container_port == r.container_port && p.protocol == r.protocol)) {
-                return Err((StatusCode::CONFLICT, "guest port already occupied in selected cell".to_string()));
-            }
+
         }
     }
     info!(
@@ -635,6 +755,8 @@ async fn deploy_one(
         explanation = %decision.explanation,
         "placement decision"
     );
+
+    validate_cell_name(&decision.cell_name).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
 
     // Ensure target Cloud Hypervisor microVM exists and attempt to boot it if needed.
     let cell = if decision.create_new_cell {
@@ -657,6 +779,11 @@ async fn deploy_one(
             .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "selected cell vanished".to_string()))?
     };
 
+    let cell = if cell.state == CellState::Stopped {
+        boot_existing(state, &cell.name).await?
+    } else {
+        cell
+    };
     let target_ip = cell
         .ip_address
         .clone()
@@ -666,46 +793,34 @@ async fn deploy_one(
         store.guest_tokens.get(&cell.name).cloned().unwrap_or_default()
     };
 
-    // Call guest agent inside the microVM when it is Running.
-    let c_state;
-    let mut last_error = None;
-    if cell.state == CellState::Running {
-        let url = format!("http://{target_ip}:{}", state.cfg.runtime.guest_agent_port);
-        match ApiClient::new(&url, Some(guest_token), None, None) {
-            Ok(client) => {
-                let guest_req = GuestRunRequest {
-                    name: body.name.clone(),
-                    image: body.image.clone(),
-                    command: body.command.clone(),
-                    env: body.env.clone(),
-                    ports: body.ports.clone(),
-                    memory_mib: Some(body.memory_mib.unwrap_or(128)),
-                    vcpus: Some(body.vcpus.unwrap_or(1)),
-                    privileged: body.privileged,
-                };
-                match client.guest_run(&guest_req).await {
-                    Ok(_) => c_state = "running".to_string(),
-                    Err(e) => {
-                        c_state = "error".to_string();
-                        last_error = Some(e.to_string());
-                    }
-                }
-            }
-            Err(e) => {
-                c_state = "error".to_string();
-                last_error = Some(e.to_string());
-            }
-        }
-    } else {
-        c_state = "queued".to_string();
-        last_error = cell.last_error.clone().or_else(|| {
-            Some("microVM is not running yet (check KVM / guest kernel status)".to_string())
-        });
+    if cell.state != CellState::Running {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, format!(
+            "cell '{}' is {:?}: {}", cell.name, cell.state,
+            cell.last_error.as_deref().unwrap_or("start the cell before deploying")
+        )));
     }
+    let url = format!("http://{target_ip}:{}", state.cfg.runtime.guest_agent_port);
+    let client = ApiClient::new(&url, Some(guest_token), None, None)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let guest_req = GuestRunRequest {
+        name: body.name.clone(),
+        image: body.image.clone(),
+        command: body.command,
+        env: body.env,
+        ports: body.ports.clone(),
+        memory_mib: Some(body.memory_mib.unwrap_or(128)),
+        vcpus: Some(body.vcpus.unwrap_or(1)),
+        user: body.user,
+        cap_add: body.cap_add,
+        privileged: body.privileged,
+    };
+    client.guest_run(&guest_req).await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let mut last_error = None;
 
     // Configure nftables DNAT forwards automatically.
     let mut new_rules = Vec::new();
-    for p in body.ports.iter().filter(|_| c_state == "running" && state.cfg.network.auto_port_forward) {
+    for p in body.ports.iter().filter(|_| state.cfg.network.auto_port_forward) {
         let mut rule = PortForwardRule {
             host_port: p.host_port,
             container_port: p.container_port,
@@ -732,7 +847,7 @@ async fn deploy_one(
         name: body.name.clone(),
         image: body.image,
         cell_name: cell.name.clone(),
-        state: c_state.clone(),
+        state: "running".to_string(),
         ports: body.ports,
         stack: body.stack,
         memory_mib: req_mem,
@@ -743,13 +858,9 @@ async fn deploy_one(
 
     {
         let mut store = state.store.write().await;
-        if let Some(prev) = store.containers.insert(body.name.clone(), info.clone()) {
-            if let Some(prev_cell) = store.cells.get_mut(&prev.cell_name) {
-                prev_cell.container_count = prev_cell.container_count.saturating_sub(1);
-                prev_cell.reserved_memory_mib =
-                    prev_cell.reserved_memory_mib.saturating_sub(prev.memory_mib);
-            }
-        }
+        store.spec_hashes.insert(body.name.clone(), digest);
+        store.desired_containers.insert(body.name.clone());
+        store.containers.insert(body.name.clone(), info.clone());
         if let Some(c) = store.cells.get_mut(&cell.name) {
             c.container_count += 1;
             c.reserved_memory_mib += req_mem;
@@ -757,7 +868,7 @@ async fn deploy_one(
         store.port_forwards.retain(|r| r.container_name != body.name);
         store.port_forwards.extend(new_rules);
     }
-    state.save_state().await.map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+    state.save_state().await?;
 
     state
         .audit
@@ -767,18 +878,21 @@ async fn deploy_one(
             &meta.source,
             "container.deploy",
             &body.name,
-            if c_state == "running" || c_state == "queued" {
+            if last_error.is_none() {
                 AuditOutcome::Success
             } else {
                 AuditOutcome::Failure
             },
             Some(format!(
-                "cell={} state={} reason={}",
-                cell.name, c_state, decision.explanation
+                "cell={} state=running reason={}",
+                cell.name, decision.explanation
             )),
         ))
         .await;
 
+    if let Some(error) = last_error {
+        return Err((StatusCode::BAD_GATEWAY, error));
+    }
     Ok(info)
 }
 
@@ -800,23 +914,40 @@ async fn stop_container(
         let tok = store.guest_tokens.get(&c.cell_name).cloned().unwrap_or_default();
         (c, ip, tok)
     };
-    if let Some(ip) = target_ip {
-        if let Ok(client) = ApiClient::new(
-            &format!("http://{ip}:{}", state.cfg.runtime.guest_agent_port),
-            Some(guest_token),
-            None,
-            None,
-        ) {
-            let _ = client.guest_stop(&name).await;
-        }
+    let Some(ip) = target_ip else {
+        return json_err(StatusCode::SERVICE_UNAVAILABLE, "cell IP unavailable", &meta.request_id);
+    };
+    let Ok(client) = ApiClient::new(
+        &format!("http://{ip}:{}", state.cfg.runtime.guest_agent_port),
+        Some(guest_token), None, None,
+    ) else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "invalid guest endpoint", &meta.request_id);
+    };
+    if let Err(e) = client.guest_stop(&name).await {
+        return json_err(StatusCode::BAD_GATEWAY, &e.to_string(), &meta.request_id);
     }
     info.state = "stopped".to_string();
-    {
+    let rules = {
         let mut store = state.store.write().await;
+        store.desired_containers.remove(&name);
         store.containers.insert(name.clone(), info.clone());
+        store.port_forwards.iter_mut().filter(|r| r.container_name == name)
+            .map(|r| { r.active = false; r.clone() }).collect::<Vec<_>>()
+    };
+    let mut network_error = None;
+    for rule in rules {
+        if let Err(e) = remove_port_forward(&state.cfg.network, &rule).await {
+            network_error = Some(e.to_string());
+            if let Some(record) = state.store.write().await.port_forwards.iter_mut().find(|r| r.host_port == rule.host_port && r.protocol == rule.protocol) {
+                record.active = true;
+            }
+        }
     }
-    if let Err(e) = state.save_state().await {
-        return json_err(StatusCode::SERVICE_UNAVAILABLE, &e, &meta.request_id);
+    if let Err((status, message)) = state.save_state().await {
+        return json_err(status, &message, &meta.request_id);
+    }
+    if let Some(message) = network_error {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, &message, &meta.request_id);
     }
     state.audit.record(&AuditEvent::new(
         &meta.request_id, &meta.actor, &meta.source, "container.stop", &name,
@@ -849,32 +980,34 @@ async fn delete_container(
             .collect();
         (c, ip, tok, rules)
     };
+    let Some(ip) = target_ip else {
+        return json_err(StatusCode::SERVICE_UNAVAILABLE, "cell IP unavailable", &meta.request_id);
+    };
+    let Ok(client) = ApiClient::new(
+        &format!("http://{ip}:{}", state.cfg.runtime.guest_agent_port),
+        Some(guest_token), None, None,
+    ) else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "invalid guest endpoint", &meta.request_id);
+    };
+    if let Err(e) = client.guest_remove(&name).await {
+        return json_err(StatusCode::BAD_GATEWAY, &e.to_string(), &meta.request_id);
+    }
     for r in &rules {
         if let Err(e) = remove_port_forward(&state.cfg.network, r).await {
             return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string(), &meta.request_id);
         }
     }
-    if let Some(ip) = target_ip {
-        if let Ok(client) = ApiClient::new(
-            &format!("http://{ip}:{}", state.cfg.runtime.guest_agent_port),
-            Some(guest_token),
-            None,
-            None,
-        ) {
-            let _ = client.guest_remove(&name).await;
-        }
-    }
     {
         let mut store = state.store.write().await;
-        store.containers.remove(&name);
+        store.forget_container(&name);
         store.port_forwards.retain(|r| r.container_name != name);
         if let Some(c) = store.cells.get_mut(&info.cell_name) {
             c.container_count = c.container_count.saturating_sub(1);
             c.reserved_memory_mib = c.reserved_memory_mib.saturating_sub(info.memory_mib);
         }
     }
-    if let Err(e) = state.save_state().await {
-        return json_err(StatusCode::SERVICE_UNAVAILABLE, &e, &meta.request_id);
+    if let Err((status, message)) = state.save_state().await {
+        return json_err(status, &message, &meta.request_id);
     }
     state.audit.record(&AuditEvent::new(
         &meta.request_id, &meta.actor, &meta.source, "container.delete", &name,
@@ -995,7 +1128,7 @@ async fn ensure_cell_exists_and_start(
         let cell = CellInfo {
             name: name.to_string(),
             kind,
-            state: CellState::Stopped,
+            state: CellState::Starting,
             vcpus: vcpus.max(1),
             memory_mib: memory_mib.max(256),
             reserved_memory_mib: 0,
@@ -1013,16 +1146,19 @@ async fn ensure_cell_exists_and_start(
         (cell, tok)
     };
 
-    state.save_state().await?;
+    state.save_state().await.map_err(|(_, message)| message)?;
     if let Err(e) = start_microvm(&state.cfg, &mut cell, &guest_token).await {
         cell.state = CellState::Degraded;
         cell.last_error = Some(e.to_string());
     }
     {
         let mut store = state.store.write().await;
+        if cell.state == CellState::Running {
+            store.desired_cells.insert(name.to_string());
+        }
         store.cells.insert(name.to_string(), cell.clone());
     }
-    state.save_state().await?;
+    state.save_state().await.map_err(|(_, message)| message)?;
     Ok(cell)
 }
 

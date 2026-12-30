@@ -153,14 +153,12 @@ fn validate_guest_fields(
     }
     for key in env.keys() { validate_env_key(key)?; }
     let mut host_ports = BTreeSet::new();
-    let mut guest_ports = BTreeSet::new();
     for port in ports {
         validate_port_mapping(port, reserved_api_port)?;
-        if port.container_port == guest_port {
+        if port.host_port == guest_port || port.container_port == guest_port {
             return Err(ValidationError::InvalidWorkload("guest agent port is reserved"));
         }
-        if !host_ports.insert((port.host_port, port.protocol.as_str())) ||
-            !guest_ports.insert((port.container_port, port.protocol.as_str())) {
+        if !host_ports.insert((port.host_port, port.protocol.as_str())) {
             return Err(ValidationError::InvalidWorkload("duplicate port mapping"));
         }
     }

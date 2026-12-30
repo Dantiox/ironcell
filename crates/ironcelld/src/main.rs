@@ -88,6 +88,7 @@ async fn main() -> Result<()> {
         ))
         .await;
 
+    persisted.prepare_recovery(&cfg);
     let state = AppState {
         cfg: Arc::new(cfg.clone()),
         started_at: Instant::now(),
@@ -99,6 +100,14 @@ async fn main() -> Result<()> {
         mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
         persistence_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
+
+    // Allow read-only status while restoring, but serialize all mutations.
+    let recovery_guard = state.mutation_lock.clone().lock_owned().await;
+    let recovery_state = state.clone();
+    tokio::spawn(async move {
+        let _guard = recovery_guard;
+        api::restore_on_startup(&recovery_state).await;
+    });
 
     // Unix socket listener (always on).
     if let Some(parent) = cfg.api.unix_socket.parent() {
@@ -166,12 +175,17 @@ async fn main() -> Result<()> {
         None
     };
 
-    tokio::signal::ctrl_c().await?;
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result?,
+        _ = term.recv() => {}
+    }
     info!("shutting down ironcelld");
     unix_task.abort();
     if let Some(t) = tcp_task {
         t.abort();
     }
+    api::shutdown(&state).await;
     Ok(())
 }
 
@@ -250,7 +264,7 @@ async fn load_or_generate_tls(cfg: &Config) -> Result<(TlsAcceptor, String)> {
         .context("missing private key in TLS key file")?;
 
     let server_cfg = ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()?
     .with_no_client_auth()

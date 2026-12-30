@@ -185,7 +185,7 @@ fn port_rules(cfg: &NetworkConfig, rule: &PortForwardRule) -> Result<String> {
     };
     Ok(format!(r#"add rule inet {t} prerouting {iface} fib daddr type local {proto} dport {host} dnat ip to {ip}:{guest} comment "{comment}"
 add rule inet {t} published ct status dnat ip daddr {ip} {proto} dport {guest} ct original proto-dst {host} accept comment "{comment}"
-"#, proto=rule.protocol, host=rule.host_port, guest=rule.container_port))
+"#, proto=rule.protocol, host=rule.host_port, guest=rule.host_port))
 }
 
 /// Install both rules in one nft transaction (no partial DNAT publication).
@@ -255,7 +255,7 @@ mod tests {
         ensure_bridge_and_nft(&cfg).await.unwrap();
         run_checked("nft", &["list", "table", "inet", "unrelated_test"]).await.unwrap();
         let rule = PortForwardRule {
-            host_port: 18080, container_port: 18080, protocol: "tcp".into(),
+            host_port: 18080, container_port: 80, protocol: "tcp".into(),
             cell_name: "test".into(), container_name: "service".into(), target_ip: "10.77.0.10".into(), active: false,
         };
         apply_port_forward(&cfg, &rule).await.unwrap();
@@ -282,23 +282,21 @@ mod tests {
 
     #[test]
     fn published_rule_requires_local_destination_and_original_port() {
-        let mut cfg = NetworkConfig::default();
-        cfg.external_interface = "eth0".into();
+        let cfg = NetworkConfig { external_interface: "eth0".into(), ..Default::default() };
         let mut rule = PortForwardRule {
             host_port: 8080, container_port: 80, protocol: "tcp".into(),
             cell_name: "test".into(), target_ip: "10.77.0.10".into(), container_name: "workload".into(), active: false,
         };
         let script = port_rules(&cfg, &rule).unwrap();
         assert!(script.contains(r#"iifname "eth0" fib daddr type local tcp dport 8080"#));
-        assert!(script.contains("ct status dnat ip daddr 10.77.0.10 tcp dport 80 ct original proto-dst 8080"));
+        assert!(script.contains("ct status dnat ip daddr 10.77.0.10 tcp dport 8080 ct original proto-dst 8080"));
         rule.target_ip = "192.0.2.1".into();
         assert!(port_rules(&cfg, &rule).is_err());
     }
 
     #[test]
     fn invalid_network_configuration_does_not_generate_commands() {
-        let mut cfg = NetworkConfig::default();
-        cfg.nft_table = "bad;flush ruleset".into();
+        let mut cfg = NetworkConfig { nft_table: "bad;flush ruleset".into(), ..Default::default() };
         assert!(base_rules(&cfg, false).is_err());
         cfg = NetworkConfig::default();
         cfg.dhcp_start_octet = 1;

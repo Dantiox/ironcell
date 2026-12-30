@@ -5,9 +5,11 @@ Wants=network-online.target ironcell-network.service
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/ironcelld --config /etc/ironcell/config.toml
+ExecStart=/usr/bin/ironcelld --config /etc/ironcell/config.toml
 Restart=on-failure
 RestartSec=3
+KillMode=mixed
+TimeoutStopSec=90
 
 # Minimal runtime directories
 RuntimeDirectory=ironcell

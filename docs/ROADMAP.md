@@ -86,6 +86,9 @@ These are release blockers. Prioritize a correct single node over multi-node or 
 - IC-05 partial: isolated Linux bridge ports, closed host ingress, scoped nft forwarding and atomic publish/remove rule batches; startup denies mutation if network policy cannot initialize. Restart closes previous publications pending reconciliation. Real nftables/veth test in a disposable user+network namespace passed six allowed/denied packet paths and atomic rule installation/removal; vsock, per-cell anti-spoofing and real microVM packet tests remain open.
 - IC-04/06 partial: host/guest admission validation, explicit rejection of unimplemented privilege/device/network/volume fields, policy-before-colocation, existing-cell resource checks, default CPU/RAM arguments and authenticated guest readiness. Real cgroup, network and lifecycle acceptance still open.
 
+- Beta integration: incorporates the existing beta guest recovery, identical-spec stack replay, restricted capability/user support, explicit Secure Boot enrollment, signed home-beta update policy and KVM pipeline. Legacy running processes without identity are not adopted. Network publication targets the guest's published host-side port (Podman pasta maps it to the container port).
+- Combined branch acceptance: 29 Rust tests passed, three API/setup/guest smoke scenarios passed, and the real isolated nftables packet test passed with distinct published and container ports. Secure Boot/installed ISO and full KVM acceptance for this combined branch remain pending. The KVM workflow runs on the feature branch without release publication.
+
 **Alpha exit:** IC-00–06 accepted on a clean host. Document exact supported hardware, risk model and remaining limitations. The existing alpha may remain available as experimental; do not describe it as production-safe.
 
 ## Phase 1 — hardened single-node beta (P1; depends on Phase 0)

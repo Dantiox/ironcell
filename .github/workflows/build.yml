@@ -14,7 +14,8 @@ permissions:
 
 env:
   IMAGE_NAME: ghcr.io/dantiox/ironcell
-  ISO_NAME: ironcell-alpha-x86_64.iso
+  ISO_NAME: ironcell-beta-x86_64.iso
+  CHANNEL: ${{ github.ref == 'refs/heads/beta' && 'home-beta' || 'latest' }}
 
 jobs:
   rust-build:
@@ -32,11 +33,19 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run tests
-        run: cargo test --workspace
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+
+      - name: Test daemon, CLI, TLS and unavailable VM handling
+        run: |
+          cargo build --workspace --locked
+          sudo apt-get update && sudo apt-get install -y nftables iproute2
+          sudo unshare -n env IRONCELL_OUTER_NETNS="$(readlink /proc/self/ns/net)" python3 scripts/smoke-api.py
 
       - name: Build release binaries
         run: |
-          cargo build --workspace --release
+          cargo build --workspace --release --locked
           mkdir -p dist/bin
           cp target/release/ironcelld target/release/ironcell-guestd \
              target/release/ironcellctl target/release/ironcell-tui \
@@ -87,13 +96,13 @@ jobs:
         run: |
           sudo podman build \
             --platform linux/amd64 \
-            -t "${{ env.IMAGE_NAME }}:latest" \
+            -t "${{ env.IMAGE_NAME }}:${{ env.CHANNEL }}" \
             -t "${{ env.IMAGE_NAME }}:${{ github.sha }}" \
             -f Containerfile .
 
       - name: Verify zero QEMU packages/binaries inside image
         run: |
-          sudo podman run --rm --entrypoint /bin/sh "${{ env.IMAGE_NAME }}:latest" -c '
+          sudo podman run --rm --entrypoint /bin/sh "${{ env.IMAGE_NAME }}:${{ env.CHANNEL }}" -c '
             set -eu
             if rpm -qa | grep -iqE "^(qemu-system|qemu-kvm|qemu-img|libvirt-daemon-driver-qemu)"; then
               echo "FAIL: QEMU RPM found!" >&2
@@ -105,15 +114,15 @@ jobs:
                 exit 1
               fi
             done
-            /usr/local/bin/cloud-hypervisor --version
+            /usr/bin/cloud-hypervisor --version
             echo "PASS: QEMU absent, Cloud Hypervisor ready."
           '
 
       - name: Push OCI image to GHCR (non-PR)
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         run: |
           echo "${{ secrets.GITHUB_TOKEN }}" | sudo podman login ghcr.io -u "${{ github.actor }}" --password-stdin
-          sudo podman push "${{ env.IMAGE_NAME }}:latest"
+          sudo podman push "${{ env.IMAGE_NAME }}:${{ env.CHANNEL }}"
           sudo podman push "${{ env.IMAGE_NAME }}:${{ github.sha }}"
 
       - name: Build amd64 installer ISO via bootc-image-builder
@@ -139,7 +148,7 @@ jobs:
             quay.io/centos-bootc/bootc-image-builder:latest \
             --type anaconda-iso \
             --rootfs btrfs \
-            "${{ env.IMAGE_NAME }}:latest" || {
+            "${{ env.IMAGE_NAME }}:${{ env.CHANNEL }}" || {
               echo "=== dmesg tail on failure ==="
               sudo dmesg | tail -n 40 || true
               exit 1
@@ -168,7 +177,7 @@ jobs:
           retention-days: 14
 
       - name: Prepare Release Assets (handle GitHub 2 GiB per-file limit)
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         run: |
           mkdir -p release_assets
           ISO_PATH="release/${{ env.ISO_NAME }}"
@@ -184,16 +193,16 @@ jobs:
           ls -lh release_assets/
           cat release_assets/SHA256SUMS.txt
 
-      - name: Publish GitHub Release (alpha prerelease)
-        if: github.event_name != 'pull_request'
+      - name: Publish GitHub Release (beta prerelease)
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'alpha-latest' }}
-          name: IronCell OS Alpha (x86_64 ISO)
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'beta-latest' }}
+          name: IronCell OS Beta (x86_64 ISO)
           prerelease: true
           make_latest: true
           body: |
-            Automated build of **IronCell OS** (`0.1.0-alpha.1`) on `ghcr.io/secureblue/iot-main-hardened:latest` with **Cloud Hypervisor v55.0** (strictly **no QEMU**).
+            Automated build of **IronCell OS** (`0.1.0-beta.1`) on `ghcr.io/secureblue/iot-main-hardened:latest` with **Cloud Hypervisor v55.0** (strictly **no QEMU**).
 
             - **OCI image:** `ghcr.io/dantiox/ironcell:latest`
             - **API port:** `9443/tcp` (TLS + Bearer token)
@@ -201,7 +210,7 @@ jobs:
 
             If the ISO exceeds GitHub's 2 GiB single-asset limit, it is uploaded as `.part.00`, `.part.01`, etc. Reassemble with:
             ```bash
-            cat ironcell-alpha-x86_64.iso.part.* > ironcell-alpha-x86_64.iso
+            cat ironcell-beta-x86_64.iso.part.* > ironcell-beta-x86_64.iso
             sha256sum -c SHA256SUMS.txt
             ```
           files: |

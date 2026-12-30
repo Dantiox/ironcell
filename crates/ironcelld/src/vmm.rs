@@ -87,22 +87,27 @@ pub async fn start_microvm(
 
     let disk_path = cell_disk_path(cfg, &cell.name);
     if !disk_path.exists() {
-        // Clone base guest rootfs image (reflink if supported by btrfs/xfs, falls back to copy).
-        let reflink_ok = Command::new("cp")
-            .args([
-                "--reflink=auto",
-                cfg.runtime.guest_rootfs.to_str().unwrap_or_default(),
-                disk_path.to_str().unwrap_or_default(),
-            ])
-            .status()
-            .await
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if !reflink_ok {
-            tokio::fs::copy(&cfg.runtime.guest_rootfs, &disk_path)
-                .await
-                .context("copy base guest rootfs")?;
+        // Only publish a complete image. Never truncate an existing guest disk.
+        let tmp = vm_dir.join("rootfs.ext4.new");
+        let size = cell.disk_gib.checked_mul(1 << 30).context("disk size overflow")?;
+        if size < tokio::fs::metadata(&cfg.runtime.guest_rootfs).await?.len() {
+            bail!("requested disk is smaller than the guest image");
         }
+        let status = Command::new("cp")
+            .arg("--reflink=auto")
+            .arg(&cfg.runtime.guest_rootfs)
+            .arg(&tmp)
+            .status().await.context("copy base guest rootfs")?;
+        if !status.success() {
+            bail!("failed to clone guest image ({status})");
+        }
+        tokio::fs::OpenOptions::new().write(true).open(&tmp).await?.set_len(size).await?;
+        let output = Command::new("resize2fs").arg(&tmp).output().await
+            .context("grow guest filesystem")?;
+        if !output.status.success() {
+            bail!("resize2fs failed: {}", String::from_utf8_lossy(&output.stderr));
+        }
+        tokio::fs::rename(tmp, &disk_path).await?;
     }
 
     let guest_ip = cell
@@ -123,8 +128,8 @@ pub async fn start_microvm(
 
     let token_hash = hash_token(guest_token);
     let cmdline = format!(
-        "console=ttyS0 root=/dev/vda rw panic=1 ip={guest_ip}::{gateway_ip}:255.255.255.0:{name}:eth0:off ironcell.ip={guest_ip}/24 ironcell.gw={gateway_ip} ironcell.token_hash={token_hash}",
-        name = cell.name
+        "console=ttyS0 root=/dev/vda rw panic=1 rootwait ironcell.port={port} ironcell.ip={guest_ip}/24 ironcell.gw={gateway_ip} ironcell.token_hash={token_hash}",
+        port = cfg.runtime.guest_agent_port
     );
 
     let log_file = std::fs::OpenOptions::new()
@@ -143,7 +148,7 @@ pub async fn start_microvm(
         .arg("--cmdline")
         .arg(&cmdline)
         .arg("--disk")
-        .arg(format!("path={}", disk_path.display()))
+        .arg(format!("path={},image_type=raw", disk_path.display()))
         .arg("--cpus")
         .arg(format!("boot={}", cell.vcpus))
         .arg("--memory")
@@ -151,7 +156,7 @@ pub async fn start_microvm(
         .arg("--net")
         .arg(format!("tap={tap},mac={mac}"))
         .arg("--serial")
-        .arg("file=/dev/null")
+        .arg(format!("file={}", vm_dir.join("serial.log").display()))
         .arg("--console")
         .arg("off")
         .stdin(std::process::Stdio::null())
@@ -253,6 +258,28 @@ fn open_owned_process(pid: u32, expected: &ProcessIdentity) -> Result<Option<Own
     Ok(Some(fd))
 }
 
+pub fn recover_process_identity(cfg: &Config, cell: &CellInfo) -> Result<bool> {
+    let Some(pid) = cell.pid else { return Ok(false); };
+    let Some(expected) = cell.process_identity.as_ref() else {
+        if !Path::new(&format!("/proc/{pid}")).exists() &&
+           !cell_socket_path(cfg, &cell.name).exists() { return Ok(false); }
+        anyhow::bail!("legacy VMM lacks process identity; operator reconciliation required");
+    };
+    let current_boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+    if current_boot.trim() != expected.boot_id {
+        // /run is ephemeral across boot; do not touch an unexpected socket.
+        anyhow::ensure!(!cell_socket_path(cfg, &cell.name).exists(), "unexpected socket after reboot");
+        return Ok(false);
+    }
+    match open_owned_process(pid, expected)? {
+        Some(fd) => Ok(!pidfd_exited(&fd)?),
+        None => {
+            anyhow::ensure!(!cell_socket_path(cfg, &cell.name).exists(), "stale VMM socket; reconcile before restart");
+            Ok(false)
+        }
+    }
+}
+
 fn pidfd_exited(fd: &OwnedFd) -> io::Result<bool> {
     let mut entry = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
     let rc = unsafe { libc::poll(&mut entry, 1, 0) };
@@ -313,6 +340,7 @@ pub async fn stop_microvm(cfg: &Config, cell: &mut CellInfo) -> Result<()> {
     }
     cell.pid = None;
     cell.process_identity = None;
+    cell.last_error = None;
     cell.state = CellState::Stopped;
     Ok(())
 }

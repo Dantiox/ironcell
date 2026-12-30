@@ -31,6 +31,9 @@ def exercise_public_oci(cdp, navigate, click, mark, writes_since, wait_http):
     start = mark()
     assert cdp.evaluate("IC.api('/v1/catalog/public/inspect',{method:'POST',body:{},responseLimit:4096}).then(()=>false,e=>e.status===400)")
     wait_http(start, "POST", "/v1/catalog/public/inspect", 400)
+    start = mark()
+    assert cdp.evaluate("IC.api('/v1/catalog/quay/search?q=x&page=1',{responseLimit:4096}).then(()=>false,e=>e.status===400)")
+    wait_http(start, "GET", "/v1/catalog/quay/search", 400)
     assert cdp.evaluate("document.querySelector('#public-oci-search').disabled")
     cdp.evaluate("""(() => {
         const original=window.fetch;
@@ -45,6 +48,20 @@ def exercise_public_oci(cdp, navigate, click, mark, writes_since, wait_http):
         window.fetch=async (input,options) => {
             const url=new URL(typeof input==="string"?input:input.url,location.origin);
 
+
+            if(url.pathname==="/v1/catalog/quay/search") {
+                if(options.method!=="GET" || options.body!==undefined || options.cache!=="no-store" ||
+                    url.searchParams.get("q")!=="prometheus monitor") throw new Error("unexpected Quay search request");
+                const page=Number(url.searchParams.get("page"));
+                fixture.requests.push({path:url.pathname,method:"GET",page});
+                if(fixture.mode==="delay") await new Promise(resolve=>{fixture.release=resolve;});
+                if(fixture.mode==="throttle") return response({error:"PRIVATE_RAW_PROVIDER"},429);
+                const r={registry:"quay.io",source:"quay_repository_search",query:"prometheus monitor",page,has_more:page<5,
+                    results:[{repository:"prometheus/prometheus",kind:"repository",is_public:true,description:"PRIVATE_RAW_PROVIDER https://evil.invalid"}],
+                    verification:"public_repository_candidates_unverified",observed_at:observed};
+                if(fixture.mode==="invalid") r.results[0].is_public=false;
+                return response(r);
+            }
             if(url.pathname==="/v1/catalog/quay/resolve") {
                 if(options.method!=="GET" || options.body!==undefined || options.cache!=="no-store" ||
                     url.searchParams.get("repository")!=="prometheus/prometheus" ||
@@ -237,6 +254,38 @@ def exercise_public_oci(cdp, navigate, click, mark, writes_since, wait_http):
 
         # Separate Quay resolution is GET-only; neither installs nor accepts
         # arbitrary URLs or provider-controlled text.
+        cdp.evaluate("window.__publicOciFixture.mode='ready'")
+
+        change("#quay-search-query", "https://evil.invalid")
+        assert cdp.evaluate("document.querySelector('#quay-search').disabled")
+        change("#quay-search-query", " PROMETHEUS  Monitor ")
+        click("#quay-search")
+        state("#quay-search-status", "ready", "Quay public candidates")
+        assert cdp.evaluate("document.querySelector('#quay-search-results').innerText.includes('quay.io/prometheus/prometheus') && "
+                            "!document.querySelector('#quay-search-results').innerText.includes('PRIVATE_RAW_PROVIDER') && "
+                            "!document.querySelector('#quay-search-results').innerText.includes('evil.invalid')")
+        click("#quay-search-next")
+        state("#quay-search-status", "ready", "Quay second page")
+        assert cdp.evaluate("window.__publicOciFixture.requests.at(-1).page===2")
+        before_pick = cdp.evaluate("window.__publicOciFixture.requests.length")
+        click('[data-quay-repository="prometheus/prometheus"]')
+        assert cdp.evaluate(f"window.__publicOciFixture.requests.length==={before_pick} && "
+                            "document.querySelector('#quay-repository').value==='prometheus/prometheus' && "
+                            "document.querySelector('#quay-tag').value==='' && document.querySelector('#quay-resolve').disabled")
+        for mode, expected in (("invalid","invalid-response"),("throttle","rate-limited")):
+            cdp.evaluate("window.__publicOciFixture.mode=" + json.dumps(mode))
+            click("#quay-search")
+            state("#quay-search-status", expected, "redacted Quay search failure")
+            assert cdp.evaluate("!document.querySelector('[data-quay-repository]') && "
+                                "!document.querySelector('#quay-search-status').innerText.includes('PRIVATE_RAW_PROVIDER')")
+        cdp.evaluate("window.__publicOciFixture.mode='delay';window.__publicOciFixture.release=null")
+        click("#quay-search")
+        cdp.wait("typeof window.__publicOciFixture.release==='function'", "delayed Quay search pending")
+        click("#quay-search-cancel")
+        state("#quay-search-status", "cancelled", "Quay search cancellation")
+        cdp.evaluate("window.__publicOciFixture.release()")
+        cdp.wait("!document.querySelector('#quay-search').disabled", "Quay search drained")
+        assert cdp.evaluate("!document.querySelector('[data-quay-repository]')")
         cdp.evaluate("window.__publicOciFixture.mode='ready'")
         change("#quay-tag", "v3.5.0")
         change("#quay-repository", "https://evil.invalid")

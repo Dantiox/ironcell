@@ -1065,6 +1065,94 @@
         {id: "ghcr", registry: "ghcr.io", name: "GHCR (ghcr.io)", source: "ghcr_registry_manifest",
             exampleRepo: "home-assistant/home-assistant", exampleTag: "stable"},
     ];
+
+    function quaySearchPanel(parentLive, selectRepository) {
+        const query = el("input", {id: "quay-search-query", type: "search", maxlength: "64", autocomplete: "off", placeholder: "prometheus"});
+        const search = el("button", {id: "quay-search", type: "submit", className: "btn primary", disabled: true}, "Найти");
+        const prev = el("button", {id: "quay-search-prev", type: "button", className: "btn", disabled: true}, "Предыдущая");
+        const next = el("button", {id: "quay-search-next", type: "button", className: "btn", disabled: true}, "Следующая");
+        const cancel = el("button", {id: "quay-search-cancel", type: "button", className: "btn", disabled: true}, "Отменить ожидание");
+        const status = el("p", {id: "quay-search-status", role: "status", "aria-live": "polite", "data-state": "idle", className: "muted"}, "Введите поисковый запрос.");
+        const results = el("div", {id: "quay-search-results", className: "stack"});
+        const form = el("form", {id: "quay-search-form", className: "stack", autocomplete: "off"},
+            el("h3", {}, "Поиск публичных репозиториев Quay"),
+            el("p", {className: "muted"}, "Непроверенные кандидаты: результаты не доказывают, что репозиторий содержит запускаемый OCI-образ. Выбор только заполнит репозиторий ниже; тег проверяется отдельно."),
+            field("Поисковый запрос", query), el("div", {className: "toolbar"}, search, prev, next, cancel), status, results);
+        let busy = false, generation = 0, selectedPage = null, buttons = [];
+        const live = () => parentLive() && form.isConnected;
+        const term = () => query.value.length <= 64 ? canonicalQuery(query.value) : "";
+        function state(value, message) { status.setAttribute("data-state", value); status.textContent = message; }
+        function sync() {
+            if (!live()) return;
+            search.disabled = busy || !publicQuery(term());
+            prev.disabled = busy || !selectedPage || selectedPage.page <= 1;
+            next.disabled = busy || !selectedPage || selectedPage.page >= 5 || !selectedPage.hasMore;
+            cancel.disabled = !busy;
+            for (const button of buttons) button.disabled = busy;
+        }
+        function clear() { selectedPage = null; buttons = []; results.replaceChildren(); }
+        query.addEventListener("input", () => {
+            generation++; clear(); state("idle", "Поиск выполняется только по явному запросу."); sync();
+        });
+        cancel.addEventListener("click", () => {
+            if (!live() || !busy) return;
+            generation++; clear(); state("cancelled", "Ожидание отменено; ответ будет отброшен. Новый поиск доступен после завершения запроса."); sync();
+        });
+        async function run(page) {
+            const requested = term();
+            if (!live() || busy || !publicQuery(requested) || !whole(page, 1, 5)) return;
+            const captured = ++generation;
+            busy = true; clear(); state("loading", "Запрашиваем кандидатов Quay…"); sync();
+            try {
+                const payload = await api("/v1/catalog/quay/search?q=" + encodeURIComponent(requested) + "&page=" + page,
+                    {method:"GET", responseLimit:32768});
+                if (!live() || captured !== generation || requested !== term()) return;
+                const keys = ["registry","source","query","page","has_more","results","verification","observed_at"];
+                if (!exactKeys(payload, keys) || payload.registry !== "quay.io" || payload.source !== "quay_repository_search" ||
+                    payload.query !== requested || payload.page !== page || typeof payload.has_more !== "boolean" ||
+                    (page === 5 && payload.has_more) || payload.verification !== "public_repository_candidates_unverified" ||
+                    !timestamp(payload.observed_at) || !Array.isArray(payload.results) || payload.results.length > 10) {
+                    state("invalid-response", "Не удалось подтвердить формат ответа поиска Quay."); return;
+                }
+                const seen = new Set();
+                for (const item of payload.results) {
+                    if (!exactKeys(item, ["repository","kind","is_public","description"]) || !publicRepository(item.repository) ||
+                        item.kind !== "repository" || item.is_public !== true || typeof item.description !== "string" ||
+                        [...item.description].length > 256 || seen.has(item.repository)) {
+                        state("invalid-response", "Не удалось подтвердить формат ответа поиска Quay."); return;
+                    }
+                    seen.add(item.repository);
+                }
+                selectedPage = {query: requested, page, hasMore: payload.has_more};
+                const pageSnapshot = selectedPage;
+                results.replaceChildren(...payload.results.map(item => {
+                    const repo = item.repository;
+                    const button = el("button", {type:"button", className:"btn", "data-quay-repository":repo}, "Выбрать");
+                    buttons.push(button);
+                    button.addEventListener("click", () => {
+                        if (!live() || busy || selectedPage !== pageSnapshot || term() !== pageSnapshot.query) return;
+                        selectRepository(repo);
+                    });
+                    return el("div", {className:"toolbar"}, el("code", {}, "quay.io/" + repo),
+                        el("span", {className:"muted"}, "Непроверенный кандидат"), button);
+                }));
+                if (!buttons.length) results.append(el("p", {className:"muted"}, "Репозитории не найдены на этой странице."));
+                state("ready", "Страница " + page + " из доступных не более 5. Кандидатов: " + buttons.length + ". Метаданные получены " + payload.observed_at + ".");
+            } catch (error) {
+                if (!live() || captured !== generation || requested !== term() || error?.name === "AbortError") return;
+                if ([401,403].includes(error?.status)) state("denied", "Требуется авторизация с доступом к публичным метаданным.");
+                else if ([404,405,501].includes(error?.status)) state("unsupported", "Эта версия IronCell не поддерживает поиск Quay.");
+                else if (error?.status === 429) state("rate-limited", "Слишком много запросов. Повторите вручную позже.");
+                else if ([400,413,422].includes(error?.status)) state("invalid", "Узел отклонил параметры поиска.");
+                else state("unavailable", "Поиск Quay недоступен. Повторите запрос вручную.");
+            } finally { busy = false; sync(); }
+        }
+        form.addEventListener("submit", async event => {event.preventDefault(); await run(1);});
+        prev.addEventListener("click", async () => {if (selectedPage && selectedPage.query === term() && selectedPage.page > 1) await run(selectedPage.page - 1);});
+        next.addEventListener("click", async () => {if (selectedPage && selectedPage.query === term() && selectedPage.page < 5 && selectedPage.hasMore) await run(selectedPage.page + 1);});
+        sync(); return form;
+    }
+
     function copyOnlyPanel(provider) {
         const scopeCurrent = IC.captureScope();
         const repository = el("input", { id: provider.id + "-repository", type: "text", maxlength: "193", placeholder: provider.exampleRepo, autocomplete: "off" });
@@ -1082,7 +1170,7 @@
         const panel = el("section", { id: provider.id + "-panel", className: "card stack" },
             el("h2", {}, "Публичные образы " + provider.name),
             el("p", { className: "muted" }, "Только известные публичные репозиторий и тег. Узел проверяет SHA-256 полученных байтов manifest для единственного linux/amd64. Не вводите учётные или приватные данные."),
-            el("p", { className: "error" }, "Издатель и подпись не проверены, безопасность, слои и совместимость образа не подтверждены. Поиска и установки из этого раздела нет: только проверка digest и копирование ссылки, без загрузки или запуска образа."), form);
+            el("p", { className: "error" }, "Издатель и подпись не проверены, безопасность, слои и совместимость образа не подтверждены. Установки из этого раздела нет: только проверка digest и копирование ссылки, без загрузки или запуска образа."), form);
         let busy = false, generation = 0, pinned = null;
         const live = () => scopeCurrent() && panel.isConnected;
         const valid = () => publicRepository(repository.value) && publicTag(tag.value);
@@ -1150,10 +1238,19 @@
                 reference.focus(); reference.select(); copyStatus.textContent = "Буфер обмена недоступен. Скопируйте выделенную ссылку вручную.";
             }
         });
+        if (provider.id === "quay") {
+            panel.insertBefore(quaySearchPanel(live, repo => {
+                if (!live() || !publicRepository(repo)) return;
+                repository.value = repo;
+                tag.value = "";
+                changed();
+                state("idle", "Репозиторий выбран. Введите точный тег и отдельно запросите manifest.");
+            }), form);
+        }
         sync(); return panel;
     }
 
-    view("store", "Магазин приложений", "Публичные метаданные Docker Hub, проверка manifest Quay/GHCR и отдельный каталог подготовленных шаблонов.", async container => {
+    view("store", "Магазин приложений", "Публичные метаданные Docker Hub и Quay, проверка manifest Quay/GHCR и отдельный каталог подготовленных шаблонов.", async container => {
         const list = el("div", { id: "store-catalog", className: "store-catalog" });
         const panel = el("section", { id: "store-config", className: "card stack" },
             el("h2", {}, "Настройка приложения"),

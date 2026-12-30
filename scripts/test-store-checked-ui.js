@@ -13,6 +13,7 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
             this.isConnected = true; this.textContent = "";
         }
         append(...items) { this.children.push(...items); }
+        insertBefore(item, before) { this.children.splice(this.children.indexOf(before), 0, item); }
         replaceChildren(...items) { this.children = items; }
         addEventListener(event, callback) { this.handlers[event] = callback; }
         setAttribute(name, value) { this.attrs[name] = value; }
@@ -419,6 +420,67 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
     f.change("quay-tag",quayTag);quayPending=quayRun(f);f.invalidateScope();finish(quayReceipt());await quayPending;
     assert.equal(f.byId("quay-reference").value,"");assert.ok(f.byId("quay-copy").disabled);
 
+
+
+    const quaySearchPath="/v1/catalog/quay/search";
+    const quaySearchReply=(page=1)=>({registry:"quay.io",source:"quay_repository_search",query:"prometheus monitor",page,
+        has_more:page<5,verification:"public_repository_candidates_unverified",observed_at:time,
+        results:[{repository:quayRepo,kind:"repository",is_public:true,description:"PRIVATE_RAW_PROVIDER https://evil.invalid"}]});
+    let quaySearchPayload=null, finishQuaySearch;
+    const searchQuayUi=async x=>x.byId("quay-search-form").handlers.submit({preventDefault(){}});
+    f=await fixture(plan,success,(path,opts)=>{
+        if(path.startsWith(quaySearchPath+"?")) {
+            assert.deepEqual(opts,{method:"GET",responseLimit:32768});
+            assert.ok(path.startsWith(quaySearchPath+"?q=prometheus%20monitor&page="));
+            if(quaySearchPayload instanceof Error) throw quaySearchPayload;
+            return quaySearchPayload || quaySearchReply(Number(path.slice(path.lastIndexOf("=")+1)));
+        }
+        assert.equal(path,"/v1/catalog/quay/resolve?repository=prometheus%2Fprometheus&tag=v3.5.0");
+        return quayReceipt();
+    });
+    assert.equal(f.calls.length,0);assert.ok(f.byId("quay-search").disabled);
+    for(const invalid of ["x","https://evil.invalid","-abc","abc-","a".repeat(65)]){
+        f.change("quay-search-query",invalid);assert.ok(f.byId("quay-search").disabled);await searchQuayUi(f);
+    }
+    assert.equal(f.calls.length,0);
+    f.change("quay-search-query"," PROMETHEUS  Monitor ");await searchQuayUi(f);
+    assert.equal(currentState(f,"quay-search-status"),"ready");
+    assert.ok(visible(f.byId("quay-search-results")).includes("quay.io/"+quayRepo));
+    assert.ok(!visible(f.host).includes("PRIVATE_RAW_PROVIDER")&&!visible(f.host).includes("evil.invalid"));
+    for(let page=2;page<=5;page++){
+        await f.byId("quay-search-next").handlers.click();
+        assert.equal(f.calls.at(-1).path,quaySearchPath+"?q=prometheus%20monitor&page="+page);
+    }
+    assert.ok(f.byId("quay-search-next").disabled);await f.byId("quay-search-next").handlers.click();assert.equal(f.calls.length,5);
+    await f.byId("quay-search-prev").handlers.click();assert.equal(f.calls.length,6);
+    f.change("quay-tag",quayTag);
+    nodes(f.host).find(n=>n.attrs["data-quay-repository"]===quayRepo).handlers.click();
+    assert.equal(f.calls.length,6);assert.equal(f.byId("quay-repository").value,quayRepo);
+    assert.equal(f.byId("quay-tag").value,"");assert.ok(f.byId("quay-resolve").disabled);
+    assert.equal(f.byId("ghcr-repository").value,"");
+    f.change("quay-tag",quayTag);await quayRun(f);assert.equal(f.byId("quay-reference").value,quayImage);
+    for(const patch of [{registry:"ghcr.io"},{query:"wrong"},{page:2},{verification:"verified"},
+        {results:[{...quaySearchReply().results[0],is_public:false}]},{results:[{...quaySearchReply().results[0],repository:"https://bad"}]},
+        {results:[quaySearchReply().results[0],quaySearchReply().results[0]]},{results:[{...quaySearchReply().results[0],url:"https://evil.invalid"}]}]){
+        quaySearchPayload={...quaySearchReply(),...patch};await searchQuayUi(f);
+        assert.equal(currentState(f,"quay-search-status"),"invalid-response");
+        assert.ok(!visible(f.byId("quay-search-results")).includes(quayRepo));
+    }
+    for(const [code,state] of [[400,"invalid"],[403,"denied"],[404,"unsupported"],[429,"rate-limited"],[502,"unavailable"],[504,"unavailable"]]){
+        quaySearchPayload=Object.assign(new Error("RAW_SECRET"),{status:code});await searchQuayUi(f);
+        assert.equal(currentState(f,"quay-search-status"),state);assert.ok(!visible(f.host).includes("RAW_SECRET"));
+    }
+    f=await fixture(plan,success,()=>new Promise(resolve=>{finishQuaySearch=resolve;}));
+    f.change("quay-search-query","prometheus monitor");let qsPending=searchQuayUi(f);
+    f.byId("quay-search-cancel").handlers.click();assert.equal(currentState(f,"quay-search-status"),"cancelled");
+    assert.ok(f.byId("quay-search").disabled);await searchQuayUi(f);assert.equal(f.calls.length,1);
+    finishQuaySearch(quaySearchReply());await qsPending;
+    assert.ok(!visible(f.byId("quay-search-results")).includes(quayRepo));
+    qsPending=searchQuayUi(f);f.change("quay-search-query","changed");finishQuaySearch(quaySearchReply());await qsPending;
+    assert.ok(!visible(f.byId("quay-search-results")).includes(quayRepo));
+    f.change("quay-search-query","prometheus monitor");qsPending=searchQuayUi(f);f.invalidateScope();
+    finishQuaySearch(quaySearchReply());await qsPending;
+    assert.ok(!visible(f.byId("quay-search-results")).includes(quayRepo));
 
     const ghcrRepo="home-assistant/home-assistant", ghcrTag="stable";
     const ghcrImage="ghcr.io/"+ghcrRepo+"@sha256:"+D;

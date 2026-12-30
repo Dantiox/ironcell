@@ -58,7 +58,7 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
                 if(path === "/v1/containers/apply") return applyReply(opts.body.containers[0]);
                 if(path === "/v1/catalog/uptime-kuma/plan") return planReply(opts.body);
                 if(path === "/v1/catalog/uptime-kuma/apply") return applyReply(opts.body);
-                if(path.startsWith("/v1/catalog/public/") && publicReply) return publicReply(path,opts);
+                if((path.startsWith("/v1/catalog/public/") || path.startsWith("/v1/catalog/quay/")) && publicReply) return publicReply(path,opts);
                 throw Error("unexpected request");
             },
         };
@@ -369,6 +369,55 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
     f.change("public-oci-tag",tag);
     const late=resolveUi(f);f.invalidateScope();finish(resolveReply());await late;
     assert.equal(f.byId("public-oci-reference").value,"");assert.ok(f.byId("public-oci-copy").disabled);
+
+
+    const quayRepo="prometheus/prometheus", quayTag="v3.5.0";
+    const quayImage="quay.io/"+quayRepo+"@sha256:"+D;
+    const quayReceipt=()=>({registry:"quay.io",source:"quay_registry_manifest",repository:quayRepo,tag:quayTag,
+        platform:"linux/amd64",index_digest:"sha256:"+"b".repeat(64),manifest_digest:"sha256:"+D,
+        manifest_bytes:123,manifest_media_type:"application/vnd.oci.image.manifest.v1+json",
+        image_reference:quayImage,verification:"manifest_bytes_verified_publisher_unverified",observed_at:time});
+    const quayRun=async x=>x.byId("quay-form").handlers.submit({preventDefault(){}});
+    let quayPayload=quayReceipt();
+    f=await fixture(plan,success,async(path,opts)=>{
+        assert.equal(path,"/v1/catalog/quay/resolve?repository=prometheus%2Fprometheus&tag=v3.5.0");
+        assert.deepEqual(opts,{method:"GET",responseLimit:8192});
+        if(quayPayload instanceof Error) throw quayPayload;
+        return quayPayload;
+    });
+    assert.equal(f.calls.length,0);
+    f.change("quay-tag",quayTag);
+    for(const invalid of ["https://quay.io/foo/bar","Foo/bar","foo","foo/bar/extra","foo/bar\n"]){
+        f.change("quay-repository",invalid);assert.ok(f.byId("quay-resolve").disabled);await quayRun(f);
+    }
+    assert.equal(f.calls.length,0);
+    f.change("quay-repository",quayRepo);await quayRun(f);
+    assert.equal(currentState(f,"quay-status"),"ready");
+    assert.equal(f.byId("quay-reference").value,quayImage);
+    assert.ok(visible(f.byId("quay-panel")).includes("Издатель не проверен"));
+    await f.byId("quay-copy").handlers.click();assert.deepEqual(f.clipboardWrites,[quayImage]);
+    for(const patch of [{index_digest:"sha256:bad"},{manifest_bytes:0},{manifest_bytes:131073},
+        {manifest_media_type:"text/html"},{verification:"verified"},{platform:"linux/arm64"},
+        {image_reference:"https://evil.invalid"},{resolution_ticket:"PRIVATE_RAW_PROVIDER"}]){
+        quayPayload={...quayReceipt(),...patch};await quayRun(f);
+        assert.equal(currentState(f,"quay-status"),"invalid-response");
+        assert.equal(f.byId("quay-reference").value,"");assert.ok(f.byId("quay-copy").disabled);
+        assert.ok(!visible(f.byId("quay-panel")).includes("PRIVATE_RAW_PROVIDER"));
+    }
+    for(const [code,state] of [[400,"invalid"],[403,"denied"],[404,"unsupported"],[429,"rate-limited"],[502,"unavailable"],[504,"unavailable"]]){
+        quayPayload=Object.assign(new Error("RAW_SECRET"),{status:code});await quayRun(f);
+        assert.equal(currentState(f,"quay-status"),state);assert.ok(!visible(f.host).includes("RAW_SECRET"));
+    }
+    f=await fixture(plan,success,()=>new Promise(resolve=>{finish=resolve;}));
+    f.change("quay-repository",quayRepo);f.change("quay-tag",quayTag);
+    let quayPending=quayRun(f);f.byId("quay-cancel").handlers.click();
+    assert.equal(currentState(f,"quay-status"),"cancelled");assert.ok(f.byId("quay-resolve").disabled);
+    await quayRun(f);assert.equal(f.calls.length,1);finish(quayReceipt());await quayPending;
+    assert.equal(f.byId("quay-reference").value,"");
+    quayPending=quayRun(f);f.change("quay-tag","other");finish(quayReceipt());await quayPending;
+    assert.equal(f.byId("quay-reference").value,"");
+    f.change("quay-tag",quayTag);quayPending=quayRun(f);f.invalidateScope();finish(quayReceipt());await quayPending;
+    assert.equal(f.byId("quay-reference").value,"");assert.ok(f.byId("quay-copy").disabled);
 
     // Separate guarded installer: exact ticket/body only in request memory,
     // default UID 1000, no implicit port/privilege and no generic fallback.

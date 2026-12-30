@@ -991,7 +991,97 @@
         return panel;
     }
 
-    view("store", "Магазин приложений", "Публичный поиск метаданных Docker Hub и отдельный каталог подготовленных шаблонов.", async container => {
+
+    // Quay is a separate fixed, anonymous, copy-only resolver.
+    function quayPanel() {
+        const scopeCurrent = IC.captureScope();
+        const repository = el("input", { id: "quay-repository", type: "text", maxlength: "193", placeholder: "prometheus/prometheus", autocomplete: "off" });
+        const tag = el("input", { id: "quay-tag", type: "text", maxlength: "128", placeholder: "v3.5.0", autocomplete: "off" });
+        const resolve = el("button", { id: "quay-resolve", className: "btn primary", type: "submit", disabled: true }, "Проверить manifest");
+        const cancel = el("button", { id: "quay-cancel", className: "btn", type: "button", disabled: true }, "Отменить ожидание");
+        const status = el("p", { id: "quay-status", role: "status", "aria-live": "polite", className: "muted", "data-state": "idle" }, "Укажите известные репозиторий и тег.");
+        const reference = el("input", { id: "quay-reference", type: "text", readonly: true, disabled: true, autocomplete: "off" });
+        const copy = el("button", { id: "quay-copy", type: "button", className: "btn", disabled: true }, "Копировать точную ссылку");
+        const copyStatus = el("p", { id: "quay-copy-status", role: "status", className: "muted" });
+        const form = el("form", { id: "quay-form", className: "stack", autocomplete: "off" },
+            el("label", {}, "Репозиторий namespace/name", repository), el("label", {}, "Тег", tag),
+            el("div", { className: "toolbar" }, resolve, cancel), status,
+            el("label", {}, "Точная ссылка linux/amd64", reference), copy, copyStatus);
+        const panel = el("section", { id: "quay-panel", className: "card stack" },
+            el("h2", {}, "Публичные образы Quay.io"),
+            el("p", { className: "muted" }, "Только известные публичные репозиторий и тег. Узел проверяет SHA-256 полученных байтов manifest для единственного linux/amd64. Не вводите учётные или приватные данные."),
+            el("p", { className: "error" }, "Издатель и подпись не проверены, безопасность, слои и совместимость образа не подтверждены. Поиска и установки из этого раздела нет: только проверка digest и копирование ссылки, без загрузки или запуска образа."), form);
+        let busy = false, generation = 0, pinned = null;
+        const live = () => scopeCurrent() && panel.isConnected;
+        const valid = () => publicRepository(repository.value) && publicTag(tag.value);
+        const same = snapshot => snapshot && snapshot.repo === repository.value && snapshot.tag === tag.value;
+        function state(value, message) { status.setAttribute("data-state", value); status.textContent = message; }
+        function sync() {
+            if (!live()) return;
+            resolve.disabled = busy || !valid();
+            cancel.disabled = !busy;
+            copy.disabled = reference.disabled = busy || !same(pinned);
+        }
+        function clear() { pinned = null; reference.value = ""; copyStatus.textContent = ""; }
+        function changed() {
+            generation++; clear();
+            state("idle", "Укажите известные репозиторий и тег. Проверка выполняется по запросу.");
+            sync();
+        }
+        repository.addEventListener("input", changed); tag.addEventListener("input", changed);
+        cancel.addEventListener("click", () => {
+            if (!live() || !busy) return;
+            generation++; clear(); state("cancelled", "Ожидание отменено; ответ будет отброшен. Новый запрос доступен после завершения предыдущего."); sync();
+        });
+        form.addEventListener("submit", async event => {
+            event.preventDefault();
+            if (!live() || busy || !valid()) return;
+            const requested = {repo: repository.value, tag: tag.value};
+            const captured = ++generation;
+            busy = true; clear(); state("loading", "Проверяем байты manifest Quay…"); sync();
+            try {
+                const payload = await api("/v1/catalog/quay/resolve?repository=" + encodeURIComponent(requested.repo) +
+                    "&tag=" + encodeURIComponent(requested.tag), {method: "GET", responseLimit: 8192});
+                if (!live() || generation !== captured || !same(requested)) return;
+                const digest = value => typeof value === "string" && value.length === 71 && /^sha256:[0-9a-f]{64}$/.test(value);
+                if (!exactKeys(payload, ["registry", "source", "repository", "tag", "platform", "index_digest",
+                    "manifest_digest", "manifest_bytes", "manifest_media_type", "image_reference", "verification", "observed_at"]) ||
+                    payload.registry !== "quay.io" || payload.source !== "quay_registry_manifest" ||
+                    payload.repository !== requested.repo || payload.tag !== requested.tag || payload.platform !== "linux/amd64" ||
+                    payload.verification !== "manifest_bytes_verified_publisher_unverified" || !timestamp(payload.observed_at) ||
+                    !digest(payload.index_digest) || !digest(payload.manifest_digest) || !whole(payload.manifest_bytes, 1, 131072) ||
+                    !["application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json"].includes(payload.manifest_media_type) ||
+                    payload.image_reference !== "quay.io/" + requested.repo + "@" + payload.manifest_digest) {
+                    state("invalid-response", "Не удалось подтвердить формат ответа Quay или точную ссылку."); return;
+                }
+                pinned = {...requested, image: payload.image_reference};
+                reference.value = pinned.image;
+                state("ready", "Узел проверил целостность байтов manifest linux/amd64 на " + payload.observed_at + ". Издатель не проверен.");
+            } catch (error) {
+                if (!live() || generation !== captured || !same(requested) || error?.name === "AbortError") return;
+                if ([401,403].includes(error?.status)) state("denied", "Требуется авторизация с доступом к публичным метаданным.");
+                else if ([404,405,501].includes(error?.status)) state("unsupported", "Тег не найден или эта версия IronCell не поддерживает проверку Quay.");
+                else if (error?.status === 429) state("rate-limited", "Слишком много запросов. Повторите позже вручную.");
+                else if ([400,413,422].includes(error?.status)) state("invalid", "Узел отклонил параметры. Проверьте репозиторий и тег.");
+                else state("unavailable", "Quay недоступен либо не подтверждён единственный образ linux/amd64. Повторите вручную.");
+            } finally { busy = false; sync(); }
+        });
+        copy.addEventListener("click", async () => {
+            const snapshot = pinned, captured = generation;
+            if (!live() || busy || !same(snapshot)) return;
+            try {
+                if (typeof navigator.clipboard?.writeText !== "function") throw new Error("clipboard unavailable");
+                await navigator.clipboard.writeText(snapshot.image);
+                if (live() && generation === captured && pinned === snapshot) copyStatus.textContent = "Точная ссылка скопирована; ничего не запущено.";
+            } catch (_) {
+                if (!live() || generation !== captured || pinned !== snapshot) return;
+                reference.focus(); reference.select(); copyStatus.textContent = "Буфер обмена недоступен. Скопируйте выделенную ссылку вручную.";
+            }
+        });
+        sync(); return panel;
+    }
+
+    view("store", "Магазин приложений", "Публичные метаданные Docker Hub, проверка manifest Quay и отдельный каталог подготовленных шаблонов.", async container => {
         const list = el("div", { id: "store-catalog", className: "store-catalog" });
         const panel = el("section", { id: "store-config", className: "card stack" },
             el("h2", {}, "Настройка приложения"),
@@ -1029,7 +1119,7 @@
                 el("p", { className: "muted" }, template.cpu + " vCPU · " + template.memory + " МиБ · TCP " + template.port),
                 select));
         }
-        container.append(publicDiscoveryPanel(), el("section", { className: "card stack" },
+        container.append(publicDiscoveryPanel(), quayPanel(), el("section", { className: "card stack" },
             el("h2", {}, "Локальный каталог шаблонов"),
             el("p", {}, "Шаблоны со стандартными образами и параметрами из документации проектов. IronCell не проверяет их подписи, происхождение и уязвимости; теги могут измениться. Совместимость с конкретной версией гостя не гарантируется: эти образы не проверены на вашем узле."),
             el("p", { id: "store-persistence-notice", className: "muted" },

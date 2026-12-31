@@ -86,4 +86,5 @@ variability/throughput metrics. HWM is a host VMM process memory
 counter including guest RAM mappings, not guest working set. There is
 no claim of a real application SLO, host networking, installed
 appliance performance, or free-page-reporting/VMM compatibility.
-No actual A/B measurement is claimed by this held implementation.
+The later exact hosted A/B completed successfully; see the
+[verified allocator evidence and held poison-aware reclaim design](GUEST-KERNEL-POISON-AWARE-RECLAIM.md).

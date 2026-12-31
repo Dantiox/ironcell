@@ -226,6 +226,8 @@ These are release blockers. Prioritize a correct single node over multi-node or 
 
 ### IC-14 — Performance and capacity profiles
 
+- Held [zero-on-free allocator evidence and poison-aware reclaim design](GUEST-KERNEL-POISON-AWARE-RECLAIM.md): controlled stock A/B explains eager VMM memory backing; the pinned VMM lacks required PAGE_POISON negotiation. No change to hardening/defaults or capacity claim.
+
 - [ ] Benchmark realistic shared/isolated/stack workloads: cold/warm boot, memory idle per cell, pod startup, network/disk throughput, p95/p99 API latency and power/CPU overhead. Introduce optional CPU pinning, I/O limits, resource class profiles, trusted-image warm cache; evaluate memory ballooning/hugepages only with isolation and rollback tests.
 - **Exit gate:** Machine-readable before/after runs on fixed hardware, published capacity envelope and hard limits; no policy bypass, host starvation or unacceptable p99 regressions; tune defaults from results, not vendor benchmarks.
 

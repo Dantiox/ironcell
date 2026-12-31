@@ -63,7 +63,9 @@ occurs. No stale publication remains. No attempted-write/EROFS probe is
 made: scratch lacks an appropriate shell and a known writable baseline,
 so incidental DAC denial would not prove mount enforcement.
 
-The workflow accepts only fixed stage/success text; candidate raw logs
+The held debug observer reports only a fixed failure category (standard
+device, other observation contract, or timeout), never an actual mount path,
+process identity or raw error. The workflow accepts only fixed stage/success text; candidate raw logs
 and diagnostic artifacts are suppressed. Failure never gives a runtime
 acceptance claim. Actual KVM success is required before reporting
 candidate compatibility; no installed-node, trusted publisher, general

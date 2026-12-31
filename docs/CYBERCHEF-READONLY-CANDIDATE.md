@@ -66,6 +66,8 @@ generated files and masked devices are not a claim that every mount is
 readonly. The same strict observer validates the six crun 1.32 standard
 device binds by exact type, flags, character-device number and identical
 guest device/inode, not by accepting arbitrary devices.
+The held debug observer reports the same bounded fixed rejection categories
+as NGINX; no process/mount data or raw exception leaves the fixture.
 No actual write/EROFS probe is performed.
 
 The mixed stage keeps CyberChef running while the previously accepted

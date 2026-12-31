@@ -244,13 +244,40 @@ async fn verified() -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum Failure {
+    Device,
+    Contract,
+    Timeout,
+}
+fn observation_failure(stage: Failure) -> Response {
+    let category=match stage {
+        Failure::Device=>"mount_standard_device_contract",
+        Failure::Contract=>"observation_contract",
+        Failure::Timeout=>"timeout",
+    };
+    (StatusCode::SERVICE_UNAVAILABLE,Json(serde_json::json!({
+        "error":"readonly fixture observation not verified","category":category
+    }))).into_response()
+}
+
+fn failed_contract(error: &anyhow::Error) -> Failure {
+    if error.downcast_ref::<DeviceContract>().is_some() {
+        Failure::Device
+    } else {
+        Failure::Contract
+    }
+}
+
 pub(super) async fn observe(headers: HeaderMap, State(state): State<AppState>) -> Response {
     if let Err(response) = check_auth(&headers, &state) { return response; }
     let Ok(_guard) = state.mutation_lock.try_lock() else {
         return err_resp(StatusCode::CONFLICT, "guest operation busy".into());
     };
-    if !matches!(tokio::time::timeout(std::time::Duration::from_secs(8), verified()).await, Ok(Ok(()))) {
-        return err_resp(StatusCode::SERVICE_UNAVAILABLE, "readonly fixture observation not verified".into());
+    match tokio::time::timeout(std::time::Duration::from_secs(8), verified()).await {
+        Ok(Ok(()))=>(),
+        Ok(Err(error))=>return observation_failure(failed_contract(&error)),
+        Err(_)=>return observation_failure(Failure::Timeout),
     }
     Json(serde_json::json!({"verified":true,"root_readonly":true,
         "no_writable_application_mounts":true,"tmp_run_var_tmp_readonly_or_absent":true,
@@ -264,6 +291,19 @@ mod tests {
     use super::*;
     const ROOT:&str="1 0 0:1 / / ro - ext4 root rw\n";
     const KERNEL:&str="8 1 0:7 /sys /proc/sys ro - proc proc rw\n9 1 0:8 / /sys/fs/cgroup ro - cgroup2 cgroup rw\n";
+    #[tokio::test]
+    async fn fixed_diagnostics_never_expose_raw_errors() {
+        for (stage,category) in [(failed_contract(&DeviceContract.into()),"mount_standard_device_contract"),
+            (failed_contract(&anyhow::anyhow!("sensitive /private/path")),"observation_contract"),
+            (Failure::Timeout,"timeout")] {
+            let response=observation_failure(stage);
+            assert_eq!(response.status(),StatusCode::SERVICE_UNAVAILABLE);
+            let bytes=axum::body::to_bytes(response.into_body(),4096).await.unwrap();
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),serde_json::json!({
+                "error":"readonly fixture observation not verified","category":category
+            }));
+        }
+    }
     #[test]
     fn rejects_writable_application_mounts() {
         assert!(mount_contract(&format!("{ROOT}{KERNEL}")).is_ok());

@@ -311,7 +311,6 @@ enum ObservationStage {
 }
 
 impl ObservationStage {
-    #[cfg(feature="kvm-readonly-observer")]
     fn code(self) -> &'static str {
         match self {
             Self::InspectFirst => "inspect_first",
@@ -415,17 +414,9 @@ async fn verified() -> ObservationResult<()> {
 }
 
 fn observation_failure(stage: ObservationStage) -> Response {
-    #[cfg(feature="kvm-readonly-observer")]
-    {
-        (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({
-            "error": "readonly fixture observation not verified", "category": stage.code()
-        }))).into_response()
-    }
-    #[cfg(feature="kvm-cyberchef-readonly-observer")]
-    {
-        let _ = stage;
-        err_resp(StatusCode::SERVICE_UNAVAILABLE, "readonly fixture observation not verified".into())
-    }
+    (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({
+        "error": "readonly fixture observation not verified", "category": stage.code()
+    }))).into_response()
 }
 
 pub(super) async fn observe(headers: HeaderMap, State(state): State<AppState>) -> Response {
@@ -457,7 +448,6 @@ mod tests {
     const ROOT: &str = "1 0 0:1 / / ro - ext4 root rw\n";
     const TMP: &str = "2 1 0:2 / /tmp rw,nosuid,nodev,noexec - tmpfs tmpfs rw,size=16384k\n";
     const KERNEL: &str = "8 1 0:7 /sys /proc/sys ro - proc proc rw\n9 1 0:8 / /sys/fs/cgroup ro - cgroup2 cgroup rw\n";
-    #[cfg(feature="kvm-readonly-observer")]
     #[tokio::test]
     async fn diagnostic_shape_is_fixed_and_never_returns_raw_error() {
         use ObservationStage as Stage;

@@ -27,7 +27,7 @@ use tokio::{io::AsyncReadExt, process::Command};
 
 const INSPECT_LIMIT: usize = 8192;
 const PROC_LIMIT: usize = 65536;
-const DEADLINE: Duration = Duration::from_secs(8);
+const DEADLINE: Duration = Duration::from_secs(6);
 const FORMAT: &str = r#"{"id":{{json .ID}},"name":{{json .Name}},"pid":{{.State.Pid}},"running":{{json .State.Running}},"status":{{json .State.Status}},"user":{{json .Config.User}}}"#;
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -60,14 +60,12 @@ fn parse_identity(bytes: &[u8], name: &str) -> Result<Identity> {
     Ok(i)
 }
 
-async fn bounded(mut command: Command, deadline: Duration, limit: usize) -> Result<Vec<u8>> {
-    tokio::time::timeout(deadline, async {
-        let mut child = command
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
+async fn read_child(
+    child: &mut tokio::process::Child,
+    deadline: Duration,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    let result = tokio::time::timeout(deadline, async {
         let mut bytes = Vec::new();
         child
             .stdout
@@ -82,15 +80,39 @@ async fn bounded(mut command: Command, deadline: Duration, limit: usize) -> Resu
         );
         Ok(bytes)
     })
-    .await
-    .context("inspect timed out")?
+    .await;
+    if matches!(result, Ok(Ok(_))) {
+        return result.context("inspect timed out")?;
+    }
+    // Only the exact owned Child is signalled; no PID lookup, process group,
+    // shell, or detached task. Cancellation still has kill_on_drop below.
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(Duration::from_millis(100), child.wait()).await;
+    result.context("inspect timed out")?
 }
+async fn bounded(mut command: Command, deadline: Duration, limit: usize) -> Result<Vec<u8>> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    read_child(&mut child, deadline, limit).await
+}
+
 async fn inspect(name: &str) -> Result<Identity> {
     ironcell_core::validate_container_name(name)?;
     let mut command = Command::new("podman");
-    command.args(["container", "inspect", "--format", FORMAT, name]);
+    command.args([
+        "--remote=false",
+        "container",
+        "inspect",
+        "--format",
+        FORMAT,
+        name,
+    ]);
     parse_identity(
-        &bounded(command, Duration::from_secs(3), INSPECT_LIMIT).await?,
+        &bounded(command, Duration::from_secs(2), INSPECT_LIMIT).await?,
         name,
     )
 }
@@ -582,6 +604,24 @@ mod tests {
             bounded(command("exec sleep 2"), Duration::from_millis(20), 8)
                 .await
                 .is_err()
+        );
+    }
+    #[tokio::test]
+    async fn timeout_reaps_the_exact_owned_child() {
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        assert!(read_child(&mut child, Duration::from_millis(20), 8)
+            .await
+            .is_err());
+        assert!(
+            child.try_wait().unwrap().is_some(),
+            "owned timeout child was not reaped"
         );
     }
     #[tokio::test]

@@ -67,7 +67,7 @@ pub(super) async fn observe(
         let token = store.guest_tokens.get(&info.cell_name).cloned();
         let pending = store.pending_deployments.contains_key(&name)
             || store.pending_deployments.values().any(|p| p.cell_name == info.cell_name);
-        let valid_owner_registry = matches!(store.schema_version, super::VOLUME_STATE_SCHEMA_VERSION | super::RUNTIME_PROFILE_STATE_SCHEMA_VERSION)
+        let valid_owner_registry = super::schema_allows_named_volumes(store.schema_version)
             && store.containers.values().filter(|record| record.cell_name == info.cell_name).count() == 1;
         (info, cell, token, pending, valid_owner_registry)
     };
@@ -87,6 +87,8 @@ pub(super) async fn observe(
     }
     let Some(cell) = cell else { return reply(name, declared, "unknown", "invalid_registry"); };
     if !valid_owner_registry || cell.volume_owner.as_deref() != Some(&name) || !matches!(cell.kind, CellKind::Isolated)
+        || !cell.guest_variant.is_standard() || cell.guest_bundle_pin.is_some() || cell.remap_owner.is_some()
+        || info.colocation_verified || info.runtime_profile.is_some()
         || info.name != name || cell.name != info.cell_name || cell.container_count != 1
     {
         return reply(name, declared, "unknown", "invalid_registry");

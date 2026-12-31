@@ -64,6 +64,13 @@ const VOLUME_STATE_SCHEMA_VERSION: u32 = 2;
 const RUNTIME_PROFILE_STATE_SCHEMA_VERSION: u32 = 3;
 const REMAP_STATE_SCHEMA_VERSION: u32 = 4;
 const COLOCATION_STATE_SCHEMA_VERSION:u32=5;
+/// Exact supported schemas with the durable named-volume downgrade fence.
+/// Do not infer support from a numerically higher unknown version.
+fn schema_allows_named_volumes(version: u32) -> bool {
+    matches!(version, VOLUME_STATE_SCHEMA_VERSION | RUNTIME_PROFILE_STATE_SCHEMA_VERSION
+        | REMAP_STATE_SCHEMA_VERSION | COLOCATION_STATE_SCHEMA_VERSION)
+}
+
 
 // Bound secret-bearing registry input and output identically. This is a
 // file-format safety limit, not a physical node capacity guarantee.
@@ -414,7 +421,7 @@ impl std::io::Write for BoundedStateBuffer {
 fn write_state_with_limit(path: &std::path::Path, state: &PersistedState, limit: usize) -> anyhow::Result<()> {
     validate_remap_reservations(state)?;
     validate_colocation_markers(state)?;
-    anyhow::ensure!(!state.has_named_volume_state() || matches!(state.schema_version, VOLUME_STATE_SCHEMA_VERSION | RUNTIME_PROFILE_STATE_SCHEMA_VERSION | REMAP_STATE_SCHEMA_VERSION | COLOCATION_STATE_SCHEMA_VERSION),
+    anyhow::ensure!(!state.has_named_volume_state() || schema_allows_named_volumes(state.schema_version),
         "named volume state requires the durable v2 downgrade fence");
     anyhow::ensure!(!state.has_runtime_profile_state() || matches!(state.schema_version,RUNTIME_PROFILE_STATE_SCHEMA_VERSION|REMAP_STATE_SCHEMA_VERSION|COLOCATION_STATE_SCHEMA_VERSION),
         "runtime profile state requires the durable v3 downgrade fence");
@@ -3003,6 +3010,34 @@ mod persistence_tests {
         let observed = read(app.clone()).await;
         assert_eq!(observed, serde_json::json!({"name":"owner","declared_claims":["claim"],"status":"unknown","reason":"workload_not_running"}));
         assert_eq!(before, serde_json::to_vec(&*state.store.read().await).unwrap());
+        for version in [VOLUME_STATE_SCHEMA_VERSION, RUNTIME_PROFILE_STATE_SCHEMA_VERSION,
+            REMAP_STATE_SCHEMA_VERSION, COLOCATION_STATE_SCHEMA_VERSION] {
+            state.store.write().await.schema_version = version;
+            let before = serde_json::to_vec(&*state.store.read().await).unwrap();
+            assert_eq!(read(app.clone()).await, observed);
+            assert_eq!(before, serde_json::to_vec(&*state.store.read().await).unwrap());
+        }
+        for version in [0, STATE_SCHEMA_VERSION, COLOCATION_STATE_SCHEMA_VERSION + 1, u32::MAX] {
+            state.store.write().await.schema_version = version;
+            assert_eq!(read(app.clone()).await["reason"], "invalid_registry");
+        }
+        state.store.write().await.schema_version = COLOCATION_STATE_SCHEMA_VERSION;
+        // A named-volume workload must never masquerade as co-location or
+        // live remap metadata, even if an inconsistent in-memory marker exists.
+        state.store.write().await.containers.get_mut("owner").unwrap().colocation_verified = true;
+        assert_eq!(read(app.clone()).await["reason"], "invalid_registry");
+        state.store.write().await.containers.get_mut("owner").unwrap().colocation_verified = false;
+        state.store.write().await.cells.get_mut(&cell_name).unwrap().remap_owner = Some("owner".into());
+        assert_eq!(read(app.clone()).await["reason"], "invalid_registry");
+        state.store.write().await.cells.get_mut(&cell_name).unwrap().remap_owner = None;
+        {
+            let mut store = state.store.write().await;
+            let mut ambiguous = store.containers["owner"].clone();
+            ambiguous.name = "other".into();
+            store.containers.insert("other".into(), ambiguous);
+        }
+        assert_eq!(read(app.clone()).await["reason"], "invalid_registry");
+        state.store.write().await.containers.remove("other");
         let guard = state.mutation_lock.lock().await;
         assert_eq!(read(app.clone()).await["reason"], "node_busy");
         drop(guard);

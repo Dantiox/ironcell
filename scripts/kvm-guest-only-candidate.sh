@@ -233,9 +233,12 @@ stage='private cell stop snapshot restore start'
 ctl cell stop "$private_cell" | jq -e '.state=="stopped"' >/dev/null
 peer_http
 no_private_publication true
-ctl snapshot create "$private_cell" scope-before | jq -e '.snapshot_id=="scope-before" and (.sha256|test("^[0-9a-f]{64}$"))' >/dev/null
-ctl snapshot restore "$private_cell" scope-before --confirm | jq -e '.snapshot_id=="scope-before" and (.restored_sha256|test("^[0-9a-f]{64}$"))' >/dev/null
-ctl snapshot delete "$private_cell" scope-before --confirm >/dev/null
+snapshot_sha=$(ctl snapshot create "$private_cell" scope-before |
+  jq -er --arg cell "$private_cell" 'select(.cell_name==$cell and .snapshot_id=="scope-before") | .sha256 | select(type=="string" and test("^[0-9a-f]{64}$"))')
+ctl snapshot restore "$private_cell" scope-before --confirm |
+  jq -e --arg cell "$private_cell" --arg digest "$snapshot_sha" '.cell_name==$cell and .snapshot_id=="scope-before" and .restored_sha256==$digest' >/dev/null
+ctl snapshot delete "$private_cell" scope-before --confirm |
+  jq -e --arg cell "$private_cell" '.deleted==true and .cell_name==$cell and .snapshot_id=="scope-before"' >/dev/null
 ctl cell start "$private_cell" | jq -e '.state=="running"' >/dev/null
 test "$(cell_ip "$private_cell")" = "$private_ip"
 scope_running
@@ -252,7 +255,7 @@ curl -q --noproxy '*' --connect-timeout 2 --max-time 3 -sS -o /dev/null "http://
 promotion=$(jq -c 'del(.publication_scope)|.ports[0].host_port=23032' <<<"$private")
 before=$(sha256sum "$state")
 test "$(api POST /v1/containers "$promotion" "$work/denied.json" 30)" = 409
-jq -e '.error=="guest-only cell retained by its owner; public promotion is unsupported"' "$work/denied.json" >/dev/null
+jq -e '.error=="guest-only cell retained by its canonical owner; public promotion or alternate cell is unsupported"' "$work/denied.json" >/dev/null
 test "$(sha256sum "$state")" = "$before"
 peer_http
 plan_apply "$private" false

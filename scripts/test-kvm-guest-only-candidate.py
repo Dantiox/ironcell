@@ -51,7 +51,13 @@ class Fixture(unittest.TestCase):
     def test_owner_promotion_and_cleanup_contract(self):
         self.assertIn('publication_scope:"guest_only"',SOURCE)
         self.assertIn('del(.publication_scope)|.ports[0].host_port=23032',SOURCE)
-        self.assertIn('guest-only cell retained by its owner; public promotion is unsupported',SOURCE)
+        api=(ROOT/"crates/ironcelld/src/api.rs").read_text()
+        selection=api.split("fn check_guest_only_selection(",1)[1].split("fn check_guest_only_owner(",1)[0]
+        error=re.search(r'StatusCode::CONFLICT,"(guest-only cell retained by its canonical owner; public promotion or alternate cell is unsupported)"',selection)
+        self.assertIsNotNone(error)
+        self.assertIn('.error=="'+error.group(1)+'"',SOURCE)
+        self.assertIn('.restored_sha256==$digest',SOURCE)
+        self.assertIn('.deleted==true and .cell_name==$cell and .snapshot_id=="scope-before"',SOURCE)
         self.assertIn('plan_apply "$private" false',SOURCE)
         self.assertIn('.schema_version==9 and ((.guest_only_owners//{})|length==0)',SOURCE)
         self.assertLess(SOURCE.index("stage='routed peer denial before public'"),SOURCE.index("stage='unrelated same tuple public HTTP'"))

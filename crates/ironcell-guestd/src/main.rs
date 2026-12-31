@@ -64,6 +64,8 @@ mod remap_variant;
 mod volumes;
 mod image_policy;
 mod checked_start;
+#[cfg(not(any(feature="guest-remap-v1",feature="kvm-remap-observer",feature="kvm-app-prefetch")))]
+mod init_security_observation;
 
 #[derive(Parser, Debug)]
 #[command(name = "ironcell-guestd", about = "IronCell microVM guest container agent")]
@@ -173,6 +175,8 @@ fn guest_router(state: AppState) -> Router {
         .route("/guest/v1/containers/{name}", delete(remove_container))
         .route("/guest/v1/containers/{name}/logs", get(container_logs))
         .route("/guest/v1/containers/{name}/volumes/observe", post(observe_volumes).layer(RequestBodyLimitLayer::new(4096)));
+    #[cfg(not(any(feature="guest-remap-v1",feature="kvm-remap-observer",feature="kvm-app-prefetch")))]
+    let app=app.route("/guest/v1/containers/{name}/security/observe",get(init_security_observation::observe));
     #[cfg(feature = "kvm-readonly-observer")]
     let app = app.route(
         "/guest/v1/kvm/readonly-observe", get(kvm_readonly_observer::observe),
@@ -264,6 +268,8 @@ fn pids_controller_ready() -> bool {
 async fn health(headers: HeaderMap, State(state): State<AppState>) -> Response {
     if let Err(response) = check_auth(&headers, &state) { return response; }
     let mut report = serde_json::json!({"status": "ok", "agent": "ironcell-guestd", "admission_inventory": 1, "minimal_capabilities": ironcell_core::MINIMAL_CAPABILITIES_VERSION, "named_volume_mounts": ironcell_core::volumes::NAMED_VOLUME_CAPABILITY, "volume_observation": VOLUME_OBSERVATION_CAPABILITY});
+    #[cfg(not(any(feature="guest-remap-v1",feature="kvm-remap-observer",feature="kvm-app-prefetch")))]
+    {report["init_security_observation"]=serde_json::json!(ironcell_core::security_observation::INIT_SECURITY_OBSERVATION_CAPABILITY);}
     report["managed_image_volume_policy"] = serde_json::json!(1);
     report["explicit_identity_policy"] = serde_json::json!(ironcell_core::EXPLICIT_IDENTITY_POLICY_VERSION);
     // A code/initial-controller capability for prospective new runs, not

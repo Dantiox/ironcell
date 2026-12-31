@@ -156,8 +156,16 @@ pub fn preflight(request: &BatchDeployRequest, config: &Config, policy: &str) ->
             memory >= config.placement.isolate_memory_threshold_mib ||
             matches!(entry.placement, PlacementMode::Isolated) || (entry.placement==PlacementMode::Auto
                 && (entry.stack.is_none() || !ironcell_core::placement::colocation_eligible(entry,&config.placement)));
+        // Offline cannot distinguish an exact historical match from new
+        // admission. Retain structural validity but expose the prospective
+        // identity policy separately, without echoing user-supplied values.
+        let identity_ready = ironcell_core::validate::validate_new_workload_identity(entry).is_ok();
         entries.push(json!({
             "name": entry.name,
+            "identity_ready_for_new_admission": identity_ready,
+            "identity_policy_note": if identity_ready { None } else {
+                Some("New admission requires explicit nonzero numeric UID:GID or acknowledged USER compatibility in an isolated cell. Use live --plan to distinguish a legacy match.")
+            },
             "requested_placement": entry.placement.to_string(),
             "isolation_required_or_requested": isolated,
             "risk_score": risk_score,
@@ -172,7 +180,7 @@ pub fn preflight(request: &BatchDeployRequest, config: &Config, policy: &str) ->
         "mode": "offline_preflight",
         "policy": policy,
         "live_inventory_checked": false,
-        "note": "No deployment or reservation performed; live admission, capacity and conflicts are checked by the daemon.",
+        "note": "No deployment or reservation performed. Structural preflight is not admission; live --plan is authoritative for registered matches, capacity, identity and conflicts.",
         "containers": entries,
     }))
 }
@@ -180,6 +188,26 @@ pub fn preflight(request: &BatchDeployRequest, config: &Config, policy: &str) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn offline_identity_readiness_distinguishes_legacy_from_new_admission() {
+        let request:BatchDeployRequest=serde_json::from_value(json!({"containers":[
+            {"name":"legacy","image":"alpine"},
+            {"name":"numeric","image":"alpine","user":"101:101"},
+            {"name":"compat","image":"alpine","placement":"isolated","identity_policy":"image_user_acknowledged"},
+            {"name":"unsafe","image":"alpine","user":"0:0"},
+            {"name":"caps","image":"alpine","user":"101:101","cap_add":["SETUID"]}
+        ]})).unwrap();
+        let reply=preflight(&request,&Config::default(),"defaults").unwrap();
+        assert_eq!(reply["valid"],true);
+        assert_eq!(reply["live_inventory_checked"],false);
+        for (i,ready) in [false,true,true,false,false].into_iter().enumerate() {
+            assert_eq!(reply["containers"][i]["identity_ready_for_new_admission"],ready);
+            if ready {assert!(reply["containers"][i]["identity_policy_note"].is_null());}
+            else {assert!(reply["containers"][i]["identity_policy_note"].as_str().unwrap().contains("live --plan"));}
+        }
+        assert!(reply["note"].as_str().unwrap().contains("not admission"));
+    }
+
     #[test]
     fn rejects_unknown_fields_and_duplicate_resources() {
         for input in [

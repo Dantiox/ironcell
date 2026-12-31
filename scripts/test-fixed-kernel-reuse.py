@@ -211,7 +211,7 @@ class FixedReuse(unittest.TestCase):
                 self.assertEqual(verify.call_args.args[1],"min")
                 (archives/"broad.zip").write_bytes(b"unexpected")
                 with self.assertRaises(ValueError):reuse.local_archives(Path(work),True)
-        workflow=(ROOT/".github/workflows/kvm.yml").read_text().split("  kernel-fixed-min-performance:",1)[1]
+        workflow=(ROOT/".github/workflows/kvm.yml").read_text().split("  kernel-fixed-min-performance:",1)[1].split("  # Separate full Secureblue",1)[0]
         for marker in ("download-min","run-min ","verify-min ","guest-fixed-min-performance-attempt-","inputs.guest_kernel_pinned_reuse"):
             self.assertIn(marker,workflow)
         self.assertNotIn("build-hardened-guest-kernel.sh",workflow)

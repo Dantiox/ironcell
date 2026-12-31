@@ -119,7 +119,7 @@ class PhaseFailure(ValueError):
         self.trial_mode=None;self.block=None
         super().__init__("fixed benchmark phase failed")
     def attach(self,mode,block):
-        if mode in ("stock","hardened","broad","min") and type(block) is int and 0<=block<=6:
+        if mode in ("stock","hardened","broad","min","secureblue") and type(block) is int and 0<=block<=6:
             self.trial_mode=mode;self.block=block
         return self
     def diagnostic(self):

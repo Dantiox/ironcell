@@ -44,6 +44,19 @@ attach_guest() {
 }
 attach_guest icg1 "$guest1" 10.77.0.10 02:49:43:01:00:01
 attach_guest icg2 "$guest2" 10.77.0.11 02:49:43:01:00:02
+# Unbound third physical port with a syntactically valid known identity:
+# the bridge anti-spoof policy must deny it independent of address values.
+new_namespace; unknown_guest="$last_pid"
+ip link add icunknown type veth peer name icg3
+ip link set icunknown master icbrtest
+bridge link set dev icunknown isolated on
+ip link set icunknown up
+ip link set icg3 netns "$unknown_guest"
+nsenter -t "$unknown_guest" -n ip link set icg3 up
+# The topology is now complete before any test socket/ARP exchange.
+# A late bridge port could change its automatic MAC and invalidate a cached
+# gateway neighbor, making an unrelated socket test fail spuriously.
+gateway_mac="$(ip -j link show icbrtest | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["address"])')"
 ip link add icext type veth peer name icclient
 ip link set icclient netns "$external"
 ip addr add 192.0.2.1/24 dev icext
@@ -146,18 +159,9 @@ fi
 drop_packets() {
   nft list chain bridge ic_test prerouting | sed -n 's/.*counter packets \([0-9][0-9]*\) bytes .* drop/\1/p'
 }
-# Unbound third physical port with a syntactically valid known identity:
-# the bridge anti-spoof policy must deny it independent of address values.
-new_namespace; unknown_guest="$last_pid"
-ip link add icunknown type veth peer name icg3
-ip link set icunknown master icbrtest
-bridge link set dev icunknown isolated on
-ip link set icunknown up
-ip link set icg3 netns "$unknown_guest"
-nsenter -t "$unknown_guest" -n ip link set icg3 up
 before="$(drop_packets)"
 [[ "$before" =~ ^[0-9]+$ ]]
-gateway_mac="$(ip -j link show icbrtest | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["address"])')"
+[[ "$gateway_mac" = "$(ip -j link show icbrtest | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["address"])')" ]]
 udp_destination=192.0.2.2
 udp_port=18084
 if [[ "$policy" = internet_only ]]; then udp_destination="$public"; udp_port=53; fi
@@ -238,31 +242,69 @@ after="$(drop_packets)"
 [[ "$after" =~ ^[0-9]+$ && "$after" -ge "$((before + 5))" ]]
 echo "PASS physical-port IPv4/MAC spoof, ARP sender spoof, unknown port and IPv6 blocked"
 if [[ "$policy" = internet_only ]]; then
+  [[ "$gateway_mac" = "$(ip -j link show icbrtest | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["address"])')" ]]
   # Public UDP reply path as well as the raw one-way anti-spoof witness.
   # Port 53 is synthetic only; this does not claim DNS protocol resolution.
-  nsenter -t "$external" -n python3 - "$work/udp-echo.ready" <<'PY' &
+  # Two unrelated, counter-only filter chains bracket IronCell's filter
+  # priority. They diagnose direction without changing a single verdict.
+  nft -f - <<'NFT'
+add chain inet unrelated_test udp_before { type filter hook forward priority -1; policy accept; }
+add chain inet unrelated_test udp_after { type filter hook forward priority 1; policy accept; }
+add rule inet unrelated_test udp_before iifname "icbrtest" oifname "icext" ip saddr 10.77.0.10 ip daddr 11.0.0.2 udp dport 53 counter comment "fixture-udp-query-before"
+add rule inet unrelated_test udp_after iifname "icbrtest" oifname "icext" ip saddr 10.77.0.10 ip daddr 11.0.0.2 udp dport 53 counter comment "fixture-udp-query-after"
+add rule inet unrelated_test udp_before iifname "icext" oifname "icbrtest" ip saddr 11.0.0.2 ip daddr 10.77.0.10 udp sport 53 counter comment "fixture-udp-reply-before"
+add rule inet unrelated_test udp_after iifname "icext" oifname "icbrtest" ip saddr 11.0.0.2 ip daddr 10.77.0.10 udp sport 53 counter comment "fixture-udp-reply-after"
+add rule inet unrelated_test udp_before iifname "icext" oifname "icbrtest" ip saddr 11.0.0.2 ip daddr 10.77.0.10 udp sport 53 ct direction reply ct state established counter comment "fixture-udp-reply-established"
+add rule inet unrelated_test udp_before iifname "icext" oifname "icbrtest" ip saddr 11.0.0.2 ip daddr 10.77.0.10 udp sport 53 ct status dnat counter comment "fixture-udp-reply-dnat"
+NFT
+  nsenter -t "$external" -n python3 - "$work" <<'PY' &
 import pathlib,socket,sys
+work=pathlib.Path(sys.argv[1])
 with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
     sock.bind(("11.0.0.2",53))
     sock.settimeout(4)
-    pathlib.Path(sys.argv[1]).touch()
-    data,peer=sock.recvfrom(64)
-    assert data==b"public-query" and peer[0]=="192.0.2.1"
+    (work/"udp-echo.ready").touch()
+    try:
+        data,peer=sock.recvfrom(64)
+    except TimeoutError:
+        raise RuntimeError("fixed UDP echo query not received") from None
+    if data!=b"public-query" or peer[0]!="192.0.2.1":
+        raise RuntimeError("fixed UDP echo query or SNAT identity mismatch")
+    (work/"udp-echo.received").touch()
     sock.sendto(b"public-reply",peer)
+    (work/"udp-echo.sent").touch()
 PY
   echo_pid=$!
   for _ in {1..20}; do [[ -f "$work/udp-echo.ready" ]] && break; sleep .05; done
   [[ -f "$work/udp-echo.ready" ]]
-  nsenter -t "$guest1" -n python3 - <<'PY'
+  client_ok=false
+  if nsenter -t "$guest1" -n python3 - <<'PY'
 import socket
 with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
     sock.settimeout(3)
     sock.bind(("10.77.0.10",0))
     sock.connect(("11.0.0.2",53))
     sock.send(b"public-query")
-    assert sock.recv(64)==b"public-reply"
+    try:
+        data=sock.recv(64)
+    except TimeoutError:
+        raise RuntimeError("fixed public UDP reply not received") from None
+    if data!=b"public-reply":
+        raise RuntimeError("fixed public UDP reply identity mismatch")
 PY
-  wait "$echo_pid"
+  then client_ok=true; fi
+  server_ok=false
+  if wait "$echo_pid"; then server_ok=true; fi
+  # Always report only fixed observation booleans, even on failure. No
+  # packet payload, addresses, handles or unbounded nft data is emitted.
+  received=false; sent=false
+  [[ ! -f "$work/udp-echo.received" ]] || received=true
+  [[ ! -f "$work/udp-echo.sent" ]] || sent=true
+  printf 'UDP echo observed query_received=%s reply_sent=%s client_ok=%s server_ok=%s\n' "$received" "$sent" "$client_ok" "$server_ok"
+  counter_mode=()
+  if [[ "$client_ok" = true && "$server_ok" = true ]]; then counter_mode=(--require-exchange); fi
+  nft -j list table inet unrelated_test | python3 -B "$fixture_dir/network-packet-counter.py" "${counter_mode[@]}"
+  [[ "$client_ok" = true && "$server_ok" = true && "$received" = true && "$sent" = true ]]
   echo "PASS synthetic public UDP/53 request and reply"
 fi
 

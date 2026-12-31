@@ -97,6 +97,11 @@ for experimentation.
 
 ## Prospective setup access, not an unrestricted proxy
 
+For the already accepted guest-only packet-path boundary, see the
+[supervised trusted host-admin setup guide](PRIVATE-SETUP-TRUSTED-ADMIN.md).
+It documents an existing authorized SSH session only; it is not an
+IronCell setup tunnel or an acceptance claim for a held application.
+
 Do not serve untrusted app JavaScript on the management/admin HTTPS origin
 or put management tokens in its cookies, query parameters, browser storage
 or forwarded headers. It could otherwise access same-origin APIs or steal

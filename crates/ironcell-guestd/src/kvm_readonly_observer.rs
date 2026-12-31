@@ -131,7 +131,8 @@ struct WritableExceptions {
     masked_devices: Vec<String>,
 }
 
-fn mount_contract(text: &str) -> Result<WritableExceptions> {
+fn mount_contract(text: &str) -> ObservationResult<WritableExceptions> {
+    use ObservationStage as Stage;
     let mut targets = BTreeSet::new();
     let mut root = false;
     let mut tmp = false;
@@ -140,34 +141,43 @@ fn mount_contract(text: &str) -> Result<WritableExceptions> {
     let mut extras = WritableExceptions::default();
     for line in text.lines() {
         let f: Vec<_> = line.split_whitespace().collect();
-        ensure!(f.len() >= 10, "malformed mountinfo");
-        let sep = f.iter().position(|v| *v == "-").context("missing mount separator")?;
-        ensure!(sep >= 6 && sep + 4 == f.len(), "malformed mountinfo");
+        if f.len() < 10 {
+            return Err(Stage::MountinfoMalformed);
+        }
+        let sep = f.iter().position(|v| *v == "-").ok_or(Stage::MountinfoMalformed)?;
+        if sep < 6 || sep + 4 != f.len() {
+            return Err(Stage::MountinfoMalformed);
+        }
         let target = f[4];
-        ensure!(target.starts_with('/') && !target.contains('\\') && targets.insert(target), "ambiguous mount target");
+        if !target.starts_with('/') || target.contains('\\') || !targets.insert(target) {
+            return Err(Stage::MountTargetAmbiguous);
+        }
         let opts: Vec<_> = f[5].split(',').collect();
         let ro = opts.iter().filter(|v| **v == "ro").count();
         let rw = opts.iter().filter(|v| **v == "rw").count();
         let kind = f[sep + 1];
-        ensure!(ro + rw == 1, "ambiguous mount access");
+        if ro + rw != 1 {
+            return Err(Stage::MountAccessAmbiguous);
+        }
         match target {
             "/" => {
-                ensure!(ro == 1, "image root is writable");
+                if ro != 1 { return Err(Stage::MountRootWritable); }
                 root = true;
             }
             "/tmp" => {
-                ensure!(kind == "tmpfs" && rw == 1
-                    && ["nosuid", "nodev", "noexec"].iter().all(|flag| opts.contains(flag))
-                    && !["suid", "dev", "exec"].iter().any(|flag| opts.contains(flag)),
-                    "tmpfs flags mismatch");
+                if kind != "tmpfs" || rw != 1
+                    || !["nosuid", "nodev", "noexec"].iter().all(|flag| opts.contains(flag))
+                    || ["suid", "dev", "exec"].iter().any(|flag| opts.contains(flag)) {
+                    return Err(Stage::MountTmpfsFlags);
+                }
                 tmp = true;
             }
             "/proc/sys" => {
-                ensure!(ro == 1 && kind == "proc", "proc sys mount mismatch");
+                if ro != 1 || kind != "proc" { return Err(Stage::MountProcSys); }
                 proc_sys = true;
             }
             "/sys/fs/cgroup" => {
-                ensure!(ro == 1 && kind == "cgroup2", "cgroup mount mismatch");
+                if ro != 1 || kind != "cgroup2" { return Err(Stage::MountCgroup); }
                 cgroup = true;
             }
             _ if rw == 0 => (),
@@ -179,11 +189,23 @@ fn mount_contract(text: &str) -> Result<WritableExceptions> {
                 ("/proc/kcore" | "/proc/keys" | "/proc/timer_list" | "/proc/sched_debug"
                     | "/proc/latency_stats" | "/proc/timer_stats" | "/proc/interrupts", _) =>
                     extras.masked_devices.push(target.to_owned()),
-                _ => anyhow::bail!("unexpected writable mount"),
+                _ => {
+                    // This is a fixed diagnostic family, NOT an allowlist
+                    // expansion. All unapproved writable mounts still deny.
+                    // Never return the target, fs type or mount text.
+                    if ["/proc", "/sys", "/dev"].iter().any(|root| target == *root
+                        || target.strip_prefix(*root).is_some_and(|tail| tail.starts_with('/'))) {
+                        return Err(Stage::MountUnexpectedWritableKernel);
+                    }
+                    return Err(Stage::MountUnexpectedWritable);
+                },
             },
         }
     }
-    ensure!(root && tmp && proc_sys && cgroup, "root/tmp/kernel mount observation incomplete");
+    if !root { return Err(Stage::MountRootMissing); }
+    if !tmp { return Err(Stage::MountTmpMissing); }
+    if !proc_sys { return Err(Stage::MountProcSysMissing); }
+    if !cgroup { return Err(Stage::MountCgroupMissing); }
     Ok(extras)
 }
 
@@ -254,7 +276,19 @@ enum ObservationStage {
     ProcessStatBefore,
     ProcessUid,
     ProcessMountinfo,
-    MountContract,
+    MountinfoMalformed,
+    MountTargetAmbiguous,
+    MountAccessAmbiguous,
+    MountRootWritable,
+    MountTmpfsFlags,
+    MountProcSys,
+    MountCgroup,
+    MountUnexpectedWritable,
+    MountUnexpectedWritableKernel,
+    MountRootMissing,
+    MountTmpMissing,
+    MountProcSysMissing,
+    MountCgroupMissing,
     TmpfsContract,
     GeneratedFileIdentity,
     MaskedDeviceIdentity,
@@ -272,7 +306,19 @@ impl ObservationStage {
             Self::ProcessStatBefore => "process_stat_before",
             Self::ProcessUid => "process_uid",
             Self::ProcessMountinfo => "process_mountinfo",
-            Self::MountContract => "mount_contract",
+            Self::MountinfoMalformed => "mountinfo_malformed",
+            Self::MountTargetAmbiguous => "mount_target_ambiguous",
+            Self::MountAccessAmbiguous => "mount_access_ambiguous",
+            Self::MountRootWritable => "mount_root_writable",
+            Self::MountTmpfsFlags => "mount_tmpfs_flags",
+            Self::MountProcSys => "mount_proc_sys",
+            Self::MountCgroup => "mount_cgroup",
+            Self::MountUnexpectedWritable => "mount_unexpected_writable",
+            Self::MountUnexpectedWritableKernel => "mount_unexpected_writable_kernel",
+            Self::MountRootMissing => "mount_root_missing",
+            Self::MountTmpMissing => "mount_tmp_missing",
+            Self::MountProcSysMissing => "mount_proc_sys_missing",
+            Self::MountCgroupMissing => "mount_cgroup_missing",
             Self::TmpfsContract => "tmpfs_contract",
             Self::GeneratedFileIdentity => "generated_file_identity",
             Self::MaskedDeviceIdentity => "masked_device_identity",
@@ -301,11 +347,11 @@ fn process_observation(identity: &Identity) -> ObservationResult<u64> {
     #[cfg(feature="kvm-cyberchef-readonly-observer")]
     let cgroup = at(cyberchef_pids(&proc), Stage::ProcessMountinfo)?;
     let mounts = at(read_proc(&proc.join("mountinfo")), Stage::ProcessMountinfo)?;
-    let extras = at(mount_contract(&mounts), Stage::MountContract)?;
+    let extras = mount_contract(&mounts)?;
     let root = proc.join("root");
     at(tmp_contract(&root.join("tmp")), Stage::TmpfsContract)?;
     #[cfg(feature="kvm-cyberchef-readonly-observer")]
-    at(root_readonly(&root), Stage::MountContract)?;
+    at(root_readonly(&root), Stage::MountRootWritable)?;
     // Generated runtime files must really be regular files, never a writable
     // directory mounted over image data. Paths are fixed by the allowlist.
     for path in extras.generated_files {
@@ -397,7 +443,14 @@ mod tests {
     async fn diagnostic_shape_is_fixed_and_never_returns_raw_error() {
         use ObservationStage as Stage;
         for (stage, expected) in [(Stage::InspectFirst,"inspect_first"),(Stage::ProcessStatBefore,"process_stat_before"),
-            (Stage::ProcessUid,"process_uid"),(Stage::ProcessMountinfo,"process_mountinfo"),(Stage::MountContract,"mount_contract"),
+            (Stage::ProcessUid,"process_uid"),(Stage::ProcessMountinfo,"process_mountinfo"),
+            (Stage::MountinfoMalformed,"mountinfo_malformed"),(Stage::MountTargetAmbiguous,"mount_target_ambiguous"),
+            (Stage::MountAccessAmbiguous,"mount_access_ambiguous"),(Stage::MountRootWritable,"mount_root_writable"),
+            (Stage::MountTmpfsFlags,"mount_tmpfs_flags"),(Stage::MountProcSys,"mount_proc_sys"),
+            (Stage::MountCgroup,"mount_cgroup"),(Stage::MountUnexpectedWritable,"mount_unexpected_writable"),
+            (Stage::MountUnexpectedWritableKernel,"mount_unexpected_writable_kernel"),
+            (Stage::MountRootMissing,"mount_root_missing"),(Stage::MountTmpMissing,"mount_tmp_missing"),
+            (Stage::MountProcSysMissing,"mount_proc_sys_missing"),(Stage::MountCgroupMissing,"mount_cgroup_missing"),
             (Stage::TmpfsContract,"tmpfs_contract"),(Stage::GeneratedFileIdentity,"generated_file_identity"),
             (Stage::MaskedDeviceIdentity,"masked_device_identity"),(Stage::ProcessStability,"process_stability"),
             (Stage::InspectSecond,"inspect_second"),(Stage::IdentityStability,"identity_stability"),(Stage::Timeout,"timeout")] {
@@ -411,6 +464,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn mount_diagnostic_families_still_deny_every_failed_contract() {
+        use ObservationStage as Stage;
+        let good = format!("{ROOT}{TMP}{KERNEL}");
+        let proc = "8 1 0:7 /sys /proc/sys ro - proc proc rw\n";
+        let cgroup = "9 1 0:8 / /sys/fs/cgroup ro - cgroup2 cgroup rw\n";
+        let cases = [
+            (format!("{good}malformed\n"), Stage::MountinfoMalformed),
+            (format!("{good}{TMP}"), Stage::MountTargetAmbiguous),
+            (good.replace(" / ro -", " / ro,rw -"), Stage::MountAccessAmbiguous),
+            (good.replace(" / ro -", " / rw -"), Stage::MountRootWritable),
+            (good.replace("noexec", "exec"), Stage::MountTmpfsFlags),
+            (good.replace("/proc/sys ro", "/proc/sys rw"), Stage::MountProcSys),
+            (good.replace("/sys/fs/cgroup ro", "/sys/fs/cgroup rw"), Stage::MountCgroup),
+            (format!("{good}3 1 0:1 /data /app/private rw - ext4 root rw\n"), Stage::MountUnexpectedWritable),
+            (format!("{good}3 1 0:1 /x /proc/private rw - tmpfs root rw\n"), Stage::MountUnexpectedWritableKernel),
+            (good.replace(ROOT, ""), Stage::MountRootMissing),
+            (good.replace(TMP, ""), Stage::MountTmpMissing),
+            (good.replace(proc, ""), Stage::MountProcSysMissing),
+            (good.replace(cgroup, ""), Stage::MountCgroupMissing),
+        ];
+        for (text, category) in cases {
+            assert_eq!(mount_contract(&text).unwrap_err(), category);
+        }
+        assert!(mount_contract(&good).is_ok());
+    }
     #[test]
     fn actual_mount_contract_rejects_writable_or_duplicate_image_paths() {
         assert!(mount_contract(&format!("{ROOT}{TMP}{KERNEL}")).is_ok());

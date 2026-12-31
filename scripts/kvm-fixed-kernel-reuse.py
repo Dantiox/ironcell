@@ -171,7 +171,14 @@ def local_archives(work,min_only=False):
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,*args,**kwargs):return None
 
-def download_zip(pin,token):
+def download_zip(pin,token,secureblue_full=False):
+    if secureblue_full:
+        require(pin.get("artifact_id")==18340249678 and pin.get("run_id")==52989458481
+                and pin.get("source_commit")=="1443ca3c612bda49cd2140969463b178948b60ea",
+                "unexpected fixed historical Secureblue artifact")
+    job_name="kernel-secureblue-build" if secureblue_full else "kernel-build"
+    step_name="Build exact verified full Secureblue guest kernel once" if secureblue_full else "Build exact verified hardened guest kernel once"
+    artifact_name="guest-secureblue-kernel-build-attempt-1" if secureblue_full else "guest-hardened-kernel-build-attempt-1"
     headers={"Authorization":"Bearer "+token,"Accept":"application/vnd.github+json",
              "X-GitHub-Api-Version":"2022-11-28","User-Agent":"ironcell-fixed-kernel-reuse"}
     opener=urllib.request.build_opener(NoRedirect())
@@ -185,11 +192,11 @@ def download_zip(pin,token):
             and run["run_attempt"]==pin["run_attempt"] and run["event"]=="workflow_dispatch"
             and run["head_branch"]=="feat/ironcell-roadmap","historical run identity mismatch")
     jobs=get("runs/"+str(pin["run_id"])+"/jobs?per_page=100")
-    builds=[j for j in jobs["jobs"] if j["name"]=="kernel-build" and j["conclusion"]=="success"]
-    require(len(builds)==1 and any(step["name"]=="Build exact verified hardened guest kernel once"
+    builds=[j for j in jobs["jobs"] if j["name"]==job_name and j["conclusion"]=="success"]
+    require(len(builds)==1 and any(step["name"]==step_name
             and step["conclusion"]=="success" for step in builds[0]["steps"]),"historical build job not verified")
     artifact=get("artifacts/"+str(pin["artifact_id"]))
-    require(artifact["id"]==pin["artifact_id"] and artifact["name"]=="guest-hardened-kernel-build-attempt-1"
+    require(artifact["id"]==pin["artifact_id"] and artifact["name"]==artifact_name
             and not artifact["expired"] and artifact["size_in_bytes"]==pin["zip_bytes"]
             and artifact["digest"]=="sha256:"+pin["zip_sha256"]
             and artifact["workflow_run"]["id"]==pin["run_id"]

@@ -184,7 +184,7 @@ class SecureblueBenchmark(unittest.TestCase):
 
     def test_separate_same_run_artifact_and_no_other_kernel_path(self):
         workflow=(ROOT/".github/workflows/kvm.yml").read_text()
-        build,perf=workflow.split("  kernel-secureblue-build:\n",1)[1].split("  kernel-secureblue-performance:\n",1)
+        build,perf=workflow.split("  kernel-secureblue-build:\n",1)[1].split("  # Independent CPU128-only",1)[0].split("  kernel-secureblue-performance:\n",1)
         for block in (build,perf):
             self.assertIn("inputs.guest_kernel_secureblue_performance",block)
             self.assertIn('test -z "$OTHER_CANDIDATE"',block)

@@ -119,7 +119,7 @@ class PhaseFailure(ValueError):
         self.trial_mode=None;self.block=None
         super().__init__("fixed benchmark phase failed")
     def attach(self,mode,block):
-        if mode in ("stock","hardened","broad","min","secureblue") and type(block) is int and 0<=block<=6:
+        if mode in ("stock","hardened","broad","min","secureblue","full","cpu128") and type(block) is int and 0<=block<=6:
             self.trial_mode=mode;self.block=block
         return self
     def diagnostic(self):
@@ -391,7 +391,7 @@ def run_trial(work,base,base_identity,mode,kernel_identity,affinity):
     kernel=ROOT/("dist/guest/vmlinux" if mode=="stock" else "dist/guest-kernel-hardened/bzImage")
     return _run_verified_trial(work,base,base_identity,mode,kernel_identity,affinity,kernel)
 
-def _run_verified_trial(work,base,base_identity,mode,kernel_identity,affinity,kernel,exact_release=None):
+def _run_verified_trial(work,base,base_identity,mode,kernel_identity,affinity,kernel,exact_release=None,boot_projection=None):
     # Private helper shared with the separately verified fixed historic
     # artifact experiment; never accepts a caller-selected CLI path.
     with diagnostic_phase("trial-identity"):
@@ -415,7 +415,7 @@ def _run_verified_trial(work,base,base_identity,mode,kernel_identity,affinity,ke
             start=time.monotonic_ns()
             process=subprocess.Popen(args,cwd=trial,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         with diagnostic_phase("trial-serial"):
-            offset=0;pending=b"";ready=None;version=None;hwm=0
+            offset=0;pending=b"";ready=None;version=None;hwm=0;ready_hwm=None
             deadline=time.monotonic()+120
             while time.monotonic()<deadline and result is None:
                 require_running()
@@ -434,11 +434,15 @@ def _run_verified_trial(work,base,base_identity,mode,kernel_identity,affinity,ke
                     pending+=chunk
                     lines=pending.split(b"\n");pending=lines.pop()
                     for line in lines:
-                        marker=parse_serial(line.rstrip(b"\r"),mode,exact_release)
+                        line=line.rstrip(b"\r")
+                        if boot_projection is not None and ready is None:boot_projection.observe(line)
+                        marker=parse_serial(line,mode,exact_release)
                         if marker is None:continue
                         if marker[0]=="ready":
                             require(ready is None and result is None,"duplicate readiness")
                             ready=time.monotonic_ns();version=marker[1]
+                            if boot_projection is not None:
+                                hwm=max(hwm,observed_hwm(process.pid));ready_hwm=hwm
                         else:
                             require(ready is not None and result is None,"out-of-order/duplicate result")
                             result=marker[1]
@@ -450,6 +454,8 @@ def _run_verified_trial(work,base,base_identity,mode,kernel_identity,affinity,ke
             hwm=max(hwm,observed_hwm(process.pid))
             require(hwm>0,"VMM memory observation unavailable")
             result.update(boot_ns=ready-start,vmm_hwm_bytes=hwm,linux_release=version)
+            if boot_projection is not None:
+                result["boot_projection"]=boot_projection.finish(ready_hwm,hwm)
         # Graceful shutdown of only the directly owned child, no global
         # process lookup/host-network state. A failed shutdown is not a sample.
         with diagnostic_phase("trial-teardown"):

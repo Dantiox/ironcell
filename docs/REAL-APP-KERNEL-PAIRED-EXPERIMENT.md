@@ -259,3 +259,123 @@ created here.
 Pure synthetic sequencing tests:
 
     python3 -B scripts/test-kvm-paired-app-sequence.py
+
+## Held physical direct guest-runner single-pair feasibility probe
+
+The separate source-fixed `scripts/kvm-direct-app-paired-probe.py` is an
+actual direct Cloud Hypervisor/ordinary guestd/Podman/HTTP/PostgreSQL
+driver, not a timer mock. It is intentionally unwired and cannot run
+until a separate real seed handoff is available. It uses neither the
+production host daemon nor global KVM acceptance script. It does **not**
+satisfy the full host-owner/checked-plan/actual kernel runtime observation
+contract above. Its distinct report kind
+`ironcell_direct_guest_paired_probe_v1` is only a single matched
+stock/min direct runtime feasibility pair, no warmups or statistical
+effect/verdict, not a six-pair acceptance or installed recommendation.
+Ordinary guestd health, numeric requested identity, internal immutable
+image/mount verification, actual guest API status and named-volume
+metadata are tested; the raw actual UID/GID/cap/NNP/pids observation and
+host-side owner pin/DNAT/checked-plan behavior remain separate tests.
+
+Fixed hosted-only invocation, **future reviewed workflow only**:
+
+    sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,GITHUB_EVENT_NAME,GITHUB_SHA,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_WORKSPACE,RUNNER_TEMP,IRONCELL_KVM_DIRECT_APP_PROBE \
+      unshare --net -- python3 -B scripts/kvm-direct-app-paired-probe.py
+
+Requires GitHub-hosted manual CI, `IRONCELL_KVM_DIRECT_APP_PROBE=v1`,
+exact clean tracked source, root/KVM, absent installed state and unused
+output, a namespace distinct from PID1 containing only loopback, no
+default route, no pre-existing nft tables. No local execution path,
+external registry credentials, alternate kernel/image/port arguments,
+host network settings, user files, or host admission bypass used as
+a production feature. Direct VMM uses ordinary kernel cmdline/guest
+init, fixed isolated TAP and host/guest test-network /30 addresses,
+no physical/uplink interface. The temporary netdev ingress chain allows
+only the exact private peer IPv4/ARP path from fixed guest MAC, denies
+other IPv4/global IPv6 with a named counter, and discards link-local IPv6
+control traffic. Before trials a disposable veth pair inside the already
+disconnected namespace sends one synthetic TEST-NET frame and verifies
+counter increments exactly once; both interfaces and rules are removed.
+Actual trial begins with zero counter and requires zero denied external
+attempts before teardown. Network blocking relies on both absence of an
+uplink and the ingress counter; no registry timed, no host bridge or
+iptables changes.
+
+### Seed handoff prerequisite
+
+The guest seed-only build `kvm-app-prefetch` is a separately held source
+commit 63d55f2e45a4ac34b2638194f2e8a1396223d3b7. Its actual hosted preparation
+driver (registry access only during seed, no host/management reachability,
+exact VMM reaped) is not supplied. In the future same CI run/attempt,
+it must produce fixed root-owned 0700 directory
+`$RUNNER_TEMP/ironcell-app-seed` containing:
+
+- `prepared.ext4`: root-owned mode 0400 exactly 8 GiB, private stock
+  rootfs copy enlarged before preparation, seed-only fixture's exact
+  prefetch performed, no containers/volumes/mounted images, synced and
+  VMM shut down/reaped. Restore exact ordinary guestd binary/mode offline;
+  image provenance and no auth material required.
+- `prefetch-guestd`: exact debug fixture binary, same-run compilation
+  from verified tracked feature source, with both fixed fixture markers.
+  This is a private handoff, never part of a candidate/ISO/release or
+  public artifact.
+- `seed.json`: strict keys as `compare_seed_evidence`: schema=1,
+  kind=ironcell_app_seed_handoff_v1, exact ci dictionary, stock rootfs
+  SHA, prepared SHA and size, ordinary restored guestd/init/seccomp hashes,
+  seed binary SHA, exact fixed guest prefetch receipt and confirmed
+  clean_shutdown/empty_seed/auth_files_absent booleans. This is generated
+  only after real preparation, not by the measurement driver.
+
+Measurement verifies existing fixed stock/min provenance and VMM SHA
+from current artifact verifiers, exact seed SHA/size, read-only ext4
+consistency, extracts and compares original/seed ordinary guestd,
+init and vendor seccomp bytes/mode through read-only debugfs, checks
+absence of known persistent auth/token file paths and verifies exact
+seed fixture binary hash/markers. If prep is unavailable, mismatch
+occurs or filesystem is not consistent, reject; no seed fabrication,
+host graphroot import, root retry, filesystem repair, fixture fallback
+or network pull during measurement. Same seed hash before/after every
+fresh clone/trial. Actual prefetch execution provenance must separately
+come from the controlled seed executor, not its asserted JSON alone.
+
+A mode boots NGINX in its own verified fresh clone then PostgreSQL in a
+second independent fresh clone, no concurrent VMs. It observes actual
+serial kernel release and authenticated ordinary health (including
+vendor seccomp/pids capabilities), rejects unauthenticated health,
+requests only exact numeric least-privilege app specs, and uses the
+real guest POST/GET/stop/delete/quiesce routes. It measures API create
+through running inventory, NGINX first valid 200 default page plus
+128 exact repeated responses, PostgreSQL fresh create through committed
+fixed synthetic row set with count/sum/SHA, then stops/quiesces and
+reboots the exact retained disk. It explicitly starts the existing
+guest container via the normal start endpoint (ordinary guestd alone
+does not run host recovery), verifies the same cluster ID hash and
+same entire 256-row data SHA without reinserting, re-observes declared
+volume metadata and records host VMM VmHWM on each of the three boots.
+The retained timing includes direct VMM spawn/guest readiness, explicit
+guest start and retained SQL check. All disk clones/hashes/cleanup are
+outside timing. Same matched HTTP body across both modes, fresh cluster
+different across modes; no metric comparison claim from one pair.
+
+Absolute HTTP/subprocess bounds limit outputs; fixed psql synthetic
+password is private per-trial environment only, while guest create uses
+the existing secure environment transfer. Only fixed durations, hashes,
+small counts and evidence flags are reported. No raw serial, command,
+network address, logs, password, tokens or user workload data. Every
+successful trial deletes containers/disks, reaps own VMM, removes TAP
+and nft guard, checks no residual interface/uplink, and rehashes seed.
+Failed or unverified operations abort (no automatic workload/pair
+retry); unreaped child preserves the private work directory, never
+delete a live disk. Only after both modes and final teardown does it
+write an exclusive bounded report to
+`$RUNNER_TEMP/ironcell-direct-app-pair/report.json`.
+
+No real seed/probe has been executed by this implementation. Pure
+mocked contract tests:
+
+    python3 -B scripts/test-kvm-direct-app-paired-probe.py
+
+Review the physical seed and one actual accepted probe before any
+six-repetition expansion or CI activation. If the measured ordinary
+guest lacks a resource/policy prerequisite, fail closed without
+changing mitigations or security defaults.

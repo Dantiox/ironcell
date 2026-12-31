@@ -44,7 +44,7 @@ async fn collect(state: &AppState) -> anyhow::Result<NodeMetrics> {
                 store
                     .cells
                     .values()
-                    .filter(|cell| cell.state == CellState::Degraded)
+                    .filter(|cell| matches!(cell.state, CellState::Degraded | CellState::RecoveryRequired))
                     .count(),
             )?,
             starting: u64::try_from(
@@ -639,6 +639,7 @@ mod tests {
                 CellState::Running,
                 CellState::Stopped,
                 CellState::Degraded,
+                CellState::RecoveryRequired,
                 CellState::Starting,
             ]
             .into_iter()
@@ -712,29 +713,29 @@ mod tests {
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         let body = bytes(response).await;
         let metrics: NodeMetrics = serde_json::from_slice(&body).unwrap();
-        assert_eq!(metrics.allocation.cells, MetricLimit { used: 4, limit: 2 });
-        assert_eq!(metrics.allocation.vcpus, MetricLimit { used: 8, limit: 4 });
+        assert_eq!(metrics.allocation.cells, MetricLimit { used: 5, limit: 2 });
+        assert_eq!(metrics.allocation.vcpus, MetricLimit { used: 10, limit: 4 });
         assert_eq!(
             metrics.allocation.memory_mib,
             MetricLimit {
-                used: 4096,
+                used: 5120,
                 limit: 2048
             }
         );
         assert_eq!(
             metrics.allocation.disk_gib,
             MetricLimit {
-                used: 32,
+                used: 40,
                 limit: 16
             }
         );
         assert_eq!(
             metrics.cells,
             CellMetrics {
-                total: 4,
+                total: 5,
                 running: 1,
                 stopped: 1,
-                degraded: 1,
+                degraded: 2,
                 starting: 1,
                 other: 0
             }
@@ -768,10 +769,10 @@ mod tests {
         let prom = String::from_utf8(bytes(prom).await).unwrap();
         for line in [
             "# TYPE ironcell_allocation_cells gauge",
-            r#"ironcell_allocation_cells{kind="used"} 4"#,
-            r#"ironcell_allocation_memory_bytes{kind="used"} 4294967296"#,
+            r#"ironcell_allocation_cells{kind="used"} 5"#,
+            r#"ironcell_allocation_memory_bytes{kind="used"} 5368709120"#,
             r#"ironcell_allocation_disk_bytes{kind="limit"} 17179869184"#,
-            r#"ironcell_cells_by_state{state="degraded"} 1"#,
+            r#"ironcell_cells_by_state{state="degraded"} 2"#,
             r#"ironcell_containers_by_state{state="other"} 1"#,
             "ironcell_port_forwards_active 1",
             "ironcell_persistence_healthy 0",

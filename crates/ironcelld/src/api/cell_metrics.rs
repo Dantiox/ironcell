@@ -489,7 +489,7 @@ mod tests {
                 cpu_time_ms: 750
             })
         );
-        for state in [CellState::Stopped, CellState::Starting, CellState::Degraded] {
+        for state in [CellState::Stopped, CellState::Starting, CellState::Degraded, CellState::RecoveryRequired] {
             assert!(measure(root, &candidate(state), BOOT, 4096, 100).is_none());
         }
         assert!(measure(root, &running, "other", 4096, 100).is_none());

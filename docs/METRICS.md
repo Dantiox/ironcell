@@ -168,6 +168,11 @@ Inventory and measured host metrics are gauges, with a fixed set of non-sensitiv
   (bytes).
 - `ironcell_cells` and `ironcell_cells_by_state`: the latter has fixed state
   labels `running`, `stopped`, `degraded`, `starting`, `other`.
+  The existing `degraded` bucket aggregates exact cell states `degraded` and
+  `recovery_required` (interrupted VM launch), so no failed reservation is
+  hidden in `other` and older aggregate clients retain the same schema.
+  Inspect `GET /v1/cells` for the precise lifecycle state; aggregate failure
+  counts are not permission to stop, delete or retry a fenced cell.
 - `ironcell_containers` and `ironcell_containers_by_state`: the latter has
   fixed state labels `running`, `stopped`, `other`.
 - `ironcell_port_forwards`, `ironcell_port_forwards_active`.

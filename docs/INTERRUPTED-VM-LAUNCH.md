@@ -28,7 +28,11 @@ Start/boot, stop/delete, workload stop/delete/restart, guest mutation, port
 publication and snapshot create/restore/delete targeting the reserved cell
 are rejected. Read-only inventory and cached diagnostics remain available;
 the cell does not qualify as a stopped cell for OS staging/rollback. Capacity
-remains reserved. Unrelated ordinary stopped/live cells follow existing
+remains reserved. Aggregate JSON/Prometheus `degraded` includes the typed
+`recovery_required` state without a new metric label or field; exact
+cell inventory and the UI identify the distinct fence. The node-wide
+preflight remains a readiness/capacity report, not proof that any specific
+cell is eligible. Unrelated ordinary stopped/live cells follow existing
 paths. Ordinary completed preflight failures that return degraded (no
 interrupted launch observed) retain their previous behavior. A recorded
 verified live process still follows existing process-identity recovery.

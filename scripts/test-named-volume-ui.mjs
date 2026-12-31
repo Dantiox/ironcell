@@ -53,6 +53,8 @@ function fixture(options = {}) {
             calls.push({path, opts});
             if (path === "/v1/maintenance") return options.policy || {enabled:false,persistence_healthy:true};
             if (path === "/v1/cells") return cells;
+            if (path === "/v1/ports") return [];
+            if (path.endsWith("/snapshots") && path.startsWith("/v1/cells/")) return options.snapshots || [];
             if (path === "/v1/containers" && opts.method !== "POST") return records;
             if (path === "/v1/containers" && opts.method === "POST") return {name:opts.body.name,state:"running",volumes:opts.body.volumes};
             if (path.endsWith("/start") && path.startsWith("/v1/containers/")) {
@@ -312,4 +314,42 @@ test("only exact closed readonly and remap descriptors are candidates for indivi
             assert.ok(nodes(invalid).find(n=>n.dataset.action==="start").disabled);
         }
     }
+});
+
+test("interrupted VM state has visible no-clear warning and all target mutation buttons inert", async () => {
+    const fenced={...cell("fenced-cell",null),state:"recovery_required",pid:null,process_identity:null,
+        pending_deployments:["held-pending"],container_count:1,created_at:"2026-01-01T00:00:00Z"};
+    const sibling={...cell("healthy-cell",null),state:"running",pid:123};
+    const workload={name:"held-workload",image:"alpine",cell_name:fenced.name,state:"unknown",
+        vcpus:1,memory_mib:128,ports:[],volumes:[]};
+    const snapshot={snapshot_id:"retained",cell_name:fenced.name,cell_created_at:fenced.created_at,
+        sha256:"a".repeat(64),created_at:fenced.created_at,disk_bytes:4096,workloads:[]};
+    const f=fixture({role:"admin",cells:[fenced,sibling],records:[workload],snapshots:[snapshot]});
+    const cells=await f.render("cells");
+    assert.match(visible(cells),/Требуется восстановление/);
+    assert.match(visible(cells),/снять блокировку онлайн пока нет/);
+    const target=nodes(cells).find(n=>n.attrs["data-cell-name"]===fenced.name);
+    const other=nodes(cells).find(n=>n.attrs["data-cell-name"]===sibling.name);
+    const pending=nodes(cells).find(n=>n.dataset.action==="delete-pending");
+    for(const control of [...nodes(target).filter(n=>["start","stop","delete"].includes(n.dataset.action)),pending]){
+        assert.ok(control.disabled);await control.trigger("click");
+    }
+    assert.ok(!nodes(other).find(n=>n.dataset.action==="stop").disabled);
+    const containers=await f.render("containers");
+    assert.match(visible(containers),/снять блокировку онлайн пока нет/);
+    const targetWorkload=nodes(containers).find(n=>n.attrs["data-container-name"]===workload.name);
+    for(const action of ["start","stop","delete"]){
+        const control=nodes(targetWorkload).find(n=>n.dataset.action===action);
+        assert.ok(control.disabled);await control.trigger("click");
+    }
+    assert.ok(!nodes(targetWorkload).find(n=>n.dataset.action==="logs").disabled);
+    const snapshots=await f.render("snapshots");
+    assert.match(visible(snapshots),/снять блокировку онлайн пока нет/);
+    for(const action of ["restore-snapshot","delete-snapshot"]){
+        const control=nodes(snapshots).find(n=>n.dataset.action===action);
+        assert.ok(control.disabled);await control.trigger("click");
+    }
+    const form=byId(snapshots,"snapshot-create-form");
+    assert.ok(nodes(form).find(n=>n.attrs.type==="submit").disabled);
+    assert.equal(f.calls.filter(c=>c.opts.method==="POST"||c.opts.method==="DELETE").length,0);
 });

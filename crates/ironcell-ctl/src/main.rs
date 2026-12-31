@@ -537,7 +537,7 @@ async fn main() -> Result<()> {
                 println!("  Load 1/5/15m: {} / {} / {}", load(metrics.host.load_1m), load(metrics.host.load_5m), load(metrics.host.load_15m));
                 println!("  Memory available / total: {} / {}", gib(metrics.host.memory_available_bytes), gib(metrics.host.memory_total_bytes));
                 println!("  State filesystem available / total: {} / {}", gib(metrics.host.state_filesystem_available_bytes), gib(metrics.host.state_filesystem_total_bytes));
-                println!("Cells: {} total, {} running, {} stopped, {} degraded, {} starting, {} other",
+                println!("Cells: {} total, {} running, {} stopped, {} degraded/recovery-required, {} starting, {} other",
                     metrics.cells.total, metrics.cells.running, metrics.cells.stopped, metrics.cells.degraded,
                     metrics.cells.starting, metrics.cells.other);
                 println!("Containers: {} total, {} running, {} stopped, {} other",

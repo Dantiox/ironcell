@@ -312,7 +312,7 @@
       runtimeState("metrics-maintenance", "Обслуживание", metrics.maintenance_enabled, "Допуск заморожен", "Допуск открыт", "warning", "success")));
     const cells = countGroup("metrics-cells", "Ячейки", metrics.cells, [
       ["total", "Всего"], ["running", "Запущено"], ["stopped", "Остановлено"],
-      ["degraded", "Неисправно"], ["starting", "Запускается"], ["other", "Другие"],
+      ["degraded", "Сбой / требуется восстановление"], ["starting", "Запускается"], ["other", "Другие"],
     ]);
     const workloads = countGroup("metrics-containers", "Контейнеры", metrics.containers, [
       ["total", "Всего"], ["running", "Запущено"], ["stopped", "Остановлено"], ["other", "Другие"],

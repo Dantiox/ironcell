@@ -51,6 +51,7 @@ pub struct CellMetrics {
     pub total: u64,
     pub running: u64,
     pub stopped: u64,
+    /// Aggregate failed cells: degraded and recovery_required (not a lifecycle state).
     pub degraded: u64,
     pub starting: u64,
     /// Reserved for additional observed cell states in future versions.
@@ -105,7 +106,7 @@ pub struct HostTelemetry {
 }
 
 /// Authenticated, point-in-time aggregate inventory and node status. Logical
-/// allocations include stopped/degraded/starting cells until deletion and do
+/// allocations include stopped/degraded/recovery-required/starting cells until deletion and do
 /// not measure physical RAM/CPU utilization or actual disk blocks consumed.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct NodeMetrics {

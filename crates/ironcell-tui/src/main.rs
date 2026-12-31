@@ -354,7 +354,7 @@ fn render_cells(f: &mut ratatui::Frame<'_>, area: ratatui::layout::Rect, snap: &
         [
             Constraint::Length(16),
             Constraint::Length(10),
-            Constraint::Length(10),
+            Constraint::Length(16),
             Constraint::Length(13),
             Constraint::Length(12),
             Constraint::Length(6),
@@ -475,7 +475,7 @@ fn render_metrics(f: &mut ratatui::Frame<'_>, area: ratatui::layout::Rect, snap:
         Line::from(format!("Memory available / total: {} / {}", gib(metrics.host.memory_available_bytes), gib(metrics.host.memory_total_bytes))),
         Line::from(format!("State filesystem available / total: {} / {}", gib(metrics.host.state_filesystem_available_bytes), gib(metrics.host.state_filesystem_total_bytes))),
         Line::from(""),
-        Line::from(format!("Cells: {} total, {} running, {} stopped, {} degraded, {} starting", metrics.cells.total, metrics.cells.running, metrics.cells.stopped, metrics.cells.degraded, metrics.cells.starting)),
+        Line::from(format!("Cells: {} total, {} running, {} stopped, {} degraded/recovery-required, {} starting, {} other", metrics.cells.total, metrics.cells.running, metrics.cells.stopped, metrics.cells.degraded, metrics.cells.starting, metrics.cells.other)),
         Line::from(format!("Containers: {} running / {} total", metrics.containers.running, metrics.containers.total)),
         Line::from(format!("Ports: {} active / {} total", metrics.ports.active, metrics.ports.total)),
         Line::from(format!("Persistence healthy: {}  |  Maintenance enabled: {}", metrics.persistence_healthy, metrics.maintenance_enabled)),

@@ -199,14 +199,16 @@
     }
 
     const stateLabels = Object.freeze({ running: "Работает", stopped: "Остановлено", starting: "Запускается",
-        degraded: "Сбой", recovery_required: "Требуется согласование", configured: "Настроено", exited: "Завершено", created: "Создано",
+        degraded: "Сбой", recovery_required: "Требуется восстановление", configured: "Настроено", exited: "Завершено", created: "Создано",
         shared: "Общая", isolated: "Изолированная", stack: "Стек", active: "Активно", inactive: "Неактивно",
         create: "Создать", match: "Совпадает", conflict: "Конфликт", unknown: "Неизвестно" });
     function stateLabel(value) { return Object.hasOwn(stateLabels, value) ? stateLabels[value] : "Неизвестно"; }
     const placementLabels = Object.freeze({ default_isolated: "Изоляция по умолчанию", explicit_isolated: "Явная изоляция", explicit_shared: "Явный общий пул", explicit_named: "Явно заданная микроВМ", high_risk_isolated: "Изоляция по риску", high_memory_isolated: "Изоляция по памяти", stack_grouped: "Группировка по стеку", shared_packed: "Размещение в общем пуле", new_shared_pool: "Новый общий пул" });
     function placementLabel(value) { return Object.hasOwn(placementLabels, value) ? placementLabels[value] : "Неизвестно"; }
+    const recoveryRequired = cell => cell?.state === "recovery_required";
+    const recoveryNotice = "Требуется восстановление: запуск микроВМ был прерван, наличие работающего процесса не подтверждено. Изменения заблокированы; поддерживаемого способа снять блокировку онлайн пока нет. Не изменяйте диск; обратитесь к администратору.";
     function badge(value) {
-        return el("span", { className: "badge", "data-state": String(value ?? "unknown") }, stateLabel(value));
+        return el("span", { className: value === "recovery_required" ? "badge danger" : "badge", "data-state": String(value ?? "unknown") }, stateLabel(value));
     }
     function policy(status) {
         const known = typeof status?.enabled === "boolean" && typeof status?.persistence_healthy === "boolean";
@@ -393,12 +395,14 @@
 
     function pendingPanel(cells, p) {
         const rows = cells.flatMap(cell => pendingNames(cell).map(name => [
-            cell.name, name, el("span", { className: "badge", "data-state": "pending" }, "Требуется восстановление"),
+            cell.name, name, el("div", {},
+                el("span", { className: "badge", "data-state": "pending" }, "Требуется восстановление"),
+                recoveryRequired(cell) ? el("p", { className: "error" }, recoveryNotice) : null),
             button("Удалить незавершённую нагрузку", () => mutate(containerPath(name), "DELETE", undefined,
                 result => deleted(name, result, "Незавершённая нагрузка " + name + " согласована.", true)), {
                 danger: true, action: "delete-pending",
-                disabled: !p.mutable || cell.state !== "running" || !cell.ip_address,
-                title: "Требуются права администратора. Сервер проверяет отсутствие нагрузки.",
+                disabled: recoveryRequired(cell) || !p.mutable || cell.state !== "running" || !cell.ip_address,
+                title: recoveryRequired(cell) ? recoveryNotice : "Требуются права администратора. Сервер проверяет отсутствие нагрузки.",
                 confirm: "Удалить незавершённую гостевую нагрузку " + name + " в " + cell.name +
                     "? Данные контейнера могут быть потеряны. Именованные тома и закрепление владельца, если они есть, сохраняются на диске микроВМ; микроВМ целиком не удаляется.",
             })
@@ -408,7 +412,7 @@
         return el("section", { className: "card", id: "pending-deployments" },
             el("h2", {}, "Восстановление развёртываний"),
             el("p", { className: "muted" },
-                "Неподтверждённая гостевая операция блокирует размещение новых нагрузок в микроВМ. Администратор может явно удалить незавершённую нагрузку. Если исходная микроВМ остановлена, сначала запустите её при открытом приёме, затем выполните согласование. Перезапуск может прервать работу других нагрузок."),
+                "Неподтверждённая гостевая операция блокирует размещение новых нагрузок в микроВМ. Администратор может явно удалить незавершённую нагрузку. Если исходная микроВМ подтверждённо остановлена (не заблокирована для восстановления), сначала запустите её при открытом приёме. Для микроВМ с прерванным запуском согласование онлайн недоступно. Перезапуск может прервать работу других нагрузок."),
             contents);
     }
 
@@ -419,18 +423,18 @@
         return el("div", { className: "toolbar", "data-cell-name": name },
             button("Запустить", () => mutate(cellPath(name) + "/start", "POST", undefined,
                 result => reportedState(name, "running", result, "МикроВМ " + name + " работает (по данным узла).")), {
-                disabled: !p.admission || !bootable, title: "Требуются права оператора", action: "start",
+                disabled: recoveryRequired(cell) || !p.admission || !bootable, title: recoveryRequired(cell) ? recoveryNotice : "Требуются права оператора", action: "start",
             }),
             button("Остановить", () => mutate(cellPath(name) + "/stop", "POST", undefined,
                 result => reportedState(name, "stopped", result, "МикроВМ " + name + " остановлена.")), {
-                disabled: !p.mutable || cell.state === "recovery_required", action: "stop", confirm: "Остановить " + name + " и отменить автоматический повторный запуск? Работающие нагрузки тоже будут остановлены.",
+                disabled: !p.mutable || recoveryRequired(cell), action: "stop", confirm: "Остановить " + name + " и отменить автоматический повторный запуск? Работающие нагрузки тоже будут остановлены.",
                 title: "Требуются права оператора",
             }),
             button("Удалить", () => mutate(cellPath(name), "DELETE", undefined,
                 result => deleted(name, result, "МикроВМ " + name + " удалено.")), {
                 danger: true, disabled: !p.mutable || !stopped, action: "delete",
                 confirm: "Безвозвратно удалить остановленную микроВМ " + name + ", её контейнеры и диск, включая все сохранённые именованные тома? Снимки не являются полной резервной копией.",
-                title: stopped ? "Требуются права администратора" : "Остановите микроВМ перед удалением",
+                title: recoveryRequired(cell) ? recoveryNotice : stopped ? "Требуются права администратора" : "Остановите микроВМ перед удалением",
             }));
     }
 
@@ -461,7 +465,8 @@
             api("/v1/cell-metrics").catch(error => { if (error?.status === 401) throw error; return null; })]);
         const rows = cells.map(cell => [
             el("div", {}, el("strong", {}, cell.name),
-                cell.last_error ? el("p", { className: "error" }, "Узел сообщает об ошибке. Проверьте диагностику или защищённый журнал аудита.") : null,
+                recoveryRequired(cell) ? el("p", { className: "error", "data-recovery-cell": cell.name }, recoveryNotice) :
+                    cell.last_error ? el("p", { className: "error" }, "Узел сообщает об ошибке. Проверьте диагностику или защищённый журнал аудита.") : null,
                 pendingNames(cell).length ? el("p", { className: "error", "data-pending-cell": cell.name },
                     "Требуется восстановление развёртывания: " + pendingNames(cell).join(", ")) : null),
             stateLabel(cell.kind), badge(cell.state), cell.ip_address,
@@ -1003,6 +1008,7 @@
         const reachable = cell?.state === "running" && Boolean(cell.ip_address);
         const offlineHold = p.frozen && cell?.state === "stopped" && cell.pid == null && cell.process_identity == null;
         return el("div", { className: "toolbar", "data-container-name": name },
+            recoveryRequired(cell) ? el("p", { className: "error" }, recoveryNotice) : null,
             button("Журнал / состояние", async () => {
                 const result = await api(containerPath(name) + "/logs", { responseLimit: 1024 * 1024 });
                 if (!logPanel.isConnected) return;
@@ -1035,19 +1041,19 @@
                     throw fixed;
                 }
             }, {
-                disabled: !individualStartAllowed(workload,cell,p), action: "start",
+                disabled: recoveryRequired(cell) || !individualStartAllowed(workload,cell,p), action: "start",
                 confirm: "Запустить существующий контейнер " + name + "? Узел проверит сохранённый профиль; старые записи могут не поддерживать отдельный запуск. Образ не загружается, контейнер не пересоздаётся, микроВМ и соседние нагрузки не запускаются. Только ранее зарегистрированные порты могут быть опубликованы после подтверждения. Автоматического повтора нет.",
                 title: "Требуются права оператора, остановленный типизированный контейнер и работающая микроВМ; окончательная проверка выполняется узлом",
             }),
             button("Остановить", () => mutate(containerPath(name) + "/stop", "POST", undefined,
                 result => reportedState(name, "stopped", result, "Контейнер " + name + " остановлена.")), {
-                disabled: !p.mutable || !(reachable || offlineHold), action: "stop",
+                disabled: recoveryRequired(cell) || !p.mutable || !(reachable || offlineHold), action: "stop",
                 confirm: "Остановить контейнер " + name + " и отменить автоматический повторный запуск? Опубликованные сервисы могут стать недоступными.",
                 title: "Требуются права оператора",
             }),
             button("Удалить", () => mutate(containerPath(name), "DELETE", undefined,
                 result => deleted(name, result, "Контейнер " + name + " удалено.")), {
-                danger: true, disabled: !p.mutable || !reachable, action: "delete",
+                danger: true, disabled: recoveryRequired(cell) || !p.mutable || !reachable, action: "delete",
                 confirm: "Безвозвратно удалить контейнер " + name + " и его изменяемый слой? " +
                     (volumeOwner(cell) !== null || declaredVolumes(workload)?.length ? "Именованные тома и закрепление владельца останутся на диске микроВМ. " : "") +
                     "Удаление целой микроВМ уничтожает сохранённые тома.",
@@ -1189,21 +1195,22 @@
                                 }), {
                                 danger: true, disabled: !allowable || !sameIncarnation, action: "restore-snapshot",
                                 confirm: "Восстановить снимок " + snapshot.snapshot_id + " в остановленную микроВМ " + cell.name + "? Текущий диск будет заменён, данные после снимка будут отменены. Копия предыдущего диска сохранится.",
-                                title: !sameIncarnation ? "Снимок относится к другому экземпляру микроВМ" :
+                                title: recoveryRequired(registered) ? recoveryNotice : !sameIncarnation ? "Снимок относится к другому экземпляру микроВМ" :
                                     !allowable ? "Полностью остановите микроВМ перед восстановлением" : "Требуются права администратора",
                             }),
                             button("Удалить снимок", () => mutate(snapshotPath(cell.name, snapshot.snapshot_id), "DELETE", undefined,
                                 "Снимок " + snapshot.snapshot_id + " удалено."), {
-                                danger: true, disabled: !p.mutable || registered?.state === "recovery_required",
+                                danger: true, disabled: !p.mutable || recoveryRequired(registered),
                                 action: "delete-snapshot",
                                 confirm: "Безвозвратно удалить автономный снимок " + snapshot.snapshot_id + " микроВМ " + cell.name +
                                     "? Сохранённая копия диска будет удалена и больше не подлежит восстановлению. Активный диск микроВМ, нагрузки и отдельная копия предыдущего диска не удаляются.",
-                                title: "Требуются права администратора. Удаляется только автономный снимок.",
+                                title: recoveryRequired(registered) ? recoveryNotice : "Требуются права администратора. Удаляется только автономный снимок.",
                             })),
                     ];
                 });
                 contents.replaceChildren(
                     !registered ? el("p", { className: "muted" }, "МикроВМ с этим именем отсутствует в реестре. Доступны только просмотр и удаление снимков.") :
+                        recoveryRequired(registered) ? el("p", { className: "error" }, recoveryNotice) :
                         allowable ? el("p", { className: "muted" }, "МикроВМ сообщает об остановке. Демон всё равно должен проверить безопасность автономной операции и целостность.") :
                         el("p", { className: "muted" }, "Создание и восстановление требуют исправного хранилища состояния, полностью остановленной микроВМ и нагрузок, отсутствия незавершённых развёртываний и активных публикаций."),
                     table(["Снимок", "Создано", "Логический размер диска", "SHA-256", "Нагрузки", "Действия"],

@@ -143,7 +143,7 @@ async fn main() -> Result<()> {
             }
 
             let status_text = if confirm_demo {
-                "Deploy unprivileged-image nginx demo (no added capabilities) into auto-placed stack? y: confirm | any other key: cancel".to_owned()
+                "Deploy nginx demo as UID:GID 101:101 into a dedicated isolated cell (no added capabilities; compatibility not guaranteed)? y: confirm | any other key: cancel".to_owned()
             } else if let Some(err) = &snap.error {
                 format!("API ERROR: {err}  |  {notice}")
             } else {
@@ -194,6 +194,7 @@ async fn main() -> Result<()> {
                     }
                     KeyCode::Char('y') if confirmed && active_tab == CONTAINERS_TAB => {
                         let req = DeployContainerRequest {
+                            identity_policy: None,
                             runtime_profile: None,
                             name: format!("demo-{}", chrono::Utc::now().timestamp() % 10000),
                             image: "docker.io/nginx/nginx-unprivileged:stable-alpine".to_string(),
@@ -201,11 +202,11 @@ async fn main() -> Result<()> {
                             env: Default::default(),
                             ports: vec![],
                             volumes: vec![],
-                            stack: Some("demo".to_string()),
-                            placement: PlacementMode::Auto,
+                            stack: None,
+                            placement: PlacementMode::Isolated,
                             memory_mib: Some(128),
                             vcpus: Some(1),
-                            user: None,
+                            user: Some("101:101".into()),
                             cap_add: vec![],
                             privileged: false,
                             host_network: false,

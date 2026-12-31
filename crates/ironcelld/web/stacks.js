@@ -18,7 +18,7 @@
     const record = value => value !== null && typeof value === "object" && !Array.isArray(value);
     const whole = (value, min, max) => Number.isSafeInteger(value) && value >= min && value <= max;
     const fields = new Set(["name", "image", "command", "env", "ports", "volumes", "stack", "placement",
-        "memory_mib", "vcpus", "privileged", "cap_add", "user", "host_network", "sensitive", "devices"]);
+        "memory_mib", "vcpus", "privileged", "cap_add", "user", "host_network", "sensitive", "devices", "identity_policy"]);
     const actions = Object.freeze({ create: "Создание", match: "Уже зарегистрирован", conflict: "Конфликт", unknown: "Не определено" });
     const states = new Set(["running", "stopped", "configured", "exited", "created", "degraded", "unknown"]);
     const stateLabels = Object.freeze({ running: "Работает", stopped: "Остановлено", configured: "Настроено",
@@ -125,6 +125,8 @@
             if (item.memory_mib != null && !whole(item.memory_mib, 16, 1048576)) invalid();
             if (Object.hasOwn(item, "command") && (!Array.isArray(item.command) ||
                 item.command.some(value => typeof value !== "string" || value.includes("\u0000")))) invalid();
+            if (item.identity_policy !== undefined && item.identity_policy !== null &&
+                !["non_root_numeric", "image_user_acknowledged", "explicit_user_acknowledged"].includes(item.identity_policy)) invalid();
             if (Object.hasOwn(item, "cap_add") && (!Array.isArray(item.cap_add) ||
                 item.cap_add.some(value => !["CHOWN", "SETUID", "SETGID", "FOWNER", "NET_BIND_SERVICE"].includes(value)) || new Set(item.cap_add).size !== item.cap_add.length)) invalid();
             if (Object.hasOwn(item, "env")) {

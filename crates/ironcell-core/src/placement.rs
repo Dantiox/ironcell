@@ -368,6 +368,7 @@ mod tests {
 
     fn sample_req(name: &str, image: &str) -> DeployContainerRequest {
         DeployContainerRequest {
+            identity_policy: None,
             runtime_profile: None,
             name: name.to_string(),
             image: image.to_string(),

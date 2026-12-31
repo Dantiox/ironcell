@@ -222,3 +222,37 @@ New guest workload admission also requires the authenticated exact
 capability rejects before durable workload reservation and guest run
 (a newly allocated VM may already exist for the readiness check). Older
 registered lifecycle/reconciliation is not blocked by this new-only gate.
+### Explicit identity for new workloads
+
+New ordinary creation requests must select an explicit nonzero numeric
+`user: "UID:GID"` (both canonical decimal 1 through 4294967294), optionally
+with `identity_policy: "non_root_numeric"`, or declare one of two compatibility
+exceptions. `image_user_acknowledged` leaves USER to the image and requires the
+`user` override to be absent; `explicit_user_acknowledged` uses the caller's
+validated USER override, including a name or UID 0. Both compatibility modes
+require explicit isolated placement and empty authenticated guest workload
+inventory, not merely a cell name. Existing durable same-owner volume claims
+are not workloads and may remain for explicit recovery. A stopped untracked
+container still denies creation; no implicit removal or data migration occurs.
+An explicit SETUID or SETGID capability also requires the acknowledged
+compatibility policy. No automatic privilege fallback.
+
+The CLI supports `--user UID:GID` for strict numeric intent,
+`--allow-image-user --placement isolated` and
+`--user USER --acknowledge-user-override --placement isolated` for compatibility.
+The same typed fields apply to checked stack plan/apply and direct API requests.
+The curated fixed NGINX readonly policy remains a closed image-specific
+exception; pinned Uptime Kuma specifies its existing 1000:1000 identity.
+Public registry installation maps its pre-existing explicit user mode.
+Mutable local catalog templates require explicit compatibility acknowledgement
+before review. No numeric UID is silently imposed on arbitrary images.
+
+Numeric identity is a requested launch identity, not measured ongoing
+process identity, user-namespace remapping, rootless Podman, or assurance of
+publisher trust. It does not certify supplementary groups, entrypoint behavior
+or filesystem access. New admission requires authenticated guest support
+`explicit_identity_policy:1`; old guest lifecycle/recovery is not retroactively
+blocked. Absence of the new JSON field preserves the exact historical
+serialized request digest so exact existing reapply/match still works; an
+omitted user policy on a new ordinary request is rejected. No existing
+containers, images, volume ownership or data are rewritten.

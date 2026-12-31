@@ -909,6 +909,8 @@ fn classify_checked(
         };
     }
     ironcell_core::validate::validate_new_placement(req,&cfg.placement).map_err(|e|conflict(e.to_string()))?;
+    ironcell_core::validate::validate_new_workload_identity(req)
+        .map_err(|e| conflict(e.to_string()))?;
     if cfg.network.auto_port_forward
         && req.ports.len() > workload_admission::MAX_PENDING_PORT_INTENTS
     {

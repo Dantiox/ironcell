@@ -222,6 +222,7 @@ async fn health(headers: HeaderMap, State(state): State<AppState>) -> Response {
     if let Err(response) = check_auth(&headers, &state) { return response; }
     let mut report = serde_json::json!({"status": "ok", "agent": "ironcell-guestd", "admission_inventory": 1, "minimal_capabilities": ironcell_core::MINIMAL_CAPABILITIES_VERSION, "named_volume_mounts": ironcell_core::volumes::NAMED_VOLUME_CAPABILITY, "volume_observation": VOLUME_OBSERVATION_CAPABILITY});
     report["managed_image_volume_policy"] = serde_json::json!(1);
+    report["explicit_identity_policy"] = serde_json::json!(ironcell_core::EXPLICIT_IDENTITY_POLICY_VERSION);
     // A code/initial-controller capability for prospective new runs, not
     // evidence about the kernel cgroup of an already-created container.
     if state.pids_controller_ready {
@@ -410,6 +411,8 @@ async fn run_container(
     };
     validate_guest_request(&req, state.listen_port)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    ironcell_core::validate::validate_new_guest_identity(&req)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST,e.to_string()))?;
     let claims = ironcell_core::volumes::parse_volume_claims(&req.volumes)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
     let _guard = state.mutation_lock.lock().await;
@@ -431,6 +434,9 @@ async fn run_container(
     }
     if req.runtime_profile.is_some() && !guest_inventory().await?.is_empty() {
         return Err(err_resp(StatusCode::CONFLICT, "nginx_readonly_v1 requires an empty fresh isolated guest".into()));
+    }
+    if ironcell_core::validate::compatibility_identity(req.identity_policy) && !guest_inventory().await?.is_empty() {
+        return Err(err_resp(StatusCode::CONFLICT, "acknowledged USER compatibility requires empty guest inventory".into()));
     }
     #[cfg(feature = "kvm-remap-observer")]
     {
@@ -709,7 +715,7 @@ mod tests {
         assert!(report.get("fixed_pids_limit").is_none());
         assert_eq!(report["admission_inventory"], 1); // existing recovery still available
         let request: GuestRunRequest = serde_json::from_value(serde_json::json!({
-            "name":"fixed-limit", "image":"alpine"
+            "name":"fixed-limit", "image":"alpine", "user":"101:101"
         })).unwrap();
         let result = run_container(headers, State(state), Ok(Json(request))).await;
         assert!(matches!(result, Err(response) if response.status() == StatusCode::SERVICE_UNAVAILABLE));
@@ -861,6 +867,26 @@ mod tests {
         let response = observe_volumes(headers, State(state.clone()), Path("owner".into()), request()).await;
         assert_eq!(response.status(), StatusCode::CONFLICT);
         drop(guard);
+    }
+
+    #[tokio::test]
+    async fn explicit_identity_gate_precedes_runtime_and_reports_version() {
+        let state = AppState { token_hash: Arc::new(Some(hash_token("fixture"))), listen_port: 9444, pids_controller_ready: false, vendor_seccomp_ready: false, mutation_lock: Default::default() };
+        let mut headers=HeaderMap::new();headers.insert(axum::http::header::AUTHORIZATION,"Bearer fixture".parse().unwrap());
+        let reply=health(headers.clone(),State(state.clone())).await;
+        let json:serde_json::Value=serde_json::from_slice(&axum::body::to_bytes(reply.into_body(),4096).await.unwrap()).unwrap();
+        assert_eq!(json["explicit_identity_policy"],ironcell_core::EXPLICIT_IDENTITY_POLICY_VERSION);
+        for (request,status) in [
+            (serde_json::json!({"name":"fixture","image":"alpine"}),StatusCode::BAD_REQUEST),
+            (serde_json::json!({"name":"fixture","image":"alpine","user":"0:0"}),StatusCode::BAD_REQUEST),
+            (serde_json::json!({"name":"fixture","image":"alpine","user":"101:101","cap_add":["SETUID"]}),StatusCode::BAD_REQUEST),
+            (serde_json::json!({"name":"fixture","image":"alpine","user":"101:101"}),StatusCode::SERVICE_UNAVAILABLE),
+            (serde_json::json!({"name":"fixture","image":"alpine","identity_policy":"image_user_acknowledged"}),StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let req:GuestRunRequest=serde_json::from_value(request).unwrap();
+            let result=run_container(headers.clone(),State(state.clone()),Ok(Json(req))).await;
+            assert!(matches!(result,Err(response) if response.status()==status));
+        }
     }
 
     #[tokio::test]

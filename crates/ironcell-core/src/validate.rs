@@ -201,6 +201,62 @@ pub fn validate_selected_placement(req:&DeployContainerRequest,cfg:&PlacementCon
     Ok(())
 }
 
+/// Positive numeric UID:GID is explicit non-root intent, not measured identity.
+pub fn numeric_non_root(user: &str) -> bool {
+    fn positive(part: &str) -> bool {
+        !part.is_empty() && !part.starts_with('0') && part.bytes().all(|b| b.is_ascii_digit())
+            && part.parse::<u32>().is_ok_and(|v| v > 0 && v < u32::MAX)
+    }
+    user.split_once(':').is_some_and(|(uid,gid)| positive(uid) && positive(gid))
+}
+
+fn validate_new_identity(
+    policy: Option<crate::IdentityPolicy>,
+    user: Option<&str>,
+    profile: Option<crate::RuntimeProfile>,
+) -> Result<bool, ValidationError> {
+    use crate::IdentityPolicy::*;
+    let invalid = || ValidationError::InvalidWorkload("new workload requires explicit nonzero numeric UID:GID, or acknowledged image/explicit USER compatibility");
+    if profile == Some(crate::RuntimeProfile::NginxReadonlyV1) {
+        // Closed, separately verified fixed image policy; no user override.
+        return if policy.is_none() && user.is_none() { Ok(false) } else { Err(invalid()) };
+    }
+    match (policy,user) {
+        (None | Some(NonRootNumeric), Some(user)) if numeric_non_root(user) => Ok(false),
+        (Some(ImageUserAcknowledged), None) => Ok(true),
+        (Some(ExplicitUserAcknowledged), Some(_)) => Ok(true),
+        _ => Err(invalid()),
+    }
+}
+
+pub fn compatibility_identity(policy: Option<crate::IdentityPolicy>) -> bool {
+    matches!(policy,Some(crate::IdentityPolicy::ImageUserAcknowledged|crate::IdentityPolicy::ExplicitUserAcknowledged))
+}
+
+fn validate_identity_capabilities(policy: Option<crate::IdentityPolicy>, caps: &[ContainerCapability]) -> Result<(), ValidationError> {
+    if !compatibility_identity(policy) && caps.iter().any(|cap| matches!(cap,ContainerCapability::Setuid|ContainerCapability::Setgid)) {
+        return Err(ValidationError::InvalidWorkload("SETUID or SETGID requires explicit USER compatibility acknowledgement and isolated placement"));
+    }
+    Ok(())
+}
+
+/// Apply only to new admission, never an exact legacy match or lifecycle operation.
+pub fn validate_new_workload_identity(req: &DeployContainerRequest) -> Result<(), ValidationError> {
+    validate_workload_identity(req.user.as_deref(), &req.cap_add)?;
+    let compatibility=validate_new_identity(req.identity_policy,req.user.as_deref(),req.runtime_profile)?;
+    validate_identity_capabilities(req.identity_policy,&req.cap_add)?;
+    if compatibility && req.placement != PlacementMode::Isolated {
+        return Err(ValidationError::InvalidWorkload("acknowledged USER compatibility requires explicit isolated placement"));
+    }
+    Ok(())
+}
+
+pub fn validate_new_guest_identity(req: &GuestRunRequest) -> Result<(), ValidationError> {
+    validate_workload_identity(req.user.as_deref(), &req.cap_add)?;
+    validate_new_identity(req.identity_policy,req.user.as_deref(),req.runtime_profile)?;
+    validate_identity_capabilities(req.identity_policy,&req.cap_add)
+}
+
 /// Defense in depth: the guest independently validates the subset of the
 /// same contract that it executes.
 pub fn validate_guest_request(req: &GuestRunRequest, guest_port: u16) -> Result<(), ValidationError> {
@@ -262,6 +318,42 @@ fn validate_guest_fields(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_identity_policy_is_explicit_and_legacy_serialization_unchanged() {
+        let old = workload();
+        let original = serde_json::to_string(&old).unwrap();
+        assert_eq!(original, r#"{"name":"example","image":"docker.io/library/alpine:latest","command":[],"env":{},"ports":[],"volumes":[],"stack":null,"placement":"auto","memory_mib":null,"vcpus":null,"privileged":false,"cap_add":[],"user":null,"host_network":false,"sensitive":false,"devices":[]}"#);
+        assert!(validate_new_workload_identity(&old).is_err());
+        for v in ["1:1","1000:1000","4294967294:4294967294"] {
+            assert!(numeric_non_root(v));
+            let mut r = old.clone(); r.user=Some(v.into()); assert!(validate_new_workload_identity(&r).is_ok());
+        }
+        for v in ["0:0","0:1","1:0","01:1","1:01","1000","root","1:4294967295","1:4294967296","1:1:1"] {
+            assert!(!numeric_non_root(v),"{v}");
+        }
+        let mut r=old.clone();
+        r.identity_policy=Some(crate::IdentityPolicy::ImageUserAcknowledged);
+        assert!(validate_new_workload_identity(&r).is_err());
+        r.placement=PlacementMode::Isolated;
+        assert!(validate_new_workload_identity(&r).is_ok());
+        assert_ne!(serde_json::to_string(&r).unwrap(),original);
+        r.user=Some("root".into()); assert!(validate_new_workload_identity(&r).is_err());
+        let mut strict=old.clone();strict.user=Some("101:101".into());strict.cap_add=vec![ContainerCapability::Setuid];
+        assert!(validate_new_workload_identity(&strict).is_err());
+        strict.identity_policy=Some(crate::IdentityPolicy::ExplicitUserAcknowledged);strict.placement=PlacementMode::Isolated;
+        assert!(validate_new_workload_identity(&strict).is_ok());
+        r.identity_policy=Some(crate::IdentityPolicy::ExplicitUserAcknowledged);
+        assert!(validate_new_workload_identity(&r).is_ok());
+        r.user=Some("bad
+name".into()); assert!(validate_new_workload_identity(&r).is_err());
+        r.user=None; assert!(validate_new_workload_identity(&r).is_err());
+        let mut guest:GuestRunRequest=serde_json::from_str(r#"{"name":"fixture","image":"alpine"}"#).unwrap();
+        assert!(validate_new_guest_identity(&guest).is_err());
+        guest.identity_policy=Some(crate::IdentityPolicy::ImageUserAcknowledged); assert!(validate_new_guest_identity(&guest).is_ok());
+        guest.identity_policy=Some(crate::IdentityPolicy::NonRootNumeric);guest.user=Some("0:1".into());assert!(validate_new_guest_identity(&guest).is_err());
+        guest.user=Some("101:101".into());assert!(validate_new_guest_identity(&guest).is_ok());
+    }
 
     #[test]
     fn bounded_container_identity_and_unique_explicit_caps() {

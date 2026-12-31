@@ -125,6 +125,9 @@ async fn inventory(client: &ApiClient, new_deploy: bool, profile: Option<ironcel
     if new_deploy && health["vendor_seccomp_policy"] != ironcell_core::VENDOR_SECCOMP_POLICY_VERSION {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "guest does not support the fixed vendor seccomp policy; update/recreate guest before new deployment".into()));
     }
+    if new_deploy && health["explicit_identity_policy"] != ironcell_core::EXPLICIT_IDENTITY_POLICY_VERSION {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "guest does not support explicit workload identity policy; update/recreate guest before new deployment".into()));
+    }
     if new_deploy && profile.is_some()
         && health["nginx_readonly_profile"] != ironcell_core::NGINX_READONLY_PROFILE_VERSION {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "guest does not support nginx_readonly_v1; use an upgraded guest before deploying".into()));
@@ -257,6 +260,13 @@ pub(super) async fn reserve(
         let colocated=current_cell.kind!=ironcell_core::CellKind::Isolated;
         if !colocated && !records.is_empty(){
             return Err((StatusCode::CONFLICT,"new isolated workload requires empty guest container inventory; reconcile retained workloads".into()));
+        }
+        if ironcell_core::validate::compatibility_identity(request.identity_policy)
+            && (current_cell.kind != ironcell_core::CellKind::Isolated || !records.is_empty()
+                || store.containers.values().any(|item| item.cell_name == cell.name)
+                || store.pending_deployments.values().any(|item| item.cell_name == cell.name)
+                || !current_cell.pending_deployments.is_empty()) {
+            return Err((StatusCode::CONFLICT, "acknowledged USER compatibility requires an empty dedicated guest; reconcile inventory before deployment".into()));
         }
 
         if named_volumes && current_cell.kind != ironcell_core::CellKind::Isolated {
@@ -494,6 +504,7 @@ mod tests {
         vendor_seccomp_policy: Arc<AtomicU8>,
         managed_image_volume_policy:Arc<AtomicU8>,
         nginx_readonly_profile: Arc<AtomicU8>,
+        explicit_identity_version: Arc<AtomicU8>,
         observe_profile_fence: Arc<Mutex<Option<PathBuf>>>,
         observe_colocation_fence:Arc<Mutex<Option<PathBuf>>>,
         volume_requests: Arc<Mutex<Vec<Vec<String>>>>,
@@ -520,6 +531,9 @@ mod tests {
         } else if seccomp != 0 {
             report["vendor_seccomp_policy"] = serde_json::json!(seccomp);
         }
+        let identity=mock.explicit_identity_version.load(Ordering::SeqCst);
+        if identity==u8::MAX { report["explicit_identity_policy"]=serde_json::json!("1"); }
+        else if identity!=0 { report["explicit_identity_policy"]=serde_json::json!(identity); }
         let profile = mock.nginx_readonly_profile.load(Ordering::SeqCst);
         if profile == u8::MAX {
             report["nginx_readonly_profile"] = serde_json::json!("1");
@@ -615,6 +629,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let mock = MockGuest::default();
         mock.minimal_capability_version.store(1, Ordering::SeqCst);
+        mock.explicit_identity_version.store(1, Ordering::SeqCst);
         mock.fixed_pids_limit.store(ironcell_core::FIXED_WORKLOAD_PIDS_LIMIT as u16, Ordering::SeqCst);
         mock.vendor_seccomp_policy.store(ironcell_core::VENDOR_SECCOMP_POLICY_VERSION as u8, Ordering::SeqCst);
         mock.managed_image_volume_policy.store(1,Ordering::SeqCst);
@@ -741,6 +756,39 @@ mod tests {
         mock.managed_image_volume_policy.store(0,Ordering::SeqCst);
         assert_eq!(request(app,"DELETE","/v1/containers/volume-policy","").await.status(),StatusCode::OK);
         assert_eq!(read_state(&path).unwrap().schema_version,5);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn explicit_identity_version_and_inactive_unknown_guest_fail_closed() {
+        let dir=TestDir::new();
+        let (state,mock,task)=fixture(&dir).await;
+        let client=ApiClient::new(&format!("http://127.0.0.1:{}",state.cfg.runtime.guest_agent_port),Some("fixture-guest-token".into()),None,None).unwrap();
+        for version in [0,2,u8::MAX] {
+            mock.explicit_identity_version.store(version,Ordering::SeqCst);
+            assert!(matches!(inventory(&client,true,None).await,Err((StatusCode::SERVICE_UNAVAILABLE,_))));
+            assert!(inventory(&client,false,None).await.is_ok());
+        }
+        mock.explicit_identity_version.store(1,Ordering::SeqCst);
+        assert!(inventory(&client,true,None).await.is_ok());
+        let cell={
+            let mut store=state.store.write().await;
+            store.schema_version=2;
+            let cell=store.cells.get_mut("test-cell").unwrap();
+            cell.kind=CellKind::Isolated;cell.volume_owner=Some("owner".into());cell.clone()
+        };
+        let request:DeployContainerRequest=serde_json::from_value(serde_json::json!({"name":"owner","image":"alpine","placement":"isolated","identity_policy":"image_user_acknowledged","volumes":["data:/data"]})).unwrap();
+        mock.records.lock().await.push(GuestContainerSummary{name:"unknown".into(),image:"alpine".into(),status:"exited".into()});
+        let before=serde_json::to_vec(&*state.store.read().await).unwrap();
+        assert!(matches!(reserve(&state,&cell,&client,&request,&[]).await,Err((StatusCode::CONFLICT,_))));
+        assert_eq!(mock.records.lock().await.len(),1);
+        assert_eq!(mock.runs.load(Ordering::SeqCst),0);
+        assert_eq!(serde_json::to_vec(&*state.store.read().await).unwrap(),before);
+        // Existing same-owner volume reservation is not guest inventory.
+        mock.records.lock().await.clear();
+        assert!(reserve(&state,&cell,&client,&request,&[]).await.is_ok());
+        assert_eq!(state.store.read().await.cells["test-cell"].volume_owner.as_deref(),Some("owner"));
+        assert_eq!(mock.runs.load(Ordering::SeqCst),0);
         task.abort();
     }
 

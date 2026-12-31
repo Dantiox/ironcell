@@ -196,9 +196,15 @@ enum ContainerCmd {
         /// Memory request in MiB.
         #[arg(long)]
         memory_mib: Option<u64>,
-        /// Explicit USER[:GROUP] override. Omitted honors image USER, which may be root.
+        /// Explicit nonzero numeric UID:GID, or acknowledged compatibility override.
         #[arg(long)]
         user: Option<String>,
+        /// Acknowledge image USER may be UID 0; requires explicit isolated placement.
+        #[arg(long, conflicts_with = "user")]
+        allow_image_user: bool,
+        /// Acknowledge named/root USER override risk; requires explicit isolated placement.
+        #[arg(long, requires = "user")]
+        acknowledge_user_override: bool,
         /// Explicitly allow CHOWN, SETUID, SETGID, FOWNER or NET_BIND_SERVICE (none by default).
         #[arg(long, value_delimiter = ',')]
         cap_add: Vec<String>,
@@ -629,6 +635,8 @@ async fn main() -> Result<()> {
                 memory_mib,
                 sensitive,
                 user,
+                allow_image_user,
+                acknowledge_user_override,
                 cap_add,
                 privileged,
             } => {
@@ -640,6 +648,8 @@ async fn main() -> Result<()> {
                 ironcell_core::volumes::parse_volume_claims(&volumes)?;
                 anyhow::ensure!(volumes.is_empty() || mode == PlacementMode::Isolated, "named volumes require --placement isolated");
                 let req = DeployContainerRequest {
+                    identity_policy: if allow_image_user { Some(ironcell_core::IdentityPolicy::ImageUserAcknowledged) }
+                    else if acknowledge_user_override { Some(ironcell_core::IdentityPolicy::ExplicitUserAcknowledged) } else { None },
                     runtime_profile: None,
                     name,
                     image,
@@ -661,8 +671,10 @@ async fn main() -> Result<()> {
                     devices: vec![],
                 };
                 ironcell_core::validate::validate_workload_identity(req.user.as_deref(), &req.cap_add)?;
-                if req.user.is_none() {
-                    eprintln!("Image-defined USER is used and may be root; no implicit capabilities are requested.");
+                if req.identity_policy.is_some() {
+                    eprintln!("Acknowledged USER compatibility may run as UID 0 inside a dedicated microVM; no automatic privilege fallback.");
+                } else if req.user.as_deref().is_none_or(|u| !ironcell_core::validate::numeric_non_root(u)) {
+                    eprintln!("New deployments require explicit nonzero numeric --user UID:GID or acknowledged USER compatibility with --placement isolated; legacy exact reapply remains supported.");
                 }
                 let res = client.deploy_container(&req).await?;
                 println!("{}", serde_json::to_string_pretty(&res)?);

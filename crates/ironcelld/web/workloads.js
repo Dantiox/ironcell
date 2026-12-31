@@ -50,7 +50,7 @@
         }
         return claims.slice();
     }
-    const retentionNotice = "Именованные тома находятся внутри диска отдельной микроВМ. При удалении контейнера данные сохраняются и закрепление владельца остаётся; то же имя нагрузки и тома в той же сохранившейся микроВМ может использовать прежние данные. Удаление микроВМ уничтожает её тома. Перечня всех томов, отдельного удаления, общего доступа и миграции нет. Первая сохранённая заявка необратимо переводит реестр узла на схему v2 даже при последующем удалении всех микроВМ: управление установкой и откатом ОС через API блокируется до подтверждения совместимости целевого образа. Уже подготовленная загрузка не отменяется автоматически; не перезагружайтесь в неподтверждённый образ. Сделайте независимую резервную копию приложения.";
+    const retentionNotice = "Именованные тома находятся внутри диска отдельной микроВМ. При удалении контейнера данные сохраняются и закрепление владельца остаётся; то же имя нагрузки и тома в той же сохранившейся микроВМ может использовать прежние данные. Удаление микроВМ уничтожает её тома. Перечня всех томов, отдельного удаления, общего доступа и миграции нет. Первая сохранённая заявка необратимо переводит реестр узла на схему v2 или новее даже при последующем удалении всех микроВМ: управление установкой и откатом ОС через API блокируется до подтверждения совместимости целевого образа. Уже подготовленная загрузка не отменяется автоматически; не перезагружайтесь в неподтверждённый образ. Сделайте независимую резервную копию приложения.";
     // The existing classic scripts load workloads.js before stacks.js.
     // Export only pure validation/text, never request inputs or credentials.
     Object.defineProperty(window, "ICVolumeClaims", {
@@ -203,7 +203,7 @@
         shared: "Общая", isolated: "Изолированная", stack: "Стек", active: "Активно", inactive: "Неактивно",
         create: "Создать", match: "Совпадает", conflict: "Конфликт", unknown: "Неизвестно" });
     function stateLabel(value) { return Object.hasOwn(stateLabels, value) ? stateLabels[value] : "Неизвестно"; }
-    const placementLabels = Object.freeze({ explicit_isolated: "Явная изоляция", explicit_shared: "Явный общий пул", explicit_named: "Явно заданная микроВМ", high_risk_isolated: "Изоляция по риску", high_memory_isolated: "Изоляция по памяти", stack_grouped: "Группировка по стеку", shared_packed: "Размещение в общем пуле", new_shared_pool: "Новый общий пул" });
+    const placementLabels = Object.freeze({ default_isolated: "Изоляция по умолчанию", explicit_isolated: "Явная изоляция", explicit_shared: "Явный общий пул", explicit_named: "Явно заданная микроВМ", high_risk_isolated: "Изоляция по риску", high_memory_isolated: "Изоляция по памяти", stack_grouped: "Группировка по стеку", shared_packed: "Размещение в общем пуле", new_shared_pool: "Новый общий пул" });
     function placementLabel(value) { return Object.hasOwn(placementLabels, value) ? placementLabels[value] : "Неизвестно"; }
     function badge(value) {
         return el("span", { className: "badge", "data-state": String(value ?? "unknown") }, stateLabel(value));
@@ -545,6 +545,9 @@
         const cpu = numberInput("vcpus", 1, 1, 64);
         const memory = numberInput("memory_mib", 128, 16, 1048576);
         const user = textInput("user", { placeholder: "USER[:GROUP] или числовые UID:GID", maxlength: "129" });
+        const identityAck = el("input", { type: "checkbox", id: "container-identity-ack" });
+        identityAck.checked = false;
+        for (const control of [user, image, placement]) control.addEventListener("input", () => { identityAck.checked = false; });
         const ports = el("textarea", { name: "ports", rows: "3", placeholder: "8080:80/tcp\n5353:53/udp", autocomplete: "off" });
         ports.spellcheck = false;
         const volumes = el("textarea", { id: "container-volume-claims", name: "volumes", rows: "3",
@@ -567,11 +570,12 @@
                 field("Размещение", placement), namedField,
                 field("Стек", stack, "Необязательное логическое имя стека."),
                 field("vCPU", cpu), field("Память (МиБ)", memory),
-                field("Пользователь контейнера", user, "Если не указан, используется USER образа, возможно root. Это не rootless. Предпочтителен проверенный непривилегированный UID."),
+                field("Пользователь контейнера", user, "Для нового контейнера укажите ненулевые числовые UID:GID или явно подтвердите исключение совместимости. Это не remap."),
                 field("Опубликованные порты", ports, "По одной записи HOST:CONTAINER[/tcp|udp] на строку. Управляющие порты и конфликты отклоняются."),
                 field("Именованные тома гостя", volumes, "Необязательно, до 8 записей NAME:/абсолютный/путь по одной на строку. Требуется явное размещение в отдельной изолированной микроВМ. Без путей хоста или опций."),
                 field("Переменные окружения", environment, "Необязательно: по одной записи KEY=VALUE на строку. Панель не хранит значения, но диски и журналы нагрузок могут содержать секреты."),
                 field("Аргументы команды", command, "Необязательный массив JSON, не строка shell-команды.")),
+            field("Подтверждаю исключение совместимости USER", identityAck, "USER образа, имя пользователя, UID 0 либо SETUID/SETGID могут означать root внутри контейнера. Только отдельная изолированная microVM; это не remap и не гарантия фактической идентичности. Автоматического повышения полномочий нет."),
             el("p", { className: "muted", id: "container-volume-warning" }, retentionNotice),
             el("label", {}, sensitive, " Требовать изоляцию чувствительной нагрузки"),
             el("fieldset", {},
@@ -604,6 +608,12 @@
                 if (!validContainerUser(user.value)) throw new Error("Недопустимый пользователь контейнера.");
                 body.user = user.value;
             }
+            const numeric = typeof body.user === "string" && /^[1-9][0-9]*:[1-9][0-9]*$/.test(body.user) &&
+                body.user.split(":").every(part => Number.isSafeInteger(Number(part)) && Number(part) < 4294967295);
+            if (!numeric || body.cap_add.some(cap => cap === "SETUID" || cap === "SETGID")) {
+                if (!identityAck.checked || placement.value !== "isolated") throw new Error("Укажите ненулевые числовые UID:GID или подтвердите исключение совместимости USER и отдельную изолированную microVM.");
+                body.identity_policy = body.user ? "explicit_user_acknowledged" : "image_user_acknowledged";
+            }
             if (body.volumes.length && !(await IC.confirm("Развернуть нагрузку с именованными томами? " + retentionNotice))) return;
             if (!form.isConnected) return;
             await mutate("/v1/containers", "POST", body, result => {
@@ -622,7 +632,7 @@
     const PLAN_LIMIT = 256 * 1024;
     const planFields = new Set([
         "name", "image", "command", "env", "ports", "volumes", "stack", "placement",
-        "memory_mib", "vcpus", "privileged", "cap_add", "user", "host_network", "sensitive", "devices",
+        "memory_mib", "vcpus", "privileged", "cap_add", "user", "host_network", "sensitive", "devices", "identity_policy",
     ]);
     const planActions = new Set(["create", "match", "conflict", "unknown"]);
     const planStates = new Set(["running", "stopped", "configured", "exited", "created", "degraded", "unknown"]);
@@ -667,6 +677,8 @@
                 if (Object.hasOwn(item, key) && typeof item[key] !== "boolean") invalid("недопустимое логическое поле.");
             }
             if (item.stack !== undefined && item.stack !== null && !validSlug(item.stack)) invalid("недопустимое имя стека.");
+            if (item.identity_policy !== undefined && item.identity_policy !== null &&
+                !["non_root_numeric", "image_user_acknowledged", "explicit_user_acknowledged"].includes(item.identity_policy)) invalid("недопустимая политика пользователя.");
             if (item.user !== undefined && item.user !== null &&
                 !validContainerUser(item.user)) invalid("недопустимое поле пользователя.");
             if (item.vcpus !== undefined && item.vcpus !== null && !whole(item.vcpus, 1, 64)) invalid("недопустимое число vCPU.");

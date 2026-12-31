@@ -95,8 +95,8 @@
         ...(template.stateful ? { volumes: Object.freeze(template.volumes) } : {}) }));
 
     const readonlyPolicy = "Корневая файловая система контейнера только для чтения. Ограниченный временный /tmp (16 МиБ, rw,nosuid,nodev,noexec), UID 101 из закреплённого образа. Настраиваемые пользователь, команды, окружение, дополнительные capabilities, тома и подключения к хосту запрещены. Постоянные данные не поддерживаются; временные данные не сохраняются при перезапуске microVM. Это отдельный профиль для данного образа, не общая гарантия безопасности или режим для произвольных приложений.";
-    const readonlySchema = "Первая сохранённая заявка необратимо переводит реестр на схему v3; удаление экземпляра или microVM не отменяет переход. Подготовка обновления и откат ОС через API блокируются до подтверждения совместимости целевого образа. Уже подготовленная загрузка не отменяется автоматически: не перезагружайтесь в неподтверждённый или несовместимый образ.";
-    const statefulRetention = "Том data:/app/data находится на диске изолированной microVM. Остановка и удаление контейнера сохраняют том и закрепление владельца в сохранившейся microVM; удаление microVM уничтожает её данные. Магазин создаёт только новый экземпляр и новую microVM, не восстанавливает удержанные данные. Восстановление того же владельца/тома в сохранившейся microVM — отдельная ручная операция; сделайте независимую резервную копию. Первая сохранённая заявка переводит реестр на схему v2: установка/откат ОС через API блокируются до подтверждения совместимости целевого образа; уже выбранная загрузка не отменяется автоматически. Не перезагружайтесь в неподтверждённый образ.";
+    const readonlySchema = "Первая сохранённая заявка необратимо переводит реестр на схему v3 или новее; удаление экземпляра или microVM не отменяет переход. Подготовка обновления и откат ОС через API блокируются до подтверждения совместимости целевого образа. Уже подготовленная загрузка не отменяется автоматически: не перезагружайтесь в неподтверждённый или несовместимый образ.";
+    const statefulRetention = "Том data:/app/data находится на диске изолированной microVM. Остановка и удаление контейнера сохраняют том и закрепление владельца в сохранившейся microVM; удаление microVM уничтожает её данные. Магазин создаёт только новый экземпляр и новую microVM, не восстанавливает удержанные данные. Восстановление того же владельца/тома в сохранившейся microVM — отдельная ручная операция; сделайте независимую резервную копию. Первая сохранённая заявка переводит реестр на схему v2 или новее: установка/откат ОС через API блокируются до подтверждения совместимости целевого образа; уже выбранная загрузка не отменяется автоматически. Не перезагружайтесь в неподтверждённый образ.";
     const privateSetup = "Первичная настройка Uptime Kuma открыта до создания первого администратора приложения. Сначала обеспечьте доступ только из доверенной закрытой сети или через отдельно настроенный HTTPS-прокси; затем немедленно создайте собственную учётную запись в приложении. Магазин не создаёт пароли, не настраивает TLS или ограничения доступа.";
     const kumaEndpoint = "/v1/catalog/uptime-kuma";
 
@@ -251,6 +251,8 @@
         const memory = num("store-memory", template.memory, 16, 1048576);
         const publish = el("input", { id: "store-publish", name: "publish", type: "checkbox" });
         publish.checked = false;
+        const identityAck = !template.stateful && !template.runtimeProfile ? el("input", { id: "store-image-user-ack", type: "checkbox" }) : null;
+        if (identityAck) identityAck.checked = false;
         const privateAck = template.stateful ? el("input", { id: "store-private-setup-ack",
             name: "private_setup_ack", type: "checkbox", disabled: true }) : null;
         if (privateAck) privateAck.checked = false;
@@ -271,6 +273,8 @@
                 field("Порт узла (TCP)", hostPort, "Порт контейнера: " + template.port)),
             field("Публиковать HTTP-порт на узле", publish, "По умолчанию выключено. При публикации ограничьте доступ доверенной сетью; HTTPS и авторизация приложения не настраиваются."),
             el("p", { className: "muted" }, template.note),
+            identityAck ? field("Подтверждаю использование USER образа", identityAck,
+                "Это исключение совместимости: USER может иметь UID 0 внутри контейнера. Только отдельная microVM; не remap. Не гарантируется фактическая идентичность процесса или совместимость образа.") : null,
             template.runtimeProfile ? el("p", { className: "muted", id: "store-readonly-policy" }, readonlyPolicy) : null,
             template.runtimeProfile ? el("p", { className: "error", id: "store-readonly-schema" }, readonlySchema) : null,
             template.stateful ? el("p", { className: "muted", id: "store-stateful-retention" }, statefulRetention) : null,
@@ -290,6 +294,7 @@
 
         function readInputs() {
             if (!slug(name.value)) throw new Error("Укажите допустимое имя экземпляра.");
+            if (identityAck && !identityAck.checked) throw new Error("Подтвердите исключение совместимости USER образа перед проверкой.");
             const vcpus = cpu.valueAsNumber, memoryMib = memory.valueAsNumber;
             if (!whole(vcpus, 1, 64) || !whole(memoryMib, 16, 1048576)) throw new Error("Укажите допустимые целые значения vCPU и памяти.");
             if (fixed && (vcpus !== template.cpu || memoryMib !== template.memory)) throw new Error("Ресурсы этого шаблона фиксированы.");
@@ -306,6 +311,7 @@
                 name: name.value, image: template.image, placement: "isolated",
                 vcpus, memory_mib: memoryMib, ports, cap_add: [...template.caps],
                 ...(template.runtimeProfile ? { runtime_profile: template.runtimeProfile } : {}),
+                ...(identityAck ? { identity_policy: "image_user_acknowledged" } : {}),
                 ...(template.stateful ? { user: template.user, sensitive: template.sensitive, volumes: [...template.volumes] } : {}),
             };
         }
@@ -334,7 +340,7 @@
         }
         function setBusy(value) {
             busy = value;
-            [name, publish].forEach(input => { input.disabled = value; });
+            [name, publish, identityAck].filter(Boolean).forEach(input => { input.disabled = value; });
             cpu.disabled = value || fixed;
             memory.disabled = value || fixed;
             hostPort.disabled = value || !publish.checked;
@@ -367,7 +373,7 @@
             }
             validate();
         }
-        for (const control of [name, cpu, memory, publish, hostPort, privateAck].filter(Boolean)) {
+        for (const control of [name, cpu, memory, publish, hostPort, privateAck, identityAck].filter(Boolean)) {
             control.addEventListener("input", changed);
             control.addEventListener("change", changed);
         }

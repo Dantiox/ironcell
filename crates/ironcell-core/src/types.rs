@@ -149,6 +149,16 @@ pub enum RuntimeProfile {
     NginxReadonlyV1,
 }
 
+/// Prospective identity contract; absent remains representable for legacy exact hashes.
+pub const EXPLICIT_IDENTITY_POLICY_VERSION: u64 = 1;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdentityPolicy {
+    NonRootNumeric,
+    ImageUserAcknowledged,
+    ExplicitUserAcknowledged,
+}
+
 /// Explicitly requested, allowlisted capabilities; none are granted by IronCell by default.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -176,6 +186,8 @@ impl ContainerCapability {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeployContainerRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_policy: Option<IdentityPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_profile: Option<RuntimeProfile>,
     pub name: String,
@@ -315,6 +327,8 @@ pub struct ApiErrorBody {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GuestRunRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_policy: Option<IdentityPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_profile: Option<RuntimeProfile>,
     pub name: String,

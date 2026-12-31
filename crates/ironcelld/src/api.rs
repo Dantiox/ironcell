@@ -1197,6 +1197,8 @@ async fn deploy_checked(
 
     ironcell_core::validate::validate_new_placement(&body,&state.cfg.placement)
         .map_err(|e|(StatusCode::BAD_REQUEST,e.to_string()))?;
+    ironcell_core::validate::validate_new_workload_identity(&body)
+        .map_err(|e| (StatusCode::BAD_REQUEST,e.to_string()))?;
     if state.cfg.network.auto_port_forward && body.ports.len() > workload_admission::MAX_PENDING_PORT_INTENTS {
         return Err((StatusCode::BAD_REQUEST, "too many port publication intents".into()));
     }
@@ -1304,6 +1306,7 @@ async fn deploy_checked(
         state, &cell, &client, &body, &new_rules,
     ).await?;
     let guest_req = GuestRunRequest {
+        identity_policy: body.identity_policy,
         runtime_profile: body.runtime_profile,
         name: body.name.clone(),
         image: body.image.clone(),
@@ -1807,6 +1810,61 @@ mod persistence_tests {
             .header(header::CONTENT_TYPE, "application/json");
         if let Some(token) = token { builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}")); }
         app.oneshot(builder.body(Body::from(body.to_owned())).unwrap()).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn explicit_identity_new_admission_and_legacy_match_are_distinct() {
+        let _fixture_epoch=CHECKED_PLAN_FIXTURE.lock().await;
+        let dir=TestDir::new();
+        let mut state=fixture_state(&dir);
+        Arc::make_mut(&mut state.cfg).runtime.run_dir=dir.0.join("run");
+        let body=serde_json::json!({"name":"legacy-user","image":"alpine","placement":"isolated"});
+        let req:DeployContainerRequest=serde_json::from_value(body.clone()).unwrap();
+        let initial=serde_json::to_vec(&*state.store.read().await).unwrap();
+        let app=build_router(state.clone(),false);
+        async fn plan(app:Router,body:&serde_json::Value)->serde_json::Value {
+            let response=call(app,"POST","/v1/containers/plan",Some("fixture"),&serde_json::json!({"containers":[body]}).to_string()).await;
+            assert_eq!(response.status(),StatusCode::OK);
+            serde_json::from_slice(&axum::body::to_bytes(response.into_body(),8192).await.unwrap()).unwrap()
+        }
+        assert_eq!(call(app.clone(),"POST","/v1/containers",Some("fixture"),&body.to_string()).await.status(),StatusCode::BAD_REQUEST);
+        let blocked=plan(app.clone(),&body).await;
+        assert_eq!(blocked["entries"][0]["action"],"conflict");
+        let blocked_apply=serde_json::json!({"containers":[body.clone()],"plan_digest":blocked["plan_digest"]});
+        assert_eq!(call(app.clone(),"POST","/v1/containers/apply",Some("fixture"),&blocked_apply.to_string()).await.status(),StatusCode::CONFLICT);
+        let mut nonroot=body.clone();nonroot["user"]=serde_json::json!("101:101");
+        assert_eq!(plan(app.clone(),&nonroot).await["entries"][0]["action"],"create");
+        let mut compatibility=body.clone();compatibility["identity_policy"]=serde_json::json!("image_user_acknowledged");
+        assert_eq!(plan(app.clone(),&compatibility).await["entries"][0]["action"],"create");
+        compatibility["placement"]=serde_json::json!("auto");
+        assert_eq!(plan(app.clone(),&compatibility).await["entries"][0]["action"],"conflict");
+        assert_eq!(serde_json::to_vec(&*state.store.read().await).unwrap(),initial);
+        assert!(!state.cfg.runtime.run_dir.exists());
+        let decision=ironcell_core::placement::decide_placement(&req,&[],&state.cfg.placement);
+        let cell=decision.cell_name.clone();
+        {
+            let mut store=state.store.write().await;
+            store.cells.insert(cell.clone(),CellInfo{guest_variant:Default::default(),guest_bundle_pin:None,remap_owner:None,
+                name:cell.clone(),kind:decision.cell_kind,state:CellState::Stopped,vcpus:2,memory_mib:1024,reserved_memory_mib:128,disk_gib:8,
+                ip_address:Some("10.77.0.10".into()),socket_path:"unused".into(),pid:None,process_identity:None,container_count:1,pending_deployments:vec![],volume_owner:None,
+                created_at:Utc::now(),last_error:None});
+            store.containers.insert(req.name.clone(),ContainerInfo{runtime_profile:None,colocation_verified:false,name:req.name.clone(),image:req.image.clone(),cell_name:cell,
+                state:"stopped".into(),ports:vec![],volumes:vec![],stack:None,memory_mib:128,vcpus:Some(1),placement:decision,created_at:Utc::now(),last_error:None});
+            store.spec_hashes.insert(req.name.clone(),recovery::spec_hash(&req).unwrap());
+        }
+        let legacy=plan(app.clone(),&body).await;
+        assert_eq!(legacy["entries"][0]["action"],"match");
+        let apply=serde_json::json!({"containers":[body.clone()],"plan_digest":legacy["plan_digest"]});
+        let before=serde_json::to_vec(&*state.store.read().await).unwrap();
+        let response=call(app.clone(),"POST","/v1/containers/apply",Some("fixture"),&apply.to_string()).await;
+        assert_eq!(response.status(),StatusCode::OK);
+        let reply:serde_json::Value=serde_json::from_slice(&axum::body::to_bytes(response.into_body(),8192).await.unwrap()).unwrap();
+        assert_eq!(reply["entries"][0]["action"],"matched");
+        // Missing synthetic guest token proves exact reapply reaches legacy
+        // recovery rather than failing the new-identity gate or creating a VM.
+        assert_eq!(call(app,"POST","/v1/containers",Some("fixture"),&body.to_string()).await.status(),StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(serde_json::to_vec(&*state.store.read().await).unwrap(),before);
+        assert!(!state.cfg.runtime.run_dir.exists());
     }
 
     #[tokio::test]

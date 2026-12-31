@@ -1022,8 +1022,12 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     cdp.evaluate("Array.from(document.querySelectorAll('#credential-list-body tr')).find("
                  "r=>r.innerText.includes('browser-test')).querySelector('button').click()")
     accept()
-    cdp.wait("!Array.from(document.querySelectorAll('#credential-list-body tr')).some("
-             "r=>r.innerText.includes('browser-test'))", "credential revoked")
+    try:
+        cdp.wait("!Array.from(document.querySelectorAll('#credential-list-body tr')).some("
+                 "r=>r.innerText.includes('browser-test'))", "credential revoked")
+    except AssertionError as error:
+        # Status-only diagnostics; never include credential content.
+        raise AssertionError(f"{error}; request count: {cdp.evaluate('window.__smokeHttp.length')}; trailing statuses: {cdp.evaluate('window.__smokeHttp.slice(-8).map(r=>r.status)')}") from error
     navigate("audit", "#audit-events")
     try:
         cdp.wait(exists('#audit-summary[data-status="ready"][data-page="1"]'), "first authenticated audit page")

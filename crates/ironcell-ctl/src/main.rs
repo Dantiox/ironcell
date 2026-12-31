@@ -14,6 +14,7 @@ use std::path::PathBuf;
 mod backup;
 mod config_check;
 mod os_update;
+mod security_observation;
 mod stack;
 mod support;
 
@@ -225,6 +226,8 @@ enum ContainerCmd {
     Stop { name: String },
     Delete { name: String },
     Logs { name: String },
+    /// Observe selected ordinary init-process facts once (Viewer+; not a policy or rootless attestation).
+    Security { name: String },
 }
 
 #[derive(Subcommand, Debug)]
@@ -730,6 +733,7 @@ async fn main() -> Result<()> {
                 client.delete_container(&name).await?;
                 println!("Deleted container '{name}'");
             }
+            ContainerCmd::Security { name } => security_observation::execute(&client, &name, cli.json).await?,
             ContainerCmd::Logs { name } => {
                 let res = client.container_logs(&name).await?;
                 println!("{}", res.logs);

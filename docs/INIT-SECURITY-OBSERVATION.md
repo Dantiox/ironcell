@@ -104,3 +104,20 @@ receipt and both HTTP checks. After explicit workload removal its
 observation returns 404. The existing named-placement denial, cleanup,
 kernel trial and 13 benchmark timing windows remain separate and
 unchanged. This is test-only held evidence pending an actual hosted run.
+
+## One-shot CLI (held)
+
+Run `ironcellctl container security NAME` with the usual authorized
+management credential. This is a single Viewer+ GET; no deployment,
+lifecycle action, background refresh or retry. Human-readable output
+lists individual observed facts (including negative facts); it is not
+a green/red policy verdict. Use `--json` for the strictly validated
+sanitized typed wire receipt with the exact requested name.
+
+Exit status zero means a valid observation was returned, even if some
+facts are negative; it does not mean the workload passes a security
+policy. A valid unknown receipt is printed (including JSON), but the
+command exits nonzero. Malformed, mismatched, unsupported, rejected or
+unavailable responses exit nonzero without echoing upstream response
+content, credentials or partial facts. The client uses one eight-second
+deadline including transport and reads at most 4096 response bytes.

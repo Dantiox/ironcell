@@ -39,6 +39,10 @@ mod kvm_readonly_observer;
 compile_error!("the disposable KVM remap observer cannot be built in a release profile");
 #[cfg(feature = "kvm-remap-observer")]
 mod kvm_remap_observer;
+#[cfg(all(feature = "guest-remap-v1", any(feature = "kvm-readonly-observer", feature = "kvm-remap-observer")))]
+compile_error!("production remap guest cannot contain disposable KVM observers");
+#[cfg(feature = "guest-remap-v1")]
+mod remap_variant;
 mod volumes;
 
 #[derive(Parser, Debug)]
@@ -83,6 +87,8 @@ async fn main() -> Result<()> {
     #[cfg(feature = "kvm-remap-observer")]
     kvm_remap_observer::outer_ready()?;
     let args = Args::parse();
+    #[cfg(feature = "guest-remap-v1")]
+    remap_variant::outer_ready()?;
     let token_hash = load_token_hash(&args.token_hash_file, &args.cmdline_file);
     if token_hash.is_none() {
         warn!("no guest token hash configured; all mutating endpoints will reject requests");
@@ -109,6 +115,15 @@ async fn main() -> Result<()> {
 }
 
 fn guest_router(state: AppState) -> Router {
+    // The production variant is inert in phase A. Do not mount ordinary
+    // lifecycle, logs, inventory, quiesce or any Podman routes.
+    #[cfg(feature = "guest-remap-v1")]
+    if cfg!(feature = "guest-remap-v1") {
+        return Router::new()
+            .route("/guest/v1/health", get(remap_variant::health))
+            .layer(RequestBodyLimitLayer::new(4096))
+            .with_state(state);
+    }
     let app = Router::new()
         .route("/guest/v1/quiesce", post(quiesce))
         .route("/guest/v1/health", get(health))

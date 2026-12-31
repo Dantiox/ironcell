@@ -8,6 +8,8 @@ license.workspace = true
 # Explicitly built only for the disposable fourth-wave KVM observer.
 kvm-readonly-observer = []
 kvm-remap-observer = []
+# Production variant identity only; no workload admission in phase A.
+guest-remap-v1 = []
 
 [dependencies]
 anyhow.workspace = true

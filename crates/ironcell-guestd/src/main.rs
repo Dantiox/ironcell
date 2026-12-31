@@ -122,12 +122,18 @@ async fn main() -> Result<()> {
 }
 
 fn guest_router(state: AppState) -> Router {
-    // The production variant is inert in phase A. Do not mount ordinary
-    // lifecycle, logs, inventory, quiesce or any Podman routes.
+    // The dedicated release variant uses a separate closed lifecycle and
+    // never mounts ordinary guest handlers or debug observers.
     #[cfg(feature = "guest-remap-v1")]
     if cfg!(feature = "guest-remap-v1") {
         return Router::new()
             .route("/guest/v1/health", get(remap_variant::health))
+            .route("/guest/v1/containers", get(remap_variant::inventory).post(remap_variant::run))
+            .route("/guest/v1/containers/{name}/start", post(remap_variant::start))
+            .route("/guest/v1/containers/{name}/stop", post(remap_variant::stop))
+            .route("/guest/v1/containers/{name}", delete(remap_variant::remove))
+            .route("/guest/v1/containers/{name}/remap-proof", get(remap_variant::proof))
+            .route("/guest/v1/quiesce", post(remap_variant::quiesce))
             .layer(RequestBodyLimitLayer::new(4096))
             .with_state(state);
     }
@@ -429,6 +435,10 @@ fn podman_run_command(
         }
     }
 
+    #[cfg(feature = "guest-remap-v1")]
+    if req.runtime_profile == Some(ironcell_core::RuntimeProfile::HttpEchoRemapV1) {
+        cmd.args(remap_variant::ARGS);
+    }
     #[cfg(feature = "kvm-remap-observer")]
     if kvm_remap_observer::allowed(req) { cmd.args(kvm_remap_observer::ARGS); }
     cmd.arg("--cap-drop=ALL");
@@ -465,6 +475,9 @@ async fn run_container(
     let Ok(Json(req)) = request else {
         return Err(err_resp(StatusCode::BAD_REQUEST, "invalid workload JSON; values omitted".into()));
     };
+    if req.runtime_profile == Some(ironcell_core::RuntimeProfile::HttpEchoRemapV1) {
+        return Err(err_resp(StatusCode::BAD_REQUEST,"remap profile requires verified remap guest variant".into()));
+    }
     validate_guest_request(&req, state.listen_port)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
     ironcell_core::validate::validate_new_guest_identity(&req)
@@ -687,6 +700,7 @@ mod tests {
             ("/guest/v1/kvm/readonly-observe", cfg!(feature = "kvm-readonly-observer")),
             ("/guest/v1/kvm/remap-observe", cfg!(feature = "kvm-remap-observer")),
             ("/guest/v1/debug/whoami-readonly", cfg!(feature = "kvm-whoami-readonly-observer")),
+            ("/guest/v1/containers/remap-demo/remap-proof", cfg!(feature = "guest-remap-v1")),
         ] {
             let mut connection = tokio::net::TcpStream::connect(addr).await.unwrap();
             let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
@@ -697,6 +711,22 @@ mod tests {
             assert!(String::from_utf8_lossy(&result).starts_with(expected));
         }
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn ordinary_handler_refuses_remap_before_runtime_or_podman() {
+        let state=AppState{token_hash:Arc::new(Some(hash_token("fixture"))),listen_port:9444,
+            pids_controller_ready:true,vendor_seccomp_ready:true,mutation_lock:Default::default()};
+        let mut headers=HeaderMap::new();
+        headers.insert(axum::http::header::AUTHORIZATION,"Bearer fixture".parse().unwrap());
+        let request:GuestRunRequest=serde_json::from_value(serde_json::json!({
+            "name":"remap-demo","image":ironcell_core::HTTP_ECHO_REMAP_IMAGE,
+            "runtime_profile":"http_echo_remap_v1","identity_policy":"remapped_root_acknowledged",
+            "user":"0:0","vcpus":1,"memory_mib":128
+        })).unwrap();
+        assert!(validate_guest_request(&request,9444).is_ok());
+        let result=run_container(headers,State(state),Ok(Json(request))).await;
+        assert!(matches!(result,Err(response) if response.status()==StatusCode::BAD_REQUEST));
     }
 
     #[test]

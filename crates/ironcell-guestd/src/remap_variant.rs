@@ -1,69 +1,339 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Phase A only: fixed release guest identity. No workload execution.
+//! Closed production variant: only one dedicated immutable remapped workload.
+//! No generic Podman API, raw inspect/exec/logs or debug fixture routes.
 use super::{check_auth, err_resp, AppState};
-use anyhow::{ensure, Result};
-use axum::{extract::State, http::{HeaderMap, StatusCode}, response::{IntoResponse, Response}, Json};
-use std::{fs::File, io::Read, path::Path};
+use anyhow::{ensure, Context, Result};
+use axum::{extract::{Path as ExtractPath, State}, http::{HeaderMap, StatusCode}, response::{IntoResponse, Response}, Json};
+use ironcell_core::{GuestContainerSummary,GuestRunRequest,RemapEvidence,RuntimeProfile};
+use serde::Deserialize;
+use std::{fs::File, io::Read, os::unix::fs::MetadataExt, path::{Path,PathBuf}, process::Stdio, time::Duration};
+use tokio::{io::AsyncReadExt,process::Command};
 
 const VARIANT: &str = "workload_root_remap_v1";
+const PROFILE: RuntimeProfile = RuntimeProfile::HttpEchoRemapV1;
+const LABEL: &str = "http_echo_remap_v1";
 const MAX_MAP: u64 = 128;
+pub(super) const ARGS:&[&str]=&["--uidmap=0:65536:65536","--gidmap=0:65536:65536","--label=io.ironcell.runtime-profile=http_echo_remap_v1"];
 
-fn exact_outer_map(bytes: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(bytes) else { return false; };
-    let Some(row) = text.strip_suffix('\n') else { return false; };
-    row.bytes().all(|byte| byte.is_ascii_digit() || matches!(byte, b' ' | b'\t')) &&
-        row.split_ascii_whitespace().eq(["0", "0", "131072"])
+fn exact_map(bytes:&[u8],base:&str,count:&str)->bool{
+    let Ok(text)=std::str::from_utf8(bytes) else{return false;};
+    let Some(row)=text.strip_suffix('\n') else{return false;};
+    row.bytes().all(|b|b.is_ascii_digit()||matches!(b,b' '|b'\t')) &&
+        row.split_ascii_whitespace().eq(["0",base,count])
 }
-
-fn read_exact(path: &Path) -> Result<()> {
+fn exact_outer_map(bytes:&[u8])->bool{exact_map(bytes,"0","131072")}
+fn read(path:&Path,limit:u64)->Result<Vec<u8>>{
     let mut bytes=Vec::new();
-    File::open(path)?.take(MAX_MAP + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 <= MAX_MAP && exact_outer_map(&bytes), "guest outer identity map mismatch");
+    File::open(path)?.take(limit+1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64<=limit && bytes.last()==Some(&b'\n'),"invalid bounded kernel observation");
+    Ok(bytes)
+}
+fn text(path:&Path)->Result<String>{Ok(String::from_utf8(read(path,65536)?)?)}
+fn read_exact(path:&Path)->Result<()> {
+    ensure!(exact_outer_map(&read(path,MAX_MAP)?),"guest outer identity map mismatch");
     Ok(())
 }
-pub(super) fn outer_ready() -> Result<()> {
-    // All three IDs must be root in the verified parent namespace.
+pub(super) fn outer_ready()->Result<()> {
     let (mut r,mut e,mut s)=(u32::MAX,u32::MAX,u32::MAX);
-    // SAFETY: libc writes three initialized uid/gid slots.
-    ensure!(unsafe {libc::getresuid(&mut r,&mut e,&mut s)}==0 && [r,e,s]==[0;3], "guest outer UID identity mismatch");
-    // SAFETY: libc writes three initialized gid slots.
-    ensure!(unsafe {libc::getresgid(&mut r,&mut e,&mut s)}==0 && [r,e,s]==[0;3], "guest outer GID identity mismatch");
+    // SAFETY: libc writes initialized uid/gid slots.
+    ensure!(unsafe {libc::getresuid(&mut r,&mut e,&mut s)}==0 && [r,e,s]==[0;3],"guest outer UID identity mismatch");
+    ensure!(unsafe {libc::getresgid(&mut r,&mut e,&mut s)}==0 && [r,e,s]==[0;3],"guest outer GID identity mismatch");
     read_exact(Path::new("/proc/self/uid_map"))?;
     read_exact(Path::new("/proc/self/gid_map"))?;
     Ok(())
 }
-fn health_body() -> serde_json::Value {
-    // Do not advertise inventory/volume/minimum capability or a remap
-    // workload profile until their actual mutation/recovery contract exists.
-    serde_json::json!({"status":"ok","agent":"ironcell-guestd","guest_variant":VARIANT})
-}
-pub(super) async fn health(headers:HeaderMap,State(state):State<AppState>)->Response {
-    if let Err(response)=check_auth(&headers,&state) {return response;}
-    if outer_ready().is_err() {
-        return err_resp(StatusCode::SERVICE_UNAVAILABLE,"guest variant identity not verified".into());
+fn health_body(ready:bool)->serde_json::Value{
+    let mut value=serde_json::json!({"status":"ok","agent":"ironcell-guestd","guest_variant":VARIANT});
+    if ready{
+        value["http_echo_remap_profile"]=serde_json::json!(1);
+        value["admission_inventory"]=serde_json::json!(1);
+        value["minimal_capabilities"]=serde_json::json!(ironcell_core::MINIMAL_CAPABILITIES_VERSION);
+        value["managed_image_volume_policy"]=serde_json::json!(1);
+        value["explicit_identity_policy"]=serde_json::json!(ironcell_core::EXPLICIT_IDENTITY_POLICY_VERSION);
+        value["fixed_pids_limit"]=serde_json::json!(ironcell_core::FIXED_WORKLOAD_PIDS_LIMIT);
+        value["vendor_seccomp_policy"]=serde_json::json!(ironcell_core::VENDOR_SECCOMP_POLICY_VERSION);
     }
-    Json(health_body()).into_response()
+    value
+}
+fn ready(state:&AppState)->bool{
+    state.vendor_seccomp_ready && state.pids_controller_ready &&
+        super::security::available() && super::pids_controller_ready()
+}
+fn unavailable()->Response{err_resp(StatusCode::SERVICE_UNAVAILABLE,"remap workload identity or operation not verified; reconcile locally".into())}
+fn busy()->Response{err_resp(StatusCode::CONFLICT,"guest operation busy".into())}
+fn authorized_outer(headers:&HeaderMap,state:&AppState)->std::result::Result<(),Response>{
+    check_auth(headers,state)?;
+    outer_ready().map_err(|_|unavailable())
+}
+pub(super) async fn health(headers:HeaderMap,State(state):State<AppState>)->Response{
+    if let Err(r)=authorized_outer(&headers,&state){return r;}
+    Json(health_body(ready(&state))).into_response()
+}
+async fn bounded(mut command:Command,deadline:Duration,limit:usize)->Result<Vec<u8>>{
+    tokio::time::timeout(deadline,async{
+        let mut child=command.stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped()).kill_on_drop(true).spawn()?;
+        let mut bytes=Vec::new();
+        child.stdout.take().context("missing output")?.take((limit+1) as u64).read_to_end(&mut bytes).await?;
+        ensure!(bytes.len()<=limit && child.wait().await?.success(),"guest operation failed");
+        Ok(bytes)
+    }).await.context("guest operation deadline")?
+}
+async fn podman(args:&[&str],seconds:u64,limit:usize)->Result<Vec<u8>>{
+    let mut cmd=Command::new("podman");cmd.args(args);
+    bounded(cmd,Duration::from_secs(seconds),limit).await
+}
+#[derive(Debug,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+struct Identity{ id:String,name:String,digest:String,image_id:String,pid:u32,running:bool,status:String,user:String,label:Option<String>,mount_count:usize }
+fn hex_id(id:&str)->bool{id.len()==64&&id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
+fn static_identity(i:&Identity,name:&str)->Result<()> {
+    let spec=PROFILE.spec();
+    let (_,manifest)=spec.image.rsplit_once('@').context("fixed image not pinned")?;
+    ensure!(i.name==name && hex_id(&i.id) && i.digest==manifest
+        && i.image_id.strip_prefix("sha256:").unwrap_or(&i.image_id)==spec.config_digest.strip_prefix("sha256:").context("fixed config invalid")?
+        && i.user=="0:0" && i.label.as_deref()==Some(LABEL) && i.mount_count==0,
+        "workload static identity mismatch");
+    ensure!(if i.running {i.status=="running"&&i.pid>1&&i.pid<=i32::MAX as u32}
+        else {matches!(i.status.as_str(),"configured"|"created"|"exited"|"stopped")&&i.pid==0},"workload state not verified");
+    Ok(())
+}
+async fn inspect(name:&str)->Result<Identity>{
+    ironcell_core::validate::validate_container_name(name)?;
+    const FORMAT:&str=r#"{"id":{{json .ID}},"name":{{json .Name}},"digest":{{json .ImageDigest}},"image_id":{{json .Image}},"pid":{{.State.Pid}},"running":{{json .State.Running}},"status":{{json .State.Status}},"user":{{json .Config.User}},"label":{{json (index .Config.Labels "io.ironcell.runtime-profile")}},"mount_count":{{len .Mounts}}}"#;
+    let bytes=podman(&["container","inspect","--format",FORMAT,name],3,8192).await?;
+    let i:Identity=serde_json::from_slice(&bytes)?;
+    static_identity(&i,name)?;Ok(i)
+}
+async fn sole()->std::result::Result<Option<Identity>,Response>{
+    let records=super::guest_inventory().await?;
+    match records.as_slice(){
+        []=>Ok(None),
+        [record]=>inspect(&record.name).await.map(Some).map_err(|_|unavailable()),
+        _=>Err(unavailable()),
+    }
+}
+async fn exact_owner(name:&str)->std::result::Result<Identity,Response>{
+    if ironcell_core::validate::validate_container_name(name).is_err(){return Err(err_resp(StatusCode::BAD_REQUEST,"invalid workload name".into()));}
+    let Some(i)=sole().await? else{return Err(unavailable());};
+    if i.name!=name{return Err(unavailable());}
+    Ok(i)
+}
+fn start_ticks(pid:u32,value:&str)->Result<u64>{
+    ensure!(value.starts_with(&format!("{pid} (")),"pid mismatch");
+    let mut fields=value[value.rfind(')').context("bad process stat")?+1..].split_whitespace();
+    ensure!(!matches!(fields.next(),None|Some("Z"|"X"|"x")),"not running");
+    let ticks=fields.nth(18).context("missing start ticks")?.parse::<u64>()?;
+    ensure!(ticks>0,"invalid ticks");Ok(ticks)
+}
+fn field<'a>(value:&'a str,key:&str)->Result<&'a str>{
+    let mut fields=value.lines().filter_map(|line|line.strip_prefix(key));
+    let v=fields.next().context("missing kernel field")?.trim();
+    ensure!(fields.next().is_none(),"duplicate kernel field");Ok(v)
+}
+fn check_status(value:&str)->Result<()>{
+    for key in ["Uid:","Gid:"] {ensure!(field(value,key)?.split_whitespace().eq(["65536";4]),"identity not remapped");}
+    ensure!(field(value,"Groups:")?.split_whitespace().all(|v|v.parse::<u32>().is_ok_and(|id|(65536..131072).contains(&id))),"unmapped supplementary group");
+    for key in ["CapInh:","CapPrm:","CapEff:","CapBnd:","CapAmb:"] {ensure!(u64::from_str_radix(field(value,key)?,16)?==0,"capability present");}
+    ensure!(field(value,"NoNewPrivs:")?=="1"&&field(value,"Seccomp:")?=="2"&&field(value,"Seccomp_filters:")?.parse::<u32>()?>0,"filter missing");
+    Ok(())
+}
+fn cgroup_path(value:&str)->Result<PathBuf>{
+    let row=value.strip_suffix('\n').context("missing cgroup line")?;
+    let relative=row.strip_prefix("0::/").context("not unified cgroup")?;
+    ensure!(!relative.is_empty()&&relative.len()<=1024,"invalid workload cgroup path");
+    let mut path=PathBuf::from("/sys/fs/cgroup");
+    for part in relative.split('/'){
+        ensure!(!part.is_empty()&&part!="."&&part!=".."&&part.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.'|b':')),"invalid cgroup component");
+        path.push(part);
+    }
+    Ok(path)
+}
+fn check_pids(proc:&Path)->Result<PathBuf>{
+    let cgroup=cgroup_path(&text(&proc.join("cgroup"))?)?;
+    // Kernel cgroupfs, fixed base. Require actual exact workload limit,
+    // not the Podman setting or a limit on another/ancestor group.
+    ensure!(std::fs::symlink_metadata(&cgroup)?.is_dir(),"invalid cgroup directory");
+    ensure!(read(&cgroup.join("pids.max"),64)?==b"512\n","actual pids limit mismatch");
+    Ok(cgroup)
+}
+async fn evidence(first:&Identity)->Result<RemapEvidence>{
+    outer_ready()?;
+    ensure!(first.running,"workload not running");
+    let proc=PathBuf::from(format!("/proc/{}",first.pid));
+    let before=start_ticks(first.pid,&text(&proc.join("stat"))?)?;
+    let ns=File::open(proc.join("ns/user"))?.metadata()?;
+    let own=File::open("/proc/self/ns/user")?.metadata()?;
+    ensure!((ns.dev(),ns.ino())!=(own.dev(),own.ino()),"same user namespace");
+    for name in ["uid_map","gid_map"] {ensure!(exact_map(&read(&proc.join(name),MAX_MAP)?,"65536","65536"),"child map mismatch");}
+    check_status(&text(&proc.join("status"))?)?;
+    let cgroup=check_pids(&proc)?;
+    let after=inspect(&first.name).await?;
+    let ns_after=File::open(proc.join("ns/user"))?.metadata()?;
+    ensure!(*first==after && before==start_ticks(first.pid,&text(&proc.join("stat"))?)?
+        && (ns.dev(),ns.ino())==(ns_after.dev(),ns_after.ino()),"process identity changed");
+    check_status(&text(&proc.join("status"))?)?;
+    ensure!(check_pids(&proc)?==cgroup,"cgroup changed");
+    for name in ["uid_map","gid_map"] {ensure!(exact_map(&read(&proc.join(name),MAX_MAP)?,"65536","65536"),"child map changed");}
+    ensure!(before==start_ticks(first.pid,&text(&proc.join("stat"))?)?,"process changed");
+    let proof=RemapEvidence{profile:PROFILE,version:1,container_id_sha256:ironcell_core::auth::hash_token(&first.id),
+        manifest_digest:first.digest.clone(),config_digest:PROFILE.spec().config_digest.to_owned(),outer_uid_count:131072,outer_gid_count:131072,
+        child_uid_base:65536,child_gid_base:65536,child_uid_count:65536,child_gid_count:65536,guest_uid:65536,guest_gid:65536,
+        distinct_user_namespace:true,zero_capabilities:true,no_new_privileges:true,seccomp_filter:true,pids_limit:512};
+    ensure!(proof.valid(),"invalid remap receipt");Ok(proof)
+}
+async fn checked_evidence(i:&Identity)->std::result::Result<RemapEvidence,Response>{
+    tokio::time::timeout(Duration::from_secs(8),evidence(i)).await.map_err(|_|unavailable())?.map_err(|_|unavailable())
+}
+fn summary(i:&Identity)->GuestContainerSummary{GuestContainerSummary{name:i.name.clone(),image:PROFILE.spec().image.into(),status:if i.running{"running"}else{"stopped"}.into()}}
+pub(super) async fn inventory(headers:HeaderMap,State(state):State<AppState>)->std::result::Result<Json<Vec<GuestContainerSummary>>,Response>{
+    authorized_outer(&headers,&state)?;
+    let _guard=state.mutation_lock.try_lock().map_err(|_|busy())?;
+    let Some(i)=sole().await? else{return Ok(Json(vec![]));};
+    if i.running{checked_evidence(&i).await?;}
+    Ok(Json(vec![summary(&i)]))
+}
+pub(super) async fn proof(headers:HeaderMap,State(state):State<AppState>,ExtractPath(name):ExtractPath<String>)->std::result::Result<Json<RemapEvidence>,Response>{
+    authorized_outer(&headers,&state)?;
+    let _guard=state.mutation_lock.try_lock().map_err(|_|busy())?;
+    let i=exact_owner(&name).await?;
+    Ok(Json(checked_evidence(&i).await?))
+}
+fn exact_request(req:&GuestRunRequest,listen_port:u16)->bool{
+    req.runtime_profile==Some(PROFILE)&&super::validate_guest_request(req,listen_port).is_ok()
+        && ironcell_core::validate::validate_new_guest_identity(req).is_ok()
+}
+pub(super) async fn run(headers:HeaderMap,State(state):State<AppState>,request:std::result::Result<Json<GuestRunRequest>,axum::extract::rejection::JsonRejection>)
+    ->std::result::Result<(StatusCode,Json<GuestContainerSummary>),Response>{
+    authorized_outer(&headers,&state)?;
+    let Ok(Json(req))=request else{return Err(err_resp(StatusCode::BAD_REQUEST,"invalid remap request".into()));};
+    if !exact_request(&req,state.listen_port){return Err(err_resp(StatusCode::BAD_REQUEST,"only exact typed remap workload is supported".into()));}
+    let _guard=state.mutation_lock.try_lock().map_err(|_|busy())?;
+    if !ready(&state){return Err(unavailable());}
+    if sole().await?.is_some(){return Err(err_resp(StatusCode::CONFLICT,"remap requires empty dedicated guest".into()));}
+    let selected=super::image_policy::select(&req.image,&[]).await.map_err(|_|unavailable())?;
+    selected.verify_exact(PROFILE.spec().image,PROFILE.spec().config_digest).map_err(|_|unavailable())?;
+    let command=super::podman_run_command(&req,&selected,None,&[]);
+    bounded(command,Duration::from_secs(45),8192).await.map_err(|_|unavailable())?;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let i=exact_owner(&req.name).await?;
+    checked_evidence(&i).await?;
+    Ok((StatusCode::CREATED,Json(summary(&i))))
+}
+pub(super) async fn start(headers:HeaderMap,State(state):State<AppState>,ExtractPath(name):ExtractPath<String>)->std::result::Result<Json<serde_json::Value>,Response>{
+    authorized_outer(&headers,&state)?;
+    let _guard=state.mutation_lock.try_lock().map_err(|_|busy())?;
+    if !ready(&state){return Err(unavailable());}
+    let before=exact_owner(&name).await?;
+    if !before.running{podman(&["start",&before.id],30,8192).await.map_err(|_|unavailable())?;}
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let after=exact_owner(&name).await?;
+    if before.id!=after.id{return Err(unavailable());}
+    checked_evidence(&after).await?;
+    Ok(Json(serde_json::json!({"status":"running","name":name})))
+}
+async fn stop_exact(before:&Identity)->std::result::Result<(),Response>{
+    if before.running {podman(&["stop","-t","10",&before.id],15,8192).await.map_err(|_|unavailable())?;}
+    let after=exact_owner(&before.name).await?;
+    if after.running || before.id!=after.id{return Err(unavailable());}Ok(())
+}
+pub(super) async fn stop(headers:HeaderMap,State(state):State<AppState>,ExtractPath(name):ExtractPath<String>)->std::result::Result<Json<serde_json::Value>,Response>{
+    authorized_outer(&headers,&state)?;
+    let _guard=state.mutation_lock.try_lock().map_err(|_|busy())?;
+    let i=exact_owner(&name).await?;stop_exact(&i).await?;
+    Ok(Json(serde_json::json!({"status":"stopped","name":name})))
+}
+pub(super) async fn remove(headers:HeaderMap,State(state):State<AppState>,ExtractPath(name):ExtractPath<String>)->std::result::Result<Json<serde_json::Value>,Response>{
+    authorized_outer(&headers,&state)?;
+    let _guard=state.mutation_lock.try_lock().map_err(|_|busy())?;
+    let i=exact_owner(&name).await?;stop_exact(&i).await?;
+    podman(&["rm",&i.id],15,8192).await.map_err(|_|unavailable())?;
+    if sole().await?.is_some(){return Err(unavailable());}
+    Ok(Json(serde_json::json!({"status":"deleted","name":name})))
+}
+pub(super) async fn quiesce(headers:HeaderMap,State(state):State<AppState>)->std::result::Result<Json<serde_json::Value>,Response>{
+    authorized_outer(&headers,&state)?;
+    let _guard=state.mutation_lock.try_lock().map_err(|_|busy())?;
+    if let Some(i)=sole().await?{stop_exact(&i).await?;}
+    bounded(Command::new("sync"),Duration::from_secs(15),1024).await.map_err(|_|unavailable())?;
+    Ok(Json(serde_json::json!({"synced":true})))
 }
 
 #[cfg(test)]
-mod tests {
+mod tests{
     use super::*;
-    #[test] fn exact_single_outer_map_only() {
+    #[test] fn exact_maps_and_process_identity_only(){
         assert!(exact_outer_map(b"         0          0     131072\n"));
-        for malformed in [b"0 0 65536\n".as_slice(),b"0 1 131072\n",b"1 0 131072\n",b"0 0 131072\n1 2 3\n",
-            b"0 0 131072\n\n",b"0 0 131072",b"0 0 131072\r\n",b"0 0 +131072\n",b"+0 0 131072\n",b"0 0 131073\n",b"\xff"] {
+        assert!(exact_map(b"0 65536 65536\n","65536","65536"));
+        for malformed in [b"0 0 65536\n".as_slice(),b"0 1 131072\n",b"1 0 131072\n",b"0 0 131072\n1 2 3\n",b"0 0 131072\n\n",b"0 0 131072",b"0 0 131072\r\n",b"0 0 +131072\n",b"0 0 131073\n",b"\xff"] {
             assert!(!exact_outer_map(malformed));
         }
+        let status="Uid: 65536 65536 65536 65536\nGid: 65536 65536 65536 65536\nGroups: 65536\nCapInh: 0\nCapPrm: 0\nCapEff: 0\nCapBnd: 0\nCapAmb: 0\nNoNewPrivs: 1\nSeccomp: 2\nSeccomp_filters: 1\n";
+        assert!(check_status(status).is_ok());
+        for (old,new) in [("Uid: 65536","Uid: 0"),("Gid: 65536","Gid: 0"),("Groups: 65536","Groups: 0"),("CapEff: 0","CapEff: 1"),
+            ("CapBnd: 0","CapBnd: 1"),("NoNewPrivs: 1","NoNewPrivs: 0"),("Seccomp: 2","Seccomp: 0"),("Seccomp_filters: 1","Seccomp_filters: 0")]{
+            assert!(check_status(&status.replace(old,new)).is_err());
+        }
+        assert!(check_status(&format!("{status}Uid: 0\n")).is_err());
+        let mut fields=vec!["S";20];fields[19]="4231";
+        let stat=format!("42 (name with ) parens) {}\n",fields.join(" "));
+        assert_eq!(start_ticks(42,&stat).unwrap(),4231);
+        assert!(start_ticks(43,&stat).is_err());
     }
-    #[test] fn identity_is_not_a_workload_capability() {
-        assert_eq!(health_body(),serde_json::json!({"status":"ok","agent":"ironcell-guestd","guest_variant":"workload_root_remap_v1"}));
+    #[test] fn cgroup_path_is_bounded_and_no_traversal(){
+        assert_eq!(cgroup_path("0::/libpod/a.scope\n").unwrap(),Path::new("/sys/fs/cgroup/libpod/a.scope"));
+        for invalid in ["0::/\n","0::/../x\n","0::/x/..\n","0::/x//b\n","0::/x/./b\n","1:pids:/x\n","0::/x\n0::/y\n","0::/x\\y\n","0::/x"]{
+            assert!(cgroup_path(invalid).is_err(),"{invalid}");
+        }
     }
-    #[tokio::test]
-    async fn variant_router_has_only_authenticated_identity_health() {
+    #[test] fn only_pinned_profile_and_exact_args(){
+        let base=serde_json::json!({"name":"remap-demo","image":PROFILE.spec().image,"runtime_profile":"http_echo_remap_v1",
+            "identity_policy":"remapped_root_acknowledged","user":"0:0","vcpus":1,"memory_mib":128,
+            "ports":[{"host_port":23006,"container_port":5678,"protocol":"tcp"}]});
+        let req:GuestRunRequest=serde_json::from_value(base.clone()).unwrap();
+        assert!(exact_request(&req,9444));
+        for (field,bad) in [("runtime_profile",serde_json::Value::Null),("identity_policy",serde_json::json!("explicit_user_acknowledged")),
+            ("user",serde_json::json!("65534:65534")),("command",serde_json::json!(["echo"])),("env",serde_json::json!({"X":"Y"})),
+            ("volumes",serde_json::json!(["claim:/data"])),("cap_add",serde_json::json!(["NET_BIND_SERVICE"])),
+            ("memory_mib",serde_json::json!(256)),("ports",serde_json::json!([{"host_port":80,"container_port":5678,"protocol":"tcp"}]))] {
+            let mut item=base.clone();item[field]=bad;
+            assert!(!exact_request(&serde_json::from_value(item).unwrap(),9444),"{field}");
+        }
+        let command=super::super::podman_run_command(&req,&super::super::image_policy::SelectedImage::fixture(),None,&[]);
+        let args:Vec<_>=command.as_std().get_args().map(|arg|arg.to_str().unwrap()).collect();
+        let image=args.iter().position(|arg|*arg==super::super::image_policy::SelectedImage::fixture().reference()).unwrap();
+        assert!(ARGS.iter().all(|flag|args[..image].iter().filter(|arg|*arg==flag).count()==1));
+        for flag in ["--user=0:0","--cap-drop=ALL","--image-volume=ignore","--pull=never","--pids-limit=512","--security-opt=no-new-privileges"]{
+            assert_eq!(args[..image].iter().filter(|arg|**arg==flag).count(),1);
+        }
+        assert!(args[image+1..].is_empty());
+    }
+    #[test] fn static_identity_requires_exact_label_image_and_no_mounts(){
+        let spec=PROFILE.spec();
+        let base=serde_json::json!({"id":"a".repeat(64),"name":"demo","digest":spec.image.rsplit_once('@').unwrap().1,
+            "image_id":spec.config_digest,"pid":42,"running":true,"status":"running","user":"0:0","label":LABEL,"mount_count":0});
+        assert!(static_identity(&serde_json::from_value(base.clone()).unwrap(),"demo").is_ok());
+        for (field,bad) in [("id",serde_json::json!("short")),("name",serde_json::json!("other")),("digest",serde_json::json!("wrong")),
+            ("image_id",serde_json::json!("wrong")),("user",serde_json::json!("root")),("label",serde_json::Value::Null),
+            ("mount_count",serde_json::json!(1)),("status",serde_json::json!("stopped")),("pid",serde_json::json!(0))] {
+            let mut item=base.clone();item[field]=bad;
+            assert!(static_identity(&serde_json::from_value(item).unwrap(),"demo").is_err(),"{field}");
+        }
+        let mut stopped=base;stopped["pid"]=serde_json::json!(0);stopped["running"]=serde_json::json!(false);stopped["status"]=serde_json::json!("exited");
+        assert!(static_identity(&serde_json::from_value(stopped).unwrap(),"demo").is_ok());
+    }
+    #[test] fn health_never_advertises_profile_when_security_missing(){
+        let h=health_body(false);
+        assert!(h.get("http_echo_remap_profile").is_none());
+        let h=health_body(true);
+        assert_eq!(h["http_echo_remap_profile"],1);
+        assert_eq!(h["guest_variant"],VARIANT);
+        assert!(h.get("named_volume_mounts").is_none());
+        assert!(h.get("nginx_readonly_profile").is_none());
+    }
+    #[tokio::test] async fn variant_routes_require_auth_and_no_debug_or_generic_extra_routes(){
         use tokio::io::{AsyncReadExt,AsyncWriteExt};
-        use ironcell_core::auth::hash_token;
         use std::sync::Arc;
-        let state=AppState{token_hash:Arc::new(Some(hash_token("fixture"))),listen_port:9444,
+        let state=AppState{token_hash:Arc::new(Some(ironcell_core::auth::hash_token("fixture"))),listen_port:9444,
             pids_controller_ready:true,vendor_seccomp_ready:true,mutation_lock:Default::default()};
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr=listener.local_addr().unwrap();
@@ -73,29 +343,19 @@ mod tests {
             let header=if auth{"Authorization: Bearer fixture\r\n"}else{""};
             let text=format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n{header}Content-Length: 0\r\nConnection: close\r\n\r\n");
             socket.write_all(text.as_bytes()).await.unwrap();let mut result=Vec::new();
-            tokio::time::timeout(std::time::Duration::from_secs(5),socket.read_to_end(&mut result)).await.unwrap().unwrap();
+            tokio::time::timeout(Duration::from_secs(5),socket.read_to_end(&mut result)).await.unwrap().unwrap();
             String::from_utf8(result).unwrap()
         }
-        let no_auth=request(addr,"GET","/guest/v1/health",false).await;
-        assert!(no_auth.starts_with("HTTP/1.1 401 "));
-        let identity=request(addr,"GET","/guest/v1/health",true).await;
-        let (_,body)=identity.split_once("\r\n\r\n").unwrap();
-        if outer_ready().is_ok(){
-            assert!(identity.starts_with("HTTP/1.1 200 "));
-            assert_eq!(serde_json::from_str::<serde_json::Value>(body).unwrap(),health_body());
-        }else{
-            assert!(identity.starts_with("HTTP/1.1 503 "));
-            assert!(!body.contains(VARIANT));
+        for (method,path) in [("GET","/guest/v1/health"),("POST","/guest/v1/quiesce"),("GET","/guest/v1/containers"),("POST","/guest/v1/containers"),
+            ("POST","/guest/v1/containers/name/start"),("POST","/guest/v1/containers/name/stop"),("DELETE","/guest/v1/containers/name"),
+            ("GET","/guest/v1/containers/name/remap-proof")]{
+            assert!(request(addr,method,path,false).await.starts_with("HTTP/1.1 401 "));
+            if outer_ready().is_err(){assert!(request(addr,method,path,true).await.starts_with("HTTP/1.1 503 "));}
         }
-        for (method,path) in [("POST","/guest/v1/quiesce"),("GET","/guest/v1/containers"),("POST","/guest/v1/containers"),
-            ("POST","/guest/v1/containers/name/start"),("POST","/guest/v1/containers/name/stop"),
-            ("DELETE","/guest/v1/containers/name"),("GET","/guest/v1/containers/name/logs"),
-            ("POST","/guest/v1/containers/name/volumes/observe"),("GET","/guest/v1/kvm/readonly-observe"),
-            ("GET","/guest/v1/kvm/remap-observe")]{
-            let rejected=request(addr,method,path,true).await;
-            assert!(rejected.starts_with("HTTP/1.1 404 "),"{method} {path} exposed");
+        for (method,path) in [("GET","/guest/v1/containers/name/logs"),("POST","/guest/v1/containers/name/volumes/observe"),
+            ("GET","/guest/v1/kvm/readonly-observe"),("GET","/guest/v1/kvm/remap-observe"),("GET","/guest/v1/debug/whoami-readonly")]{
+            assert!(request(addr,method,path,true).await.starts_with("HTTP/1.1 404 "));
         }
         server.abort();
     }
-
 }

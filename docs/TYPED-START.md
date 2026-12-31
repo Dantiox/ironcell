@@ -5,8 +5,8 @@ Operators and administrators can request this operation; maintenance freeze
 and unavailable durable state deny it. It is not generic stack replay,
 container creation, image pull, automatic restart or a VM boot request.
 
-Only registered stopped/exited NGINX, Whoami, CyberChef and HTTP Echo
-remap typed profiles are eligible, with an existing verified **running**
+Only explicitly stopped/exited (desired=false) registered NGINX, Whoami,
+CyberChef and HTTP Echo remap typed profiles are eligible, with an existing verified **running**
 dedicated cell, exact known workload identity and no pending deployment.
 Already-running, generic/legacy, volume-bearing, ambiguous and stopped-cell
 requests are rejected. Start a stopped cell separately if appropriate;
@@ -15,8 +15,11 @@ this endpoint does not boot any cell or start siblings.
 For the standard read-only profiles the guest must advertise the exact
 checked-start capability and the stored Podman object must carry the
 profile marker added when a new typed instance is created. Historical
-read-only containers created before this marker may be rejected; no marker
-is retroactively added. Existing cell-level recovery remains unchanged.
+read-only containers created before this marker may be rejected (guest
+verification failure returns HTTP 502 at the host); no marker is
+retroactively added or guest start retried. The stopped workload remains
+non-desired, and an ambiguous failure retains its reconciliation marker.
+Existing cell-level recovery remains unchanged.
 The guest checks the exact pinned image/config, fixed profile and
 publication descriptor, and verifies the same inspected Podman object
 before and after its explicit start. This is not a historical proof of the
@@ -29,7 +32,9 @@ desired=false and inactive exact registered publication intents, and
 withdraws any stale managed forwarding. After proof, a second incomplete
 marker and desired=false are persisted before publication. Only complete
 publication and the final durable commit make the workload running and
-desired=true. A successful remap start also restores the intent of its exact\nexclusive cell; standard cell recovery intent is unchanged. The incomplete\nmarkers suppress automatic retry, including
+desired=true. A successful remap start also restores the intent of its exact
+exclusive cell; standard cell recovery intent is unchanged. The incomplete
+markers suppress automatic retry, including
 after daemon restart or canceled client requests. Cancellation cleanup
 rechecks the same registered incarnation and withdraws its known rule
 identities under the mutation lock.

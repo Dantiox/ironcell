@@ -152,6 +152,10 @@ CONFIG_IKCONFIG_PROC=y
 CONFIG_KERNEL_GZIP=y
 CONFIG_LOCALVERSION=""
 # CONFIG_LOCALVERSION_AUTO is not set
+# No required guest driver uses Rust. Keep Fedora BTF; no kernel Rust
+# toolchain/GCC plugin dependency in this first candidate.
+# CONFIG_RUST is not set
+# CONFIG_GCC_PLUGINS is not set
 # CONFIG_CMDLINE_BOOL is not set
 # Fedora already uses an empty additional trusted-key string. No module
 # signatures/host Secure Boot claims; do not install or alter trust roots.

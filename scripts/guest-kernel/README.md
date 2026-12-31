@@ -79,6 +79,9 @@ available; classic seccomp filters are not disabled. We do not force
 init-on-free, sanitizers or extra debug instrumentation because their
 performance/compatibility costs have not been evaluated. The candidate must
 be measured; source trimming does not guarantee faster boot or lower RAM.
+No required guest driver needs the kernel Rust toolchain, so Rust kernel
+support is off for this first candidate. Fedora already disables GCC plugins;
+BTF remains at the Fedora setting, not removed merely to shorten a build.
 
 Only explicit unused guest device families are pruned: physical USB/HID,
 wireless/Bluetooth, graphics/audio/media, ATA/SCSI/NVMe and nested KVM.

@@ -26,7 +26,7 @@ mechanisms and their limitations are documented by
 
 Manually dispatch the existing `IronCell KVM integration` workflow with
 `guest_kernel_candidate=true` and **all eight existing candidate inputs
-false**. The ordinary integration job is skipped; a distinct matrix of four
+false**. The ordinary integration job is skipped. A separate hosted job builds and verifies the candidate **once**, then a distinct matrix of four
 fresh GitHub-hosted Ubuntu amd64 KVM jobs is selected:
 
 | Kernel | Dedicated gate after normal acceptance |
@@ -38,8 +38,7 @@ fresh GitHub-hosted Ubuntu amd64 KVM jobs is selected:
 
 No normal push/dispatch, packaging or signed-release workflow selects the
 candidate. Each lane first builds the ordinary guest and the exact dedicated
-fixture. The hardened lane additionally verifies the separate candidate
-kernel provenance, post-Kconfig checks and exact image bytes. Its packager
+fixture. Both hardened lanes download the same exact current run-attempt build artifact and independently verify the separate candidate kernel provenance, post-Kconfig checks and exact image bytes. Its packager
 preserves the original guest rootfs/RPM evidence and substitutes only the
 kernel and bound checksum/build metadata in separate candidate bundles.
 Rootfs byte identity is checked before KVM execution.
@@ -94,9 +93,7 @@ fails; there is no fallback to stock.
   proof, actual HTTP and stable proof on same-cell restart, missing/wrong
   bundle refusals, stopped remap snapshot/restore refusal, ordinary guest
   coexistence and cleanup. It does not claim general rootless Podman.
-- Each lane independently validates the normal 13-observation timing
-  artifact, version/hash/size agreement between ordinary and dedicated
-  fixture, and only then uploads the bounded evidence. No raw diagnostic
+- Each lane independently validates the normal 13-observation timing artifact, version/hash/size agreement between ordinary and dedicated fixture, and only then uploads the bounded evidence. The final aggregate job downloads the exact same candidate build and all four exact run-attempt lane artifacts, verifies every timing/build/variant identity and requires the same candidate bytes/config/provenance across both hardened results. It fails on missing/mismatched evidence. If a partial rerun cannot find the current-attempt build, rerun all jobs; no older-attempt fallback. No raw diagnostic
   log collection or upload is permitted for the kernel matrix.
 
 ## Interpretation and follow-up

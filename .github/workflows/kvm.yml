@@ -511,10 +511,57 @@ jobs:
           name: kvm-diagnostics
           path: diagnostics/
           retention-days: 7
+  # Build once. Both hardened lanes must verify the exact same downloaded
+  # image and provenance artifact; independent builds cannot be conflated.
+  kernel-build:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_candidate }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    steps:
+      - name: Require exclusive hosted manual kernel build
+        env:
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate) && 'selected' || '' }}
+        run: |
+          test "$GITHUB_ACTIONS" = true
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test -z "$OTHER_CANDIDATE"
+          test "$(uname -m)" = x86_64
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Provision only disposable signed-source builder prerequisites
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y podman curl gnupg
+          python3 -B scripts/guest-kernel/test-verify-config.py
+          python3 -B scripts/test-hardened-kernel.py
+          python3 -B scripts/test-kernel-kvm-matrix.py
+      - name: Build exact verified hardened guest kernel once
+        timeout-minutes: 165
+        run: |
+          sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" IRONCELL_BUILD_COMMIT="$GITHUB_SHA" \
+            timeout 9600 bash scripts/build-hardened-guest-kernel.sh
+          sudo chown -R "$(id -u):$(id -g)" dist/guest-kernel-hardened
+          python3 -B scripts/verify-hardened-kernel.py verify --source-commit "$GITHUB_SHA"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: guest-hardened-kernel-build-attempt-${{ github.run_attempt }}
+          path: |
+            dist/guest-kernel-hardened/bzImage
+            dist/guest-kernel-hardened/KERNEL-BUILD.txt
+            dist/guest-kernel-hardened/KERNEL-CONFIG.txt
+            dist/guest-kernel-hardened/KERNEL-BUILDER-RPMS.txt
+            dist/guest-kernel-hardened/SECUREBLUE-PATCH-CHECK.txt
+            dist/guest-kernel-hardened/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
   # Separate candidate matrix: the ordinary job above and its eight opt-ins
   # are unchanged and cannot execute simultaneously with this comparison.
   kernel-comparison:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_candidate }}
+    needs: kernel-build
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
@@ -593,15 +640,16 @@ jobs:
             sudo chown -R "$(id -u):$(id -g)" dist/guest-remap-v1
             python3 -B scripts/verify-guest-assets.py dist/guest-remap-v1 --production-variant workload_root_remap_v1 --expected-source "$GITHUB_SHA"
           fi
-      - name: Build, verify and stage separate hardened guest kernel
+      - name: Download exact same run-attempt hardened kernel build
         if: matrix.kernel == 'hardened'
-        timeout-minutes: 80
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: guest-hardened-kernel-build-attempt-${{ github.run_attempt }}
+          path: dist/guest-kernel-hardened
+      - name: Verify and stage separate hardened guest kernel
+        if: matrix.kernel == 'hardened'
         run: |
           set -euo pipefail
-          sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
-            GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" IRONCELL_BUILD_COMMIT="$GITHUB_SHA" \
-            timeout 4500 bash scripts/build-hardened-guest-kernel.sh
-          sudo chown -R "$(id -u):$(id -g)" dist/guest-kernel-hardened
           python3 -B scripts/verify-hardened-kernel.py verify --source-commit "$GITHUB_SHA"
           python3 -B scripts/verify-hardened-kernel.py package --source-commit "$GITHUB_SHA" --variant standard
           python3 -B scripts/verify-hardened-kernel.py package --source-commit "$GITHUB_SHA" --variant "$KERNEL_FIXTURE"
@@ -654,7 +702,7 @@ jobs:
           if [[ "$KERNEL_TRIAL" = hardened ]]; then
             config="$GITHUB_WORKSPACE/dist/guest-kernel-hardened/KERNEL-CONFIG.txt"
             test -f "$config" && test ! -L "$config"
-            test "$(stat -c '%s' "$config")" -le 1048576
+            test "$(stat -c '%s' "$config")" -le 2097152
             config_sha=$(sha256sum "$config" | cut -d' ' -f1)
             [[ "$config_sha" =~ ^[0-9a-f]{64}$ ]]
             cd "$RUNNER_TEMP/ironcell-kernel-trial"
@@ -721,7 +769,15 @@ jobs:
             fi
           done
           if [[ "$KERNEL_TRIAL" = hardened ]]; then
-            for file in KERNEL-BUILD.txt KERNEL-CONFIG.txt KERNEL-BUILDER-RPMS.txt SHA256SUMS.txt; do
+            for file in GUEST-BUILD.txt GUEST-RPMS.txt SHA256SUMS.txt; do
+              cp "$GITHUB_WORKSPACE/dist/guest/$file" "$evidence/stock-source-ordinary-$file"
+              if [[ "$KERNEL_FIXTURE" = readonly ]]; then
+                cp "$GITHUB_WORKSPACE/dist/guest-readonly-fixture/$file" "$evidence/stock-source-profile-$file"
+              else
+                cp "$GITHUB_WORKSPACE/dist/guest-remap-v1/$file" "$evidence/stock-source-profile-$file"
+              fi
+            done
+            for file in KERNEL-BUILD.txt KERNEL-CONFIG.txt KERNEL-BUILDER-RPMS.txt SECUREBLUE-PATCH-CHECK.txt SHA256SUMS.txt; do
               cp "$GITHUB_WORKSPACE/dist/guest-kernel-hardened/$file" "$evidence/kernel-$file"
             done
           fi
@@ -730,5 +786,37 @@ jobs:
         with:
           name: guest-kernel-${{ matrix.kernel }}-${{ matrix.fixture }}-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ironcell-kernel-evidence/
+          if-no-files-found: error
+          retention-days: 7
+  kernel-comparison-evidence:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_candidate }}
+    needs: kernel-comparison
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: guest-hardened-kernel-build-attempt-${{ github.run_attempt }}
+          path: dist/guest-kernel-hardened
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: guest-kernel-*-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ironcell-kernel-matrix
+          merge-multiple: false
+      - name: Correlate all four lanes with the same exact hardened build
+        run: |
+          set -euo pipefail
+          mkdir -m 700 "$RUNNER_TEMP/ironcell-kernel-summary"
+          python3 -B scripts/verify-kernel-kvm-matrix.py \
+            --source-commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --artifacts "$RUNNER_TEMP/ironcell-kernel-matrix" --output "$RUNNER_TEMP/ironcell-kernel-summary/report.json"
+          echo "All four independent guest-kernel lanes passed and match one exact verified candidate binary. Two ordinary timing observations per kernel/case; no speed, installed, overlay or general rootless claim." >>"$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: guest-kernel-matrix-summary-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ironcell-kernel-summary/report.json
           if-no-files-found: error
           retention-days: 7

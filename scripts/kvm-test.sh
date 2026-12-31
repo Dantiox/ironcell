@@ -636,7 +636,7 @@ if [[ -n "${IRONCELL_KVM_KERNEL_TRIAL:-}" ]]; then
       cap_script+='test "$(uname -r)" = 7.3.11-ironcell-hardened-v1; '
       # The builder verified the embedded config. Independently compare
       # the running kernel's bounded decompression and exact config hash.
-      cap_script+=$'actual_config=$(timeout 8 sh -c \'zcat /proc/config.gz | head -c 1048577 | sha256sum\'); actual_config=${actual_config%% *}; '
+      cap_script+=$'actual_config=$(timeout 8 sh -c \'zcat /proc/config.gz | head -c 2097153 | sha256sum\'); actual_config=${actual_config%% *}; '
       cap_script+="test \"\$actual_config\" = '$IRONCELL_KVM_KERNEL_CONFIG_SHA256'; "
       ;;
     *) exit 1 ;;

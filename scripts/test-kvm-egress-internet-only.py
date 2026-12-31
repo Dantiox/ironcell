@@ -32,12 +32,28 @@ class Fixture(unittest.TestCase):
         witness=SOURCE.split("<<'NFT'\n",1)[1].split("\nNFT",1)[0]
         self.assertIn("hook forward priority 1; policy accept;",witness)
         rules=[line for line in witness.splitlines() if line.startswith("add rule ")]
-        self.assertEqual(len(rules),4)
+        self.assertEqual(len(rules),3)
         self.assertTrue(all(re.search(r"counter name \w+$",rule) for rule in rules))
         self.assertNotRegex(witness,r"\b(dnat to|snat to|masquerade|jump|drop|queue)\b")
-        self.assertIn("ip daddr 10.66.0.2 ct direction reply ct status dnat",witness)
+        reply=next(line for line in SOURCE.splitlines() if line.startswith("nft add rule "))
+        self.assertIn('ip saddr "$cell_ip" ip daddr 10.66.0.2 ct direction reply ct status dnat tcp sport 23015 ct original proto-dst 23015 counter name private_reply',reply)
+        self.assertNotIn("tcp sport 8080",reply)
+        self.assertIn('length==1 and .[0].name=="iso-egress-nginx"',SOURCE)
         self.assertIn('curl -q --noproxy',SOURCE)
         self.assertIn('--interface 10.66.0.2',SOURCE)
+
+    def test_structured_policy_preflight_predicate(self):
+        import json
+        expression=SOURCE.split("nft -j list chain inet ironcell forward | jq -e '\n",1)[1].split("' >/dev/null",1)[0]
+        rule={"family":"inet","table":"ironcell","chain":"forward","expr":[
+            {"match":{"left":{"ct":{"key":"direction"}},"right":"original","op":"=="}},
+            {"match":{"left":{"ct":{"key":"daddr","family":"ip","dir":"original"}},"right":{"set":["10.0.0.0/8"]},"op":"=="}},
+            {"drop":None}]}
+        def status(rule):
+            return subprocess.run(["jq","-e",expression],input=json.dumps({"nftables":[{"rule":rule}]}),text=True,capture_output=True,timeout=5).returncode
+        self.assertEqual(status(rule),0)
+        self.assertNotEqual(status({**rule,"expr":rule["expr"][:-1]}),0)
+        self.assertNotEqual(status({**rule,"chain":"other"}),0)
 
     def test_workflow_opt_in_and_reciprocal_guards(self):
         flag="inputs.egress_internet_only_candidate"

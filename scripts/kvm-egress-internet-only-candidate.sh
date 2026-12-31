@@ -64,7 +64,12 @@ target/debug/ironcelld >"$work/daemon.log" 2>&1 &
 daemon=$!
 for i in {1..100}; do if ctl status >/dev/null 2>&1; then break; fi; kill -0 "$daemon"; sleep .2; done
 ctl status | jq -e '.cells_total==0 and .containers_total==0 and .port_forwards_total==0' >/dev/null
-nft list chain inet ironcell forward | grep -F 'ct direction original ct original ip daddr' >/dev/null
+# Check structured nft output, not human-readable statement rendering.
+nft -j list chain inet ironcell forward | jq -e '
+  [.nftables[] | .rule? | select(.family=="inet" and .table=="ironcell" and .chain=="forward")
+    | .expr | select(any(.[]; .match?.left?.ct? == {"key":"direction"} and .match.right=="original")
+      and any(.[]; .match?.left?.ct? == {"key":"daddr","family":"ip","dir":"original"})
+      and any(.[]; has("drop")))] | length==1' >/dev/null
 ip netns exec client ip addr add 10.66.0.2/32 dev ic-peer
 alias_added=true
 ip route add 10.66.0.2/32 dev ic-host
@@ -81,7 +86,6 @@ add chain inet ic_egress_witness forward { type filter hook forward priority 1; 
 add rule inet ic_egress_witness forward iifname "irbr0" ip saddr 10.77.0.0/24 ct direction original udp dport 53 counter name dns_udp
 add rule inet ic_egress_witness forward iifname "irbr0" ip saddr 10.77.0.0/24 ct direction original tcp dport 53 counter name dns_tcp
 add rule inet ic_egress_witness forward iifname "irbr0" ip saddr 10.77.0.0/24 ct direction original tcp dport 443 counter name tls
-add rule inet ic_egress_witness forward iifname "irbr0" oifname "ic-host" ip saddr 10.77.0.0/24 ip daddr 10.66.0.2 ct direction reply ct status dnat tcp sport 8080 ct original proto-dst 23015 counter name private_reply
 NFT
 table_added=true
 count() {
@@ -117,6 +121,15 @@ stage='public forwarded DNS and TLS'
 (( $(count dns_udp) + $(count dns_tcp) > 0 ))
 (( $(count tls) > 0 ))
 stage='private published HTTP reply'
+# The host DNAT destination is the VM-side published port, not the
+# container port (Podman translates 23015 to 8080 inside the guest).
+cell_ip=$(ctl cell list | jq -er '
+  if length==1 and .[0].name=="iso-egress-nginx" and .[0].state=="running" then .[0].ip_address else error("invalid cell inventory") end')
+[[ "$cell_ip" =~ ^10\.77\.0\.([1-9][0-9]{0,2})$ ]]
+(( BASH_REMATCH[1] >= 2 && BASH_REMATCH[1] <= 254 ))
+ctl ports | jq -e 'length==1 and .[0].container_name=="egress-nginx" and .[0].cell_name=="iso-egress-nginx" and .[0].host_port==23015 and .[0].container_port==8080 and .[0].protocol=="tcp" and .[0].active' >/dev/null
+nft add rule inet ic_egress_witness forward iifname irbr0 oifname ic-host ip saddr "$cell_ip" ip daddr 10.66.0.2 ct direction reply ct status dnat tcp sport 23015 ct original proto-dst 23015 counter name private_reply
+test "$(count private_reply)" = 0
 ip netns exec client curl -q --noproxy '*' --interface 10.66.0.2 --retry 5 --retry-connrefused --connect-timeout 3 --max-time 10 --max-filesize 1048576 -fsS http://192.0.2.1:23015/ | grep -i 'Welcome to nginx' >/dev/null
 (( $(count private_reply) > 0 ))
 stage='teardown'

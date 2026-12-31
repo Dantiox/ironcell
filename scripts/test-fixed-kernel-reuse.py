@@ -178,6 +178,46 @@ class FixedReuse(unittest.TestCase):
         report["metrics"]["min_vs_broad"]["metrics"]["cpu_ns"]["median_effect_percent"]=0
         with self.assertRaises(ValueError):reuse.validate_report(report,ci,expected)
 
+    def test_min_only_exact_pairs_and_archive_exclusion(self):
+        self.assertEqual(reuse.MIN_ORDERS,(("stock","min"),("min","stock"))*3)
+        self.assertEqual(reuse.MIN_WARMUP,("stock","min"))
+        self.assertEqual(reuse.experiment_pins(True),{"min":reuse.PINNED["min"]})
+        blocks=[{"block":i+1,"order":list(order),"stock":self.sample("stock"),
+                 "min":self.sample("min",120000000)} for i,order in enumerate(reuse.MIN_ORDERS)]
+        metrics=reuse.summarize(blocks,True)
+        self.assertEqual(set(metrics),{"min_vs_stock"})
+        self.assertEqual(metrics["min_vs_stock"]["metrics"]["cpu_ns"]["classification"],"material_regression_observed")
+        ci=reuse.bench.expected_ci("a"*40,"42","1")
+        expected={"stock_rootfs":{"bytes":100,"sha256":"a"*64},"inventory":"synthetic"}
+        environment={"os_id":"ubuntu","os_version":"24.04","architecture":"x86_64","kernel_release":"6.8.0",
+                     "logical_cpu_count":4,"available_cpu_count":4,"memory_total_bytes":4<<30,
+                     "cpu_model":"synthetic CPU","virtualization":"workflow KVM device probe; bare-metal versus nested depth not measured"}
+        report={"schema":1,"kind":"ironcell_fixed_historical_kernel_min_pair","complete":True,"ci":ci,
+                "inputs":expected,"historical_artifacts":reuse.experiment_pins(True),"host_environment":environment,
+                "instrumented_rootfs":{"sha256":"b"*64,"bytes":100},"init_binary_sha256":"c"*64,
+                "conditions":reuse.MIN_CONDITIONS,"warmups":{mode:self.sample(mode) for mode in reuse.MIN_WARMUP},
+                "blocks":blocks,"metrics":metrics}
+        reuse.validate_report(report,ci,expected,True)
+        with self.assertRaises(ValueError):reuse.validate_report(report,ci,expected)
+        for key,bad in (("historical_artifacts",reuse.PINNED),("blocks",blocks[:5]),
+                        ("conditions",reuse.CONDITIONS),("warmups",dict(report["warmups"],broad=self.sample("broad")))):
+            with self.assertRaises(ValueError):reuse.validate_report(dict(report,**{key:bad}),ci,expected,True)
+        bad=[dict(blocks[0],min=self.sample("broad"))]+blocks[1:]
+        with self.assertRaises(ValueError):reuse.summarize(bad,True)
+        with tempfile.TemporaryDirectory() as work:
+            archives=Path(work)/"archives";archives.mkdir();(archives/"min.zip").write_bytes(b"fixture")
+            with patch.object(reuse,"ARCHIVES",archives),patch.object(reuse,"read_archive",return_value=b"fixture"),patch.object(reuse,"verify_archive",return_value=Path(work)/"verified") as verify:
+                self.assertEqual(set(reuse.local_archives(Path(work),True)),{"min"})
+                self.assertEqual(verify.call_args.args[1],"min")
+                (archives/"broad.zip").write_bytes(b"unexpected")
+                with self.assertRaises(ValueError):reuse.local_archives(Path(work),True)
+        workflow=(ROOT/".github/workflows/kvm.yml").read_text().split("  kernel-fixed-min-performance:",1)[1]
+        for marker in ("download-min","run-min ","verify-min ","guest-fixed-min-performance-attempt-","inputs.guest_kernel_pinned_reuse"):
+            self.assertIn(marker,workflow)
+        self.assertNotIn("build-hardened-guest-kernel.sh",workflow)
+        self.assertNotIn("needs: kernel-build",workflow)
+        self.assertEqual(workflow.count("GITHUB_TOKEN:"),1)
+
     def test_run_outer_phase_emits_fixed_category_only(self):
         argv=["kvm-fixed-kernel-reuse.py","run","--source-commit","a"*40,"--run-id","42",
               "--run-attempt","1","--report","/tmp/private-not-created.json"]
@@ -192,7 +232,7 @@ class FixedReuse(unittest.TestCase):
         self.assertEqual(subprocess.run([sys.executable,"-B",script,"download"],env=env,capture_output=True,timeout=5).returncode,1)
         self.assertEqual(subprocess.run([sys.executable,"-B",script,"download","--artifact-id","42"],env=env,capture_output=True,timeout=5).returncode,2)
         workflow=(ROOT/".github/workflows/kvm.yml").read_text()
-        block=workflow.split("  kernel-pinned-reuse-performance:",1)[1]
+        block=workflow.split("  kernel-pinned-reuse-performance:",1)[1].split("  # Independent min-only comparison",1)[0]
         self.assertIn("inputs.guest_kernel_pinned_reuse",block)
         self.assertIn("actions: read",block)
         self.assertIn("fetch-depth: 0",block)

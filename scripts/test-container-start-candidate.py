@@ -46,10 +46,11 @@ class Contract(unittest.TestCase):
         compile_only=("guest_kernel_compile_check",)
         reuse_only=("guest_kernel_pinned_reuse",)
         recheck_only=("guest_kernel_readonly_recheck",)
+        min_only=("guest_kernel_min_performance",)
         inputs=workflow.split("    inputs:",1)[1].split("permissions:",1)[0]
-        self.assertEqual(set(re.findall(r"^      ([a-z_]+):$",inputs,re.M)),set(names+kernel+compile_only+reuse_only+recheck_only))
-        self.assertEqual(len(re.findall(r"^        type: boolean$",inputs,re.M)),14)
-        self.assertEqual(len(re.findall(r"^        default: false$",inputs,re.M)),14)
+        self.assertEqual(set(re.findall(r"^      ([a-z_]+):$",inputs,re.M)),set(names+kernel+compile_only+reuse_only+recheck_only+min_only))
+        self.assertEqual(len(re.findall(r"^        type: boolean$",inputs,re.M)),15)
+        self.assertEqual(len(re.findall(r"^        default: false$",inputs,re.M)),15)
         # Execute only the workflow's small shell guard, not a workflow/job.
         gate=workflow.split("      - name: Require independent candidate dispatch",1)[1].split("      - name: Check hardware virtualization",1)[0]
         guard=textwrap.dedent(gate.split("        run: |",1)[1]).strip()
@@ -75,16 +76,18 @@ class Contract(unittest.TestCase):
             "kernel-paired-performance":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_performance }}",
             "kernel-compile-check":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_compile_check }}",
             "kernel-pinned-reuse-performance":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_pinned_reuse }}",
+            "kernel-fixed-min-performance":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_min_performance }}",
             "kernel-fixed-readonly-recheck":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_readonly_recheck }}",
         }
-        self.assertIn("integration:\n    if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck)) }}",workflow)
+        self.assertIn("integration:\n    if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance)) }}",workflow)
         for job,selector in expected.items():
             block=workflow.split(f"  {job}:\n",1)[1]
             first=block.split("        run: |",1)[0]
             self.assertIn(f"    if: {selector}",first)
             expression=re.search(r"OTHER_CANDIDATE: \$\{\{ \(([^)]+)\) && 'selected' \|\| '' \}\}",first).group(1)
             actual=expression.split(" || ")
-            excluded=names+(kernel+reuse_only+recheck_only if job=="kernel-compile-check" else kernel+compile_only+recheck_only if job=="kernel-pinned-reuse-performance" else kernel+compile_only+reuse_only if job=="kernel-fixed-readonly-recheck" else compile_only+reuse_only+recheck_only)
+            exclusive={"kernel-compile-check":compile_only,"kernel-pinned-reuse-performance":reuse_only,"kernel-fixed-readonly-recheck":recheck_only,"kernel-fixed-min-performance":min_only}
+            excluded=names+tuple(flag for flag in kernel+compile_only+reuse_only+recheck_only+min_only if flag not in exclusive.get(job,kernel))
             self.assertEqual(len(actual),len(excluded))
             self.assertEqual(set(actual),{"inputs."+name for name in excluded})
             before_checkout=block.split("      - uses:",1)[0]
@@ -105,7 +108,7 @@ class Contract(unittest.TestCase):
                               GITHUB_EVENT_NAME="workflow_dispatch",OTHER_CANDIDATE=other,
                               KERNEL_TRIAL="stock",KERNEL_FIXTURE="readonly")
                 return subprocess.run(["bash","-ec",guard],env=supplied,capture_output=True,timeout=5).returncode
-            lanes=(compile_only,) if job=="kernel-compile-check" else (reuse_only,) if job=="kernel-pinned-reuse-performance" else (recheck_only,) if job=="kernel-fixed-readonly-recheck" else (kernel[:1],kernel[1:],kernel)
+            lanes=(exclusive[job],) if job in exclusive else (kernel[:1],kernel[1:],kernel)
             for lane in lanes:
                 self.assertFalse(any("inputs."+flag in actual for flag in lane),lane)
                 self.assertEqual(kernel_guard(lane),0,(job,lane))

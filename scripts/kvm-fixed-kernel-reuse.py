@@ -55,9 +55,15 @@ ARTIFACT_LIMITS={"bzImage":128<<20,"KERNEL-BUILD.txt":16384,"KERNEL-CONFIG.txt":
 ORDERS=(("stock","broad","min"),("broad","min","stock"),("min","stock","broad"),
         ("stock","min","broad"),("min","broad","stock"),("broad","stock","min"))
 WARMUP=("stock","broad","min")
+MIN_ORDERS=(("stock","min"),("min","stock"))*3
+MIN_WARMUP=("stock","min")
 CONDITIONS=dict(paired.CONDITIONS,
     protocol="one warmup per kernel excluded; six blocks of all six stock/broad/min orders, one VMM at a time; fixed one-second rest; no host cache/sysctl/clock changes",
     scope="fixed historic artifact direct-boot microbenchmark; both held candidates, not general KVM acceptance, Podman, installed, overlay, capacity or SLO; hosted noise uncontrolled")
+
+MIN_CONDITIONS=dict(paired.CONDITIONS,
+    protocol="one warmup per kernel excluded; six alternating stock/min AB/BA pairs, one VMM at a time; fixed one-second rest; no host cache/sysctl/clock changes",
+    scope="fixed historic min-only direct-boot microbenchmark; held min candidate, not general KVM acceptance, Podman, installed, overlay, capacity or SLO; hosted noise uncontrolled")
 
 def require(ok,message):
     if not ok:raise ValueError(message)
@@ -152,11 +158,15 @@ def read_archive(path,pin):
     require(len(raw)==pin["zip_bytes"],"historical ZIP changed")
     return raw
 
-def local_archives(work):
+def experiment_pins(min_only):
+    return {"min":PINNED["min"]} if min_only else PINNED
+
+def local_archives(work,min_only=False):
+    pins=experiment_pins(min_only)
     require(ARCHIVES.is_dir() and not ARCHIVES.is_symlink() and
-            {p.name for p in ARCHIVES.iterdir()}=={"broad.zip","min.zip"},"fixed historical archive set unavailable")
+            {p.name for p in ARCHIVES.iterdir()}=={mode+".zip" for mode in pins},"fixed historical archive set unavailable")
     return {mode:verify_archive(read_archive(ARCHIVES/(mode+".zip"),pin),mode,work)
-            for mode,pin in PINNED.items()}
+            for mode,pin in pins.items()}
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,*args,**kwargs):return None
@@ -202,7 +212,7 @@ def download_zip(pin,token):
     require(len(raw)==pin["zip_bytes"] and sha(raw)==pin["zip_sha256"],"historical ZIP digest mismatch")
     return raw
 
-def download():
+def download(min_only=False):
     require(hosted(),"requires exclusive hosted manual fixed reuse")
     # Keep the read token only in this process; historical verifiers/git
     # children and later benchmark steps do not inherit it.
@@ -214,28 +224,31 @@ def download():
     require(ARCHIVES.parent.is_dir() and not ARCHIVES.parent.is_symlink(),"invalid fixed archive parent")
     with tempfile.TemporaryDirectory(prefix="ironcell-fixed-reuse-",dir=ARCHIVES.parent) as temp:
         work=Path(temp);output=work/"archives";output.mkdir(mode=0o700)
-        for mode,pin in PINNED.items():
+        for mode,pin in experiment_pins(min_only).items():
             raw=download_zip(pin,token)
             verify_archive(raw,mode,work)
             path=output/(mode+".zip")
             fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
             with os.fdopen(fd,"wb") as stream:stream.write(raw)
         output.rename(ARCHIVES)
-    print("Verified both exact historical kernel ZIPs and source-specific configs; no kernel build")
+    print("Verified exact historical min kernel ZIP and source-specific config; no kernel build" if min_only else "Verified both exact historical kernel ZIPs and source-specific configs; no kernel build")
 
 def validate_trial(sample,mode):
     if mode=="stock":paired.validate_sample(sample,"stock")
     else:paired.validate_sample(sample,"hardened",PINNED[mode]["kernel_release"])
 
-def summarize(blocks):
-    require(type(blocks) is list and len(blocks)==len(ORDERS),"incomplete fixed triple repetitions")
+def summarize(blocks,min_only=False):
+    orders=MIN_ORDERS if min_only else ORDERS
+    modes=MIN_WARMUP if min_only else WARMUP
+    require(type(blocks) is list and len(blocks)==len(orders),"incomplete fixed triple repetitions")
     for i,block in enumerate(blocks):
-        require(type(block) is dict and set(block)=={"block","order","stock","broad","min"}
-                and type(block["block"]) is int and block["block"]==i+1 and block["order"]==list(ORDERS[i]),
+        require(type(block) is dict and set(block)=={"block","order",*modes}
+                and type(block["block"]) is int and block["block"]==i+1 and block["order"]==list(orders[i]),
                 "fixed triple order mismatch")
-        for mode in WARMUP:validate_trial(block[mode],mode)
+        for mode in modes:validate_trial(block[mode],mode)
     result={}
-    for name,a,b in (("broad_vs_stock","stock","broad"),("min_vs_stock","stock","min"),("min_vs_broad","broad","min")):
+    comparisons=(("min_vs_stock","stock","min"),) if min_only else (("broad_vs_stock","stock","broad"),("min_vs_stock","stock","min"),("min_vs_broad","broad","min"))
+    for name,a,b in comparisons:
         values=paired.summarize_metrics([(block[a],block[b]) for block in blocks])
         for item in values.values():
             item["reference_median"]=item.pop("stock_median")
@@ -246,14 +259,17 @@ def summarize(blocks):
         result[name]={"reference_mode":a,"trial_mode":b,"metrics":values}
     return result
 
-def validate_report(report,ci,expected):
+def validate_report(report,ci,expected,min_only=False):
+    modes=MIN_WARMUP if min_only else WARMUP
+    kind="ironcell_fixed_historical_kernel_min_pair" if min_only else "ironcell_fixed_historical_kernel_triple"
+    conditions=MIN_CONDITIONS if min_only else CONDITIONS
     require(type(report) is dict and set(report)=={"schema","kind","complete","ci","inputs","historical_artifacts","host_environment",
                 "instrumented_rootfs","init_binary_sha256","conditions","warmups","blocks","metrics"}
             and type(report["schema"]) is int and report["schema"]==1
-            and report["kind"]=="ironcell_fixed_historical_kernel_triple" and report["complete"] is True
+            and report["kind"]==kind and report["complete"] is True
             and bench.exact_equal(report["ci"],ci) and bench.exact_equal(report["inputs"],expected)
-            and bench.exact_equal(report["historical_artifacts"],PINNED)
-            and bench.exact_equal(report["conditions"],CONDITIONS),"fixed triple report scope mismatch")
+            and bench.exact_equal(report["historical_artifacts"],experiment_pins(min_only))
+            and bench.exact_equal(report["conditions"],conditions),"fixed triple report scope mismatch")
     bench.validate_environment(report["host_environment"])
     root=report["instrumented_rootfs"]
     require(type(root) is dict and set(root)=={"sha256","bytes"} and re.fullmatch(r"[0-9a-f]{64}",root["sha256"])
@@ -261,14 +277,17 @@ def validate_report(report,ci,expected):
             and root["sha256"]!=expected["stock_rootfs"]["sha256"]
             and re.fullmatch(r"[0-9a-f]{64}",report["init_binary_sha256"]),"instrumented rootfs evidence mismatch")
     warm=report["warmups"]
-    require(type(warm) is dict and set(warm)==set(WARMUP),"warmup scope mismatch")
-    for mode in WARMUP:validate_trial(warm[mode],mode)
-    require(bench.exact_equal(report["metrics"],summarize(report["blocks"])),"fixed triple metrics mismatch")
-    for mode in WARMUP:
+    require(type(warm) is dict and set(warm)==set(modes),"warmup scope mismatch")
+    for mode in modes:validate_trial(warm[mode],mode)
+    require(bench.exact_equal(report["metrics"],summarize(report["blocks"],min_only)),"fixed triple metrics mismatch")
+    for mode in modes:
         require(all(block[mode]["linux_release"]==warm[mode]["linux_release"] for block in report["blocks"]),
                 "same fixed kernel observed another release")
 
-def run(ci,expected,output):
+def run(ci,expected,output,min_only=False):
+    modes=MIN_WARMUP if min_only else WARMUP
+    orders=MIN_ORDERS if min_only else ORDERS
+    conditions=MIN_CONDITIONS if min_only else CONDITIONS
     require(hosted() and os.geteuid()==0 and Path("/dev/kvm").is_char_device()
             and not Path("/var/lib/ironcell").exists(),"requires disposable hosted manual KVM")
     affinity=sorted(os.sched_getaffinity(0))[:2];require(len(affinity)==2,"requires two available logical CPUs")
@@ -278,7 +297,7 @@ def run(ci,expected,output):
     try:
         with paired.diagnostic_phase("archive-verification"):
             kernels=work/"kernels";kernels.mkdir()
-            images=local_archives(kernels)
+            images=local_archives(kernels,min_only)
         image,identity,init_sha=paired.prepare(ROOT/"dist/guest/rootfs.ext4",work)
         def trial(mode,block):
             try:
@@ -292,9 +311,9 @@ def run(ci,expected,output):
             except paired.PhaseFailure as error:raise error.attach(mode,block)
             time.sleep(1)
             return result
-        warmups={mode:trial(mode,0) for mode in WARMUP}
+        warmups={mode:trial(mode,0) for mode in modes}
         blocks=[]
-        for i,order in enumerate(ORDERS):
+        for i,order in enumerate(orders):
             block={"block":i+1,"order":list(order)}
             for mode in order:block[mode]=trial(mode,i+1)
             blocks.append(block)
@@ -305,41 +324,43 @@ def run(ci,expected,output):
         if not preserved:shutil.rmtree(work)
     paired.require_running()
     with paired.diagnostic_phase("report-verify"):
-        report={"schema":1,"kind":"ironcell_fixed_historical_kernel_triple","complete":True,"ci":ci,
-                "inputs":expected,"historical_artifacts":PINNED,"host_environment":bench.host_environment(),
+        report={"schema":1,"kind":"ironcell_fixed_historical_kernel_min_pair" if min_only else "ironcell_fixed_historical_kernel_triple","complete":True,"ci":ci,
+                "inputs":expected,"historical_artifacts":experiment_pins(min_only),"host_environment":bench.host_environment(),
                 "instrumented_rootfs":{"sha256":identity[0],"bytes":identity[1]},"init_binary_sha256":init_sha,
-                "conditions":CONDITIONS,"warmups":warmups,"blocks":blocks,"metrics":summarize(blocks)}
-        validate_report(report,ci,expected)
+                "conditions":conditions,"warmups":warmups,"blocks":blocks,"metrics":summarize(blocks,min_only)}
+        validate_report(report,ci,expected,min_only)
     with paired.diagnostic_phase("report-write"):bench.write_report(output,report)
-    print("Completed six balanced stock/broad/min direct-boot blocks; no installed or workload SLO claim")
+    print("Completed six alternating stock/min direct-boot pairs; no installed or workload SLO claim" if min_only else "Completed six balanced stock/broad/min direct-boot blocks; no installed or workload SLO claim")
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
     sub=parser.add_subparsers(dest="command",required=True)
     sub.add_parser("download")
-    for command in ("run","verify"):
+    sub.add_parser("download-min")
+    for command in ("run","verify","run-min","verify-min"):
         args=sub.add_parser(command,allow_abbrev=False)
         args.add_argument("--source-commit",required=True);args.add_argument("--run-id",required=True)
         args.add_argument("--run-attempt",required=True);args.add_argument("--report",required=True,type=Path)
     args=parser.parse_args()
     try:
         validate_pins()
-        if args.command=="download":download()
+        min_only=args.command.endswith("-min")
+        if args.command in ("download","download-min"):download(min_only)
         else:
-            if args.command=="run":
+            if args.command in ("run","run-min"):
                 require(hosted(),"requires hosted manual fixed reuse")
                 signal.signal(signal.SIGTERM,paired.cancel);signal.signal(signal.SIGINT,paired.cancel)
             with paired.diagnostic_phase("root-source"):
                 current_source(args.source_commit)
                 ci=bench.expected_ci(args.source_commit,args.run_id,args.run_attempt)
             expected=paired.stock_inputs(args.source_commit)
-            if args.command=="run":run(ci,expected,args.report)
+            if args.command in ("run","run-min"):run(ci,expected,args.report,min_only)
             else:
                 with paired.diagnostic_phase("archive-verification"):
                     with tempfile.TemporaryDirectory(prefix="ironcell-fixed-reuse-verify-") as work:
-                        local_archives(Path(work))
-                with paired.diagnostic_phase("report-verify"):validate_report(bench.load_report(args.report),ci,expected)
-                print("Verified exact fixed historical ZIPs, source-specific config and triple report")
+                        local_archives(Path(work),min_only)
+                with paired.diagnostic_phase("report-verify"):validate_report(bench.load_report(args.report),ci,expected,min_only)
+                print("Verified exact fixed historical min ZIP, source-specific config and paired report" if min_only else "Verified exact fixed historical ZIPs, source-specific config and triple report")
     except paired.CompileFailed as error:
         print(f"fixed historical benchmark: phase=instrument-compile cause={error.category}",file=sys.stderr)
         return 1

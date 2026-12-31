@@ -494,7 +494,8 @@ jobs:
           fi
       - name: Summarize opted-in typed container start acceptance
         if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.container_start_candidate && steps.container_start_fixture.outcome == 'success' }}
-        run: echo 'Dedicated explicit typed container stop/start acceptance: same verified running cell, durable intent and managed port withdrawal/publication, actual HTTP, independently stable remap proof; ordinary historical identity and generic restart are not claimed.' >>"$GITHUB_STEP_SUMMARY"
+        run: |
+          echo 'Dedicated explicit typed container stop/start acceptance: same verified running cell, durable intent and managed port withdrawal/publication, actual HTTP, independently stable remap proof; ordinary historical identity and generic restart are not claimed.' >>"$GITHUB_STEP_SUMMARY"
       - name: Report opted-in typed start failure without raw logs
         if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.container_start_candidate && steps.container_start_fixture.outcome != 'success' }}
         run: echo 'Dedicated typed container start acceptance did not complete; no runtime claim.' >>"$GITHUB_STEP_SUMMARY"

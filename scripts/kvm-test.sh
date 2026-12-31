@@ -896,14 +896,14 @@ if [[ "$stateful_candidate" == uptime-kuma ]]; then
   # exceptions, app logs, response data or generated credentials escape.
   if ! (
     ulimit -c 0
-    timeout 900 ip netns exec client env -i \
+    python3 -B scripts/kvm-candidate-output.py kuma -- timeout 900 ip netns exec client env -i \
       PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME="$candidate_home" TMPDIR="$candidate_home" \
       LANG=C.UTF-8 LC_ALL=C.UTF-8 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted \
       GITHUB_EVENT_NAME=workflow_dispatch IRONCELL_KVM_STATEFUL_ACCEPTANCE=uptime-kuma \
       IRONCELL_KVM_CANDIDATE_BROWSER="$IRONCELL_KVM_CANDIDATE_BROWSER" \
       PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
       "$IRONCELL_KVM_CANDIDATE_PYTHON" -B scripts/kvm-uptime-kuma-candidate.py
-  ) 2>/dev/null | grep -Ex 'Uptime Kuma dedicated KVM acceptance completed|HOLD: Uptime Kuma acceptance failed at (preflight|checked initial deployment|private first-admin setup and monitor|stopped snapshot and nonroot disk ownership|fresh-context login and stop/start persistence|same-cell snapshot restore|delete/recreate owner pin and volume persistence|disposable teardown)'; then
+  ) 2>/dev/null; then
     echo "HOLD: dedicated Uptime Kuma fixture failed (raw diagnostics withheld)" >&2
     exit 1
   fi
@@ -924,11 +924,11 @@ if [[ "$public_candidate" == http-echo ]]; then
   grep -qx 'trust_unix_socket = false' /etc/ironcell/config.toml
   if ! (
     ulimit -c 0
-    timeout 600 ip netns exec client env -i \
+    python3 -B scripts/kvm-candidate-output.py public-catalog -- timeout 600 ip netns exec client env -i \
       PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 LC_ALL=C.UTF-8 \
       GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted GITHUB_EVENT_NAME=workflow_dispatch \
       IRONCELL_KVM_PUBLIC_ACCEPTANCE=http-echo /usr/bin/python3 -B scripts/kvm-public-catalog-candidate.py
-  ) 2>/dev/null | grep -Ex 'Public catalog dedicated KVM acceptance completed|Public catalog KVM acceptance failed at (preflight|authenticated resolution, immutable inspection and checked install|real HTTP and inventory|disposable teardown)'; then
+  ) 2>/dev/null; then
     echo "Dedicated public catalog fixture failed (raw diagnostics withheld)" >&2
     exit 1
   fi
@@ -947,11 +947,11 @@ if [[ "$provider_candidate" == nginx-dual ]]; then
   grep -qx 'trust_unix_socket = false' /etc/ironcell/config.toml
   if ! (
     ulimit -c 0
-    timeout 900 ip netns exec client env -i \
+    python3 -B scripts/kvm-candidate-output.py provider-catalog -- timeout 900 ip netns exec client env -i \
       PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 LC_ALL=C.UTF-8 \
       GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted GITHUB_EVENT_NAME=workflow_dispatch \
       IRONCELL_KVM_PROVIDER_ACCEPTANCE=nginx-dual /usr/bin/python3 -B scripts/kvm-provider-catalog-candidate.py
-  ) 2>/dev/null | grep -Ex 'Provider catalog dual KVM acceptance completed|Provider catalog dual KVM acceptance failed at (preflight|dual immutable metadata and replay rejection|Quay checked install and HTTP|GHCR checked install and HTTP|disposable teardown)'; then
+  ) 2>/dev/null; then
     echo "Dedicated provider catalog fixture failed (raw diagnostics withheld)" >&2
     exit 1
   fi

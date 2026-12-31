@@ -121,10 +121,8 @@ class MatrixEvidence(unittest.TestCase):
         fixture=script[start:end]
         cleanup=script[script.index("cleanup() {"):script.index("ctl() {")]
         workflow=(ROOT/".github/workflows/kvm.yml").read_text()
-        patterns=[line.split("grep -Ex '",1)[1].split("'; then",1)[0]
-                  for line in workflow.splitlines()
-                  if "Readonly profile KVM acceptance failed at (" in line]
-        self.assertEqual(len(patterns),3)
+        self.assertEqual(workflow.count("scripts/kvm-candidate-output.py readonly --"),3)
+        gate=ROOT/"scripts/kvm-candidate-output.py"
         cases={"http":"initial HTTP response","observer":"initial authenticated observer response contract",
                "evidence":"live kernel boot identity evidence"}
         for fail,stage in cases.items():
@@ -137,11 +135,11 @@ class MatrixEvidence(unittest.TestCase):
             self.assertNotEqual(proc.returncode,0)
             expected="Readonly profile KVM acceptance failed at "+stage+"\n"
             self.assertEqual(proc.stdout,expected)
-            for pattern in patterns:
-                matched=subprocess.run(["grep","-Ex",pattern],
-                                       input=expected+"not a fixed diagnostic\n",capture_output=True,text=True)
-                self.assertEqual(matched.returncode,0)
-                self.assertEqual(matched.stdout,expected)
+            checked=subprocess.run(["python3","-B",str(gate),"readonly","--","python3","-c","import sys; sys.stdout.write(sys.argv[1]); sys.exit(1)",expected+"not a fixed diagnostic\n"],capture_output=True,text=True)
+            self.assertNotEqual(checked.returncode,0)
+            self.assertIn(expected,checked.stdout)
+            self.assertNotIn("not a fixed diagnostic",checked.stdout)
+
 
     def test_exact_four_lanes_two_samples_no_performance_claim(self):
         result=self.verify()

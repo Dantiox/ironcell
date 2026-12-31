@@ -52,16 +52,16 @@ class Receipt(unittest.TestCase):
     def test_actual_shell_stages_and_cleanup(self):
         script=(ROOT/"scripts/kvm-readonly-candidate.sh").read_text()
         workflow=(ROOT/".github/workflows/kvm.yml").read_text()
-        patterns=[line.split("grep -Ex '",1)[1].split("'; then",1)[0]
-                  for line in workflow.splitlines() if "Readonly profile KVM acceptance failed at (" in line]
-        self.assertEqual(len(patterns),3)
-        # Every known category is allowed verbatim; nothing else, including
-        # arbitrary mount paths/suffixes, may escape any workflow filter.
-        fixed=b"".join(("Readonly fixture observer rejected at "+category+"\n").encode() for category in sorted(r.CATEGORIES))
-        injected=b"Readonly fixture observer rejected at mount_unexpected_writable /private\nReadonly fixture observer rejected at mount_unknown\n"
-        for pattern in patterns:
-            accepted=subprocess.run(["grep","-Ex",pattern],input=fixed+injected,capture_output=True)
-            self.assertEqual(accepted.stdout,fixed)
+        self.assertEqual(workflow.count("scripts/kvm-candidate-output.py readonly --"),3)
+        gate=ROOT/"scripts/kvm-candidate-output.py"
+        injected="Readonly fixture observer rejected at mount_unexpected_writable /private\nReadonly fixture observer rejected at mount_unknown\n"
+        for category in sorted(r.CATEGORIES):
+            fixed="Readonly fixture observer rejected at "+category+"\n"
+            accepted=subprocess.run([sys.executable,"-B",str(gate),"readonly","--",sys.executable,"-c","import sys; sys.stdout.write(sys.argv[1]); sys.exit(1)",fixed+injected],capture_output=True,text=True)
+            self.assertNotEqual(accepted.returncode,0)
+            self.assertIn(fixed,accepted.stdout)
+            self.assertNotIn("/private",accepted.stdout)
+            self.assertNotIn("mount_unknown",accepted.stdout)
         cleanup=script[script.index("cleanup() {"):script.index("ctl() {")]
         observer=script[script.index("guest_observe() {"):script.index("http_probe() {")]
         mock=r'''
@@ -113,8 +113,10 @@ curl() {
                     self.assertEqual(p.stdout.decode(),expected)
                     self.assertNotIn(token,p.stdout.decode()+p.stderr.decode())
                     self.assertEqual(list(wd.glob("receipt.*")),[])
-                    for pattern in patterns:
-                        filtered=subprocess.run(["grep","-Ex",pattern],input=p.stdout+b"SECRET\n",capture_output=True)
-                        self.assertEqual(filtered.stdout,p.stdout)
+                    filtered=subprocess.run([sys.executable,"-B",str(gate),"readonly","--",sys.executable,"-c","import sys; sys.stdout.write(sys.argv[1]);sys.exit(1)",expected+"SECRET\n"],capture_output=True,text=True)
+                    self.assertNotEqual(filtered.returncode,0)
+                    self.assertNotIn("SECRET",filtered.stdout)
+                    if expected: self.assertTrue(filtered.stdout.startswith(expected))
+
 
 if __name__=="__main__":unittest.main()

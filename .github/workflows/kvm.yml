@@ -200,6 +200,7 @@ jobs:
           # Keep the actual daemon/firewall smoke test in a disposable netns.
           sudo apt-get update -qq
           sudo apt-get install -y nftables iproute2 openssl e2fsprogs
+          python3 -B scripts/test-kvm-candidate-output.py
           python3 -B scripts/test-kvm-guest-only-candidate.py
           python3 -B scripts/test-kvm-interrupted-launch.py
           python3 -B scripts/test-kvm-egress-internet-only.py
@@ -365,12 +366,13 @@ jobs:
         id: readonly_fixture
         if: github.event_name == 'workflow_dispatch' && inputs.readonly_nginx_candidate
         run: |
+          set -o pipefail
           if ! (
             ulimit -c 0
-            sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            python3 -B scripts/kvm-candidate-output.py readonly -- sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
               GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" IRONCELL_KVM_READONLY_ACCEPTANCE=nginx-readonly \
               timeout 900 bash scripts/kvm-readonly-candidate.sh
-          ) 2>/dev/null | grep -Ex 'Readonly profile dedicated KVM acceptance completed \(no write probe\)|Readonly fixture observer rejected at (inspect_first|process_stat_before|process_uid|process_mountinfo|mount_contract|tmpfs_contract|generated_file_identity|masked_device_identity|process_stability|inspect_second|identity_stability|timeout|mountinfo_malformed|mount_target_ambiguous|mount_access_ambiguous|mount_root_writable|mount_tmpfs_flags|mount_proc_sys|mount_cgroup|mount_unexpected_writable|mount_unexpected_writable_kernel|mount_root_missing|mount_tmp_missing|mount_proc_sys_missing|mount_cgroup_missing|mount_standard_device_contract)|Readonly profile KVM acceptance failed at (preflight|checked fresh typed deployment|initial HTTP response|(initial|restart) (unauthenticated observer denial|authenticated observer transport|authenticated observer HTTP status|authenticated observer response contract)|live kernel boot identity evidence|real cell restart and repeated observation|readonly cleanup and sticky schema|schema five named volume coexistence)'; then
+          ) 2>/dev/null; then
             echo "Dedicated readonly profile fixture failed (raw diagnostics withheld)" >&2
             exit 1
           fi
@@ -412,10 +414,11 @@ jobs:
         id: remap_fixture
         if: github.event_name == 'workflow_dispatch' && inputs.remap_candidate
         run: |
+          set -o pipefail
           if ! (
             ulimit -c 0
-            sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" IRONCELL_KVM_REMAP_ACCEPTANCE=fixture-v1 timeout 900 bash scripts/kvm-remap-candidate.sh
-          ) 2>/dev/null | grep -Ex 'Remap fixture completed \(workload root only\)|Remap KVM fixture failed at (preflight|exact checked deployment|actual HTTP and kernel namespace observation|real cell restart and repeated observation|cleanup)'; then
+            python3 -B scripts/kvm-candidate-output.py remap -- sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" IRONCELL_KVM_REMAP_ACCEPTANCE=fixture-v1 timeout 900 bash scripts/kvm-remap-candidate.sh
+          ) 2>/dev/null; then
             echo "Dedicated remap fixture failed (raw diagnostics withheld)" >&2
             exit 1
           fi
@@ -451,10 +454,11 @@ jobs:
         id: whoami_fixture
         if: github.event_name == 'workflow_dispatch' && inputs.whoami_readonly_candidate
         run: |
+          set -o pipefail
           if ! (
             ulimit -c 0
-            sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" IRONCELL_KVM_WHOAMI_READONLY_ACCEPTANCE=whoami-readonly timeout 900 bash scripts/kvm-whoami-readonly-candidate.sh
-          ) 2>/dev/null | grep -Ex 'Whoami readonly dedicated KVM acceptance completed \(no write probe\)|Whoami readonly KVM acceptance failed at (preflight|checked fresh typed deployment|actual HTTP and kernel mount observation|real cell restart and repeated observation|schema six mixed profile and named volume coexistence|readonly cleanup and sticky schema)'; then
+            python3 -B scripts/kvm-candidate-output.py whoami -- sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" IRONCELL_KVM_WHOAMI_READONLY_ACCEPTANCE=whoami-readonly timeout 900 bash scripts/kvm-whoami-readonly-candidate.sh
+          ) 2>/dev/null; then
             echo "Dedicated Whoami readonly fixture failed (raw diagnostics withheld)" >&2
             exit 1
           fi
@@ -490,10 +494,11 @@ jobs:
         id: production_remap_fixture
         if: github.event_name == 'workflow_dispatch' && inputs.production_remap_candidate
         run: |
+          set -o pipefail
           if ! (
             ulimit -c 0
-            sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" IRONCELL_BUILD_COMMIT="$GITHUB_SHA" IRONCELL_KVM_PRODUCTION_REMAP_ACCEPTANCE=production-v1 timeout 900 bash scripts/kvm-production-remap-candidate.sh
-          ) 2>/dev/null | grep -Ex 'Production remap KVM acceptance completed \(workload root only\)|Production remap KVM acceptance failed at (preflight|missing or wrong production bundle denial|exact checked deployment|actual HTTP and kernel namespace observation|real cell restart and repeated observation|ordinary guest remains independent|cleanup)'; then
+            python3 -B scripts/kvm-candidate-output.py production-remap -- sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" IRONCELL_BUILD_COMMIT="$GITHUB_SHA" IRONCELL_KVM_PRODUCTION_REMAP_ACCEPTANCE=production-v1 timeout 900 bash scripts/kvm-production-remap-candidate.sh
+          ) 2>/dev/null; then
             echo "Dedicated production remap acceptance failed (raw diagnostics withheld)" >&2
             exit 1
           fi
@@ -529,10 +534,11 @@ jobs:
         id: cyberchef_fixture
         if: github.event_name == 'workflow_dispatch' && inputs.cyberchef_readonly_candidate
         run: |
+          set -o pipefail
           if ! (
             ulimit -c 0
-            sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" IRONCELL_KVM_CYBERCHEF_READONLY_ACCEPTANCE=cyberchef-readonly timeout 900 bash scripts/kvm-cyberchef-readonly-candidate.sh
-          ) 2>/dev/null | grep -Ex 'CyberChef readonly dedicated KVM acceptance completed \(no write probe\)|CyberChef readonly KVM acceptance failed at (preflight|checked fresh typed deployment|actual HTTP and kernel mount observation|real cell restart and repeated observation|schema eight mixed profile and named volume coexistence|readonly cleanup and sticky schema)'; then
+            python3 -B scripts/kvm-candidate-output.py cyberchef -- sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" IRONCELL_KVM_CYBERCHEF_READONLY_ACCEPTANCE=cyberchef-readonly timeout 900 bash scripts/kvm-cyberchef-readonly-candidate.sh
+          ) 2>/dev/null; then
             echo "Dedicated CyberChef readonly fixture failed (raw diagnostics withheld)" >&2
             exit 1
           fi
@@ -558,10 +564,11 @@ jobs:
         id: container_start_fixture
         if: github.event_name == 'workflow_dispatch' && inputs.container_start_candidate
         run: |
+          set -o pipefail
           if ! (
             ulimit -c 0
-            sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" IRONCELL_BUILD_COMMIT="$GITHUB_SHA" IRONCELL_KVM_CONTAINER_START_ACCEPTANCE=typed-start-v1 timeout 1200 bash scripts/kvm-container-start-candidate.sh
-          ) 2>/dev/null | grep -Ex 'Typed container start KVM acceptance completed|Typed container start KVM acceptance failed at (preflight|generic denial|standard profiles|remap profile|cleanup)'; then
+            python3 -B scripts/kvm-candidate-output.py typed-start -- sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" IRONCELL_BUILD_COMMIT="$GITHUB_SHA" IRONCELL_KVM_CONTAINER_START_ACCEPTANCE=typed-start-v1 timeout 1200 bash scripts/kvm-container-start-candidate.sh
+          ) 2>/dev/null; then
             echo "Dedicated typed start acceptance failed (raw diagnostics withheld)" >&2
             exit 1
           fi
@@ -611,10 +618,11 @@ jobs:
         id: egress_fixture
         if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.egress_internet_only_candidate && steps.kvm.outcome == 'success' && steps.timing_evidence.outcome == 'success' }}
         run: |
+          set -o pipefail
           if ! (
             ulimit -c 0
-            sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" IRONCELL_BUILD_COMMIT="$GITHUB_SHA" IRONCELL_KVM_EGRESS_ACCEPTANCE=internet-only-v1 timeout 900 bash scripts/kvm-egress-internet-only-candidate.sh
-          ) 2>/dev/null | grep -Ex 'InternetOnly dedicated KVM acceptance completed|InternetOnly KVM acceptance failed at (preflight|restrictive restart|fresh immutable deploy|public forwarded DNS and TLS|private published HTTP reply|teardown)'; then
+            python3 -B scripts/kvm-candidate-output.py internet-only -- sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" IRONCELL_BUILD_COMMIT="$GITHUB_SHA" IRONCELL_KVM_EGRESS_ACCEPTANCE=internet-only-v1 timeout 900 bash scripts/kvm-egress-internet-only-candidate.sh
+          ) 2>/dev/null; then
             echo "Dedicated InternetOnly fixture failed (raw diagnostics withheld)" >&2
             exit 1
           fi
@@ -628,10 +636,11 @@ jobs:
         id: interrupted_launch_fixture
         if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.interrupted_launch_candidate && steps.kvm.outcome == 'success' && steps.timing_evidence.outcome == 'success' }}
         run: |
+          set -o pipefail
           if ! (
             ulimit -c 0
-            sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" IRONCELL_BUILD_COMMIT="$GITHUB_SHA" IRONCELL_KVM_INTERRUPTED_LAUNCH_ACCEPTANCE=fixture-v1 timeout --foreground --kill-after=60 1200 python3 -B scripts/kvm-interrupted-launch.py
-          ) 2>/dev/null | grep -Ex 'Interrupted launch dedicated KVM acceptance completed|Interrupted launch KVM acceptance failed at (preflight|retained target and sibling|exact interrupted launch window|normal recovery and denials|frozen restart and denials|disposable teardown|unexpected new launch)'; then
+            python3 -B scripts/kvm-candidate-output.py interrupted-launch -- sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" IRONCELL_BUILD_COMMIT="$GITHUB_SHA" IRONCELL_KVM_INTERRUPTED_LAUNCH_ACCEPTANCE=fixture-v1 timeout --foreground --kill-after=60 1200 python3 -B scripts/kvm-interrupted-launch.py
+          ) 2>/dev/null; then
             echo "Dedicated interrupted launch fixture failed (raw diagnostics withheld)" >&2
             exit 1
           fi
@@ -646,10 +655,11 @@ jobs:
         id: guest_only_fixture
         if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.guest_only_candidate && steps.kvm.outcome == 'success' && steps.timing_evidence.outcome == 'success' }}
         run: |
+          set -o pipefail
           if ! (
             ulimit -c 0
-            sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" IRONCELL_BUILD_COMMIT="$GITHUB_SHA" IRONCELL_KVM_GUEST_ONLY_ACCEPTANCE=guest-only-v1 timeout --foreground --kill-after=90 1200 bash scripts/kvm-guest-only-candidate.sh
-          ) 2>/dev/null | grep -Ex 'Guest-only dedicated KVM acceptance completed|Guest-only KVM acceptance failed at (preflight|private checked deployment|routed peer denial before public|unrelated same tuple public HTTP|daemon restart|private cell stop snapshot restore start|retained owner and promotion denial|teardown)'; then
+            python3 -B scripts/kvm-candidate-output.py guest-only -- sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" IRONCELL_BUILD_COMMIT="$GITHUB_SHA" IRONCELL_KVM_GUEST_ONLY_ACCEPTANCE=guest-only-v1 timeout --foreground --kill-after=90 1200 bash scripts/kvm-guest-only-candidate.sh
+          ) 2>/dev/null; then
             echo "Dedicated guest-only fixture failed (raw diagnostics withheld)" >&2
             exit 1
           fi
@@ -906,22 +916,20 @@ jobs:
           if [[ "$KERNEL_TRIAL" = hardened ]]; then cd "$RUNNER_TEMP/ironcell-kernel-trial"; fi
           ulimit -c 0
           if [[ "$KERNEL_FIXTURE" = readonly ]]; then
-            if ! sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            if ! python3 -B scripts/kvm-candidate-output.py readonly -- sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
               GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" GITHUB_SHA="$GITHUB_SHA" GITHUB_RUN_ID="$GITHUB_RUN_ID" \
               GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" RUNNER_TEMP="$RUNNER_TEMP" \
               IRONCELL_KVM_KERNEL_TRIAL="$KERNEL_TRIAL" IRONCELL_KVM_READONLY_ACCEPTANCE=nginx-readonly \
-              timeout 900 bash scripts/kvm-readonly-candidate.sh 2>/dev/null |
-              grep -Ex 'Readonly profile dedicated KVM acceptance completed \(no write probe\)|Readonly fixture observer rejected at (inspect_first|process_stat_before|process_uid|process_mountinfo|mount_contract|tmpfs_contract|generated_file_identity|masked_device_identity|process_stability|inspect_second|identity_stability|timeout|mountinfo_malformed|mount_target_ambiguous|mount_access_ambiguous|mount_root_writable|mount_tmpfs_flags|mount_proc_sys|mount_cgroup|mount_unexpected_writable|mount_unexpected_writable_kernel|mount_root_missing|mount_tmp_missing|mount_proc_sys_missing|mount_cgroup_missing|mount_standard_device_contract)|Readonly profile KVM acceptance failed at (preflight|checked fresh typed deployment|initial HTTP response|(initial|restart) (unauthenticated observer denial|authenticated observer transport|authenticated observer HTTP status|authenticated observer response contract)|live kernel boot identity evidence|real cell restart and repeated observation|readonly cleanup and sticky schema|schema five named volume coexistence)'; then
+              timeout 900 bash scripts/kvm-readonly-candidate.sh 2>/dev/null; then
               echo "Dedicated kernel readonly trial failed (raw diagnostics withheld)" >&2; exit 1
             fi
           else
-            if ! sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            if ! python3 -B scripts/kvm-candidate-output.py production-remap -- sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
               GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" GITHUB_SHA="$GITHUB_SHA" GITHUB_RUN_ID="$GITHUB_RUN_ID" \
               GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" RUNNER_TEMP="$RUNNER_TEMP" \
               IRONCELL_BUILD_COMMIT="$GITHUB_SHA" IRONCELL_KVM_KERNEL_TRIAL="$KERNEL_TRIAL" \
               IRONCELL_KVM_PRODUCTION_REMAP_ACCEPTANCE=production-v1 \
-              timeout 900 bash scripts/kvm-production-remap-candidate.sh 2>/dev/null |
-              grep -Ex 'Production remap KVM acceptance completed \(workload root only\)|Production remap KVM acceptance failed at (preflight|missing or wrong production bundle denial|exact checked deployment|actual HTTP and kernel namespace observation|real cell restart and repeated observation|ordinary guest remains independent|cleanup)'; then
+              timeout 900 bash scripts/kvm-production-remap-candidate.sh 2>/dev/null; then
               echo "Dedicated kernel remap trial failed (raw diagnostics withheld)" >&2; exit 1
             fi
           fi
@@ -1247,12 +1255,11 @@ jobs:
           set -euo pipefail
           if [[ "$KERNEL_TRIAL" = hardened ]]; then cd "$RUNNER_TEMP/ironcell-kernel-trial"; fi
           ulimit -c 0
-          if ! sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+          if ! python3 -B scripts/kvm-candidate-output.py readonly -- sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
             GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" GITHUB_SHA="$GITHUB_SHA" GITHUB_RUN_ID="$GITHUB_RUN_ID" \
             GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" RUNNER_TEMP="$RUNNER_TEMP" \
             IRONCELL_KVM_KERNEL_TRIAL="$KERNEL_TRIAL" IRONCELL_KVM_READONLY_ACCEPTANCE=nginx-readonly \
-            timeout 900 bash scripts/kvm-readonly-candidate.sh 2>/dev/null |
-            grep -Ex 'Readonly profile dedicated KVM acceptance completed \(no write probe\)|Readonly fixture observer rejected at (inspect_first|process_stat_before|process_uid|process_mountinfo|mount_contract|tmpfs_contract|generated_file_identity|masked_device_identity|process_stability|inspect_second|identity_stability|timeout|mountinfo_malformed|mount_target_ambiguous|mount_access_ambiguous|mount_root_writable|mount_tmpfs_flags|mount_proc_sys|mount_cgroup|mount_unexpected_writable|mount_unexpected_writable_kernel|mount_root_missing|mount_tmp_missing|mount_proc_sys_missing|mount_cgroup_missing|mount_standard_device_contract)|Readonly profile KVM acceptance failed at (preflight|checked fresh typed deployment|initial HTTP response|(initial|restart) (unauthenticated observer denial|authenticated observer transport|authenticated observer HTTP status|authenticated observer response contract)|live kernel boot identity evidence|real cell restart and repeated observation|readonly cleanup and sticky schema|schema five named volume coexistence)'; then
+            timeout 900 bash scripts/kvm-readonly-candidate.sh 2>/dev/null; then
             echo "Dedicated kernel readonly trial failed (raw diagnostics withheld)" >&2; exit 1
           fi
           IRONCELL_KVM_KERNEL_TRIAL="$KERNEL_TRIAL" python3 -B scripts/kvm-kernel-live-evidence.py verify \

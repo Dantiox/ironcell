@@ -198,7 +198,7 @@ class Contract(unittest.TestCase):
                    text.index("      - name: Summarize opted-in candidate acceptance")]
         for marker in ("steps.kvm.outcome == 'success' && steps.timing_evidence.outcome == 'success'",
                        "--production-variant standard","--production-variant workload_root_remap_v1",
-                       "cargo build --locked --release","2>/dev/null | grep -Ex",
+                       "cargo build --locked --release","python3 -B scripts/kvm-candidate-output.py typed-start --",
                        "steps.container_start_fixture.outcome != 'success'"):
             self.assertIn(marker,block)
         self.assertNotIn("observer --target-dir",block)

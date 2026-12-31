@@ -88,6 +88,6 @@ class Fixture(unittest.TestCase):
         self.assertTrue(all(flag in line for line in workflow.splitlines() if "always() && !(" in line))
         step=workflow.split("      - name: Run dedicated interrupted launch recovery fence",1)[1].split("      - name:",1)[0]
         self.assertIn("steps.kvm.outcome == 'success' && steps.timing_evidence.outcome == 'success'",step)
-        self.assertIn("2>/dev/null | grep -Ex",step)
+        self.assertIn("python3 -B scripts/kvm-candidate-output.py interrupted-launch --",step)
         self.assertIn("timeout --foreground --kill-after=60 1200",step)
 if __name__=="__main__": unittest.main()

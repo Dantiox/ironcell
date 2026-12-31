@@ -69,7 +69,7 @@ class Fixture(unittest.TestCase):
         self.assertTrue(all(flag in line for line in WORKFLOW.splitlines() if "always() && !(" in line))
         step=WORKFLOW.split("      - name: Run dedicated guest-only publication acceptance",1)[1].split("      - name:",1)[0]
         self.assertIn("steps.kvm.outcome == 'success' && steps.timing_evidence.outcome == 'success'",step)
-        self.assertIn("2>/dev/null | grep -Ex",step)
+        self.assertIn("python3 -B scripts/kvm-candidate-output.py guest-only --",step)
         self.assertIn("timeout --foreground --kill-after=90 1200",step)
         subprocess.run(["bash","-n",str(SCRIPT)],check=True)
 

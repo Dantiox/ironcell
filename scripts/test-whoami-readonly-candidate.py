@@ -112,7 +112,7 @@ class CandidateContract(unittest.TestCase):
         fixture = text[start:text.index("      - name: Summarize opted-in candidate acceptance", start)]
         self.assertIn("steps.kvm.outcome == 'success' && steps.timing_evidence.outcome == 'success'", fixture)
         self.assertIn("kvm-whoami-readonly-observer", fixture)
-        self.assertIn("2>/dev/null | grep -Ex", fixture)
+        self.assertIn("python3 -B scripts/kvm-candidate-output.py whoami --", fixture)
         self.assertIn("steps.whoami_fixture.outcome != 'success'", fixture)
         verifier = (ROOT / "scripts/verify-guest-assets.py").read_text()
         for marker in MARKERS:

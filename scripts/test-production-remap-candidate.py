@@ -66,7 +66,7 @@ class ProductionRemapContract(unittest.TestCase):
         block = workflow[start:end]
         for marker in ('steps.kvm.outcome == \'success\' && steps.timing_evidence.outcome == \'success\'',
             "--release -p ironcell-guestd --features guest-remap-v1",
-            "--production-variant workload_root_remap_v1 --expected-source", "2>/dev/null | grep -Ex",
+            "--production-variant workload_root_remap_v1 --expected-source", "python3 -B scripts/kvm-candidate-output.py production-remap --",
             "steps.production_remap_fixture.outcome != 'success'"):
             self.assertIn(marker, block)
         self.assertNotIn("kvm-remap-observer", block)

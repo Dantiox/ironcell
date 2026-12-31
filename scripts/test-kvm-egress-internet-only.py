@@ -63,7 +63,7 @@ class Fixture(unittest.TestCase):
         line=next(line for line in YAML.splitlines() if 'if:' in line and 'steps.kvm.outcome' in line and flag in line)
         self.assertIn("steps.kvm.outcome == 'success'",line)
         self.assertIn("steps.timing_evidence.outcome == 'success'",line)
-        self.assertIn('2>/dev/null | grep -Ex \'InternetOnly dedicated KVM acceptance completed',YAML)
+        self.assertIn("python3 -B scripts/kvm-candidate-output.py internet-only --",YAML)
 
     def test_bash_syntax(self):
         for script in (SCRIPT,ROOT/"scripts/kvm-test.sh"):

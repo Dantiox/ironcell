@@ -135,7 +135,7 @@ class CyberChefCandidate(unittest.TestCase):
         end=workflow.index("      - name: Summarize opted-in candidate acceptance",start)
         block=workflow[start:end]
         for marker in ("steps.kvm.outcome == 'success' && steps.timing_evidence.outcome == 'success'",
-                       "kvm-cyberchef-readonly-observer", "2>/dev/null | grep -Ex",
+                       "kvm-cyberchef-readonly-observer", "python3 -B scripts/kvm-candidate-output.py cyberchef --",
                        "steps.cyberchef_fixture.outcome != 'success'"):
             self.assertIn(marker,block)
         self.assertEqual(sum("always()" in line and "inputs.cyberchef_readonly_candidate" in line for line in workflow.splitlines()),2)

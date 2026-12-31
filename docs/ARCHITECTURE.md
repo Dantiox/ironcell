@@ -43,18 +43,19 @@ Each container receives a transparent `risk_score` and decision explanation:
 - `sensitive`: `+50`
 - `host_network`: `+45`
 - `devices`: `+45`
-- sensitive volume mounts (`:/etc`, `:/var`, `:/run`): `+40`
+- managed persistent volume claims: `+40`
 - stateful/database/secret image heuristic (`postgres`, `mariadb`, `mysql`, `redis`, `vault`, `db`): `+30`
 - low port (`< 1024`): `+15`
 - published port: `+10`
 
 Decision order:
-1. Admission policy precedes placement: unsupported requests fail, and required isolation cannot be overridden by shared or named placement. Named targets must be compatible isolated cells. A sensitive workload is always isolated.
-2. Within admitted requests, explicit placement is honored.
-3. If `risk_score >= placement.isolate_risk_threshold` (default `40`) → dedicated `iso-<name>` microVM.
-4. If `memory_mib >= placement.isolate_memory_threshold_mib` (default `512`) → dedicated `iso-<name>` microVM.
-5. If `stack` is set → grouped into `stack-<stack>` microVM.
-6. Otherwise → packed into an existing `shared-N` microVM with free RAM and container slots (or creates `shared-(N+1)`).
+1. Admission policy precedes placement: unsupported requests fail. Required isolation cannot be overridden by shared or named placement. A sensitive workload is always isolated.
+2. Direct Auto always selects a dedicated `iso-<name>`, including requests that supply stack metadata.
+3. Only a checked stack plan/apply can use Auto with explicit stack affinity to group into `stack-<stack>`. A request must have an explicit nonzero numeric UID:GID, no added capabilities, environment values, volume claims or sensitivity, and remain below the configured risk and memory limits.
+4. Explicit Shared or a named shared/stack target must satisfy the same eligibility and existing-cell checks. Explicitly isolated requests remain dedicated. Named placement cannot be used to bypass required isolation or capability exceptions.
+5. The remaining admitted workloads stay isolated; lowering the risk or memory heuristic does not turn a direct Auto request into a shared workload.
+
+New guest runs also verify the locally selected immutable image configuration. An image-declared VOLUME must match an explicit owner-scoped claim exactly; implicit anonymous image mounts are disabled. This is new-run admission and runtime corroboration, not retroactive attestation of existing containers or proof that application code is trustworthy.
 
 ## QEMU-Free Enforcement
 

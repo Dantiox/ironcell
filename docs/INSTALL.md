@@ -97,7 +97,7 @@ run0 ironcell-setup
 1. **Preflight-проверка:** наличие `/dev/kvm`, `cloud-hypervisor`, гостевого ядра `vmlinux`, `rootfs.ext4`, `hypervisor-fw` и **отсутствие `qemu-system-x86_64`**.
 2. **Имя ноды (`node_name`).**
 3. **Удалённый HTTPS API:** явное включение слушателя (по умолчанию выключен) и нестандартный порт (по умолчанию **`9443`**).
-4. **Параметры авто-размещения:** RAM для общей microVM (`shared_memory_mib`, дефолт `1024`) и максимум контейнеров на одну общую ячейку (`shared_max_containers`, дефолт `6`).
+4. **Параметры явного общего размещения и проверенных стеков:** RAM для общей microVM (`shared_memory_mib`, дефолт `1024`) и максимум контейнеров на одну общую ячейку (`shared_max_containers`, дефолт `6`).
 5. **Авто-проброс портов `nftables`:** вкл/выкл (`auto_port_forward`).
 6. Запись `/etc/ironcell/config.toml` с правами `0600` и запуск `ironcelld.service`.
 
@@ -122,15 +122,17 @@ run0 ironcellctl stack /usr/share/doc/ironcell/stack.example.toml --plan
 # После проверки заменить DIGEST точным значением из плана
 run0 ironcellctl stack /usr/share/doc/ironcell/stack.example.toml --apply-plan DIGEST
 
-# Или одиночный контейнер с автоопределением размещения:
+# Одиночный контейнер: Auto выделяет отдельную изолированную микроВМ.
 run0 ironcellctl container deploy \
   --name web \
-  --image docker.io/library/nginx:alpine \
-  --cap-add CHOWN,SETUID,SETGID,FOWNER \
-  --port 8080:80/tcp
+  --image docker.io/nginx/nginx-unprivileged@sha256:eacb615ec4fa54e6b5d0781606f43b015fcee40016a309be63f22b41464d0ec8 \
+  --user 101:101 \
+  --port 8080:8080/tcp
 ```
 
 ---
+
+Общее размещение требует явного выбора и допустимого профиля нагрузки. Группировка по `stack` выполняется только через проверенный план стека; прямой Auto не объединяет контейнеры. Для общего размещения нужны числовые UID:GID, оба ненулевые, без дополнительных capabilities, переменных окружения, томов и признака чувствительности, в пределах лимитов риска и памяти. Новые нагрузки с объявленными в образе VOLUME требуют точных явных управляемых заявок на эти пути внутри изолированной микроВМ. Тома не создаются скрыто.
 
 ## 6. Подключение с хоста к проброшенному API (`:9443`)
 

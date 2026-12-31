@@ -9,11 +9,10 @@
 - **Base OS:** `ghcr.io/secureblue/iot-main-hardened:latest` (Fedora IoT + `secureblue` hardening preserved: SELinux enforcing, `hardened_malloc`, hardened sysctls).
 - **Cloud Hypervisor only:** CI rejects QEMU system emulators, qemu-kvm, qemu-img and the libvirt QEMU driver. The base may include ancillary qemu-tools.
 - **VMM:** Static `cloud-hypervisor` `v55.0` (SHA-256 verified) + `ch-remote` + `rust-hypervisor-firmware` `0.5.0` + `CLOUDHV.fd` (`ch-97eeb7b09`).
-- **Auto-placed Podman microVMs:** Deploy one container or a reviewed TOML stack (`ironcellctl stack <file> --plan`, then `--apply-plan DIGEST`) with `placement = "auto"`:
-  - Low-risk containers are packed into a shared microVM (`shared-1`, rolling over to `shared-2` when capacity is reached).
-  - Containers declaring the same `stack` are grouped into a dedicated `stack-<name>` microVM.
-  - Sensitive/high-memory/high-risk database workloads are automatically isolated into their own `iso-<name>` microVM.
-  - Privileged mode, host networking and devices remain rejected. Dedicated isolated workloads can request bounded guest-local named volumes; no host mounts or cross-cell storage. See [named volume scope](docs/VOLUMES.md). The first named volume persists state schema v2; managed OS staging/rollback is blocked until signed target schema compatibility can be established.
+- **Isolated-by-default Podman microVMs:** Direct deployments with `placement = "auto"` receive a dedicated `iso-<name>` microVM, even when stack metadata is supplied.
+  - A reviewed TOML stack (`ironcellctl stack <file> --plan`, then `--apply-plan DIGEST`) can intentionally group eligible workloads into `stack-<name>`: explicit nonzero numeric UID:GID, no added capabilities, environment values, volume claims or sensitivity, and within risk/resource limits.
+  - Explicit shared placement or a named shared/stack cell is also constrained by those eligibility and existing-cell rules; capability exceptions require dedicated isolation.
+  - Privileged mode, host networking and devices remain rejected. Dedicated isolated workloads can request bounded guest-local named volumes; no host mounts or cross-cell storage. Every image-declared volume must match an explicit managed claim for new deployments. See [named volume scope](docs/VOLUMES.md). The first named volume persists a schema v2-or-later downgrade fence; managed OS staging/rollback is blocked until signed target schema compatibility can be established.
   - Every successfully published port is automatically mapped via `nftables` DNAT (`table inet ironcell`).
 - **API-first management:**
   - Local Unix socket: `unix:///run/ironcell/api.sock` (`0660`).

@@ -1484,14 +1484,28 @@ mod tests {
     #[tokio::test]
     async fn guest_only_snapshot_cannot_cross_scope_or_owner_boundary(){
         let f=Fixture::new();f.write_initial();let state=app_state(&f);
-        let before=stopped_identity(&state,"alpha").await.unwrap();
+        let owner="private---owner";
+        let canonical=ironcell_core::placement::isolated_cell_name(owner);
+        let other_owner="private-owner";
+        assert_eq!(canonical,ironcell_core::placement::isolated_cell_name(other_owner));
+        fs::rename(f.cfg.state_dir.join("vms/alpha"),f.cfg.state_dir.join("vms").join(&canonical)).unwrap();
+        {
+            let mut store=state.store.write().await;
+            let mut cell=store.cells.remove("alpha").unwrap();
+            cell.name=canonical.clone();
+            cell.socket_path=crate::vmm::cell_socket_path(&f.cfg,&canonical).display().to_string();
+            store.cells.insert(canonical.clone(),cell);
+            let token=store.guest_tokens.remove("alpha").unwrap();
+            store.guest_tokens.insert(canonical.clone(),token);
+        }
+        let before=stopped_identity(&state,&canonical).await.unwrap();
         create_snapshot(&f.cfg,&before,"before-private").unwrap();
         {
             let mut store=state.store.write().await;
             store.schema_version=super::super::GUEST_ONLY_STATE_SCHEMA_VERSION;
-            store.guest_only_owners.insert("alpha".into(),"private-owner".into());
+            store.guest_only_owners.insert(canonical.clone(),owner.into());
         }
-        let pinned=stopped_identity(&state,"alpha").await.unwrap();
+        let pinned=stopped_identity(&state,&canonical).await.unwrap();
         assert_ne!(before.config_sha256,pinned.config_sha256);
         let mut uncertain=false;
         assert!(restore_snapshot(&f.cfg,&pinned,"before-private",&mut uncertain).is_err());
@@ -1499,8 +1513,8 @@ mod tests {
         create_snapshot(&f.cfg,&pinned,"private").unwrap();
         assert!(restore_snapshot(&f.cfg,&pinned,"private",&mut uncertain).is_ok());
         assert!(!uncertain);
-        state.store.write().await.guest_only_owners.insert("alpha".into(),"another-owner".into());
-        let other=stopped_identity(&state,"alpha").await.unwrap();
+        state.store.write().await.guest_only_owners.insert(canonical.clone(),other_owner.into());
+        let other=stopped_identity(&state,&canonical).await.unwrap();
         assert_ne!(other.config_sha256,pinned.config_sha256);
         assert!(restore_snapshot(&f.cfg,&other,"private",&mut uncertain).is_err());
         assert!(!uncertain);

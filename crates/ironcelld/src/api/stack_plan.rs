@@ -862,9 +862,7 @@ fn classify_checked(
             "unfinished deployment reserves this name; explicit reconciliation required",
         ));
     }
-    if req.publication_scope.is_none() && store.guest_only_owners.values().any(|owner|owner==&req.name){
-        return Err(conflict("guest-only cell retained by its owner; public promotion is unsupported"));
-    }
+    super::check_guest_only_selection(store,&req.name,req.publication_scope,None).map_err(|(_,reason)|conflict(reason))?;
     let mut ports = BTreeSet::new();
     for p in &req.ports {
         if !ports.insert((p.host_port, &p.protocol))
@@ -958,6 +956,7 @@ fn classify_checked(
     validate_cell_name(&decision.cell_name)
         .map_err(|_| conflict("invalid selected cell identifier"))?;
     ironcell_core::validate::validate_selected_placement(req,&cfg.placement,decision.cell_kind).map_err(|e|conflict(e.to_string()))?;
+    super::check_guest_only_selection(store,&req.name,req.publication_scope,Some(&decision.cell_name)).map_err(|(_,reason)|conflict(reason))?;
     entry.proposed_cell = Some(decision.cell_name.clone());
     entry.creates_cell = Some(decision.create_new_cell);
     if let Some(profile)=req.runtime_profile.filter(|_|!decision.create_new_cell || !fresh_cell_paths(cfg,&decision.cell_name)) {

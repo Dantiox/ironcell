@@ -19,6 +19,10 @@ HTTPS, source CIDR restrictions or a private user session. Guest-to-
 host/cross-cell and InternetOnly policy are unchanged. This is not a
 claim that external packet paths are independently accepted yet.
 
+The owner ledger key must equal the exact canonical isolated placement
+helper (including long-name hashing and repeated-hyphen handling), and
+match the embedded cell name. Noncanonical retained records or stale
+legacy public intents by that owner/target fail before allocation.
 The durable schema v9 and exact cell-owner ledger are committed before
 the guest POST with a scope-bound pending reservation; an interrupted
 or failed deployment retains that owner. It remains through container

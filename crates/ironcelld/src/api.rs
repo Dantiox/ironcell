@@ -359,15 +359,37 @@ fn read_state(path: &std::path::Path) -> anyhow::Result<PersistedState> {
     Ok(state)
 }
 
-fn check_guest_only_owner(store:&PersistedState,cell:&CellInfo,name:&str,scope:Option<ironcell_core::PublicationScope>)->Result<(),(StatusCode,String)>{
-    if let Some(owner)=store.guest_only_owners.get(&cell.name){
-        if owner!=name || scope.is_none(){
-            return Err((StatusCode::CONFLICT,"guest-only cell retained by its owner; public promotion is unsupported".into()));
+fn check_guest_only_selection(store:&PersistedState,name:&str,scope:Option<ironcell_core::PublicationScope>,selected:Option<&str>)->Result<(),(StatusCode,String)>{
+    let canonical=scope.map(|_|ironcell_core::placement::isolated_cell_name(name));
+    let conflict=||(StatusCode::CONFLICT,"guest-only cell retained by its canonical owner; public promotion or alternate cell is unsupported".into());
+    // Global owner lookup is required even if placement would select a new
+    // cell. Refuse a noncanonical retained record before any VM allocation.
+    if store.guest_only_owners.iter().any(|(key,owner)|owner==name &&
+        (canonical.as_deref()!=Some(key.as_str()) || selected.is_some_and(|s|s!=key)
+            || store.cells.get(key).is_none_or(|cell|cell.name!=*key))){
+        return Err(conflict());
+    }
+    // A legacy orphaned DNAT intent can exist without a selected cell.
+    // Refuse the exact workload or canonical target before VM creation.
+    if canonical.as_deref().is_some_and(|key|store.port_forwards.iter()
+        .chain(store.pending_deployments.values().flat_map(|p|&p.port_intents))
+        .any(|rule|rule.container_name==name || rule.cell_name==key)){
+        return Err((StatusCode::CONFLICT,"guest-only publication requires exclusive cell without any host DNAT intent".into()));
+    }
+    if let Some(selected)=selected{
+        if canonical.as_deref().is_some_and(|key|key!=selected)
+            || store.guest_only_owners.get(selected).is_some_and(|owner|owner!=name || scope.is_none())
+            || ((scope.is_some() || store.guest_only_owners.contains_key(selected))
+                && store.cells.get(selected).is_some_and(|cell|cell.name!=selected)){
+            return Err(conflict());
         }
     }
-    if scope.is_some() && (cell.kind!=ironcell_core::CellKind::Isolated || !cell.guest_variant.is_standard()
-        || store.port_forwards.iter().any(|r|r.cell_name==cell.name || r.container_name==name)
-        || store.pending_deployments.values().flat_map(|p|&p.port_intents).any(|r|r.cell_name==cell.name || r.container_name==name)){
+    Ok(())
+}
+
+fn check_guest_only_owner(store:&PersistedState,cell:&CellInfo,name:&str,scope:Option<ironcell_core::PublicationScope>)->Result<(),(StatusCode,String)>{
+    check_guest_only_selection(store,name,scope,Some(&cell.name))?;
+    if scope.is_some() && (cell.kind!=ironcell_core::CellKind::Isolated || !cell.guest_variant.is_standard()){
         return Err((StatusCode::CONFLICT,"guest-only publication requires exclusive cell without any host DNAT intent".into()));
     }
     Ok(())
@@ -380,7 +402,9 @@ fn validate_guest_only(state:&PersistedState)->anyhow::Result<()>{
     let mut owners=BTreeSet::new();
     for (cell_name,owner) in &state.guest_only_owners{
         let cell=state.cells.get(cell_name).ok_or_else(||anyhow::anyhow!("guest-only cell missing"))?;
-        anyhow::ensure!(owners.insert(owner) && validate_container_name(owner).is_ok() && cell.kind==ironcell_core::CellKind::Isolated
+        anyhow::ensure!(owners.insert(owner) && validate_container_name(owner).is_ok()
+            && cell_name==&ironcell_core::placement::isolated_cell_name(owner) && &cell.name==cell_name
+            && cell.kind==ironcell_core::CellKind::Isolated
             && cell.guest_variant.is_standard() && cell.volume_owner.as_ref().is_none_or(|v|v==owner)
             && state.containers.get(owner).is_none_or(|i|&i.cell_name==cell_name)
             && state.pending_deployments.get(owner).is_none_or(|p|&p.cell_name==cell_name)
@@ -1280,9 +1304,7 @@ async fn deploy_checked(
         if store.pending_deployments.contains_key(&body.name) {
             return Err((StatusCode::CONFLICT, "workload has an unfinished deployment; explicitly reconcile before retrying".into()));
         }
-        if body.publication_scope.is_none() && store.guest_only_owners.values().any(|owner|owner==&body.name){
-            return Err((StatusCode::CONFLICT,"guest-only cell retained by its owner; public promotion is unsupported".into()));
-        }
+        check_guest_only_selection(&store,&body.name,body.publication_scope,None)?;
         let mut ports = BTreeSet::new();
         for p in &body.ports {
             if !ports.insert((p.host_port, &p.protocol)) ||
@@ -1351,6 +1373,7 @@ async fn deploy_checked(
 
     {
         let store = state.store.read().await;
+        check_guest_only_selection(&store,&body.name,body.publication_scope,Some(&decision.cell_name))?;
         if let Some(cell) = store.cells.get(&decision.cell_name) {
             workload_admission::check_volume_owner(cell, &body.name)?;
             check_guest_only_owner(&store,cell,&body.name,body.publication_scope)?;

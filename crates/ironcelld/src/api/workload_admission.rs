@@ -1670,6 +1670,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn guest_only_noncanonical_or_orphaned_intent_refused_before_any_create(){
+        let _fixture_epoch=super::super::persistence_tests::CHECKED_PLAN_FIXTURE.lock().await;
+        let dir=TestDir::new();
+        let (mut state,mock,task)=fixture(&dir).await;
+        Arc::make_mut(&mut state.cfg).runtime.run_dir=dir.0.join("run");
+        // Exercise the real slug helper rather than naïve "iso-" concatenation:
+        // repeated hyphens and the long-name hashed suffix both matter here.
+        let owner=format!("{}--{}","a".repeat(22),"b".repeat(24));
+        let canonical=ironcell_core::placement::isolated_cell_name(&owner);
+        assert_ne!(canonical,format!("iso-{owner}"));
+        let wrong="retained-alternate";
+        {
+            let mut store=state.store.write().await;
+            let mut cell=store.cells.remove("test-cell").unwrap();
+            let token=store.guest_tokens.remove("test-cell").unwrap();
+            cell.kind=CellKind::Isolated;cell.name=wrong.into();
+            store.cells.insert(wrong.into(),cell);
+            store.guest_tokens.insert(wrong.into(),token);
+            store.schema_version=9;
+            store.guest_only_owners.insert(wrong.into(),owner.clone());
+        }
+        let path=dir.0.join("owner.json");
+        // Persist malformed raw JSON only in the disposable test fixture;
+        // the normal writer must already refuse it.
+        {
+            let invalid=state.store.read().await;
+            assert!(super::super::write_state(&path,&invalid).is_err());
+            super::super::write_private_file(&path,&serde_json::to_vec(&*invalid).unwrap()).unwrap();
+        }
+        assert!(super::super::read_state(&path).unwrap_err().to_string().contains("invalid guest-only owner"));
+        let app=build_router(state.clone(),true);
+        let req=serde_json::json!({"name":owner,"image":"alpine","placement":"isolated","user":"101:101",
+            "publication_scope":"guest_only","ports":[{"host_port":18080,"container_port":8080}]});
+        async fn assert_no_effect(state:&AppState,mock:&MockGuest,app:Router,req:&serde_json::Value,canonical:&str){
+            let before=serde_json::to_vec(&*state.store.read().await).unwrap();
+            let response=request(app.clone(),"POST","/v1/containers",&req.to_string()).await;
+            assert_eq!(response.status(),StatusCode::CONFLICT);
+            let plan=request(app.clone(),"POST","/v1/containers/plan",&serde_json::json!({"containers":[req]}).to_string()).await;
+            assert_eq!(plan.status(),StatusCode::OK);
+            let plan:serde_json::Value=serde_json::from_slice(&to_bytes(plan.into_body(),8192).await.unwrap()).unwrap();
+            assert_eq!(plan["entries"][0]["action"],"conflict");
+            let apply=serde_json::json!({"containers":[req],"plan_digest":plan["plan_digest"]});
+            assert_eq!(request(app,"POST","/v1/containers/apply",&apply.to_string()).await.status(),StatusCode::CONFLICT);
+            assert_eq!(serde_json::to_vec(&*state.store.read().await).unwrap(),before);
+            assert!(!state.cfg.runtime.run_dir.exists());
+            assert!(!state.cfg.state_dir.join("vms").join(canonical).exists());
+            assert!(!state.persistence_failed.load(Ordering::Acquire));
+            assert_eq!(mock.runs.load(Ordering::SeqCst),0);
+        }
+        assert_no_effect(&state,&mock,app.clone(),&req,&canonical).await;
+        // Correct key but mismatched embedded cell.name is independently
+        // invalid. Canonicalizing the key alone must not repair or boot it.
+        {
+            let mut store=state.store.write().await;
+            let cell=store.cells.remove(wrong).unwrap();
+            store.cells.insert(canonical.clone(),cell);
+            store.guest_only_owners.remove(wrong);
+            store.guest_only_owners.insert(canonical.clone(),owner.clone());
+        }
+        super::super::write_private_file(&path,&serde_json::to_vec(&*state.store.read().await).unwrap()).unwrap();
+        assert!(super::super::read_state(&path).unwrap_err().to_string().contains("invalid guest-only owner"));
+        assert_no_effect(&state,&mock,app.clone(),&req,&canonical).await;
+        // A truly canonical retained owner with the long-name helper is
+        // accepted by persistence, independent of any deployment.
+        {
+            let mut store=state.store.write().await;
+            store.cells.get_mut(&canonical).unwrap().name=canonical.clone();
+        }
+        super::super::write_state(&path,&*state.store.read().await).unwrap();
+        assert_eq!(super::super::read_state(&path).unwrap().guest_only_owners[&canonical],owner);
+        // Legacy orphan public rule for the same requested owner, with no
+        // selected canonical cell or ledger, is separately refused early.
+        {
+            let mut store=state.store.write().await;
+            store.cells.remove(&canonical);
+            store.guest_only_owners.clear();
+            store.port_forwards.push(PortForwardRule{host_port:19090,container_port:80,protocol:"tcp".into(),
+                cell_name:wrong.into(),target_ip:"10.77.0.50".into(),container_name:owner.clone(),active:false});
+        }
+        assert_no_effect(&state,&mock,app.clone(),&req,&canonical).await;
+        // Pending public intent bound to exact owner is also rejected even
+        // when held under another pending key due to malformed legacy state.
+        {
+            let mut store=state.store.write().await;
+            let rule=store.port_forwards.pop().unwrap();
+            store.pending_deployments.insert("foreign".into(),PendingDeployment{publication_scope:None,
+                cell_name:wrong.into(),vmm_identity:None,port_intents:vec![rule],named_volumes:false,runtime_profile:None});
+        }
+        assert_no_effect(&state,&mock,app,&req,&canonical).await;
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn guest_only_scope_is_durable_before_post_and_cannot_promote(){
         let _fixture_epoch=super::super::persistence_tests::CHECKED_PLAN_FIXTURE.lock().await;
         let dir=TestDir::new();

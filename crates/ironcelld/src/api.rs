@@ -417,7 +417,9 @@ fn validate_remap_reservations(state:&PersistedState)->anyhow::Result<()> {
                 "unsupported active remap reservation; operator reconciliation required");
             continue;
         }
-        anyhow::ensure!(cell.name==format!("iso-{owner}") && records.len()+pending.len()<=1
+        // Placement canonicalizes long/repeated-delimiter names; bind by the
+        // actual durable owner and selected cell rather than reimplementing its slug algorithm.
+        anyhow::ensure!(records.len()+pending.len()<=1
             && cell.container_count==records.len()
             && cell.reserved_memory_mib==records.iter().map(|item|item.memory_mib).sum::<u64>()
             && records.iter().all(|item|state.port_forwards.iter().filter(|rule|rule.container_name==item.name).all(|rule|rule.cell_name==cell.name))

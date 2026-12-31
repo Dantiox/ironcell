@@ -118,16 +118,31 @@ pub(super) async fn select(requested:&str,claims:&[VolumeMount])->Result<Selecte
     let manifest=check_metadata(&metadata,&selected,requested,claims)?;
     Ok(SelectedImage{id:selected,manifest})
 }
+// Disposable seed only: the preparation VM has no uplink. The only TLS
+// route is a fixed private CONNECT proxy configured by its hosted harness.
+// Never inherit ambient proxy configuration or change ordinary image pulls.
+#[cfg(feature="kvm-app-prefetch")]
+const SEED_PROXY:&str="http://192.0.2.1:3128";
+#[cfg(feature="kvm-app-prefetch")]
+pub(super) const AMBIENT_PROXY_KEYS:[&str;8]=["HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","NO_PROXY",
+    "http_proxy","https_proxy","all_proxy","no_proxy"];
+#[cfg(feature="kvm-app-prefetch")]
+fn seed_pull_command(requested:&str,authfile:&str,registries_file:&str)->Command {
+    let mut pull=Command::new("/usr/bin/podman");
+    pull.args(["--remote=false","pull","--policy=missing","--quiet","--tls-verify=true","--retry=0",
+        "--authfile",authfile,"--",requested])
+        .env("CONTAINERS_REGISTRIES_CONF",registries_file)
+        .env_remove("CONTAINERS_REGISTRIES_CONF_OVERRIDE");
+    for key in AMBIENT_PROXY_KEYS {pull.env_remove(key);}
+    pull.env("HTTPS_PROXY",SEED_PROXY);
+    pull
+}
 // Disposable seed only: exact image selection, fixed anonymous registry
 // settings, and *equality* of declared volumes (never create a mount).
 #[cfg(feature="kvm-app-prefetch")]
 pub(super) async fn prefetch_exact(requested:&str,config:&str,claims:&[VolumeMount],
     authfile:&str,registries_file:&str)->Result<()> {
-    let mut pull=Command::new("/usr/bin/podman");
-    pull.args(["--remote=false","pull","--policy=missing","--quiet","--tls-verify=true",
-        "--authfile",authfile,"--",requested])
-        .env("CONTAINERS_REGISTRIES_CONF",registries_file)
-        .env_remove("CONTAINERS_REGISTRIES_CONF_OVERRIDE");
+    let pull=seed_pull_command(requested,authfile,registries_file);
     let selected=pull_id(&bounded_command(pull,PULL_TIMEOUT,256).await?)?;
     let mut inspect=Command::new("/usr/bin/podman");
     inspect.args(["--remote=false","image","inspect","--format",IMAGE_FORMAT,&selected]);
@@ -199,6 +214,20 @@ mod tests{
         assert!(selected.verify_exact(&image,&digest('b')).is_err());
         assert!(selected.verify_exact(&format!("ghcr.io/traefik/whoami@{}",digest('c')),&digest('a')).is_err());
         assert!(selected.verify_exact("ghcr.io/traefik/whoami:v1",&digest('a')).is_err());
+    }
+    #[cfg(feature="kvm-app-prefetch")]
+    #[test] fn seed_proxy_is_fixed_tls_verified_and_never_ambient() {
+        let c=seed_pull_command("docker.io/library/demo@sha256:fixed","/fixed/auth","/fixed/registries");
+        let args=c.as_std().get_args().map(|arg|arg.to_str().unwrap()).collect::<Vec<_>>();
+        assert_eq!(args,["--remote=false","pull","--policy=missing","--quiet","--tls-verify=true","--retry=0",
+            "--authfile","/fixed/auth","--","docker.io/library/demo@sha256:fixed"]);
+        let env=c.as_std().get_envs().map(|(key,value)|(key.to_str().unwrap(),value.map(|s|s.to_str().unwrap())))
+            .collect::<std::collections::BTreeMap<_,_>>();
+        for key in AMBIENT_PROXY_KEYS {
+            assert_eq!(env[key],if key=="HTTPS_PROXY"{Some(SEED_PROXY)}else{None});
+        }
+        assert_eq!(env["CONTAINERS_REGISTRIES_CONF"],Some("/fixed/registries"));
+        assert_eq!(env["CONTAINERS_REGISTRIES_CONF_OVERRIDE"],None);
     }
     #[cfg(feature="kvm-app-prefetch")]
     #[test] fn seed_requires_exact_config_manifest_and_volume_set() {

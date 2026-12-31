@@ -29,7 +29,7 @@ fi
 
 # Prefetch is injected only into a private disposable preparation clone,
 # never into a regular guest bundle. Refuse even a caller-selected seed agent.
-if grep -aqF '/guest/v1/kvm/app-prefetch' "$GUESTD_BIN" || grep -aqF 'paired_app_prefetch_v1' "$GUESTD_BIN"; then
+if grep -aqF '/guest/v1/kvm/app-prefetch' "$GUESTD_BIN" || grep -aqF 'paired_app_prefetch_v1' "$GUESTD_BIN" || grep -aqF 'paired_app_prefetch_halt_v1' "$GUESTD_BIN"; then
   echo "ERROR: seed-only prefetch binary forbidden in guest bundle" >&2; exit 1
 fi
 

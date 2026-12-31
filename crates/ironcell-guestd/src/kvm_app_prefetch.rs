@@ -22,9 +22,14 @@ const AUTH_FILE:&str="/run/ironcell-guest/app-prefetch-v1/auth.json";
 const REGISTRIES_FILE:&str="/run/ironcell-guest/app-prefetch-v1/registries.conf";
 const AUTH_CONTENT:&[u8]=b"{\"auths\":{}}\n";
 const REGISTRIES_CONTENT:&[u8]=b"credential-helpers=[\"containers-auth.json\"]\n";
+const HALT_READY:&str="/run/ironcell-guest/app-prefetch-halt.ready";
+const HALT_TEMP:&str="/run/ironcell-guest/app-prefetch-halt.tmp";
+const HALT_BYTES:&[u8]=b"paired_app_prefetch_halt_v1\n";
 const LIMIT:usize=8192;
 const DEADLINE:Duration=Duration::from_secs(8);
 static ATTEMPTED:AtomicBool=AtomicBool::new(false);
+static COMPLETED:AtomicBool=AtomicBool::new(false);
+static HALT_REQUESTED:AtomicBool=AtomicBool::new(false);
 
 fn exact_map(bytes:&[u8])->bool {
     std::str::from_utf8(bytes).is_ok_and(|s|s.ends_with('\n') && s.lines().count()==1
@@ -54,6 +59,9 @@ fn no_ambient_auth()->Result<()> {
     for key in ["REGISTRY_AUTH_FILE","DOCKER_CONFIG","DOCKER_AUTH_CONFIG","CONTAINER_HOST",
         "CONTAINER_CONNECTION","DOCKER_HOST","CONTAINERS_REGISTRIES_CONF","CONTAINERS_REGISTRIES_CONF_OVERRIDE"] {
         ensure!(std::env::var_os(key).is_none(),"unexpected seed environment");
+    }
+    for key in image_policy::AMBIENT_PROXY_KEYS {
+        ensure!(std::env::var_os(key).is_none(),"unexpected seed proxy environment");
     }
     ensure!(std::env::var("HOME").as_deref()==Ok("/root") &&
         std::env::var("STORAGE_DRIVER").as_deref()==Ok("vfs"),"seed guest storage environment mismatch");
@@ -174,6 +182,8 @@ fn receipt()->serde_json::Value {
 async fn seed()->Result<()> {
     outer_ready()?;
     no_ambient_auth()?;
+    absent(Path::new(HALT_READY))?;
+    absent(Path::new(HALT_TEMP))?;
     storage().await?;
     inventory(&BTreeSet::new()).await?;
     let auth=AnonymousFiles::create()?;
@@ -198,8 +208,7 @@ pub(super) async fn health(headers:HeaderMap,State(state):State<AppState>)->Resp
 fn unavailable()->Response{err_resp(StatusCode::SERVICE_UNAVAILABLE,"fixed app prefetch not verified; discard preparation VM".into())}
 pub(super) async fn prefetch(State(state):State<AppState>,request:Request)->Response {
     if let Err(response)=check_auth(request.headers(),&state){return response;}
-    if request.uri().query().is_some() ||
-        !matches!(tokio::time::timeout(Duration::from_secs(3),axum::body::to_bytes(request.into_body(),0)).await,Ok(Ok(bytes)) if bytes.is_empty()) {
+    if !empty_input(request).await {
         return err_resp(StatusCode::BAD_REQUEST,"fixed prefetch accepts no inputs".into());
     }
     if outer_ready().is_err(){return unavailable();}
@@ -213,7 +222,58 @@ pub(super) async fn prefetch(State(state):State<AppState>,request:Request)->Resp
     if !matches!(tokio::time::timeout(Duration::from_secs(360),seed()).await,Ok(Ok(()))){
         return unavailable();
     }
+    COMPLETED.store(true,Ordering::SeqCst);
     Json(receipt()).into_response()
+}
+
+async fn empty_input(request:Request)->bool {
+    request.uri().query().is_none() &&
+        matches!(tokio::time::timeout(Duration::from_secs(3),axum::body::to_bytes(request.into_body(),0)).await,Ok(Ok(bytes)) if bytes.is_empty())
+}
+
+// Publish the fixed marker atomically without replacing anything. A direct
+// create of the final name could expose an incomplete marker to initial
+// namespace PID1. Create a private file with O_EXCL, sync it, then link it
+// under the final name (also exclusive) on the same volatile /run fs.
+fn publish_halt_marker(temp:&Path,ready:&Path)->Result<()> {
+    let mut file=OpenOptions::new().write(true).create_new(true).mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(temp)?;
+    let result=(||->Result<()>{
+        file.write_all(HALT_BYTES)?;
+        file.sync_all()?;
+        fs::hard_link(temp,ready)?;
+        Ok(())
+    })();
+    let cleanup=fs::remove_file(temp);
+    result?;
+    cleanup?;
+    Ok(())
+}
+
+pub(super) async fn halt(State(state):State<AppState>,request:Request)->Response {
+    if let Err(response)=check_auth(request.headers(),&state){return response;}
+    if !empty_input(request).await {
+        return err_resp(StatusCode::BAD_REQUEST,"fixed prefetch halt accepts no inputs".into());
+    }
+    let Ok(_guard)=state.mutation_lock.try_lock() else {
+        return err_resp(StatusCode::CONFLICT,"seed operation busy".into());
+    };
+    if !COMPLETED.load(Ordering::SeqCst) {
+        return err_resp(StatusCode::CONFLICT,"seed preparation not completed".into());
+    }
+    if HALT_REQUESTED.swap(true,Ordering::SeqCst) {
+        return err_resp(StatusCode::CONFLICT,"seed halt already requested".into());
+    }
+    let result=(||->Result<()>{
+        outer_ready()?;
+        run_is_tmpfs()?;
+        let parent=fs::symlink_metadata("/run/ironcell-guest")?;
+        ensure!(parent.is_dir() && parent.uid()==0 && parent.mode() & 0o022 == 0,
+            "seed runtime directory mismatch");
+        publish_halt_marker(Path::new(HALT_TEMP),Path::new(HALT_READY))
+    })();
+    if result.is_err(){return unavailable();}
+    Json(serde_json::json!({"halt_ready":true})).into_response()
 }
 
 #[cfg(test)]
@@ -236,6 +296,29 @@ mod tests {
         assert!(image_ids(b"short\n").is_err());
         assert_eq!(receipt()["images"]["postgres"]["declared_volumes"],1);
     }
+    #[test] fn halt_marker_is_exact_private_and_never_replaces_existing_file() {
+        let dir=std::env::temp_dir().join(format!("ironcell-prefetch-marker-{}",ironcell_core::auth::generate_token().unwrap()));
+        DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let temp=dir.join("tmp");
+        let ready=dir.join("ready");
+        let result=(||->Result<()>{
+            publish_halt_marker(&temp,&ready)?;
+            assert_eq!(fs::read(&ready)?,HALT_BYTES);
+            let meta=fs::symlink_metadata(&ready)?;
+            assert!(meta.is_file() && meta.mode() & 0o777==0o600 && meta.nlink()==1);
+            assert!(!temp.exists());
+            assert!(publish_halt_marker(&temp,&ready).is_err());
+            assert_eq!(fs::read(&ready)?,HALT_BYTES);
+            assert!(!temp.exists());
+            fs::remove_file(&ready)?;
+            std::os::unix::fs::symlink("missing",&ready)?;
+            assert!(publish_halt_marker(&temp,&ready).is_err());
+            assert!(fs::symlink_metadata(&ready)?.file_type().is_symlink());
+            Ok(())
+        })();
+        fs::remove_dir_all(&dir).unwrap();
+        result.unwrap();
+    }
     #[tokio::test] async fn closed_router_auth_and_no_input_without_invoking_podman() {
         use tokio::io::{AsyncReadExt,AsyncWriteExt};
         let state=AppState{token_hash:std::sync::Arc::new(Some(ironcell_core::auth::hash_token("fixture"))),
@@ -252,11 +335,14 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5),socket.read_to_end(&mut bytes)).await.unwrap().unwrap();
             String::from_utf8(bytes).unwrap()
         }
-        for (method,path) in [("GET","/guest/v1/health"),("POST","/guest/v1/kvm/app-prefetch")]{
+        for (method,path) in [("GET","/guest/v1/health"),("POST","/guest/v1/kvm/app-prefetch"),("POST","/guest/v1/kvm/app-prefetch-halt")]{
             assert!(request(addr,method,path,false,"").await.starts_with("HTTP/1.1 401 "));
         }
         assert!(request(addr,"POST","/guest/v1/kvm/app-prefetch",true,"x").await.starts_with("HTTP/1.1 400 "));
         assert!(request(addr,"POST","/guest/v1/kvm/app-prefetch?image=other",true,"").await.starts_with("HTTP/1.1 400 "));
+        assert!(request(addr,"POST","/guest/v1/kvm/app-prefetch-halt?path=other",true,"").await.starts_with("HTTP/1.1 400 "));
+        assert!(request(addr,"POST","/guest/v1/kvm/app-prefetch-halt",true,"x").await.starts_with("HTTP/1.1 400 "));
+        assert!(request(addr,"POST","/guest/v1/kvm/app-prefetch-halt",true,"").await.starts_with("HTTP/1.1 409 "));
         for (method,path) in [("GET","/guest/v1/containers"),("POST","/guest/v1/containers"),
             ("POST","/guest/v1/containers/foo/start"),("POST","/guest/v1/containers/foo/start-checked"),
             ("POST","/guest/v1/containers/foo/stop"),("DELETE","/guest/v1/containers/foo"),

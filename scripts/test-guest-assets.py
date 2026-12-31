@@ -35,7 +35,7 @@ class GuestAssetsTest(unittest.TestCase):
         return result
 
     def test_build_refuses_seed_only_agent_before_side_effects(self):
-        for marker in (b"/guest/v1/kvm/app-prefetch", b"paired_app_prefetch_v1"):
+        for marker in (b"/guest/v1/kvm/app-prefetch", b"paired_app_prefetch_v1", b"paired_app_prefetch_halt_v1"):
             with self.subTest(marker=marker):
                 agent = self.directory / "seed-agent"
                 agent.write_bytes(b"synthetic " + marker)

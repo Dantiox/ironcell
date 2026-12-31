@@ -81,7 +81,7 @@ MARKER = b"workload_root_remap_v1"
 OBSERVERS = (b"/guest/v1/kvm/remap-observe", b"/guest/v1/kvm/readonly-observe",
              b"/guest/v1/debug/whoami-readonly", b"io.ironcell.kvm.whoami-readonly",
              b"/guest/v1/debug/cyberchef-readonly", b"io.ironcell.kvm.cyberchef-readonly",
-             b"/guest/v1/kvm/app-prefetch", b"paired_app_prefetch_v1")
+             b"/guest/v1/kvm/app-prefetch", b"paired_app_prefetch_v1", b"paired_app_prefetch_halt_v1")
 
 
 def production_evidence(directory: Path, variant: str, expected_source: str | None) -> None:

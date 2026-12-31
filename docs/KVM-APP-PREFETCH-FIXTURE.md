@@ -13,8 +13,9 @@ Boot with the existing guest init (unchanged UID/GID mapping and vfs store).
 Do not run the seed binary on the host.
 
 Only authenticated `GET /guest/v1/health` (fixture identity
-`paired_app_prefetch_v1`, no ordinary admission capability) and
-`POST /guest/v1/kvm/app-prefetch` are mounted. POST has no query or body and
+`paired_app_prefetch_v1`, no ordinary admission capability),
+`POST /guest/v1/kvm/app-prefetch`, and the one-shot post-success
+`POST /guest/v1/kvm/app-prefetch-halt` are mounted. POST has no query or body and
 one attempt per disposable VM. No application deployment, container
 lifecycle, arbitrary pull, registry, command, secret or volume input is
 available. Invalid input is rejected before pulling; an uncertain or failed
@@ -40,15 +41,35 @@ the prefetch additionally requires the exact declared-volume set (PG's
 semantic claim is passed only to metadata validation, never volume
 prepare/create). Pulls use an explicit empty auth file, an exact registries
 config with the built-in auth-file helper only, TLS certificate verification,
-bounded subprocess deadlines, and no caller arguments. These two empty
+bounded subprocess deadlines, no Podman retry, and no caller arguments.
+The preparation-only pull child forces `HTTPS_PROXY=http://192.0.2.1:3128`
+and removes all ambient proxy variables; the guest refuses any inherited
+proxy settings. The hosted harness must provide this private fixed
+CONNECT proxy and restrict its allowed Docker registry/auth/CDN endpoints;
+the binary itself does not establish or attest the host firewall. These two fixed
 configuration files are private on volatile /run, cleaned before success.
 The exact image ID set and all empty inventories are rechecked, then a
 fixed sync operation completes. The guest receipt is not a proof of
 host-side artifact immutability.
 
+After an exact successful seed receipt, the host requests the authenticated
+halt endpoint with empty body and no query. This one-shot action only
+publishes the fixed root-owned mode0600 marker
+`/run/ironcell-guest/app-prefetch-halt.ready` on volatile tmpfs, containing
+exactly `paired_app_prefetch_halt_v1\n`, atomically without replacing a prior
+file, and returns `{"halt_ready":true}`. It is not a guest reboot command.
+The host must verify the exact halt receipt. The separate temporary
+initial-namespace PID1 wrapper must independently check the marker,
+allow a bounded response grace, terminate
+and reap only its own guest agent child, sync, remount root readonly, verify
+that mount, and emit the fixed serial marker
+`IRONCELL_APP_SEED_ROOTFS_RO_V1`. Missing receipt or serial proof means
+discarding the seed; a VMM shutdown alone is not a clean ext4 proof.
+
 Before a seed can be used, the separate host harness must shut down its own
-VMM, wait for exit, verify detached ext4 consistency, restore and re-read
-the exact verified ordinary guestd bytes/mode in that private seed disk,
+VMM, wait for exit, verify detached ext4 consistency, restore the exact
+original guest init and verified ordinary guestd in that private seed disk,
+then re-read their exact bytes/mode,
 independently verify init, RPMs, security profile, marker exclusion and no
 persistent auth material, then hash the completed immutable seed. No seed
 network or credentials may persist into timed trials. The actual cache hit,

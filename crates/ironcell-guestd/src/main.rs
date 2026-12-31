@@ -142,6 +142,7 @@ fn guest_router(state: AppState) -> Router {
         return Router::new()
             .route("/guest/v1/health", get(kvm_app_prefetch::health))
             .route("/guest/v1/kvm/app-prefetch", post(kvm_app_prefetch::prefetch))
+            .route("/guest/v1/kvm/app-prefetch-halt", post(kvm_app_prefetch::halt))
             .layer(RequestBodyLimitLayer::new(1))
             .with_state(state);
     }
@@ -741,6 +742,7 @@ mod tests {
             ("GET", "/guest/v1/debug/cyberchef-readonly", cfg!(feature = "kvm-cyberchef-readonly-observer")),
             ("GET", "/guest/v1/containers/remap-demo/remap-proof", cfg!(feature = "guest-remap-v1")),
             ("POST", "/guest/v1/kvm/app-prefetch", cfg!(feature = "kvm-app-prefetch")),
+            ("POST", "/guest/v1/kvm/app-prefetch-halt", cfg!(feature = "kvm-app-prefetch")),
         ] {
             let mut connection = tokio::net::TcpStream::connect(addr).await.unwrap();
             let request = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");

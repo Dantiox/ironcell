@@ -186,22 +186,18 @@ def static_x86_elf(path):
     types=[int.from_bytes(table[i:i+4],"little") for i in range(0,len(table),entsize)]
     require(len(table)==entsize*number and 1 in types and 3 not in types,"guest executable requires dynamic interpreter")
 
-def inputs(commit):
+def stock_inputs(commit):
     guest=ROOT/"dist/guest"
-    candidate=ROOT/"dist/guest-kernel-hardened"
     stock.verify(guest);stock.production_evidence(guest,"standard",commit)
-    evidence=builder.verify(candidate,commit)
     meta=bench.guest_artifacts(guest,ROOT/"Containerfile",commit)
     stock_sha,stock_size=digest(guest/"vmlinux",128<<20)
-    hard_sha,hard_size=digest(candidate/"bzImage",128<<20)
     root_sha,root_size=digest(guest/"rootfs.ext4",8<<30)
     vmm_sha,_=digest(ROOT/"dist/bin/cloud-hypervisor",128<<20)
     remote_sha,_=digest(ROOT/"dist/bin/ch-remote",128<<20)
-    require(stock_sha==live.STOCK_SHA and hard_sha==evidence["kernel_sha256"] and hard_size==int(evidence["kernel_size_bytes"])
-            and root_sha==meta["guest_rootfs_sha256"] and vmm_sha==meta["cloud_hypervisor_expected_sha256"]
+    require(stock_sha==live.STOCK_SHA and root_sha==meta["guest_rootfs_sha256"]
+            and vmm_sha==meta["cloud_hypervisor_expected_sha256"]
             and remote_sha==meta["ch_remote_expected_sha256"],"verified benchmark inputs mismatch")
     return {"stock_kernel":{"sha256":stock_sha,"bytes":stock_size},
-            "hardened_kernel":{"sha256":hard_sha,"bytes":hard_size,"config_sha256":evidence["final_config_sha256"]},
             "stock_rootfs":{"sha256":root_sha,"bytes":root_size,"rpms_sha256":meta["guest_rpms_sha256"]},
             "vmm":{"version":meta["cloud_hypervisor_version"],"sha256":vmm_sha,"remote_sha256":remote_sha},
             "init_source_sha256":digest(SOURCE,65536)[0],
@@ -210,6 +206,19 @@ def inputs(commit):
                         "libc6_dev_version":tool_version(["dpkg-query","-W","-f=${Version}","libc6-dev"]),
                         "binutils_version":tool_version(["dpkg-query","-W","-f=${Version}","binutils"]),
                         "flags":"-std=c17 -O2 -Wall -Wextra -Werror -static"}}
+
+def inputs(commit):
+    # The ordinary paired path still requires the candidate to be verified
+    # against this exact current source. Fixed historic reuse is a separate
+    # explicit script and cannot supply alternative inputs to this CLI.
+    result=stock_inputs(commit)
+    candidate=ROOT/"dist/guest-kernel-hardened"
+    evidence=builder.verify(candidate,commit)
+    hard_sha,hard_size=digest(candidate/"bzImage",128<<20)
+    require(hard_sha==evidence["kernel_sha256"] and hard_size==int(evidence["kernel_size_bytes"]),
+            "verified candidate kernel input mismatch")
+    result["hardened_kernel"]={"sha256":hard_sha,"bytes":hard_size,"config_sha256":evidence["final_config_sha256"]}
+    return result
 
 def prepare(base,work):
     binary=work/"bench-init"
@@ -241,14 +250,21 @@ def inject_benchmark(base,work,binary):
     checked(["e2fsck","-fn",str(image)],timeout=120)
     return image,digest(image,8<<30),digest(binary,16<<20)[0]
 
-def parse_serial(line,mode):
+def valid_release(version,mode,exact_release=None):
+    if exact_release is None:
+        return live.observed_version(f"Linux version {version} x".encode("ascii"),mode)==version
+    # Internal direct-boot fixture only; no CLI/runtime production pin
+    # override. Historic caller supplies a release from fixed verified pins.
+    return mode=="hardened" and version==exact_release and re.fullmatch(r"[A-Za-z0-9._+~-]{1,128}",version) is not None
+
+def parse_serial(line,mode,exact_release=None):
     if line.startswith(b"IRONCELL_BENCH_FAILED"):
         raise ValueError("fixed guest workload failed")
     if line.startswith(b"IRONCELL_BENCH_READY"):
         m=READY.fullmatch(line)
         require(m is not None,"invalid guest readiness marker")
         version=m[1].decode("ascii")
-        require(live.observed_version(f"Linux version {version} x".encode("ascii"),mode)==version,"guest version mismatch")
+        require(valid_release(version,mode,exact_release),"guest version mismatch")
         return "ready",version
     if line.startswith(b"IRONCELL_BENCH_RESULT"):
         m=RESULT.fullmatch(line)
@@ -268,6 +284,11 @@ def observed_hwm(pid):
 
 def run_trial(work,base,base_identity,mode,kernel_identity,affinity):
     kernel=ROOT/("dist/guest/vmlinux" if mode=="stock" else "dist/guest-kernel-hardened/bzImage")
+    return _run_verified_trial(work,base,base_identity,mode,kernel_identity,affinity,kernel)
+
+def _run_verified_trial(work,base,base_identity,mode,kernel_identity,affinity,kernel,exact_release=None):
+    # Private helper shared with the separately verified fixed historic
+    # artifact experiment; never accepts a caller-selected CLI path.
     require(digest(kernel,128<<20)==(kernel_identity["sha256"],kernel_identity["bytes"]),"kernel changed")
     require_running()
     result=None
@@ -304,7 +325,7 @@ def run_trial(work,base,base_identity,mode,kernel_identity,affinity):
                 pending+=chunk
                 lines=pending.split(b"\n");pending=lines.pop()
                 for line in lines:
-                    marker=parse_serial(line.rstrip(b"\r"),mode)
+                    marker=parse_serial(line.rstrip(b"\r"),mode,exact_release)
                     if marker is None:continue
                     if marker[0]=="ready":
                         require(ready is None and result is None,"duplicate readiness")
@@ -339,10 +360,10 @@ def run_trial(work,base,base_identity,mode,kernel_identity,affinity):
 def order(pair):
     return ["stock","hardened"] if pair%2==0 else ["hardened","stock"]
 
-def validate_sample(sample,mode):
+def validate_sample(sample,mode,exact_release=None):
     require(type(sample) is dict and set(sample)==set(METRICS)|{"linux_release"},"sample schema mismatch")
     version=sample["linux_release"]
-    require(isinstance(version,str) and live.observed_version(f"Linux version {version} x".encode("ascii"),mode)==version,"sample version mismatch")
+    require(isinstance(version,str) and valid_release(version,mode,exact_release),"sample version mismatch")
     for metric in METRICS:
         limit=1<<40 if metric=="vmm_hwm_bytes" else MAX_NS
         require(type(sample[metric]) is int and 0<sample[metric]<=limit,"invalid metric value")
@@ -355,10 +376,14 @@ def summarize(pairs):
                 and type(pair["pair"]) is int and pair["pair"]==index+1 and pair["order"]==order(index),
                 "pair order mismatch")
         for mode in ("stock","hardened"):validate_sample(pair[mode],mode)
+    return summarize_metrics([(p["stock"],p["hardened"]) for p in pairs])
+
+def summarize_metrics(comparisons):
+    require(len(comparisons)==PAIR_COUNT,"incomplete paired repetitions")
     metrics={}
     for metric in METRICS:
-        stock_values=[p["stock"][metric] for p in pairs]
-        hard_values=[p["hardened"][metric] for p in pairs]
+        stock_values=[p[0][metric] for p in comparisons]
+        hard_values=[p[1][metric] for p in comparisons]
         effects=[100*(b/a-1) for a,b in zip(stock_values,hard_values)]
         med=statistics.median(effects);mad=statistics.median(abs(x-med) for x in effects)
         worse=sum(x>0 for x in effects);better=sum(x<0 for x in effects)

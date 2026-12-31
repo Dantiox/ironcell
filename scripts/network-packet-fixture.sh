@@ -237,6 +237,34 @@ wait "$udp_pid"
 after="$(drop_packets)"
 [[ "$after" =~ ^[0-9]+$ && "$after" -ge "$((before + 5))" ]]
 echo "PASS physical-port IPv4/MAC spoof, ARP sender spoof, unknown port and IPv6 blocked"
+if [[ "$policy" = internet_only ]]; then
+  # Public UDP reply path as well as the raw one-way anti-spoof witness.
+  # Port 53 is synthetic only; this does not claim DNS protocol resolution.
+  nsenter -t "$external" -n python3 - "$work/udp-echo.ready" <<'PY' &
+import pathlib,socket,sys
+with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
+    sock.bind(("11.0.0.2",53))
+    sock.settimeout(4)
+    pathlib.Path(sys.argv[1]).touch()
+    data,peer=sock.recvfrom(64)
+    assert data==b"public-query" and peer[0]=="192.0.2.1"
+    sock.sendto(b"public-reply",peer)
+PY
+  echo_pid=$!
+  for _ in {1..20}; do [[ -f "$work/udp-echo.ready" ]] && break; sleep .05; done
+  [[ -f "$work/udp-echo.ready" ]]
+  nsenter -t "$guest1" -n python3 - <<'PY'
+import socket
+with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
+    sock.settimeout(3)
+    sock.bind(("10.77.0.10",0))
+    sock.connect(("11.0.0.2",53))
+    sock.send(b"public-query")
+    assert sock.recv(64)==b"public-reply"
+PY
+  wait "$echo_pid"
+  echo "PASS synthetic public UDP/53 request and reply"
+fi
 
 # Prove unrelated DNAT policies cannot enter IronCell's published chain via
 # a different interface merely by using the same port/address.

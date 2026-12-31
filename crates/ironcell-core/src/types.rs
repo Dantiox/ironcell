@@ -140,6 +140,9 @@ pub const VENDOR_SECCOMP_POLICY_VERSION: u64 = 1;
 /// Exact reviewed OCI child, not a mutable tag or multiarch index.
 pub const NGINX_READONLY_IMAGE: &str = "docker.io/nginx/nginx-unprivileged@sha256:eacb615ec4fa54e6b5d0781606f43b015fcee40016a309be63f22b41464d0ec8";
 pub const NGINX_READONLY_PROFILE_VERSION: u64 = 1;
+pub const WHOAMI_READONLY_IMAGE:&str="ghcr.io/traefik/whoami@sha256:4f90b33ddca9c4d4f06527070d6e503b16d71016edea036842be2a84e60c91cb";
+pub const WHOAMI_READONLY_CONFIG_DIGEST:&str="sha256:6fee7566e4273ee6078f08e167e36434b35f72152232a5e6f1446288817dabe5";
+pub const WHOAMI_READONLY_PROFILE_VERSION:u64=1;
 
 /// Deliberately closed set of reviewed runtime policies. No caller-supplied
 /// mount path, tmpfs options, flags or arbitrary image read-only mode.
@@ -147,7 +150,44 @@ pub const NGINX_READONLY_PROFILE_VERSION: u64 = 1;
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeProfile {
     NginxReadonlyV1,
+    WhoamiReadonlyV1,
 }
+/// Canonical immutable request descriptor, not a caller-supplied policy.
+#[derive(Debug,Clone,Copy)]
+pub struct RuntimeProfileSpec {
+    pub name:&'static str,
+    pub image:&'static str,
+    pub config_digest:&'static str,
+    pub command:&'static [&'static str],
+    pub user:Option<&'static str>,
+    pub identity_policy:Option<IdentityPolicy>,
+    pub health_key:&'static str,
+    pub health_version:u64,
+    pub memory_mib:u64,
+    pub vcpus:u32,
+    pub container_port:u16,
+}
+impl RuntimeProfile {
+    pub fn spec(self)->RuntimeProfileSpec{
+        match self {
+            Self::NginxReadonlyV1=>RuntimeProfileSpec{
+                name:"nginx_readonly_v1",image:NGINX_READONLY_IMAGE,
+                config_digest:"sha256:005e8888e201134b2cc14026d226638eb1ff8e3f011360b3cdd707c4c66cf4f1",
+                command:&[],user:None,identity_policy:None,
+                health_key:"nginx_readonly_profile",health_version:NGINX_READONLY_PROFILE_VERSION,
+                memory_mib:128,vcpus:1,container_port:8080,
+            },
+            Self::WhoamiReadonlyV1=>RuntimeProfileSpec{
+                name:"whoami_readonly_v1",image:WHOAMI_READONLY_IMAGE,
+                config_digest:WHOAMI_READONLY_CONFIG_DIGEST,
+                command:&["--port=8080"],user:Some("65534:65534"),identity_policy:Some(IdentityPolicy::NonRootNumeric),
+                health_key:"whoami_readonly_profile",health_version:WHOAMI_READONLY_PROFILE_VERSION,
+                memory_mib:128,vcpus:1,container_port:8080,
+            },
+        }
+    }
+}
+
 
 /// Prospective identity contract; absent remains representable for legacy exact hashes.
 pub const EXPLICIT_IDENTITY_POLICY_VERSION: u64 = 1;

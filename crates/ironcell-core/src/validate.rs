@@ -132,16 +132,17 @@ pub fn validate_workload_identity(user: Option<&str>, cap_add: &[ContainerCapabi
 /// No arbitrary mount profile or entrypoint override. The fixed image's
 /// checked OCI config declares UID 101, TCP 8080 and no image volumes.
 /// Other profiles/images must be reviewed independently.
-fn validate_nginx_readonly(
-    image: &str, command: &[String], env: &std::collections::BTreeMap<String, String>,
-    ports: &[PortMapping], volumes: &[String], cap_add: &[ContainerCapability],
-    user: Option<&str>,
-) -> Result<(), ValidationError> {
-    if image != crate::NGINX_READONLY_IMAGE || !command.is_empty() || !env.is_empty()
-        || !volumes.is_empty() || !cap_add.is_empty() || user.is_some()
-        || ports.len() > 1 || ports.iter().any(|port| port.container_port != 8080 || port.protocol != "tcp")
-    {
-        return Err(ValidationError::InvalidWorkload("nginx_readonly_v1 requires the exact pinned stock image, no overrides or volumes, and at most one TCP 8080 publication"));
+fn validate_runtime_profile(
+    profile: crate::RuntimeProfile,image:&str,command:&[String],env:&std::collections::BTreeMap<String,String>,
+    ports:&[PortMapping],storage_and_caps:(&[String],&[ContainerCapability]),
+    identity:(Option<crate::IdentityPolicy>,Option<&str>),
+)->Result<(),ValidationError>{
+    let spec=profile.spec();
+    let (volumes,cap_add)=storage_and_caps;
+    if image!=spec.image || !command.iter().map(String::as_str).eq(spec.command.iter().copied()) || !env.is_empty()
+        || !volumes.is_empty() || !cap_add.is_empty() || identity!=(spec.identity_policy,spec.user)
+        || ports.len()>1 || ports.iter().any(|port|port.container_port!=spec.container_port || port.protocol!="tcp"){
+        return Err(ValidationError::InvalidWorkload("runtime profile requires its exact pinned image, identity and fixed argv, no overrides or volumes, and at most one TCP 8080 publication"));
     }
     Ok(())
 }
@@ -157,11 +158,12 @@ pub fn validate_deploy_request(
     validate_container_name(&req.name)?;
     validate_container_image(&req.image)?;
     validate_workload_identity(req.user.as_deref(), &req.cap_add)?;
-    if req.runtime_profile == Some(crate::RuntimeProfile::NginxReadonlyV1) {
-        validate_nginx_readonly(&req.image, &req.command, &req.env, &req.ports, &req.volumes, &req.cap_add, req.user.as_deref())?;
+    if let Some(profile)=req.runtime_profile {
+        let spec=profile.spec();
+        validate_runtime_profile(profile,&req.image,&req.command,&req.env,&req.ports,(&req.volumes,&req.cap_add),(req.identity_policy,req.user.as_deref()))?;
         if req.placement != PlacementMode::Isolated || req.stack.is_some()
-            || req.memory_mib.unwrap_or(128) != 128 || req.vcpus.unwrap_or(1) != 1 {
-            return Err(ValidationError::InvalidWorkload("nginx_readonly_v1 requires a fresh dedicated isolated cell, 1 vCPU and 128 MiB"));
+            || req.memory_mib.unwrap_or(128) != spec.memory_mib || req.vcpus.unwrap_or(1) != spec.vcpus {
+            return Err(ValidationError::InvalidWorkload("runtime profile requires a fresh dedicated isolated cell, 1 vCPU and 128 MiB"));
         }
     }
 
@@ -217,9 +219,11 @@ fn validate_new_identity(
 ) -> Result<bool, ValidationError> {
     use crate::IdentityPolicy::*;
     let invalid = || ValidationError::InvalidWorkload("new workload requires explicit nonzero numeric UID:GID, or acknowledged image/explicit USER compatibility");
-    if profile == Some(crate::RuntimeProfile::NginxReadonlyV1) {
-        // Closed, separately verified fixed image policy; no user override.
-        return if policy.is_none() && user.is_none() { Ok(false) } else { Err(invalid()) };
+    if let Some(profile)=profile {
+        // Closed fixed identity for both reviewed profiles; never infer or
+        // override the pinned NGINX image USER.
+        let spec=profile.spec();
+        return if (policy,user)==(spec.identity_policy,spec.user){Ok(false)}else{Err(invalid())};
     }
     match (policy,user) {
         (None | Some(NonRootNumeric), Some(user)) if numeric_non_root(user) => Ok(false),
@@ -263,10 +267,11 @@ pub fn validate_guest_request(req: &GuestRunRequest, guest_port: u16) -> Result<
     validate_container_name(&req.name)?;
     validate_container_image(&req.image)?;
     validate_workload_identity(req.user.as_deref(), &req.cap_add)?;
-    if req.runtime_profile == Some(crate::RuntimeProfile::NginxReadonlyV1) {
-        validate_nginx_readonly(&req.image, &req.command, &req.env, &req.ports, &req.volumes, &req.cap_add, req.user.as_deref())?;
-        if req.memory_mib.unwrap_or(128) != 128 || req.vcpus.unwrap_or(1) != 1 {
-            return Err(ValidationError::InvalidWorkload("nginx_readonly_v1 requires 1 vCPU and 128 MiB"));
+    if let Some(profile)=req.runtime_profile {
+        let spec=profile.spec();
+        validate_runtime_profile(profile,&req.image,&req.command,&req.env,&req.ports,(&req.volumes,&req.cap_add),(req.identity_policy,req.user.as_deref()))?;
+        if req.memory_mib.unwrap_or(128) != spec.memory_mib || req.vcpus.unwrap_or(1) != spec.vcpus {
+            return Err(ValidationError::InvalidWorkload("runtime profile requires 1 vCPU and 128 MiB"));
         }
     }
 
@@ -418,6 +423,45 @@ image = "docker.io/library/alpine:latest""#).unwrap()
         typed["runtime_profile"]=serde_json::Value::Null;
         let null: DeployContainerRequest=serde_json::from_value(typed).unwrap();
         assert_eq!(serde_json::to_vec(&old).unwrap(),serde_json::to_vec(&null).unwrap());
+    }
+
+    #[test]
+    fn whoami_readonly_exact_profile_cross_pin_and_no_overrides(){
+        let cfg=PlacementConfig::default();
+        let base=serde_json::json!({"name":"whoami-test","image":crate::WHOAMI_READONLY_IMAGE,
+            "runtime_profile":"whoami_readonly_v1","identity_policy":"non_root_numeric","user":"65534:65534",
+            "command":["--port=8080"],"placement":"isolated","vcpus":1,"memory_mib":128,
+            "ports":[{"host_port":23007,"container_port":8080}]});
+        let request:DeployContainerRequest=serde_json::from_value(base.clone()).unwrap();
+        assert!(validate_deploy_request(&request,&cfg,9443,9444).is_ok());
+        assert!(validate_new_workload_identity(&request).is_ok());
+        let mut guest=base.clone(); guest.as_object_mut().unwrap().remove("placement");
+        let req:GuestRunRequest=serde_json::from_value(guest.clone()).unwrap();
+        assert!(validate_guest_request(&req,9444).is_ok());
+        assert!(validate_new_guest_identity(&req).is_ok());
+        for (field,value) in [
+            ("image",serde_json::json!(crate::NGINX_READONLY_IMAGE)),
+            ("runtime_profile",serde_json::json!("nginx_readonly_v1")),
+            ("identity_policy",serde_json::json!(null)),
+            ("user",serde_json::json!("0:0")),
+            ("command",serde_json::json!([])),
+            ("command",serde_json::json!(["--port=8080","--name=bad"])),
+            ("env",serde_json::json!({"SECRET":"x"})),
+            ("cap_add",serde_json::json!(["NET_BIND_SERVICE"])),
+            ("volumes",serde_json::json!(["data:/tmp"])),
+            ("memory_mib",serde_json::json!(256)),
+            ("ports",serde_json::json!([{"host_port":23007,"container_port":80}])),
+        ] {
+            let mut bad=base.clone();bad[field]=value.clone();
+            assert!(validate_deploy_request(&serde_json::from_value(bad).unwrap(),&cfg,9443,9444).is_err(),"{field}");
+            let mut bad=guest.clone();bad[field]=value;
+            assert!(validate_guest_request(&serde_json::from_value(bad).unwrap(),9444).is_err(),"{field}");
+        }
+        let mut bad=base.clone();bad["placement"]="auto".into();
+        assert!(validate_deploy_request(&serde_json::from_value(bad).unwrap(),&cfg,9443,9444).is_err());
+        let pinned=crate::RuntimeProfile::WhoamiReadonlyV1.spec();
+        assert_eq!(pinned.config_digest,crate::WHOAMI_READONLY_CONFIG_DIGEST);
+        assert_eq!(serde_json::to_value(crate::RuntimeProfile::NginxReadonlyV1).unwrap(),"nginx_readonly_v1");
     }
 
     #[test]

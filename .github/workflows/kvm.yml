@@ -83,17 +83,15 @@ jobs:
       - name: Require independent candidate dispatch
         if: github.event_name == 'workflow_dispatch'
         run: |
-          test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE" || test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE"
-          test -z "$IRONCELL_KVM_PROVIDER_ACCEPTANCE" || { test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE" && test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE"; }
-          test -z "$IRONCELL_KVM_READONLY_ACCEPTANCE" || { test -z "$IRONCELL_KVM_PROVIDER_ACCEPTANCE" && test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE" && test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE"; }
-          test -z "$IRONCELL_KVM_REMAP_ACCEPTANCE" || { test -z "$IRONCELL_KVM_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_PROVIDER_ACCEPTANCE" && test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE" && test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE"; }
-          test -z "$IRONCELL_KVM_WHOAMI_READONLY_ACCEPTANCE" || { test -z "$IRONCELL_KVM_REMAP_ACCEPTANCE" && test -z "$IRONCELL_KVM_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_PROVIDER_ACCEPTANCE" && test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE" && test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE"; }
-          test -z "$IRONCELL_KVM_PRODUCTION_REMAP_ACCEPTANCE" || { test -z "$IRONCELL_KVM_WHOAMI_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_REMAP_ACCEPTANCE" && test -z "$IRONCELL_KVM_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_PROVIDER_ACCEPTANCE" && test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE" && test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE"; }
-          test -z "$IRONCELL_KVM_CYBERCHEF_READONLY_ACCEPTANCE" || { test -z "$IRONCELL_KVM_PRODUCTION_REMAP_ACCEPTANCE" && test -z "$IRONCELL_KVM_WHOAMI_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_REMAP_ACCEPTANCE" && test -z "$IRONCELL_KVM_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_PROVIDER_ACCEPTANCE" && test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE" && test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE"; }
+          test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE" || test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE" || exit 1
+          test -z "$IRONCELL_KVM_PROVIDER_ACCEPTANCE" || { test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE" && test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE"; } || exit 1
+          test -z "$IRONCELL_KVM_READONLY_ACCEPTANCE" || { test -z "$IRONCELL_KVM_PROVIDER_ACCEPTANCE" && test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE" && test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE"; } || exit 1
+          test -z "$IRONCELL_KVM_REMAP_ACCEPTANCE" || { test -z "$IRONCELL_KVM_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_PROVIDER_ACCEPTANCE" && test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE" && test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE"; } || exit 1
+          test -z "$IRONCELL_KVM_WHOAMI_READONLY_ACCEPTANCE" || { test -z "$IRONCELL_KVM_REMAP_ACCEPTANCE" && test -z "$IRONCELL_KVM_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_PROVIDER_ACCEPTANCE" && test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE" && test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE"; } || exit 1
+          test -z "$IRONCELL_KVM_PRODUCTION_REMAP_ACCEPTANCE" || { test -z "$IRONCELL_KVM_WHOAMI_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_REMAP_ACCEPTANCE" && test -z "$IRONCELL_KVM_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_PROVIDER_ACCEPTANCE" && test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE" && test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE"; } || exit 1
+          test -z "$IRONCELL_KVM_CYBERCHEF_READONLY_ACCEPTANCE" || { test -z "$IRONCELL_KVM_PRODUCTION_REMAP_ACCEPTANCE" && test -z "$IRONCELL_KVM_WHOAMI_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_REMAP_ACCEPTANCE" && test -z "$IRONCELL_KVM_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_PROVIDER_ACCEPTANCE" && test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE" && test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE"; } || exit 1
 
-
-
-          test -z "$IRONCELL_KVM_CONTAINER_START_ACCEPTANCE" || { test -z "$IRONCELL_KVM_CYBERCHEF_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_PRODUCTION_REMAP_ACCEPTANCE" && test -z "$IRONCELL_KVM_WHOAMI_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_REMAP_ACCEPTANCE" && test -z "$IRONCELL_KVM_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_PROVIDER_ACCEPTANCE" && test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE" && test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE"; }
+          test -z "$IRONCELL_KVM_CONTAINER_START_ACCEPTANCE" || { test -z "$IRONCELL_KVM_CYBERCHEF_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_PRODUCTION_REMAP_ACCEPTANCE" && test -z "$IRONCELL_KVM_WHOAMI_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_REMAP_ACCEPTANCE" && test -z "$IRONCELL_KVM_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_PROVIDER_ACCEPTANCE" && test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE" && test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE"; } || exit 1
       - name: Check hardware virtualization
         run: |
           ls -l /dev/kvm /dev/net/tun
@@ -564,7 +562,7 @@ jobs:
     steps:
       - name: Require exclusive hosted manual kernel build
         env:
-          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate) && 'selected' || '' }}
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate) && 'selected' || '' }}
         run: |
           test "$GITHUB_ACTIONS" = true
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -601,7 +599,7 @@ jobs:
             dist/guest-kernel-hardened/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 7
-  # Separate candidate matrix: the ordinary job above and its eight opt-ins
+  # Separate candidate matrix: the ordinary job above and its nine opt-ins
   # are unchanged and cannot execute simultaneously with this comparison.
   kernel-comparison:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_candidate }}
@@ -621,7 +619,7 @@ jobs:
     steps:
       - name: Require exclusive hosted manual kernel trial
         env:
-          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate) && 'selected' || '' }}
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate) && 'selected' || '' }}
         run: |
           test "$GITHUB_ACTIONS" = true
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -876,7 +874,7 @@ jobs:
     steps:
       - name: Require independent hosted kernel performance dispatch
         env:
-          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate) && 'selected' || '' }}
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate) && 'selected' || '' }}
         run: |
           test "$GITHUB_ACTIONS" = true
           test "$RUNNER_ENVIRONMENT" = github-hosted

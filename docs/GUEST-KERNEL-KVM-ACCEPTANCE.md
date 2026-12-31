@@ -25,7 +25,7 @@ mechanisms and their limitations are documented by
 ## Independent dispatch and exact pins
 
 Manually dispatch the existing `IronCell KVM integration` workflow with
-`guest_kernel_candidate=true` and **all eight existing candidate inputs
+`guest_kernel_candidate=true` and **all nine application/profile candidate inputs
 false**. The ordinary integration job is skipped. A separate hosted job builds and verifies the candidate **once**, then a distinct matrix of four
 fresh GitHub-hosted Ubuntu amd64 KVM jobs is selected:
 

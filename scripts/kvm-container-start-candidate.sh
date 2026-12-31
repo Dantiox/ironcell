@@ -14,6 +14,7 @@ test "${GITHUB_ACTIONS:-}" = true
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
 test "${GITHUB_EVENT_NAME:-}" = workflow_dispatch
 test "${IRONCELL_KVM_CONTAINER_START_ACCEPTANCE:-}" = typed-start-v1
+test -z "${IRONCELL_KVM_KERNEL_TRIAL:-}"
 test "$(id -u)" = 0
 [[ "${IRONCELL_BUILD_COMMIT:-}" =~ ^[0-9a-f]{40}$ ]]
 state_file=/var/lib/ironcell/state.json

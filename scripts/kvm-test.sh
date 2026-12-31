@@ -24,6 +24,7 @@ cyberchef_candidate="${IRONCELL_KVM_CYBERCHEF_READONLY_ACCEPTANCE:-}"
 container_start_candidate="${IRONCELL_KVM_CONTAINER_START_ACCEPTANCE:-}"
 if [[ -n "$container_start_candidate" ]]; then
   test "$container_start_candidate" = typed-start-v1
+  test -z "${IRONCELL_KVM_KERNEL_TRIAL:-}"
   test -z "$cyberchef_candidate"
   test -z "$production_remap_candidate"
   test -z "$whoami_candidate"

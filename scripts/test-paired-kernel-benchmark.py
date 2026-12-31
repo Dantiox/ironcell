@@ -187,7 +187,7 @@ class PairedBenchmark(unittest.TestCase):
         block=workflow.split("  kernel-paired-performance:",1)[1]
         self.assertIn("inputs.guest_kernel_performance",block.split("run: |",1)[0])
         for flag in ("stateful_candidate","public_catalog_candidate","provider_catalog_candidate","readonly_nginx_candidate",
-                     "remap_candidate","whoami_readonly_candidate","production_remap_candidate","cyberchef_readonly_candidate"):
+                     "remap_candidate","whoami_readonly_candidate","production_remap_candidate","cyberchef_readonly_candidate","container_start_candidate"):
             self.assertIn("inputs."+flag,block.split("run: |",1)[0])
         self.assertIn('test -z "$OTHER_CANDIDATE"',block)
         self.assertIn("guest-paired-kernel-performance-attempt-",block)

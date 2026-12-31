@@ -11,7 +11,7 @@ a meaningful performance percentage.
 ## Reproduce
 
 Manually dispatch the existing **IronCell KVM integration** workflow with
-`guest_kernel_performance=true` (all eight application/profile inputs
+`guest_kernel_performance=true` (all nine application/profile inputs
 must be false). The separate `guest_kernel_candidate` acceptance matrix
 may also be intentionally selected; otherwise it is not launched. Default
 pushes and earlier dispatches do not run this experiment. Both kernel

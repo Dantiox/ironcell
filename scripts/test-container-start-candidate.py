@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import textwrap
 import unittest
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -33,6 +34,73 @@ class Contract(unittest.TestCase):
         self.assertEqual(subprocess.run(["bash","-ec",guards],env=supplied).returncode,0)
         for key in ("RUNNER_ENVIRONMENT","GITHUB_EVENT_NAME","IRONCELL_KVM_CONTAINER_START_ACCEPTANCE"):
             self.assertNotEqual(subprocess.run(["bash","-ec",guards],env=dict(supplied,**{key:"invalid"}),capture_output=True).returncode,0)
+        for trial in ("stock","hardened"):
+            self.assertNotEqual(subprocess.run(["bash","-ec",guards],env=dict(supplied,IRONCELL_KVM_KERNEL_TRIAL=trial),capture_output=True).returncode,0)
+
+    def test_workflow_all_application_pairs_and_kernel_dispatch_exclusion(self):
+        workflow=(ROOT/".github/workflows/kvm.yml").read_text()
+        names=("stateful_candidate","public_catalog_candidate","provider_catalog_candidate","readonly_nginx_candidate",
+               "remap_candidate","whoami_readonly_candidate","production_remap_candidate","cyberchef_readonly_candidate",
+               "container_start_candidate")
+        kernel=("guest_kernel_candidate","guest_kernel_performance")
+        inputs=workflow.split("    inputs:",1)[1].split("permissions:",1)[0]
+        self.assertEqual(set(re.findall(r"^      ([a-z_]+):$",inputs,re.M)),set(names+kernel))
+        self.assertEqual(len(re.findall(r"^        type: boolean$",inputs,re.M)),11)
+        self.assertEqual(len(re.findall(r"^        default: false$",inputs,re.M)),11)
+        # Execute only the workflow's small shell guard, not a workflow/job.
+        gate=workflow.split("      - name: Require independent candidate dispatch",1)[1].split("      - name: Check hardware virtualization",1)[0]
+        guard=textwrap.dedent(gate.split("        run: |",1)[1]).strip()
+        atom=r'test -z "\$IRONCELL_KVM_[A-Z_]+_ACCEPTANCE"'
+        clause=atom+r" \|\| (?:"+atom+r"|\{ "+atom+r"(?: && "+atom+r")*; \}) \|\| exit 1"
+        self.assertTrue(all(re.fullmatch(clause,line.strip()) for line in guard.splitlines() if line.strip()))
+        env={"PATH":os.environ["PATH"]}
+        def run_flags(selected):
+            supplied=dict(env,**{f"IRONCELL_KVM_{name}_ACCEPTANCE":FLAGS[name] for name in selected})
+            return subprocess.run(["bash","-ec",guard],env=supplied,capture_output=True,timeout=5).returncode
+        self.assertEqual(run_flags([]),0)
+        for flag in FLAGS:self.assertEqual(run_flags([flag]),0,flag)
+        pairs=list(itertools.combinations(FLAGS,2))
+        self.assertEqual(len(pairs),36)
+        for pair in pairs:self.assertNotEqual(run_flags(pair),0,pair)
+        # Each kernel job's actual OTHER_CANDIDATE expression is a strict OR
+        # of all nine app flags, not of either kernel flag. This permits both
+        # kernel lanes to share a build while rejecting any app overlap.
+        expected={
+            "kernel-build":"${{ github.event_name == 'workflow_dispatch' && (inputs.guest_kernel_candidate || inputs.guest_kernel_performance) }}",
+            "kernel-comparison":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_candidate }}",
+            "kernel-paired-performance":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_performance }}",
+        }
+        self.assertIn("integration:\n    if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.guest_kernel_candidate || inputs.guest_kernel_performance)) }}",workflow)
+        for job,selector in expected.items():
+            block=workflow.split(f"  {job}:\n",1)[1]
+            first=block.split("        run: |",1)[0]
+            self.assertIn(f"    if: {selector}",first)
+            expression=re.search(r"OTHER_CANDIDATE: \$\{\{ \(([^)]+)\) && 'selected' \|\| '' \}\}",first).group(1)
+            actual=expression.split(" || ")
+            self.assertEqual(len(actual),9)
+            self.assertEqual(set(actual),{"inputs."+name for name in names})
+            before_checkout=block.split("      - uses:",1)[0]
+            self.assertIn('test -z "$OTHER_CANDIDATE"',before_checkout)
+            guard=textwrap.dedent(before_checkout.split("        run: |",1)[1]).strip()
+            allowed={'test "$GITHUB_ACTIONS" = true','test "$RUNNER_ENVIRONMENT" = github-hosted',
+                     'test "$GITHUB_EVENT_NAME" = workflow_dispatch','test -z "$OTHER_CANDIDATE"',
+                     'test "$(uname -m)" = x86_64',
+                     '[[ "$KERNEL_TRIAL" = stock || "$KERNEL_TRIAL" = hardened ]]',
+                     '[[ "$KERNEL_FIXTURE" = readonly || "$KERNEL_FIXTURE" = remap ]]'}
+            self.assertTrue(all(line.strip() in allowed for line in guard.splitlines() if line.strip()))
+            def kernel_guard(selected):
+                # The exact expression above is an OR of the nine known
+                # inputs. Feed its truth value to the real pre-checkout shell.
+                other="selected" if any("inputs."+value in actual for value in selected) else ""
+                supplied=dict(env,GITHUB_ACTIONS="true",RUNNER_ENVIRONMENT="github-hosted",
+                              GITHUB_EVENT_NAME="workflow_dispatch",OTHER_CANDIDATE=other,
+                              KERNEL_TRIAL="stock",KERNEL_FIXTURE="readonly")
+                return subprocess.run(["bash","-ec",guard],env=supplied,capture_output=True,timeout=5).returncode
+            for lane in (kernel[:1],kernel[1:],kernel):
+                self.assertFalse(any("inputs."+flag in actual for flag in lane),lane)
+                self.assertEqual(kernel_guard(lane),0,(job,lane))
+                for flag in names:
+                    self.assertNotEqual(kernel_guard((*lane,flag)),0,(job,lane,flag))
     def test_registry_predicate(self):
         script=SCRIPT.read_text()
         expression=re.search(r"jq -e --arg name .*?--argjson active.*? '\n(.*?)\n  '",script,re.S).group(1)

@@ -1,13 +1,51 @@
-# Held advanced private Memos catalog API
+# Advanced private Memos catalog API
 
-This held implementation is conditional on successful dedicated Memos
-phase-two KVM acceptance and independent integration review. It does not
-create a management-to-guest setup tunnel, proxy, SSH facility, onboarding
-account, application credential, public listener or browser URL. It is
-for administrators who already have separately authorized access to the
-trusted host. The request acknowledges that prerequisite; it does not
-verify or grant that access. A user with only a management API credential
-must not install this preset expecting a usable setup path.
+The dedicated Admin-only catalog routes passed the disposable hosted
+phase-two KVM acceptance on exact source [70bef0d](https://github.com/Dantiox/ironcell/commit/70bef0dab4644b98001f36496a6038e23f8aa20c),
+run [53047730128](https://github.com/Dantiox/ironcell/actions/runs/53047730128).
+That is acceptance of the fixed catalog route and application lifecycle
+in the tested fixture, not installation or deployment on a production
+node. This implementation does not create a management-to-guest setup
+tunnel, proxy, SSH facility, onboarding account, application credential,
+public listener or browser URL. It is for administrators who already have
+separately authorized access to the trusted host. The request acknowledges
+that prerequisite; it does not verify or grant that access. A user with
+only a management API credential must not install this preset expecting
+a usable setup path.
+
+## Observed acceptance and remaining boundaries
+
+Each exact hosted attempt emitted one success marker and no failure marker,
+with its strict fixture command completing successfully:
+
+- Phase one, [d625cdd](https://github.com/Dantiox/ironcell/commit/d625cddff2614ac3a5e9113d2e785ec6386bf56b),
+  [run 53041809470](https://github.com/Dantiox/ironcell/actions/runs/53041809470):
+  fresh private health/database initialization, named volume metadata,
+  dedicated guest-only ingress denial, stopped DB inode ownership and
+  same-cell restart health.
+- Phase two with generic checked stack lifecycle,
+  [b7c9e121](https://github.com/Dantiox/ironcell/commit/b7c9e121567e3ada0a5a13e75e9c2bb636825d35),
+  [run 53044311317](https://github.com/Dantiox/ironcell/actions/runs/53044311317):
+  synthetic first administrator, explicit signup disable and anonymous
+  rejection, authenticated private memo/attachment bytes, persistence
+  after same-cell restart and same-owner explicit volume recovery.
+- Dedicated catalog-route phase two, [70bef0d](https://github.com/Dantiox/ironcell/commit/70bef0dab4644b98001f36496a6038e23f8aa20c),
+  [run 53047730128](https://github.com/Dantiox/ironcell/actions/runs/53047730128):
+  the actual fixed Admin plan/apply, acknowledgement denial, exact request
+  receipt, replay and retained-owner denial, and the same app lifecycle
+  and private packet-path checks.
+
+The combined disposable Brave/Chromium admin fixture verified UI and API
+interaction separately; it did not demonstrate a running Memos app or
+a successful browser-based first-admin setup. The hosted app fixture
+used bounded direct HTTP from the trusted host with synthetic app
+credentials. Neither proves an installed SSH path, built-in setup
+transport, authorization for an Operator-only setup session, universal
+ingress/egress safety, actual kernel process UID/GID/capability masks,
+true rootless Podman, backup restoration or production signed release.
+The [manual trusted-host guide](PRIVATE-SETUP-TRUSTED-ADMIN.md) describes
+a separate, already authorized access prerequisite, not a feature granted
+by the catalog.
 
 ## Fixed server-generated descriptor
 

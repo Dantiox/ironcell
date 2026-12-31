@@ -5,8 +5,10 @@ guest-only service. It does not install an application, enable SSH, grant a
 new account, change a firewall, or promote the service to host publication.
 The dedicated hosted guest-only KVM acceptance proves a trusted host can
 reach its private guest while the tested routed peer cannot reach the node
-tuple or direct guest destination. That is not a universal ingress guarantee,
-an application login, or a test of SSH on an installed node.
+tuple or direct guest destination. Later dedicated Memos hosted acceptance
+also proved the exact fixed app protocol over direct trusted-host HTTP.
+Neither is a universal ingress guarantee, a test of SSH on an installed
+node, or proof that this administrator already has host access.
 
 ## Preconditions
 
@@ -54,8 +56,8 @@ from a prefix.
 - Containers: exactly one matching `name` with expected immutable `image`,
   `state == "running"`, `publication_scope == "guest_only"`, and an exact
   one-entry `ports` array with protocol `tcp`, expected `host_port` and
-  `container_port`. For the held future Memos example those two ports would
-  both be 5230. `host_port` here means a **guest-local mapped port**, not an
+  `container_port`. For the fixed advanced Memos descriptor both ports are
+  5230. `host_port` here means a **guest-local mapped port**, not an
   externally published node port. Require the exact reviewed volume claims
   if data is involved.
 - Cells: select the exact container `cell_name`, check matching cell
@@ -77,7 +79,7 @@ from a prefix.
 
 On the node, manually substitute only the verified guest IP and exact
 reviewed guest-local port. The following illustrates the shape using
-documentation addresses; it is **not executable Memos acceptance**:
+documentation addresses; it is **not a live-node acceptance test**:
 ```sh
 # Substitute the actual verified IPv4 address, never the API/host address.
 guest_ip=192.0.2.10
@@ -90,9 +92,9 @@ curl --noproxy '*' --connect-timeout 2 --max-time 5 \
   "http://$guest_ip:5230/healthz"
 ```
 
-The example route is the held candidate's expected health path; confirm the
-real application contract before use. If the local route, expected HTTP
-response, or current inventory is wrong/unavailable, stop. A reachable
+The fixed Memos fixture verified its health path in disposable KVM;
+confirm the current deployed app contract before use. If the local route,
+expected HTTP response, or current inventory is wrong/unavailable, stop. A reachable
 HTTP health endpoint does not itself authenticate the app or prove network
 denial. An independently tested peer-denial gate is required for the
 actual node/policy before treating first-admin setup as private.
@@ -104,7 +106,7 @@ and that the existing SSH connection configuration has no additional
 forwards. Use the same previously authorized node/login/host-key setup;
 substitute its known SSH destination and the verified guest IP. Do not
 substitute a server URL, accept a new SSH key blindly or request remote
-forwarding. For the hypothetical fixed guest-local 5230:
+forwarding. For the reviewed fixed Memos guest-local 5230:
 ```sh
 ssh -N -T -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes \
   -o ControlMaster=no -o ControlPath=none -o ForwardAgent=no \
@@ -141,8 +143,8 @@ success page proves anonymous registration disabled. Verify the app's
 explicit administrator role, disable further self-signup using its own
 supported administrative control, and verify a fresh anonymous second
 account attempt is rejected with synthetic data if the reviewed app
-workflow permits. Missing proof means the application stays held and
-private; no public fallback or automatic retry.
+workflow permits. Missing proof means setup is not confirmed complete;
+the workload stays guest-only, with no public fallback or automatic retry.
 
 Close the application tab, terminate the foreground SSH process (Ctrl-C),
 and verify the loopback forwarding listener is gone. Recheck the exact
@@ -159,35 +161,46 @@ from reaching a later reused IP. The manual supervision and timely
 termination requirements are essential. Do not advertise this as an
 Operator-only feature or offer it to users with only IronCell API roles.
 
-## Memos is still a held candidate
+## Memos advanced catalog evidence and limits
 
-[Private catalog bootstrap design](PRIVATE-CATALOG-BOOTSTRAP-DESIGN.md)
-records the reviewed immutable Memos 26.11.3 candidate and its limitations.
-This manual guide is not approval to deploy it. Before a catalog activation,
-a dedicated disposable hosted acceptance must independently verify:
+The reviewed immutable Memos 26.11.3 advanced catalog route has dedicated
+disposable hosted KVM evidence, not installed-node or production
+acceptance. This manual guide is not approval to deploy it on a user host.
+The exact runs and their scopes are recorded in
+[MEMOS-PRIVATE-CATALOG-API.md](MEMOS-PRIVATE-CATALOG-API.md) and
+[Private catalog bootstrap design](PRIVATE-CATALOG-BOOTSTRAP-DESIGN.md):
 
-1. Exact pinned Linux/amd64 image, successful explicit UID:GID 10001:10001
-   without root/chown/capability fallback, one owner-pinned
-   `data:/var/opt/memos` local volume with correct ownership and actual
-   writes, zero added capabilities, NNP and vendor seccomp.
-2. Actual guest-only TCP5230 host-local health, zero node DNAT/reply intent,
-   and routed peer denial before, during and after setup (including
-   restart); unrelated public workloads unaffected. Demonstrate a separate
-   trusted-admin access path with no application exposure on the management
-   origin. Verify any proposed SSH path on a disposable fixture, not an
-   installed user host.
-3. Actual first administrator creation by an authorized operator using
-   synthetic app-only credentials, explicit self-signup disable, and
-   anonymous second account rejection. No IronCell credential reuse,
-   storage, logging or automatic first-account takeover. Validate actual
-   app session/origin behavior, not merely HTTP status.
-4. Synthetic private memo and attachment byte persistence across cell
-   restart and same-owner explicit volume recovery, cross-owner denied,
-   no silent volume migration. Separate capacity/retention and snapshot
-   gates remain necessary.
-5. Exact reviewed network/egress behavior and failure cleanup. No
-   unsupported claims about disk quota, external identity providers, S3,
-   outbound traffic or eventual public exposure.
+- [53041809470](https://github.com/Dantiox/ironcell/actions/runs/53041809470),
+  source `d625cdd`: fixed numeric nonroot request, managed volume,
+  guest-only TCP5230 health, stopped SQLite inode UID/GID 10001:10001,
+  and same-cell restart health, with tested peer denial.
+- [53044311317](https://github.com/Dantiox/ironcell/actions/runs/53044311317),
+  source `b7c9e121`: generic checked deployment and direct trusted-host
+  HTTP fixture, synthetic first administrator and signup disable,
+  anonymous registration/read denial, authenticated memo and attachment
+  bytes after restart and explicit same-owner volume recovery.
+- [53047730128](https://github.com/Dantiox/ironcell/actions/runs/53047730128),
+  source `70bef0d`: actual Admin-only Memos catalog plan/apply, reviewed
+  acknowledgement and request receipt, replay and retained-owner denial,
+  with the same direct HTTP app lifecycle and private packet-path checks.
+
+Each strict hosted gate completed with one success marker and no failure
+marker. The fixed descriptor requests numeric UID:GID 10001:10001 and no
+added caps; the stopped DB inode proof is not an independent kernel
+process identity/capability/NNP/seccomp measurement or rootless Podman
+claim. The combined disposable Brave/Chromium admin fixture tested UI/API
+interaction, not a live Memos app or successful browser-based signup.
+The actual app fixture used synthetic app-only credentials from direct
+trusted-host HTTP, not an SSH tunnel or management-origin browser.
+
+Before using this manual guide, the particular administrator must already
+have authorized trusted host shell/SSH access and verify the actual node
+inventory, local forwarding, network boundary and app setup themselves.
+The catalog acknowledgement does not verify or grant access. No built-in
+setup tunnel, Operator-scoped session, automatic app account, universal
+ingress/egress guarantee, backup restoration, external identity/S3,
+disk quota or public promotion is established. Installed-host behavior
+and production signed release are not certified by these tests.
 
 An eventual built-in setup transport is a separate security feature:
 fixed typed catalog target, no management-origin app JavaScript, no

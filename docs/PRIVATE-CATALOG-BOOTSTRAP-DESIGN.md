@@ -1,11 +1,16 @@
 # Held design: private-first stateful catalog bootstrap
 
-Status: source/metadata review only, base `46e6f5d`. No new route, runtime
-policy, catalog card, app deployment or production acceptance here. Do not
-ship or imply private ingress until the packet-path and application gates
-below pass.
+Historical baseline: this design began as source/metadata review on
+base `46e6f5d`, without a new route, runtime policy, catalog card,
+deployment or production acceptance. The initial proposed boundaries
+below are preserved for that context. Later dedicated disposable KVM
+runs accepted the fixed advanced Memos catalog route and private app
+lifecycle (see the evidence sections below). This is not a general
+private setup transport, production installation or signed release.
+Do not infer universal ingress/egress isolation, an Operator setup
+session or access from a management credential alone.
 
-## Current boundary
+## Historical baseline boundary
 
 - `PortMapping` in `ironcell-core/src/types.rs` contains host_port,
   container_port and protocol only; `PortForwardRule` is the durable DNAT
@@ -40,7 +45,7 @@ interrupt all other published workloads. A plain LAN port is not a
 substitute for private bootstrap. Do not configure this on a user host
 for experimentation.
 
-## Smallest prospective closed scope
+## Original prospective closed scope
 
 1. Add an optional closed host publication scope to stored/request port
    mappings. Absent means the historical node-DNAT behavior and omits the
@@ -100,7 +105,8 @@ for experimentation.
 For the already accepted guest-only packet-path boundary, see the
 [supervised trusted host-admin setup guide](PRIVATE-SETUP-TRUSTED-ADMIN.md).
 It documents an existing authorized SSH session only; it is not an
-IronCell setup tunnel or an acceptance claim for a held application.
+IronCell setup tunnel or an installed-node app setup guarantee. The later
+Memos hosted fixture uses a separate direct trusted-host HTTP path.
 
 Do not serve untrusted app JavaScript on the management/admin HTTPS origin
 or put management tokens in its cookies, query parameters, browser storage
@@ -112,8 +118,11 @@ Prefer a bounded, typed setup session (Operator/Admin only) tied to one
 exact eligible catalog owner/cell, registered guest-only TCP5230,
 verified live isolated VMM and maintenance/persistence policy, current
 actor and state generation. If such a session cannot safely provide the
-actual supported Memos HTTP protocol, leave the catalog held. No
-additional guest privilege or management-plane access is required.
+actual supported Memos HTTP protocol, leave that built-in session held.
+The advanced Memos catalog is separately limited to administrators who
+already have authorized trusted-host access; the acknowledgement grants
+no session. No additional guest privilege or management-plane access is
+required by the fixed descriptor.
 An initial candidate design is a local CLI-owned loopback-only browser
 front end with a short-lived high-entropy local login challenge and
 HttpOnly SameSite cookie (trusted local workstation remains a prerequisite).
@@ -139,7 +148,7 @@ The first app-admin account is created explicitly by the operator in
 the app UI. A setup session timing out or failing leaves the app
 guest-only; no public fallback or silent second attempt.
 
-## Held Memos exact candidate
+## Historical Memos exact candidate and initial hypotheses
 
 Source and prior anonymously verified OCI metadata:
 [26.11.3 release](https://github.com/usememos/memos/releases/tag/26.11.3),
@@ -147,7 +156,8 @@ Source and prior anonymously verified OCI metadata:
 [tagged entrypoint](https://raw.githubusercontent.com/usememos/memos/26.11.3/scripts/entrypoint.sh),
 [tagged registration test](https://raw.githubusercontent.com/usememos/memos/26.11.3/server/api/test/user_service_registration_test.go),
 [instance storage source](https://raw.githubusercontent.com/usememos/memos/26.11.3/store/instance_setting.go).
-No new image pull or app execution.
+At this initial metadata-only review there was no new image pull or app
+execution. Later hosted acceptance is recorded below.
 
 - `docker.io/neosmemo/memos@sha256:5466b9cc0b652b7f93bba3a3e5f4d77fd8552420c6e98ea07508a04d4bcef86a`,
   Linux/amd64, config
@@ -169,7 +179,9 @@ No new image pull or app execution.
   Do not auto-create account/password or assume merely private visibility
   prevents takeover.
 
-Acceptance before any card or setup transport activation:
+Original acceptance goals before a general card or built-in setup transport.
+The later advanced catalog route has a deliberately narrower scope; the
+unmeasured kernel identity and transport goals below remain open:
 
 - Offline typed plan/apply, actor/scope replay, stale/pending, exact old
   JSON/TOML/hash compatibility, sticky schema/new state old binary
@@ -235,10 +247,10 @@ layers fetched or code executed:
   currently an upstream official nonroot image. No third-party image
   substitution or arbitrary cap override.
 
-Both paths remain held. Existing validated templates and ordinary catalog
-provider behavior are unchanged.
+Both Excalidraw paths remain held. Existing validated templates and
+ordinary catalog provider behavior are unchanged.
 
-### Held phase-one hosted feasibility fixture
+### Phase-one hosted feasibility fixture (accepted on exact source)
 
 The exclusive manual `memos_phase1_candidate=true` mode (all other
 23 inputs false) is deliberately **not an app setup or catalog
@@ -256,7 +268,10 @@ already provides the Memos binary in ENTRYPOINT, so the fixed command
 array contains only flags. The [entrypoint](https://raw.githubusercontent.com/usememos/memos/26.11.3/scripts/entrypoint.sh)
 skips its root-only ownership-repair path when given the explicit
 nonroot user. There is no root/chown/privilege fallback or second
-attempt. A real failure remains an unaccepted candidate.
+attempt. A real failure remains an unaccepted candidate. The actual
+strict hosted run [53041809470](https://github.com/Dantiox/ironcell/actions/runs/53041809470)
+on exact [d625cdd](https://github.com/Dantiox/ironcell/commit/d625cddff2614ac3a5e9113d2e785ec6386bf56b)
+completed with exactly one success marker and no failure marker.
 
 The exact [server startup](https://raw.githubusercontent.com/usememos/memos/26.11.3/cmd/memos/main.go)
 migrates the SQLite store before serving;
@@ -294,12 +309,13 @@ on-disk database file ownership and basic private lifecycle feasibility
 only. It does **not** independently measure kernel process UID/GID or
 capability masks, verify real app account/signup/role control, memo or
 attachment bytes across restarts/recreation, or establish an
-authenticated setup transport. Those remain separate acceptance
-requirements and the catalog stays held. Only fixed stage diagnostics
+authenticated setup transport. The later phase-two app fixture addresses
+account and persistence requirements, not kernel process identity or setup
+transport. Only fixed stage diagnostics
 and the exact singleton success marker can appear in the hosted logs;
 a nonzero command exit is always failure.
 
-### Held phase-two application-specific acceptance fixture
+### Phase-two application-specific acceptance fixture (accepted on exact source)
 
 This is a distinct, default-false hosted `memos_phase2_candidate`
 mode, contingent on actual phase-one acceptance. The phase-one fixture
@@ -348,13 +364,18 @@ deletes the fixture workload, owner-pinned cell/disk, snapshot, temporary
 files, routes and witness rules. These tests are not run against installed
 nodes or local developer machines.
 
-The phase-two source and offline synthetic tests do not imply actual
-application acceptance. Actual hosted success would not establish a
-production setup-access transport, scoped IronCell Operator/Viewer
-authorization, process UID/capability evidence, arbitrary app support,
-or tested restoration from a backup. Catalog activation stays held.
+The actual strict generic checked-stack phase-two run
+[53044311317](https://github.com/Dantiox/ironcell/actions/runs/53044311317)
+on exact [b7c9e121](https://github.com/Dantiox/ironcell/commit/b7c9e121567e3ada0a5a13e75e9c2bb636825d35)
+completed with exactly one success marker and no failure marker. It
+establishes the fixed synthetic app account/signup, authenticated bytes
+and private lifecycle behavior described above, not the later dedicated
+catalog routes. It does not establish a production setup-access transport,
+scoped IronCell Operator/Viewer setup authorization, kernel process
+UID/GID/capability evidence, rootless Podman, arbitrary app support,
+or tested restoration from a backup.
 
-### Production catalog-route acceptance extension (held)
+### Dedicated advanced catalog-route acceptance (accepted on exact source)
 
 The earlier phase-two hosted evidence on exact `b7c9e121` (run
 [53044311317](https://github.com/Dantiox/ironcell/actions/runs/53044311317))
@@ -364,7 +385,7 @@ catalog endpoints or card. This extension retains the same exclusive
 phase-two flag (25 workflow inputs total), fixed app and network gates,
 stopped DB-inode proof and retained same-owner recovery.
 
-On the new exact commit the initial fresh deployment must instead use
+The dedicated catalog extension uses
 the actual Admin-only `POST /v1/catalog/memos/plan` and
 `POST /v1/catalog/memos/apply` routes, submitting only the fixed workload
 name, explicit trusted-host-access acknowledgement, and the reviewed
@@ -386,6 +407,18 @@ catalog replay remains denied, with the retained state unchanged.
 Only the existing generic checked manual same-owner recovery path is
 then used to verify unchanged app bytes and private lifecycle.
 
-No phase-two catalog-route run, actual card apply, installed-host
-SSH/proxy or full production acceptance is established by this held
-test-only source change. Those claims require corresponding real evidence.
+The actual strict catalog-route phase-two run
+[53047730128](https://github.com/Dantiox/ironcell/actions/runs/53047730128)
+on exact [70bef0d](https://github.com/Dantiox/ironcell/commit/70bef0dab4644b98001f36496a6038e23f8aa20c)
+completed with exactly one success marker and no failure marker. This
+accepts the fixed Admin catalog plan/apply, acknowledgement/replay and
+retained-owner denial, descriptor receipt, host-local direct HTTP app
+setup and private data lifecycle under the tested packet path. The
+combined disposable Brave/Chromium UI/API fixture is separate; it does
+not prove a live Memos app, successful browser-based setup, or real
+operator SSH/proxy. The accepted advanced catalog route requires
+separately authorized trusted-host access and has no built-in setup
+transport. Installed-host behavior, actual kernel process identity and
+capability masks, rootless Podman, general setup sessions, backup restore,
+and production signed release remain beyond this evidence. See
+[MEMOS-PRIVATE-CATALOG-API.md](MEMOS-PRIVATE-CATALOG-API.md).

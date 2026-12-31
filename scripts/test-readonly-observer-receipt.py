@@ -55,6 +55,13 @@ class Receipt(unittest.TestCase):
         patterns=[line.split("grep -Ex '",1)[1].split("'; then",1)[0]
                   for line in workflow.splitlines() if "Readonly profile KVM acceptance failed at (" in line]
         self.assertEqual(len(patterns),3)
+        # Every known category is allowed verbatim; nothing else, including
+        # arbitrary mount paths/suffixes, may escape any workflow filter.
+        fixed=b"".join(("Readonly fixture observer rejected at "+category+"\n").encode() for category in sorted(r.CATEGORIES))
+        injected=b"Readonly fixture observer rejected at mount_unexpected_writable /private\nReadonly fixture observer rejected at mount_unknown\n"
+        for pattern in patterns:
+            accepted=subprocess.run(["grep","-Ex",pattern],input=fixed+injected,capture_output=True)
+            self.assertEqual(accepted.stdout,fixed)
         cleanup=script[script.index("cleanup() {"):script.index("ctl() {")]
         observer=script[script.index("guest_observe() {"):script.index("http_probe() {")]
         mock=r'''
@@ -83,6 +90,8 @@ curl() {
             ("401","200",True,raw(r.SUCCESS),"authenticated observer transport",None),
             ("401","401",False,b"SECRET","authenticated observer HTTP status",None),
             ("401","503",False,raw({"error":"readonly fixture observation not verified","category":"mount_contract"}),"authenticated observer HTTP status","mount_contract"),
+            ("401","503",False,raw({"error":"readonly fixture observation not verified","category":"mount_unexpected_writable_kernel"}),"authenticated observer HTTP status","mount_unexpected_writable_kernel"),
+            ("401","503",False,raw({"error":"readonly fixture observation not verified","category":"mount_unexpected_writable /private"}),"authenticated observer HTTP status",None),
             ("401","503",False,raw({"error":"readonly fixture observation not verified","category":"SECRET"}),"authenticated observer HTTP status",None),
             ("401","200",False,raw({**r.SUCCESS,"verified":1}),"authenticated observer response contract",None),
             ("401","200",False,raw(r.SUCCESS)+b"\x00","authenticated observer response contract",None),

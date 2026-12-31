@@ -11,7 +11,10 @@ SUCCESS={"verified":True,"root_readonly":True,"tmpfs_rw_nosuid_nodev_noexec":Tru
          "uid101":True,"write_probe_performed":False}
 CATEGORIES=frozenset(("inspect_first","process_stat_before","process_uid","process_mountinfo",
                       "mount_contract","tmpfs_contract","generated_file_identity","masked_device_identity",
-                      "process_stability","inspect_second","identity_stability","timeout"))
+                      "process_stability","inspect_second","identity_stability","timeout",
+                      "mountinfo_malformed","mount_target_ambiguous","mount_access_ambiguous","mount_root_writable",
+                      "mount_tmpfs_flags","mount_proc_sys","mount_cgroup","mount_unexpected_writable","mount_unexpected_writable_kernel",
+                      "mount_root_missing","mount_tmp_missing","mount_proc_sys_missing","mount_cgroup_missing"))
 
 def unique(pairs):
     out={}

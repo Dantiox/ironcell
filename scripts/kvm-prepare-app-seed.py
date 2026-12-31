@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Hosted-only actual direct app seed; no arbitrary image/registry or VM input."""
+import contextlib
+import hashlib
+import http.client
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT=Path(__file__).resolve().parents[1]
+def load(name,file):
+    spec=importlib.util.spec_from_file_location(name,ROOT/"scripts"/file)
+    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
+direct=load("seed_driver_contract","kvm-direct-app-paired-probe.py")
+disk=load("seed_disk","kvm-app-seed-disk.py")
+proxy=load("seed_proxy","kvm-app-seed-proxy.py")
+ev=direct.ev;seq=direct.seq;paired=direct.paired
+require=direct.require;run=direct.run
+TABLE="ic_app_seed"
+FIXTURE_BUILD="ironcell-app-prefetch-build"
+WORK_PREFIX="ironcell-app-seed-work-"
+PROFILE="paired_app_prefetch_v1"
+
+def hosted(env,inner):
+    require(env.get("IRONCELL_KVM_APP_SEED")=="v1" and env.get("IRONCELL_KVM_APP_PAIRED") is None
+            and env.get("IRONCELL_KVM_DIRECT_APP_PROBE") is None,"explicit-seed-only")
+    ci,temp=seq.hosted_inputs(dict(env,IRONCELL_KVM_APP_PAIRED="v1"))
+    require(os.geteuid()==0 and Path("/dev/kvm").is_char_device()
+            and not Path("/var/lib/ironcell").exists(),"disposable-host-required")
+    different=os.stat("/proc/self/ns/net").st_ino!=os.stat("/proc/1/ns/net").st_ino
+    require(different==inner,"seed-network-namespace")
+    require(seq.git("rev-parse","HEAD")==ci["source_commit"]
+            and not seq.git("status","--porcelain","--untracked-files=no"),"source-identity")
+    return ci,temp
+
+def private_work(temp,env):
+    path=Path(env.get("IRONCELL_KVM_APP_SEED_WORK",""))
+    require(path.is_absolute() and path.parent==temp and path.name.startswith(WORK_PREFIX)
+            and re.fullmatch(r"[a-z0-9_-]+",path.name) and path.resolve(strict=True)==path
+            and stat.S_ISDIR(path.lstat().st_mode) and path.stat().st_uid==0
+            and stat.S_IMODE(path.stat().st_mode)==0o700,"seed-work-identity")
+    return path
+
+def rules(device):
+    require(device in (direct.TAP,"icprobe0"),"fixed-seed-interface")
+    return (f"add table netdev {TABLE}\n"
+            f"add counter netdev {TABLE} denied\n"
+            f"add chain netdev {TABLE} ingress {{ type filter hook ingress device \"{device}\" priority 0; policy drop; }}\n"
+            f"add rule netdev {TABLE} ingress ether saddr {direct.GUEST_MAC} ether type arp arp saddr ip {direct.GUEST_IP} arp daddr ip {direct.HOST_IP} accept\n"
+            f"add rule netdev {TABLE} ingress ether saddr {direct.GUEST_MAC} ip saddr {direct.GUEST_IP} ip daddr {direct.HOST_IP} tcp dport {proxy.PORT} accept\n"
+            f"add rule netdev {TABLE} ingress ether saddr {direct.GUEST_MAC} ip saddr {direct.GUEST_IP} ip daddr {direct.HOST_IP} tcp sport 9444 accept\n"
+            f"add rule netdev {TABLE} ingress ether type ip counter name denied drop\n"
+            f"add rule netdev {TABLE} ingress ip6 daddr != fe80::/10 ip6 daddr != ff02::/16 counter name denied drop\n").encode("ascii")
+
+def denied():
+    value=direct.fixed_json(["nft","-j","list","counter","netdev",TABLE,"denied"])
+    entries=[row["counter"] for row in value["nftables"] if "counter" in row]
+    require(len(entries)==1 and entries[0].get("family")=="netdev" and entries[0].get("table")==TABLE
+            and entries[0].get("name")=="denied" and ev.number(entries[0].get("packets"),0,1<<40),"seed-counter")
+    return entries[0]["packets"]
+
+def guard_probe():
+    direct.no_uplink({"lo"})
+    run(["ip","link","add","icprobe0","type","veth","peer","name","icprobe1"])
+    try:
+        run(["ip","link","set","icprobe0","up"]);run(["ip","link","set","icprobe1","up"])
+        run(["nft","-f","-"],input_data=rules("icprobe0"))
+        try:
+            require(denied()==0,"seed-counter-initial")
+            with socket.socket(socket.AF_PACKET,socket.SOCK_RAW,socket.htons(0x0800)) as packet:
+                packet.bind(("icprobe1",0));packet.send(direct.probe_frame())
+            deadline=time.monotonic()+2
+            while denied()==0 and time.monotonic()<deadline:time.sleep(.02)
+            require(denied()==1,"seed-denial-probe")
+        finally:run(["nft","delete","table","netdev",TABLE])
+    finally:run(["ip","link","delete","icprobe0"])
+    direct.no_uplink({"lo"})
+
+@contextlib.contextmanager
+def tap():
+    direct.no_uplink({"lo"})
+    run(["ip","tuntap","add","dev",direct.TAP,"mode","tap"])
+    guard=False
+    try:
+        run(["ip","addr","add",direct.HOST_IP+"/30","dev",direct.TAP])
+        run(["nft","-f","-"],input_data=rules(direct.TAP));guard=True
+        run(["ip","link","set",direct.TAP,"up"])
+        direct.no_uplink({"lo",direct.TAP});require(denied()==0,"seed-initial-egress")
+        yield
+        require(denied()==0,"seed-direct-egress-attempt")
+    finally:
+        if guard:run(["nft","delete","table","netdev",TABLE])
+        run(["ip","link","delete",direct.TAP])
+        direct.no_uplink({"lo"})
+
+def ready(process,token):
+    deadline=time.monotonic()+60
+    expected={"status":"ok","agent":"ironcell-guestd","fixture":PROFILE}
+    while time.monotonic()<deadline:
+        require(process.poll() is None,"seed-vmm-exited")
+        try:
+            status,data=direct.http_raw(9444,"/guest/v1/health",token=token,timeout=.75)
+        except (OSError,http.client.HTTPException):time.sleep(.05);continue
+        require(status==200 and ev.canonical_equal(json.loads(data,object_pairs_hook=ev.unique_pairs),expected),
+                "seed-health-identity")
+        status,_=direct.http_raw(9444,"/guest/v1/health",timeout=3)
+        require(status==401,"seed-health-auth")
+        return
+    raise ValueError("seed-ready-timeout")
+
+def serial_ro(serial,process):
+    deadline=time.monotonic()+35
+    while time.monotonic()<deadline:
+        require(process.poll() is None,"seed-vmm-exited-before-ro")
+        if serial.exists():
+            fd=os.open(serial,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+            with os.fdopen(fd,"rb") as f:
+                info=os.fstat(f.fileno())
+                require(stat.S_ISREG(info.st_mode) and info.st_size<=paired.MAX_LOG,"seed-serial-bound")
+                raw=f.read(paired.MAX_LOG+1)
+            require(len(raw)<=paired.MAX_LOG,"seed-serial-bound")
+            markers=[line.rstrip(b"\r") for line in raw.split(b"\n") if line.rstrip(b"\r")==disk.HALT_SERIAL]
+            if markers:
+                require(len(markers)==1,"seed-ro-marker-duplicate")
+                direct.live_release(serial,"stock")
+                return
+        time.sleep(.1)
+    raise ValueError("seed-ro-marker-timeout")
+
+def inner(ci,temp,work):
+    # Reverify stock input pins in the disconnected process before boot.
+    inputs=paired.stock_inputs(ci["source_commit"])
+    root=work/"prepared.ext4"
+    require(root.is_file() and not root.is_symlink() and root.stat().st_uid==0
+            and stat.S_IMODE(root.stat().st_mode)==0o600 and root.stat().st_size==direct.DISK_BYTES,
+            "seed-boot-disk")
+    direct.no_uplink({"lo"})
+    tables=direct.fixed_json(["nft","-j","list","tables"])
+    require(type(tables.get("nftables")) is list and len(tables["nftables"])==1
+            and "metainfo" in tables["nftables"][0],"seed-netns-nft-not-empty")
+    run(["ip","link","set","lo","up"]);guard_probe()
+    token=secrets.token_hex(32);token_hash=hashlib.sha256(token.encode("ascii")).hexdigest()
+    vmm=ROOT/"dist/bin/cloud-hypervisor";remote=ROOT/"dist/bin/ch-remote";kernel=ROOT/"dist/guest/vmlinux"
+    require(direct.digest(vmm,128<<20)[0]==inputs["vmm"]["sha256"]
+            and direct.digest(remote,128<<20)[0]==inputs["vmm"]["remote_sha256"]
+            and direct.digest(kernel,128<<20)==(inputs["stock_kernel"]["sha256"],inputs["stock_kernel"]["bytes"]),
+            "seed-vmm-kernel-pin")
+    sock=work/"api.sock";serial=work/"serial.log"
+    require(not sock.exists() and not serial.exists(),"seed-stale-vmm-files")
+    cmdline=(f"console=ttyS0 root=/dev/vda rw panic=1 rootwait ironcell.port=9444 "
+             f"ironcell.ip={direct.GUEST_IP}/30 ironcell.gw={direct.HOST_IP} ironcell.token_hash={token_hash}")
+    args=[str(vmm),"--api-socket",str(sock),"--kernel",str(kernel),"--cmdline",cmdline,
+          "--disk",f"path={root},image_type=raw","--cpus","boot=2","--memory","size=1024M",
+          "--net",f"tap={direct.TAP},mac={direct.GUEST_MAC}","--serial",f"file={serial}","--console","off"]
+    with tap():
+        relay=proxy.Inner(work/"proxy.sock");thread=proxy.start(relay)
+        process=None
+        try:
+            process=subprocess.Popen(args,cwd=work,stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            ready(process,token)
+            # Exact no-input one-shot seed fixture, not a general pull API.
+            receipt=direct.api(token,"/kvm/app-prefetch","POST",timeout=365)
+            require(ev.canonical_equal(receipt,direct.seed_receipt()),"seed-receipt-mismatch")
+            halt=direct.api(token,"/kvm/app-prefetch-halt","POST",timeout=8)
+            require(ev.canonical_equal(halt,{"halt_ready":True}),"seed-halt-receipt")
+            serial_ro(serial,process)
+            require(sock.is_socket(),"seed-vmm-socket")
+            run([str(remote),"--api-socket",str(sock),"shutdown-vmm"],10)
+            require(process.wait(timeout=10)==0,"seed-vmm-exit")
+            require(denied()==0,"seed-direct-egress-attempt")
+        finally:
+            if process is not None:paired.reap_owned(process)
+            proxy.stop(relay,thread)
+        relay_stats=relay.stats.evidence()
+        require(relay_stats["active"]==0 and relay_stats["failures"]==0,"seed-relay-unreaped")
+    require(process is not None and process.poll() is not None,"seed-vmm-not-reaped")
+    sock.unlink(missing_ok=True);serial.unlink(missing_ok=True)
+    direct.no_uplink({"lo"})
+    seq.write_exclusive(work/"inner.json",{"ci":ci,"receipt":receipt,"rootfs_ro_marker":True,
+                                           "vmm_exit":True,"no_uplink":True,"egress_probe":True,
+                                           "direct_denied":0,"relay":relay_stats})
+
+def group_gone(pgid):
+    try:os.killpg(pgid,0)
+    except ProcessLookupError:return True
+    return False
+
+def run_inner(work,env):
+    # New process group owns only the seed subprocess and its VMM.
+    child=subprocess.Popen(["unshare","--net","--",sys.executable,"-B",str(Path(__file__).resolve()),"--inner"],
+                           cwd=ROOT,env=dict(env,IRONCELL_KVM_APP_SEED_WORK=str(work)),
+                           stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                           start_new_session=True)
+    try:
+        require(child.wait(timeout=520)==0,"seed-inner-failed")
+        require(group_gone(child.pid),"seed-owned-group-remains")
+    finally:
+        if child.poll() is None:
+            os.killpg(child.pid,signal.SIGTERM)
+            try:child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                os.killpg(child.pid,signal.SIGKILL);child.wait(timeout=5)
+        # The child was started in its own session. If its owned group
+        # remains after the leader exited, reject the seed and terminate
+        # only that group; no broad process lookup or unrelated kill.
+        if not group_gone(child.pid):
+            (work/"uncertain-cleanup").touch(mode=0o600,exist_ok=False)
+            try:os.killpg(child.pid,signal.SIGKILL)
+            except ProcessLookupError:pass
+            deadline=time.monotonic()+5
+            while not group_gone(child.pid) and time.monotonic()<deadline:time.sleep(.05)
+            raise ValueError("seed-owned-group-residue")
+
+def outer(ci,temp,work):
+    output=temp/direct.SEED_DIR
+    require(not output.exists() and not output.is_symlink(),"seed-output-exists")
+    inputs=paired.stock_inputs(ci["source_commit"])
+    source=ROOT/"dist/guest/rootfs.ext4"
+    fixture=temp/FIXTURE_BUILD/"debug/ironcell-guestd"
+    require(fixture.is_file() and not fixture.is_symlink() and fixture.resolve(strict=True)==fixture,
+            "seed-fixture-unavailable")
+    identity=(inputs["stock_rootfs"]["sha256"],inputs["stock_rootfs"]["bytes"])
+    image,original_init,original_agent,sec_sha,fixture_sha=disk.prepare(source,fixture,work,identity)
+    # Outer endpoint exists only in this hosted runner's original network;
+    # the seed VMM namespace has no uplink, DNS path or forwarding interface.
+    server=proxy.Outer(work/"proxy.sock",proxy.resolve_fixed());thread=proxy.start(server)
+    try:
+        run_inner(work,os.environ)
+        result=ev.read_json(work/"inner.json")
+        ev.keys(result,("ci","receipt","rootfs_ro_marker","vmm_exit","no_uplink","egress_probe","direct_denied","relay"),"seed-inner-schema")
+        require(result["ci"]==ci and ev.canonical_equal(result["receipt"],direct.seed_receipt())
+                and all(result[name] is True for name in ("rootfs_ro_marker","vmm_exit","no_uplink","egress_probe"))
+                and type(result["direct_denied"]) is int and result["direct_denied"]==0,"seed-inner-evidence")
+        deadline=time.monotonic()+5
+        while server.stats.evidence()["active"] and time.monotonic()<deadline:time.sleep(.05)
+        outer_stats=server.stats.evidence()
+        proxy.validate_evidence(outer_stats,result["relay"])
+    finally:proxy.stop(server,thread)
+    # Only after the actual RO marker, owned VMM exit and no tunnel residue.
+    files=disk.restore(source,image,work,original_init,original_agent,sec_sha,fixture_sha,identity)
+    seed_sha,seed_size=direct.digest(image)
+    meta={"schema":1,"kind":"ironcell_app_seed_handoff_v1","ci":ci,
+          "stock_rootfs_sha256":identity[0],"seed_rootfs_sha256":seed_sha,"seed_bytes":seed_size,
+          "release_guestd_sha256":files[direct.GUESTD],"init_sha256":files["/sbin/init"],
+          "seccomp_sha256":files["/usr/share/containers/seccomp.json"],"seed_fixture_sha256":fixture_sha,
+          "receipt":result["receipt"],"clean_shutdown":True,"empty_seed":True,"auth_files_absent":True}
+    direct.compare_seed_evidence(meta,ci,identity[0],seed_sha,seed_size,files)
+    staging=work/"handoff";staging.mkdir(mode=0o700)
+    image.rename(staging/"prepared.ext4");(staging/"prepared.ext4").chmod(0o400)
+    shutil.copyfile(fixture,staging/"prefetch-guestd");(staging/"prefetch-guestd").chmod(0o400)
+    require(direct.digest(staging/"prefetch-guestd",128<<20)[0]==fixture_sha,"seed-fixture-copy")
+    seq.write_exclusive(staging/"seed.json",meta)
+    egress={"schema":1,"kind":"ironcell_app_seed_egress_v1","ci":ci,
+        "seed_sha256":seed_sha,"allowed_hosts":list(proxy.HOSTS),"proxy":"fixed-connect-and-sni",
+        "public_ipv4_pinned":True,"no_uplink":True,"direct_denied":0,"egress_probe":True,
+        "rootfs_ro_marker":True,"vmm_exit":True,"outer":outer_stats,"relay":result["relay"]}
+    proxy.validate_handoff_egress(egress,ci,seed_sha)
+    seq.write_exclusive(staging/"seed-egress.json",egress)
+    require(not output.exists() and not output.is_symlink() and direct.digest(staging/"prepared.ext4")== (seed_sha,seed_size),
+            "seed-final-handoff")
+    staging.rename(output)
+
+def main():
+    work=None
+    try:
+        if sys.argv[1:]==["--inner"]:
+            ci,temp=hosted(os.environ,True);inner(ci,temp,private_work(temp,os.environ));return 0
+        require(len(sys.argv)==1,"seed-no-arguments")
+        ci,temp=hosted(os.environ,False)
+        require("IRONCELL_KVM_APP_SEED_WORK" not in os.environ,"seed-caller-work")
+        work=Path(tempfile.mkdtemp(prefix=WORK_PREFIX,dir=temp));work.chmod(0o700)
+        outer(ci,temp,work)
+        shutil.rmtree(work);work=None
+    except (Exception,KeyboardInterrupt):
+        # No partial seed is published. If an owned child cannot be reaped,
+        # leave private runner scratch for disposable teardown rather than
+        # deleting a possibly in-use image.
+        print("held app seed: preparation, egress, clean halt or restoration failed",file=sys.stderr)
+        return 1
+    finally:
+        if work is not None:
+            # Failed scratch is private and not uploaded; delete only if no
+            # inner VMM socket remains (uncertain process cleanup => leave).
+            if not (work/"api.sock").exists() and not (work/"uncertain-cleanup").exists():shutil.rmtree(work,ignore_errors=True)
+    print("Completed fixed prepared app seed handoff; no timed application acceptance")
+    return 0
+
+if __name__=="__main__":
+    raise SystemExit(main())

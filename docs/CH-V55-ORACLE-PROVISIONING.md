@@ -184,8 +184,14 @@ direct CLI launch remain unchanged.
 
 ## Held workflow implementation (not dispatched)
 
-`.github/workflows/ch-v55-config-oracle.yml` is manual workflow_dispatch
-only, contents:read, ubuntu-24.04 GitHub-hosted and 45 minute timeout.
+The existing registered `.github/workflows/kvm.yml` contains a separate
+manual-only `ch-v55-config-oracle` job selected by
+`ch_v55_config_oracle=true` (default false). A standalone new workflow
+not present on the default branch cannot receive workflow_dispatch.
+All 21 older flags are mutually excluded: any mixed selection fails
+the oracle's first guard before checkout and every other job is
+suppressed; push behavior is unchanged. The job retains contents:read,
+ubuntu-24.04 GitHub-hosted and 45 minute timeout.
 It runs guard tests, then `scripts/ch-v55-oracle-hosted.sh`, which
 refuses non-hosted/non-manual contexts before any operation, restricts
 APT to signed Ubuntu Noble sources, installs exact musl 1.2.4-2 components

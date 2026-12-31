@@ -5,6 +5,10 @@ set -euo pipefail
 umask 077
 fail() { printf '%s\n' 'NOT VERIFIED: hosted provisioning or isolation failure'; exit 2; }
 [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted && "${GITHUB_EVENT_NAME:-}" == workflow_dispatch ]] || fail
+[[ "${GITHUB_JOB:-}" == ch-v55-config-oracle &&
+   "${GITHUB_WORKFLOW_REF:-}" == */.github/workflows/kvm.yml@* &&
+   "${IRONCELL_CH_V55_CONFIG_ORACLE:-}" == parser-v1 &&
+   -v OTHER_CANDIDATE && -z "$OTHER_CANDIDATE" ]] || fail
 [[ "$(id -u)" != 0 && -n "${RUNNER_TEMP:-}" && -d "$RUNNER_TEMP" ]] || fail
 root="$(mktemp -d "$RUNNER_TEMP/ch-v55-oracle.XXXXXXXX")"
 trap 'rm -rf -- "$root"' EXIT

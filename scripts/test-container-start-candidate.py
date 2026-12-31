@@ -51,10 +51,11 @@ class Contract(unittest.TestCase):
         cpu128_only=("guest_kernel_secureblue_cpu128_performance",)
         direct_only=("guest_kernel_direct_app_probe",)
         allocator_only=("guest_kernel_stock_init_free_diagnostic",)
+        oracle_only=("ch_v55_config_oracle",)
         inputs=workflow.split("    inputs:",1)[1].split("permissions:",1)[0]
-        self.assertEqual(set(re.findall(r"^      ([a-z][a-z0-9_]*):$",inputs,re.M)),set(names+kernel+compile_only+reuse_only+recheck_only+min_only+secureblue_only+cpu128_only+direct_only+allocator_only))
-        self.assertEqual(len(re.findall(r"^        type: boolean$",inputs,re.M)),21)
-        self.assertEqual(len(re.findall(r"^        default: false$",inputs,re.M)),21)
+        self.assertEqual(set(re.findall(r"^      ([a-z][a-z0-9_]*):$",inputs,re.M)),set(names+kernel+compile_only+reuse_only+recheck_only+min_only+secureblue_only+cpu128_only+direct_only+allocator_only+oracle_only))
+        self.assertEqual(len(re.findall(r"^        type: boolean$",inputs,re.M)),22)
+        self.assertEqual(len(re.findall(r"^        default: false$",inputs,re.M)),22)
         # Execute only the workflow's small shell guard, not a workflow/job.
         gate=workflow.split("      - name: Require independent candidate dispatch",1)[1].split("      - name: Check hardware virtualization",1)[0]
         guard=textwrap.dedent(gate.split("        run: |",1)[1]).strip()
@@ -75,21 +76,21 @@ class Contract(unittest.TestCase):
         # permits both boot/performance lanes to share a build while
         # rejecting app or standalone compile-only overlap.
         expected={
-            "kernel-build":"${{ github.event_name == 'workflow_dispatch' && (inputs.guest_kernel_candidate || inputs.guest_kernel_performance) }}",
-            "kernel-comparison":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_candidate }}",
-            "kernel-paired-performance":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_performance }}",
-            "kernel-compile-check":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_compile_check }}",
-            "kernel-pinned-reuse-performance":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_pinned_reuse }}",
-            "kernel-secureblue-cpu128-build":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_secureblue_cpu128_performance }}",
-            "kernel-secureblue-cpu128-performance":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_secureblue_cpu128_performance }}",
-            "kernel-secureblue-build":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_secureblue_performance }}",
-            "kernel-secureblue-performance":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_secureblue_performance }}",
-            "kernel-fixed-min-performance":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_min_performance }}",
-            "kernel-fixed-readonly-recheck":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_readonly_recheck }}",
-            "kernel-stock-init-free-diagnostic":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_stock_init_free_diagnostic }}",
-            "kernel-direct-app-probe":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_direct_app_probe }}",
+            "kernel-build":"${{ github.event_name == 'workflow_dispatch' && (inputs.guest_kernel_candidate || inputs.guest_kernel_performance) && !inputs.ch_v55_config_oracle }}",
+            "kernel-comparison":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_candidate && !inputs.ch_v55_config_oracle }}",
+            "kernel-paired-performance":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_performance && !inputs.ch_v55_config_oracle }}",
+            "kernel-compile-check":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_compile_check && !inputs.ch_v55_config_oracle }}",
+            "kernel-pinned-reuse-performance":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_pinned_reuse && !inputs.ch_v55_config_oracle }}",
+            "kernel-secureblue-cpu128-build":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_secureblue_cpu128_performance && !inputs.ch_v55_config_oracle }}",
+            "kernel-secureblue-cpu128-performance":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_secureblue_cpu128_performance && !inputs.ch_v55_config_oracle }}",
+            "kernel-secureblue-build":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_secureblue_performance && !inputs.ch_v55_config_oracle }}",
+            "kernel-secureblue-performance":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_secureblue_performance && !inputs.ch_v55_config_oracle }}",
+            "kernel-fixed-min-performance":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_min_performance && !inputs.ch_v55_config_oracle }}",
+            "kernel-fixed-readonly-recheck":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_readonly_recheck && !inputs.ch_v55_config_oracle }}",
+            "kernel-stock-init-free-diagnostic":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_stock_init_free_diagnostic && !inputs.ch_v55_config_oracle }}",
+            "kernel-direct-app-probe":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_direct_app_probe && !inputs.ch_v55_config_oracle }}",
         }
-        self.assertIn("integration:\n    if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic)) }}",workflow)
+        self.assertIn("integration:\n    if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic || inputs.ch_v55_config_oracle)) }}",workflow)
         for job,selector in expected.items():
             block=workflow.split(f"  {job}:\n",1)[1]
             first=block.split("        run: |",1)[0]
@@ -97,7 +98,7 @@ class Contract(unittest.TestCase):
             expression=re.search(r"OTHER_CANDIDATE: \$\{\{ \(([^)]+)\) && 'selected' \|\| '' \}\}",first).group(1)
             actual=expression.split(" || ")
             exclusive={"kernel-compile-check":compile_only,"kernel-pinned-reuse-performance":reuse_only,"kernel-fixed-readonly-recheck":recheck_only,"kernel-fixed-min-performance":min_only,"kernel-secureblue-build":secureblue_only,"kernel-secureblue-performance":secureblue_only,"kernel-secureblue-cpu128-build":cpu128_only,"kernel-secureblue-cpu128-performance":cpu128_only,"kernel-direct-app-probe":direct_only,"kernel-stock-init-free-diagnostic":allocator_only}
-            excluded=names+tuple(flag for flag in kernel+compile_only+reuse_only+recheck_only+min_only+secureblue_only+cpu128_only+direct_only+allocator_only if flag not in exclusive.get(job,kernel))
+            excluded=names+tuple(flag for flag in kernel+compile_only+reuse_only+recheck_only+min_only+secureblue_only+cpu128_only+direct_only+allocator_only+oracle_only if flag not in exclusive.get(job,kernel))
             self.assertEqual(len(actual),len(excluded))
             self.assertEqual(set(actual),{"inputs."+name for name in excluded})
             before_checkout=block.split("      - uses:",1)[0]
@@ -124,6 +125,53 @@ class Contract(unittest.TestCase):
                 self.assertEqual(kernel_guard(lane),0,(job,lane))
                 for flag in excluded:
                     self.assertNotEqual(kernel_guard((*lane,flag)),0,(job,lane,flag))
+    def test_ch_oracle_registered_manual_mode_is_exclusive_before_checkout(self):
+        workflow=(ROOT/".github/workflows/kvm.yml").read_text()
+        self.assertFalse((ROOT/".github/workflows/ch-v55-config-oracle.yml").exists())
+        inputs=workflow.split("    inputs:",1)[1].split("permissions:",1)[0]
+        all_flags=set(re.findall(r"^      ([a-z][a-z0-9_]*):$",inputs,re.M))
+        self.assertEqual(len(all_flags),22)
+        other_flags=all_flags-{"ch_v55_config_oracle"}
+        self.assertEqual(len(other_flags),21)
+        jobs=workflow.split("jobs:\n",1)[1]
+        blocks=dict(re.findall(r"^  ([a-z][a-z0-9-]*):\n(.*?)(?=^  [a-z][a-z0-9-]*:\n|\Z)",jobs,re.M|re.S))
+        self.assertEqual(len(blocks),16)
+        integration=blocks.pop("integration")
+        self.assertIn("|| inputs.ch_v55_config_oracle)) }}",integration.splitlines()[0])
+        oracle=blocks.pop("ch-v55-config-oracle")
+        self.assertEqual(oracle.splitlines()[0],"    if: ${{ github.event_name == 'workflow_dispatch' && inputs.ch_v55_config_oracle }}")
+        for job,block in blocks.items():
+            self.assertTrue(block.splitlines()[0].endswith("&& !inputs.ch_v55_config_oracle }}"),job)
+            if "OTHER_CANDIDATE:" in block:
+                self.assertIn("inputs.ch_v55_config_oracle",next(line for line in block.splitlines() if "OTHER_CANDIDATE:" in line))
+        expression=re.search(r"OTHER_CANDIDATE: \$\{\{ \(([^)]+)\) && 'selected' \|\| '' \}\}",oracle).group(1).split(" || ")
+        self.assertEqual(len(expression),21)
+        self.assertEqual(set(expression),{"inputs."+name for name in other_flags})
+        checkout=oracle.split("      - uses:",1)[0]
+        guard=textwrap.dedent(checkout.split("        run: |",1)[1]).strip()
+        allowed={'test "$GITHUB_ACTIONS" = true','test "$RUNNER_ENVIRONMENT" = github-hosted',
+                 'test "$GITHUB_EVENT_NAME" = workflow_dispatch','test "$GITHUB_JOB" = ch-v55-config-oracle',
+                 'test "$IRONCELL_CH_V55_CONFIG_ORACLE" = parser-v1','test -z "$OTHER_CANDIDATE"',
+                 'test "$(uname -m)" = x86_64'}
+        self.assertEqual(set(guard.splitlines()),allowed)
+        env={"PATH":os.environ["PATH"],"GITHUB_ACTIONS":"true","RUNNER_ENVIRONMENT":"github-hosted",
+             "GITHUB_EVENT_NAME":"workflow_dispatch","GITHUB_JOB":"ch-v55-config-oracle",
+             "IRONCELL_CH_V55_CONFIG_ORACLE":"parser-v1"}
+        def run(selected=(), **override):
+            other="selected" if any("inputs."+name in expression for name in selected) else ""
+            supplied=dict(env,OTHER_CANDIDATE=other,**override)
+            return subprocess.run(["bash","-ec",guard],env=supplied,capture_output=True,timeout=5).returncode
+        self.assertEqual(run(),0)
+        for flag in other_flags:
+            self.assertNotEqual(run([flag]),0,flag)
+        for key in env.keys()-{"PATH"}:
+            self.assertNotEqual(run(**{key:"invalid"}),0,key)
+        self.assertNotIn("/dev/kvm",oracle)
+        self.assertNotIn("scripts/kvm-test.sh",oracle)
+        self.assertNotIn("upload-artifact",oracle)
+        self.assertIn("persist-credentials: false",oracle)
+        self.assertIn("bash scripts/ch-v55-oracle-hosted.sh",oracle)
+
     def test_registry_predicate(self):
         script=SCRIPT.read_text()
         expression=re.search(r"jq -e --arg name .*?--argjson active.*? '\n(.*?)\n  '",script,re.S).group(1)

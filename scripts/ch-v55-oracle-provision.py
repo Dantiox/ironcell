@@ -16,6 +16,7 @@ import time
 import tempfile
 import tomllib
 import unittest
+from unittest.mock import patch
 import urllib.parse
 import urllib.request
 
@@ -319,6 +320,10 @@ def rust_manifest(work):
 def hosted_guard():
     need(os.environ.get("GITHUB_ACTIONS")=="true" and os.environ.get("RUNNER_ENVIRONMENT")=="github-hosted"
          and os.environ.get("GITHUB_EVENT_NAME")=="workflow_dispatch","manual GitHub-hosted CI only")
+    need(os.environ.get("GITHUB_JOB")=="ch-v55-config-oracle" and
+         re.fullmatch(r"[^/]+/[^/]+/[.]github/workflows/kvm[.]yml@.+",os.environ.get("GITHUB_WORKFLOW_REF",""))
+         and os.environ.get("IRONCELL_CH_V55_CONFIG_ORACLE")=="parser-v1"
+         and os.environ.get("OTHER_CANDIDATE")=="","exclusive registered oracle workflow only")
 
 
 def provision(work):
@@ -338,6 +343,21 @@ def provision(work):
 
 
 class GuardTests(unittest.TestCase):
+    def test_exact_hosted_registered_mode(self):
+        env={"GITHUB_ACTIONS":"true","RUNNER_ENVIRONMENT":"github-hosted",
+             "GITHUB_EVENT_NAME":"workflow_dispatch","GITHUB_JOB":"ch-v55-config-oracle",
+             "GITHUB_WORKFLOW_REF":"Dantiox/ironcell/.github/workflows/kvm.yml@refs/heads/feat/ironcell-roadmap",
+             "IRONCELL_CH_V55_CONFIG_ORACLE":"parser-v1","OTHER_CANDIDATE":""}
+        with patch.dict(os.environ,env,clear=True):
+            hosted_guard()
+        for key in env:
+            with patch.dict(os.environ,{k:v for k,v in env.items() if k!=key},clear=True):
+                with self.assertRaises(Refused):
+                    hosted_guard()
+            with patch.dict(os.environ,dict(env,**{key:"invalid"}),clear=True):
+                with self.assertRaises(Refused):
+                    hosted_guard()
+
     def test_bad_path(self):
         for name in ("/root/file","../root/file","root/../escape","other/file","root/\nfile"):
             with self.assertRaises(Refused):

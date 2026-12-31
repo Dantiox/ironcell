@@ -53,6 +53,7 @@ CONTRACT_CAUSES=frozenset((
     "seed-unknown-xattr","seed-xattr-size","seed-fixture-not-distinct","stock-fixture-marker",
     "seed-path-not-absent","seed-path-unknown","debugfs-path","stock-init-tail",
     "seed-private-clone","seed-stock-size","seed-replace-verification","seed-stock-mutated",
+    "seed-mutation-type","seed-mutation-link","seed-mutation-parent","seed-mutation-alias",
     "dns-result-bound","dns-result","dns-address","dns-address-count","dns-nonpublic",
     "seed-inner-failed","seed-owned-group-remains","seed-owned-group-residue","seed-inner-schema",
     "seed-inner-evidence","seed-boot-disk","seed-netns-nft-not-empty","seed-counter",

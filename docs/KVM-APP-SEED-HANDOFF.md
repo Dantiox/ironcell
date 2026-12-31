@@ -99,6 +99,19 @@ mount or user file is touched. Temporary seed init preserves the exact
 stock setup/map but retains the initial guest PID 1 and starts the
 fixed mapped guestd as its owned child.
 
+For the known Fedora usrmerge layout, /sbin must be the exact
+single-link symlink to usr/sbin (or a real directory in the explicit
+non-usrmerged fixture). Both /sbin/init and /usr/sbin/init must resolve
+to the same regular inode before and after each replacement. The
+canonical path is used for debugfs mutations because its read-only
+lookup follows the intermediate symlink but rm/write parent lookup
+does not; rm through the alias can even leave a zero-link inode while
+returning success. All canonical parents must be directories, the old
+entry must actually disappear before writing, and unexpected symlinks
+are rejected rather than followed. The original metadata/link-count/
+bytes checks and detached fsck remain mandatory. A real synthetic
+unmounted usrmerged ext4 tests full prepare and restoration offline.
+
 The authenticated fixed prefetch receipt must prove exact two image
 identities, empty containers/external containers/volumes/mounted
 images, vfs graphroot, anonymous pull and sync. The authenticated

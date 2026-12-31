@@ -132,16 +132,56 @@ def capture(image,path,work,name):
     return dict(file=target,mode=info[0],uid=info[1],gid=info[2],project=info[3],
                 sha=digest(target,LIMITS[path])[0],label=label,label_path=label_path)
 
+def inode_kind(image,path):
+    raw=debug(image,"stat "+path)
+    rows=re.findall(rb"(?m)^Inode:\s+([1-9][0-9]*)\s+Type:\s+(regular|directory|symlink)\s+Mode:",raw)
+    require(len(rows)==1,"seed-mutation-type")
+    return int(rows[0][0]),rows[0][1],raw
+
+def mutation_path(image,path):
+    # debugfs stat follows intermediate symlinks, but its rm/write use
+    # a different parent lookup. On Fedora's usrmerge layout, rm /sbin/init
+    # can even clear the link count before failing to remove the directory
+    # entry. Never mutate through that alias. Resolve only the fixed distro
+    # layout, reject any other link, and prove that both names identify
+    # the same regular inode.
+    require(path in (INIT,AGENT),"seed-replace-path")
+    if path==INIT:
+        _,kind,raw=inode_kind(image,"/sbin")
+        if kind==b"directory":
+            target=INIT
+        else:
+            require(kind==b"symlink" and
+                    re.findall(rb'(?m)^Fast link dest: "([^"\r\n]+)"$',raw)==[b"usr/sbin"] and
+                    re.findall(rb"(?m)^Links:\s+(\d+)\b",raw)==[b"1"],"seed-mutation-link")
+            for parent in ("/usr","/usr/sbin"):
+                require(inode_kind(image,parent)[1]==b"directory","seed-mutation-parent")
+            target="/usr/sbin/init"
+    else:
+        for parent in ("/usr","/usr/local","/usr/local/bin"):
+            require(inode_kind(image,parent)[1]==b"directory","seed-mutation-parent")
+        target=AGENT
+    alias=inode_kind(image,path)
+    canonical=inode_kind(image,target)
+    require(alias[1]==canonical[1]==b"regular" and alias[0]==canonical[0],"seed-mutation-alias")
+    return target
+
 def replace_file(image,path,source,meta,verify_dir,name):
     # Only the private clone is supplied; fixed paths, byte-identical
     # root-owned executable metadata and known SELinux label restored.
-    require(path in (INIT,AGENT),"seed-replace-path")
-    debug(image,"rm "+path,write=True)
-    debug(image,f"write {safe(source)} {path}",write=True)
-    for command in (f"sif {path} mode 0100755",f"sif {path} uid 0",f"sif {path} gid 0"):
+    target=mutation_path(image,path)
+    debug(image,"rm "+target,write=True)
+    # debugfs may return zero despite a command failure. Independently
+    # require the old directory entry gone before writing; no fallback.
+    absent(image,target)
+    if target!=path:absent(image,path)
+    debug(image,f"write {safe(source)} {target}",write=True)
+    require(mutation_path(image,path)==target,"seed-mutation-alias")
+    for command in (f"sif {target} mode 0100755",f"sif {target} uid 0",f"sif {target} gid 0"):
         debug(image,command,write=True)
     if meta["label"] is not None:
-        debug(image,f"ea_set -f {safe(meta['label_path'])} {path} security.selinux",write=True)
+        debug(image,f"ea_set -f {safe(meta['label_path'])} {target} security.selinux",write=True)
+    require(mutation_path(image,path)==target,"seed-mutation-alias")
     current=capture(image,path,verify_dir,name)
     require(current["sha"]==digest(source,LIMITS[path])[0] and current["label"]==meta["label"],
             "seed-replace-verification")

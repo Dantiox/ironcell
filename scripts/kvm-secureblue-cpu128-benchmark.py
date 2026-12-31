@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import zipfile
+import zlib
 
 ROOT=Path(__file__).resolve().parents[1]
 def module(name,path):
@@ -148,7 +149,7 @@ def inputs(commit,full_dir,full_evidence):
         rebuilt_full=bench.read_bounded(CANDIDATE/"FULL-BASELINE-CONFIG.txt",2<<20)
         require(rebuilt_full==full_config and reuse.sha(rebuilt_full)==FULL["config_sha256"],
                 "candidate rebuilt baseline differs bytewise from historical full")
-        diff_report=bench.read_bounded(CANDIDATE/"CPU128-CONFIG-DIFF.txt",16384)
+        diff_report=bench.read_bounded(CANDIDATE/"CPU128-CONFIG-DIFF.txt",4096)
         diff_sha=reuse.sha(diff_report)
         cpu_config=bench.read_bounded(CANDIDATE/"KERNEL-CONFIG.txt",2<<20)
         changes=difference.verify(full_config,cpu_config)
@@ -325,7 +326,7 @@ def main():
         print("CPU128 kernel benchmark:",error.diagnostic(),file=sys.stderr);return 1
     except paired.UnreapedVMM:
         print("CPU128 kernel benchmark: phase=trial-teardown cause=owned-child-unreaped",file=sys.stderr);return 1
-    except (OSError,ValueError,TypeError,KeyError,UnicodeError,RuntimeError,subprocess.SubprocessError,zipfile.BadZipFile):
+    except (OSError,ValueError,TypeError,KeyError,UnicodeError,RuntimeError,subprocess.SubprocessError,zipfile.BadZipFile,zlib.error):
         print("CPU128 kernel benchmark: fixed input, trial, teardown or report verification failed",file=sys.stderr);return 1
     return 0
 if __name__=="__main__":raise SystemExit(main())

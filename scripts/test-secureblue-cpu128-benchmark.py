@@ -132,6 +132,39 @@ class CPU128Benchmark(unittest.TestCase):
                     with patch.dict(evidence,{key:wrong}):
                         with self.assertRaises(paired.PhaseFailure):cpu.inputs("b"*40,full,reference)
 
+    def test_actual_cpu128_strict_artifact_and_comparator_diff(self):
+        # Actual release verifier and canonical diff, synthetic image only.
+        artifact=cpu.module("actual_cpu128_artifact_fixture",ROOT/"scripts/test-secureblue-cpu128-kernel.py")
+        fixture=artifact.Candidate();fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        evidence=fixture.renew()
+        reference={key:value for key,value in evidence.items()
+                   if key not in ("cpu128_fragment_sha256","full_baseline_config_sha256","cpu128_config_diff_sha256")}
+        reference.update(ironcell_source_commit=cpu.FULL["source_commit"],kernel_release=cpu.FULL["kernel_release"],
+                         kernel_sha256=cpu.FULL["kernel_sha256"],kernel_size_bytes=str(cpu.FULL["kernel_bytes"]),
+                         final_config_sha256=hashlib.sha256(fixture.full).hexdigest(),patch_policy=cpu.FULL_PATCH_POLICY)
+        with tempfile.TemporaryDirectory() as work:
+            full=Path(work);(full/"KERNEL-CONFIG.txt").write_bytes(fixture.full)
+            with patch.object(cpu,"CANDIDATE",fixture.root),patch.dict(cpu.FULL,{"config_sha256":reference["final_config_sha256"],
+                     "patch_report_sha256":reference["secureblue_patch_check_sha256"]}), \
+                 patch.object(paired,"stock_inputs",side_effect=lambda _:{"stock_kernel":{"sha256":"c"*64}}):
+                result=cpu.inputs(fixture.commit,full,reference)["cpu128_kernel"]
+                self.assertEqual(result["resolved_config_changes"],{key:list(value) for key,value in artifact.cpu.diff.EXACT.items()})
+                self.assertEqual(result["cpu128_fragment_sha256"],evidence["cpu128_fragment_sha256"])
+                self.assertEqual(result["resolved_diff_sha256"],evidence["cpu128_config_diff_sha256"])
+                # A valid CPU128 artifact cannot substitute a different
+                # reference baseline, even if both are plausible configs.
+                (full/"KERNEL-CONFIG.txt").write_bytes(fixture.full+b"\\n")
+                with self.assertRaises(paired.PhaseFailure):cpu.inputs(fixture.commit,full,reference)
+                (full/"KERNEL-CONFIG.txt").write_bytes(fixture.full)
+                # Rehash a changed toolchain inventory. Candidate verifier
+                # itself accepts its internally correlated build evidence;
+                # the historical same-toolchain comparison must reject it.
+                (fixture.root/"KERNEL-BUILDER-RPMS.txt").write_text("different synthetic builder\\n")
+                fixture.renew()
+                artifact.cpu.verify(fixture.root,fixture.commit)
+                with self.assertRaises(paired.PhaseFailure):cpu.inputs(fixture.commit,full,reference)
+
     def test_run_calls_only_exact_fourteen_full_cpu128_trials(self):
         report,ci,expected=self.report()
         expected["cpu128_kernel"].update(sha256="e"*64,bytes=43)

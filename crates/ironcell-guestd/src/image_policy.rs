@@ -23,7 +23,15 @@ fn pull_id(bytes:&[u8])->Result<String>{
 }
 #[derive(Debug)]
 pub(super) struct SelectedImage { id: String, manifest: String }
-impl SelectedImage {pub(super) fn reference(&self)->&str{&self.id}}
+impl SelectedImage {
+    pub(super) fn reference(&self)->&str{&self.id}
+    pub(super) fn verify_exact(&self, image:&str, config:&str)->Result<()> {
+        let (_,manifest)=normalized_pinned(image).context("fixed image must be pinned")?;
+        ensure!(full_digest(manifest) && full_digest(config) && self.manifest==manifest && self.id==config,
+            "fixed image manifest or config mismatch");
+        Ok(())
+    }
+}
 #[cfg(test)]
 impl SelectedImage {pub(super) fn fixture()->Self{Self{id:format!("sha256:{}", "a".repeat(64)),manifest:format!("sha256:{}", "b".repeat(64))}}}
 
@@ -154,6 +162,14 @@ mod tests{
              "repo_digests":[format!("docker.io/library/demo@{index}"),format!("docker.io/library/demo@{child}")],"volumes":null})).unwrap();
         assert_eq!(check_metadata(&bytes,&selected,&image,&[]).unwrap(),child);
         assert!(check_metadata(&bytes,&child,&image,&[]).is_err());
+    }
+    #[test] fn fixed_profile_checks_selected_manifest_and_config_separately() {
+        let selected=SelectedImage::fixture();
+        let image=format!("ghcr.io/traefik/whoami@{}",digest('b'));
+        assert!(selected.verify_exact(&image,&digest('a')).is_ok());
+        assert!(selected.verify_exact(&image,&digest('b')).is_err());
+        assert!(selected.verify_exact(&format!("ghcr.io/traefik/whoami@{}",digest('c')),&digest('a')).is_err());
+        assert!(selected.verify_exact("ghcr.io/traefik/whoami:v1",&digest('a')).is_err());
     }
     #[test] fn exact_single_pull_id_only(){
         assert_eq!(pull_id(format!("{}\n",digest('a')).as_bytes()).unwrap(),digest('a'));

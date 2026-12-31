@@ -41,6 +41,12 @@ compile_error!("the disposable KVM remap observer cannot be built in a release p
 mod kvm_remap_observer;
 #[cfg(all(feature = "guest-remap-v1", any(feature = "kvm-readonly-observer", feature = "kvm-remap-observer")))]
 compile_error!("production remap guest cannot contain disposable KVM observers");
+#[cfg(all(feature = "kvm-whoami-readonly-observer", not(debug_assertions)))]
+compile_error!("the disposable KVM whoami readonly observer cannot be built in a release profile");
+#[cfg(all(feature = "kvm-whoami-readonly-observer", any(feature = "kvm-readonly-observer", feature = "kvm-remap-observer", feature = "guest-remap-v1")))]
+compile_error!("the disposable KVM whoami observer must be built independently");
+#[cfg(feature = "kvm-whoami-readonly-observer")]
+mod kvm_whoami_readonly_observer;
 #[cfg(feature = "guest-remap-v1")]
 mod remap_variant;
 mod volumes;
@@ -140,6 +146,8 @@ fn guest_router(state: AppState) -> Router {
     );
     #[cfg(feature = "kvm-remap-observer")]
     let app = app.route("/guest/v1/kvm/remap-observe", get(kvm_remap_observer::observe));
+    #[cfg(feature = "kvm-whoami-readonly-observer")]
+    let app = app.route("/guest/v1/debug/whoami-readonly", get(kvm_whoami_readonly_observer::observe));
     app.layer(RequestBodyLimitLayer::new(512 * 1024)).with_state(state)
 }
 
@@ -234,6 +242,7 @@ async fn health(headers: HeaderMap, State(state): State<AppState>) -> Response {
     // Versioned implementation capability, not proof of actual mount flags.
     if state.vendor_seccomp_ready && state.pids_controller_ready {
         report["nginx_readonly_profile"] = serde_json::json!(ironcell_core::NGINX_READONLY_PROFILE_VERSION);
+        report["whoami_readonly_profile"] = serde_json::json!(ironcell_core::WHOAMI_READONLY_PROFILE_VERSION);
     }
 
     Json(report).into_response()
@@ -412,6 +421,14 @@ fn podman_run_command(
         }
     }
 
+    if req.runtime_profile == Some(ironcell_core::RuntimeProfile::WhoamiReadonlyV1) {
+        cmd.arg("--read-only").arg("--read-only-tmpfs=false");
+        #[cfg(feature = "kvm-whoami-readonly-observer")]
+        if req.name == kvm_whoami_readonly_observer::NAME {
+            cmd.arg(kvm_whoami_readonly_observer::LABEL_ARG);
+        }
+    }
+
     #[cfg(feature = "kvm-remap-observer")]
     if kvm_remap_observer::allowed(req) { cmd.args(kvm_remap_observer::ARGS); }
     cmd.arg("--cap-drop=ALL");
@@ -472,7 +489,7 @@ async fn run_container(
         return Err(err_resp(StatusCode::SERVICE_UNAVAILABLE, "guest pids controller unavailable for new workload".into()));
     }
     if req.runtime_profile.is_some() && !guest_inventory().await?.is_empty() {
-        return Err(err_resp(StatusCode::CONFLICT, "nginx_readonly_v1 requires an empty fresh isolated guest".into()));
+        return Err(err_resp(StatusCode::CONFLICT, "readonly runtime profile requires an empty fresh isolated guest".into()));
     }
     require_compatibility_empty(req.identity_policy, guest_inventory).await?;
     #[cfg(feature = "kvm-remap-observer")]
@@ -483,6 +500,10 @@ async fn run_container(
     }
     let selected = image_policy::select(&req.image, &claims).await
         .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "image selection or declared volume policy not verified; no workload created".into()))?;
+    if req.runtime_profile == Some(ironcell_core::RuntimeProfile::WhoamiReadonlyV1) {
+        selected.verify_exact(ironcell_core::WHOAMI_READONLY_IMAGE, ironcell_core::WHOAMI_READONLY_CONFIG_DIGEST)
+            .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "fixed runtime profile image identity not verified; no workload created".into()))?;
+    }
     let mounts = volumes::prepare(&req.name, &claims).await
         .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "managed named volume preparation failed; local volume state requires reconciliation".into()))?;
 
@@ -663,11 +684,12 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, guest_router(state)).await.unwrap() });
         for (path, enabled) in [
-            ("readonly-observe", cfg!(feature = "kvm-readonly-observer")),
-            ("remap-observe", cfg!(feature = "kvm-remap-observer")),
+            ("/guest/v1/kvm/readonly-observe", cfg!(feature = "kvm-readonly-observer")),
+            ("/guest/v1/kvm/remap-observe", cfg!(feature = "kvm-remap-observer")),
+            ("/guest/v1/debug/whoami-readonly", cfg!(feature = "kvm-whoami-readonly-observer")),
         ] {
             let mut connection = tokio::net::TcpStream::connect(addr).await.unwrap();
-            let request = format!("GET /guest/v1/kvm/{path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
             connection.write_all(request.as_bytes()).await.unwrap();
             let mut result = Vec::new();
             tokio::time::timeout(std::time::Duration::from_secs(5), connection.read_to_end(&mut result)).await.unwrap().unwrap();
@@ -744,12 +766,14 @@ mod tests {
         let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
         let report: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(report["fixed_pids_limit"], ironcell_core::FIXED_WORKLOAD_PIDS_LIMIT);
+        assert_eq!(report["whoami_readonly_profile"], ironcell_core::WHOAMI_READONLY_PROFILE_VERSION);
         state.pids_controller_ready = false;
         let response = health(headers.clone(), State(state.clone())).await;
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
         let report: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert!(report.get("fixed_pids_limit").is_none());
+        assert!(report.get("whoami_readonly_profile").is_none());
         assert_eq!(report["admission_inventory"], 1); // existing recovery still available
         let request: GuestRunRequest = serde_json::from_value(serde_json::json!({
             "name":"fixed-limit", "image":"alpine", "user":"101:101"
@@ -780,6 +804,35 @@ mod tests {
         assert!(fixed[..3].iter().all(|flag|!args.contains(flag)));
         assert_eq!(args.iter().filter(|arg| **arg=="--image-volume=ignore").count(),1);
         assert!(args.contains(&"--pull=never"));
+    }
+
+    #[test]
+    fn whoami_readonly_argv_and_marker_are_exact() {
+        let request: GuestRunRequest = serde_json::from_value(serde_json::json!({
+            "name":"whoami-ro", "image":ironcell_core::WHOAMI_READONLY_IMAGE,
+            "runtime_profile":"whoami_readonly_v1", "user":"65534:65534",
+            "identity_policy":"non_root_numeric", "command":["--port=8080"]
+        })).unwrap();
+        assert!(validate_guest_request(&request,9444).is_ok());
+        assert!(ironcell_core::validate::validate_new_guest_identity(&request).is_ok());
+        let command=podman_run_command(&request,&image_policy::SelectedImage::fixture(),None,&[]);
+        let args:Vec<_>=command.as_std().get_args().map(|arg|arg.to_str().unwrap()).collect();
+        let image=args.iter().position(|arg| *arg==image_policy::SelectedImage::fixture().reference()).unwrap();
+        let options=&args[..image];
+        for flag in ["--read-only","--read-only-tmpfs=false","--image-volume=ignore","--pull=never",
+            "--user=65534:65534","--cap-drop=ALL","--security-opt=no-new-privileges"] {
+            assert_eq!(options.iter().filter(|arg| **arg==flag).count(),1);
+        }
+        assert!(!options.iter().any(|arg|arg.starts_with("--tmpfs")||arg.starts_with("--cap-add")||*arg=="--volume"));
+        assert_eq!(&args[image+1..], &["--port=8080"]);
+        let marker="--label=io.ironcell.kvm.whoami-readonly=whoami_readonly_v1";
+        assert_eq!(options.contains(&marker),cfg!(feature="kvm-whoami-readonly-observer"));
+        let mut other=request.clone();
+        other.name="other".into();
+        assert!(!podman_run_command(&other,&image_policy::SelectedImage::fixture(),None,&[]).as_std().get_args().any(|arg|arg==marker));
+        other.name=request.name;
+        other.runtime_profile=None;
+        assert!(!podman_run_command(&other,&image_policy::SelectedImage::fixture(),None,&[]).as_std().get_args().any(|arg|arg==marker));
     }
 
     #[test]

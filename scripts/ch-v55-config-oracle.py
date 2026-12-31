@@ -186,6 +186,16 @@ def cargo_argv(cargo):
             "--bin", "cloud-hypervisor", TEST, "--", "--exact", "--nocapture"]
 
 
+def verify_receipt(status, receipt):
+    need(status == 0, "offline oracle test failed or trusted dependencies unavailable")
+    summaries = re.findall(br"(?m)^test result:.*$", receipt)
+    need(receipt.count(MARKER) == 1 and len(summaries) == 1
+         and summaries[0].startswith(b"test result: ok. 1 passed; 0 failed;")
+         and len(re.findall(br"(?m)^running 1 test$", receipt)) == 1
+         and TEST.encode() in receipt,
+         "exact parser test receipt missing or ambiguous")
+
+
 def run(args):
     repo = trusted_path(args.source_repo, directory=True)
     vendor = trusted_path(args.vendor_dir, directory=True)
@@ -231,12 +241,9 @@ def run(args):
                 os.killpg(child.pid, signal.SIGKILL)
                 child.wait()
                 raise Refused("offline oracle build timed out")
-        need(status == 0, "offline oracle test failed or trusted dependencies unavailable")
-        # A successful cargo exit with zero matching tests is not proof.
+        # Cargo's actual direct child status is checked, never a pipe status.
         need(log.stat().st_size <= 16 * 1024 * 1024, "oracle receipt exceeds bound")
-        receipt = log.read_bytes()
-        need(receipt.count(MARKER) == 1 and b"test result: ok. 1 passed; 0 failed" in receipt,
-             "exact parser test receipt missing or ambiguous")
+        verify_receipt(status,log.read_bytes())
         need(hashlib.sha256((source / "Cargo.lock").read_bytes()).hexdigest() == PINS["Cargo.lock"],
              "pinned dependency lock changed")
     print("PASS: actual pinned source CLI/API normalization test (not VM/boot proof)")
@@ -284,6 +291,15 @@ directory = "vendor"
             trusted_path("relative")
         with self.assertRaises(Refused):
             trusted_path("/ironcell-oracle-fixture-does-not-exist-" + COMMIT)
+
+    def test_exact_receipt_refuses_zero_failed_duplicate(self):
+        good = b"running 1 test\ntest " + TEST.encode() + b" ... " + MARKER + b"\nok\ntest result: ok. 1 passed; 0 failed; 0 ignored\n"
+        verify_receipt(0,good)
+        for status,receipt in [(1,good),(0,b"running 0 tests\ntest result: ok. 0 passed; 0 failed;"),
+                               (0,good.replace(MARKER,b"no marker")),(0,good+good),
+                               (0,good.replace(b"1 passed",b"0 passed")),(0,good.replace(TEST.encode(),b"other"))]:
+            with self.assertRaises(Refused):
+                verify_receipt(status,receipt)
 
     def test_exact_pins_required(self):
         with tempfile.TemporaryDirectory(prefix=".ch-v55-guard-", dir=ROOT) as tmp:

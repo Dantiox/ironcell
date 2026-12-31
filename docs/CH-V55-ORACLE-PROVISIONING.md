@@ -1,10 +1,11 @@
 # Held CH v55 parser-oracle provision and offline compile plan
 
 Metadata-only follow-up to [the parser fixture](CH-V55-CONFIG-ORACLE.md).
-No asset archive downloaded/extracted, compiler installed, build, VM,
-workflow edit, runtime change or actual signature verification performed.
-A separate opt-in hosted compile-only acceptance can be considered after
-the interrupted-launch crash gate; do not activate it from this document.
+No actual asset archive downloaded/extracted, compiler installed, build,
+VM, runtime change or actual signature verification performed. A held
+manual-only compile workflow and provisioning/sandbox scripts now
+implement this plan; they have not been dispatched. Activation remains a
+separate decision after interrupted-launch crash acceptance.
 
 ## Cloud Hypervisor source and vendor input
 
@@ -25,11 +26,14 @@ identified the vendor archive:
   96bd3afd6d618102dcd4ca4782276468bb62f3ab. GitHub reports the tag SSH
   signature valid (tagger Bo Chen), while the commit itself is unsigned.
   The public SSH key embedded in that signature has fingerprint
-  SHA256:xqDAseHEg9bvYe9cjN7tzA7RiBU+aBU6hsy40yEXmg8. An embedded key
-  fingerprint alone does not establish a trusted signer. For a local
-  signature check require the independently approved maintainer key and
-  an isolated allowed-signers file; fail if unavailable. Do not equate
-  GitHub verification metadata with a local signature check.
+  SHA256:xqDAseHEg9bvYe9cjN7tzA7RiBU+aBU6hsy40yEXmg8. The peeled
+  commit's published GitHub author/committer account is likebreath (Bo
+  Chen); its independently published [SSH signing keys](https://api.github.com/users/likebreath/ssh_signing_keys)
+  list key ID473123 with that same fingerprint. The held provisioner
+  pins the exact public key bytes, checks fingerprint with ssh-keygen,
+  and requires actual git verify-tag using an isolated allowed-signers
+  file. The embedded key fingerprint alone is not trust, and GitHub
+  verification metadata is not a local signature check.
 - [Pinned official release workflow](https://github.com/cloud-hypervisor/cloud-hypervisor/blob/96bd3afd6d618102dcd4ca4782276468bb62f3ab/.github/workflows/release.yaml)
   copies the source tree before build, then runs cargo vendor and writes
   its source replacements before packaging. The archive is expected to
@@ -177,3 +181,55 @@ Even a passed parser test is not a boot or security equivalence claim.
 Real KVM, launch barrier crash acceptance and new durable schema design
 remain separate; the current recovery_required fence and production
 direct CLI launch remain unchanged.
+
+## Held workflow implementation (not dispatched)
+
+`.github/workflows/ch-v55-config-oracle.yml` is manual workflow_dispatch
+only, contents:read, ubuntu-24.04 GitHub-hosted and 45 minute timeout.
+It runs guard tests, then `scripts/ch-v55-oracle-hosted.sh`, which
+refuses non-hosted/non-manual contexts before any operation, restricts
+APT to signed Ubuntu Noble sources, installs exact musl 1.2.4-2 components
+and bubblewrap in that disposable runner, and checks package versions,
+signed-index SHA/byte size and downloaded exact deb bytes for musl,
+sandbox and actual C toolchain binary owner packages. A missing package
+or version absent from signed index fails; no alternate repo or
+unverified linker workaround. Existing runner OS remains the trusted
+base, not reproducible historical Ubuntu image.
+
+The connected provisioner uses HTTPS only with fixed origin and
+allowlisted official redirect hosts (github.com,
+release-assets.githubusercontent.com, objects.githubusercontent.com or
+static.rust-lang.org according to origin), byte-bounded streaming
+downloads, exact artifact SHA/length and bounded regular-file-only tar
+extraction. Git retrieval is fixed shallow ref/object, no redirects,
+no submodules, timeout, per-pack-file size and total on-disk object
+inventory bounds. APT metadata/install has time/per-file bounds;
+package-artifact downloads additionally use exact signed index byte
+length and SHA. These are storage/transfer bounds for the stated
+mechanisms, not a claim that arbitrary upstream network protocols
+have an OS-enforced total traffic quota. Source tree comparison includes
+regular-file content and executable modes, exact lock and refuses
+symlink/hardlink archive entries. The micro_http comparator explicitly
+allows only the reviewed simple Cargo manifest normalization (dependency
+strings to version objects, fixed implicit lib and known auto-target
+metadata), validates source file content/executable modes, and checks
+its vendor metadata/checksum inventory. An unforeseen upstream vendor
+normalization fails closed instead of being silently accepted.
+
+After provisioning, an **unprivileged** bubblewrap --unshare-all,
+--cap-drop ALL, --clearenv sandbox exposes only read-only /usr, verified
+read-only inputs, private writable test checkout, fresh /proc/minimal
+/dev, empty /run and tmpfs. The compile script verifies distinct netns,
+loopback-only links/no route, no inherited socket, no KVM/host Docker
+socket, zero capabilities and NoNewPrivs before running the verified
+standalone Rust installers into a private prefix and the exact offline
+parser test. No fallback to a root or network-enabled build; hosted
+user namespace restrictions may block bubblewrap, in which case the
+job fails. The actual cargo child exit code, exactly one named test
+summary and fixed marker are required; zero tests, failed child or
+duplicate/ambiguous receipts fail. No raw compiler/credential logs,
+artifact publication, KVM or runtime changes.
+
+Current local evidence is only Python guard tests, shell syntax and
+workflow structure; **no** actual release extraction/verification,
+package installation, userns sandbox or parser execution has occurred.

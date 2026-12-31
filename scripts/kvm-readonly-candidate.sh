@@ -123,6 +123,9 @@ http_probe() {
 stage='actual HTTP and kernel mount observation'
 http_probe
 guest_observe
+if [[ -n "${IRONCELL_KVM_KERNEL_TRIAL:-}" ]]; then
+  python3 -B scripts/kvm-kernel-live-evidence.py record --mode "$IRONCELL_KVM_KERNEL_TRIAL" --stage readonly
+fi
 stage='real cell restart and repeated observation'
 ctl cell stop iso-readonly-demo | jq -e '.state=="stopped"' >/dev/null
 if ip netns exec client curl -q --noproxy '*' --connect-timeout 2 --max-time 3 \

@@ -3,6 +3,16 @@
 set -euo pipefail
 test "${GITHUB_ACTIONS:-}" = true
 test ! -e /var/lib/ironcell
+if [[ -n "${IRONCELL_KVM_KERNEL_TRIAL:-}" ]]; then
+  [[ "$IRONCELL_KVM_KERNEL_TRIAL" = stock || "$IRONCELL_KVM_KERNEL_TRIAL" = hardened ]]
+  test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+  test "${GITHUB_EVENT_NAME:-}" = workflow_dispatch
+  if [[ "$IRONCELL_KVM_KERNEL_TRIAL" = hardened ]]; then
+    [[ "${IRONCELL_KVM_KERNEL_CONFIG_SHA256:-}" =~ ^[0-9a-f]{64}$ ]]
+  else
+    test -z "${IRONCELL_KVM_KERNEL_CONFIG_SHA256:-}"
+  fi
+fi
 stateful_candidate="${IRONCELL_KVM_STATEFUL_ACCEPTANCE:-}"
 public_candidate="${IRONCELL_KVM_PUBLIC_ACCEPTANCE:-}"
 provider_candidate="${IRONCELL_KVM_PROVIDER_ACCEPTANCE:-}"
@@ -244,6 +254,9 @@ done
 ip netns exec client pg_isready -h 192.0.2.1 -p 5432
 ip netns exec client env PGPASSWORD=change-me-in-lab psql -h 192.0.2.1 -U postgres -Atc "SELECT 42" | grep -x 42
 benchmark_finish stack_fresh_verified "$stack_fresh_started"
+if [[ -n "${IRONCELL_KVM_KERNEL_TRIAL:-}" ]]; then
+  python3 -B scripts/kvm-kernel-live-evidence.py record --mode "$IRONCELL_KVM_KERNEL_TRIAL" --stage ordinary
+fi
 assert_consumed_plan /tmp/stack.toml "$fresh_digest" /tmp/ironcell-fresh-consumed
 # Replay must preserve database contents and avoid multiplying DNAT rules.
 db_query() {
@@ -614,6 +627,22 @@ cap_script=$(<scripts/kvm-pids-limit-check.sh)
 cap_script+=$'\n'
 cap_script+=$(<scripts/kvm-proc-profile-check.sh)
 cap_script+=$'\n'
+if [[ -n "${IRONCELL_KVM_KERNEL_TRIAL:-}" ]]; then
+  # The same bounded read is executed only in both kernel comparison lanes,
+  # inside the existing disposable BusyBox workload; no random bytes exported.
+  case "$IRONCELL_KVM_KERNEL_TRIAL" in
+    stock) cap_script+='case "$(uname -r)" in 7.2.8|7.2.8[-+._]*) ;; *) exit 1 ;; esac; ' ;;
+    hardened)
+      cap_script+='test "$(uname -r)" = 7.3.11-ironcell-hardened-v1; '
+      # The builder verified the embedded config. Independently compare
+      # the running kernel's bounded decompression and exact config hash.
+      cap_script+=$'actual_config=$(timeout 8 sh -c \'zcat /proc/config.gz | head -c 1048577 | sha256sum\'); actual_config=${actual_config%% *}; '
+      cap_script+="test \"\$actual_config\" = '$IRONCELL_KVM_KERNEL_CONFIG_SHA256'; "
+      ;;
+    *) exit 1 ;;
+  esac
+  cap_script+=$'test "$(timeout 5 sh -c \'head -c 32 /dev/random | wc -c\')" -eq 32; '
+fi
 cap_script+='test "$(id -u)" = "$1"; awk -v expected="$2" "$3" /proc/self/status; check_pids_limit /proc/self/cgroup /sys/fs/cgroup; check_mountinfo_profile /proc/self/mountinfo "$5"; check_masked_proc /proc /dev/null; mkdir -p /tmp/ironcell-cap-test; printf "ironcell-capability-profile-verified\n" >/tmp/ironcell-cap-test/index.html; exec /bin/busybox httpd -f -p "$4" -h /tmp/ironcell-cap-test'
 cap_probe() {
   local host_port=$1

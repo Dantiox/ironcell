@@ -179,6 +179,9 @@ http_probe() {
 stage='actual HTTP and kernel namespace observation'
 http_probe
 proof_id=$(guest_observe)
+if [[ -n "${IRONCELL_KVM_KERNEL_TRIAL:-}" ]]; then
+  python3 -B scripts/kvm-kernel-live-evidence.py record --mode "$IRONCELL_KVM_KERNEL_TRIAL" --stage remap
+fi
 jq -e --arg proof "$proof_id" '.remap_container_ids=={"remap-production":$proof}' "$state_file" >/dev/null
 # The stable private fingerprint is never projected in public inventory.
 if ctl container list | grep -Fq "$proof_id"; then exit 1; fi

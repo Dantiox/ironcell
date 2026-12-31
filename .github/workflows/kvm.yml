@@ -44,10 +44,16 @@ on:
         required: false
         type: boolean
         default: false
+      guest_kernel_candidate:
+        description: "Opt in to independent stock versus hardened guest-kernel matrix (disposable runner only)"
+        required: false
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
   integration:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.guest_kernel_candidate) }}
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate) && 45 || 25 }}
     env:
@@ -504,4 +510,225 @@ jobs:
         with:
           name: kvm-diagnostics
           path: diagnostics/
+          retention-days: 7
+  # Separate candidate matrix: the ordinary job above and its eight opt-ins
+  # are unchanged and cannot execute simultaneously with this comparison.
+  kernel-comparison:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_candidate }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        kernel: [stock, hardened]
+        fixture: [readonly, remap]
+    env:
+      KERNEL_TRIAL: ${{ matrix.kernel }}
+      KERNEL_FIXTURE: ${{ matrix.fixture }}
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - name: Require exclusive hosted manual kernel trial
+        env:
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate) && 'selected' || '' }}
+        run: |
+          test "$GITHUB_ACTIONS" = true
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test -z "$OTHER_CANDIDATE"
+          [[ "$KERNEL_TRIAL" = stock || "$KERNEL_TRIAL" = hardened ]]
+          [[ "$KERNEL_FIXTURE" = readonly || "$KERNEL_FIXTURE" = remap ]]
+          test "$(uname -m)" = x86_64
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Provision trial-only runner and verify KVM
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y podman nftables iproute2 e2fsprogs postgresql-client gnupg openssl jq
+          test -c /dev/kvm
+          test -c /dev/net/tun
+          sudo python3 - <<'PY'
+          import fcntl, os
+          with open('/dev/kvm', 'rb+') as kvm:
+              assert fcntl.ioctl(kvm, 0xAE00) == 12
+              os.close(fcntl.ioctl(kvm, 0xAE01, 0))
+          PY
+          rustup toolchain install 1.99.1 --profile minimal
+          rustup override set 1.99.1
+          python3 -B scripts/test-kernel-kvm-trial.py
+      - name: Build checked stock services, VMM and rootfs
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/ironcell-kernel-cargo"
+          cargo build --locked --workspace
+          cargo test --locked --workspace
+          install -d target/debug dist/bin
+          for bin in ironcelld ironcellctl ironcell-guestd; do
+            install -m 0755 "$CARGO_TARGET_DIR/debug/$bin" "target/debug/$bin"
+          done
+          version=$(sed -n 's/^ARG CH_VERSION=//p' Containerfile)
+          for pair in cloud-hypervisor:CH_SHA256 ch-remote:CH_REMOTE_SHA256; do
+            bin=${pair%:*}
+            digest=$(sed -n "s/^ARG ${pair#*:}=//p" Containerfile)
+            curl --retry 3 -fsSL "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/$version/$bin-static" -o "dist/bin/$bin"
+            echo "$digest  dist/bin/$bin" | sha256sum -c -
+            chmod +x "dist/bin/$bin"
+          done
+          sudo env IRONCELL_BUILD_COMMIT="$GITHUB_SHA" bash scripts/build-guest.sh dist/guest target/debug/ironcell-guestd
+          sudo chown -R "$(id -u):$(id -g)" dist/guest
+          python3 -B scripts/verify-guest-assets.py dist/guest --production-variant standard --expected-source "$GITHUB_SHA"
+          if [[ "$KERNEL_FIXTURE" = readonly ]]; then
+            cargo test --locked -p ironcell-guestd --features kvm-readonly-observer
+            cargo build --locked -p ironcell-guestd --features kvm-readonly-observer
+            test "$(sha256sum target/debug/ironcell-guestd | cut -d' ' -f1)" != "$(sha256sum "$CARGO_TARGET_DIR/debug/ironcell-guestd" | cut -d' ' -f1)"
+            sudo env IRONCELL_BUILD_COMMIT="$GITHUB_SHA" bash scripts/build-guest.sh dist/guest-readonly-fixture "$CARGO_TARGET_DIR/debug/ironcell-guestd"
+            sudo chown -R "$(id -u):$(id -g)" dist/guest-readonly-fixture
+            python3 -B scripts/verify-guest-assets.py dist/guest-readonly-fixture
+          else
+            cargo test --locked -p ironcell-guestd --features guest-remap-v1
+            cargo build --locked --release -p ironcell-guestd --features guest-remap-v1
+            test "$(sha256sum target/debug/ironcell-guestd | cut -d' ' -f1)" != "$(sha256sum "$CARGO_TARGET_DIR/release/ironcell-guestd" | cut -d' ' -f1)"
+            sudo env IRONCELL_BUILD_COMMIT="$GITHUB_SHA" bash scripts/build-guest.sh dist/guest-remap-v1 "$CARGO_TARGET_DIR/release/ironcell-guestd" workload_root_remap_v1
+            sudo chown -R "$(id -u):$(id -g)" dist/guest-remap-v1
+            python3 -B scripts/verify-guest-assets.py dist/guest-remap-v1 --production-variant workload_root_remap_v1 --expected-source "$GITHUB_SHA"
+          fi
+      - name: Build, verify and stage separate hardened guest kernel
+        if: matrix.kernel == 'hardened'
+        timeout-minutes: 80
+        run: |
+          set -euo pipefail
+          sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" IRONCELL_BUILD_COMMIT="$GITHUB_SHA" \
+            timeout 4500 bash scripts/build-hardened-guest-kernel.sh
+          sudo chown -R "$(id -u):$(id -g)" dist/guest-kernel-hardened
+          python3 -B scripts/verify-hardened-kernel.py verify --source-commit "$GITHUB_SHA"
+          python3 -B scripts/verify-hardened-kernel.py package --source-commit "$GITHUB_SHA" --variant standard
+          python3 -B scripts/verify-hardened-kernel.py package --source-commit "$GITHUB_SHA" --variant "$KERNEL_FIXTURE"
+          trial="$RUNNER_TEMP/ironcell-kernel-trial"
+          test ! -e "$trial" && test ! -L "$trial"
+          git worktree add --detach "$trial" "$GITHUB_SHA"
+          python3 -B scripts/prepare-kernel-kvm-trial.py
+          git -C "$trial" diff --check
+          install -d "$trial/dist" "$trial/target/debug"
+          cp -a --reflink=auto dist/bin "$trial/dist/bin"
+          cp -a --reflink=auto dist/guest-hardened-kernel "$trial/dist/guest"
+          if [[ "$KERNEL_FIXTURE" = readonly ]]; then
+            cp -a --reflink=auto dist/guest-readonly-fixture-hardened-kernel "$trial/dist/guest-readonly-fixture"
+          else
+            cp -a --reflink=auto dist/guest-remap-v1-hardened-kernel "$trial/dist/guest-remap-v1"
+          fi
+          # Original stock rootfs and source checkout remain unchanged.
+          cmp -s dist/guest/rootfs.ext4 "$trial/dist/guest/rootfs.ext4"
+          cmp -s dist/guest/GUEST-RPMS.txt "$trial/dist/guest/GUEST-RPMS.txt"
+          # The exact retargeted verifier must reject the untouched stock
+          # bundle, even with its coherent original checksum manifest.
+          if python3 -B "$trial/scripts/verify-guest-assets.py" dist/guest --production-variant standard --expected-source "$GITHUB_SHA" >/dev/null 2>&1; then
+            echo "Candidate verifier unexpectedly accepted stock kernel" >&2
+            exit 1
+          fi
+          cd "$trial"
+          rustup override set 1.99.1
+          python3 -B scripts/verify-guest-assets.py dist/guest --production-variant standard --expected-source "$GITHUB_SHA"
+          if [[ "$KERNEL_FIXTURE" = readonly ]]; then
+            cmp -s "$GITHUB_WORKSPACE/dist/guest-readonly-fixture/rootfs.ext4" dist/guest-readonly-fixture/rootfs.ext4
+            python3 -B scripts/verify-guest-assets.py dist/guest-readonly-fixture
+          else
+            cmp -s "$GITHUB_WORKSPACE/dist/guest-remap-v1/rootfs.ext4" dist/guest-remap-v1/rootfs.ext4
+            python3 -B scripts/verify-guest-assets.py dist/guest-remap-v1 --production-variant workload_root_remap_v1 --expected-source "$GITHUB_SHA"
+          fi
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/ironcell-kernel-cargo"
+          cargo build --locked -p ironcelld -p ironcell-ctl
+          cargo test --locked -p ironcelld strict_manifest_and_evidence_reject_self_consistent_wrong_version
+          for bin in ironcelld ironcellctl; do
+            install -m 0755 "$CARGO_TARGET_DIR/debug/$bin" "target/debug/$bin"
+          done
+          candidate_sha=$(sha256sum dist/guest/vmlinux | cut -d' ' -f1)
+          grep -aqF "$candidate_sha" target/debug/ironcelld
+          if cmp -s "$GITHUB_WORKSPACE/target/debug/ironcelld" target/debug/ironcelld; then exit 1; fi
+          test -z "$(git -C "$GITHUB_WORKSPACE" diff --name-only)"
+      - name: Execute unchanged full normal KVM acceptance with selected kernel
+        run: |
+          set -euo pipefail
+          config_sha=""
+          if [[ "$KERNEL_TRIAL" = hardened ]]; then
+            config="$GITHUB_WORKSPACE/dist/guest-kernel-hardened/KERNEL-CONFIG.txt"
+            test -f "$config" && test ! -L "$config"
+            test "$(stat -c '%s' "$config")" -le 1048576
+            config_sha=$(sha256sum "$config" | cut -d' ' -f1)
+            [[ "$config_sha" =~ ^[0-9a-f]{64}$ ]]
+            cd "$RUNNER_TEMP/ironcell-kernel-trial"
+          fi
+          test ! -e /var/lib/ironcell
+          evidence="$RUNNER_TEMP/ironcell-kernel-evidence"
+          mkdir -m 700 "$evidence"
+          readonly_flag=""; remap_flag=""
+          if [[ "$KERNEL_FIXTURE" = readonly ]]; then readonly_flag=nginx-readonly; else remap_flag=production-v1; fi
+          ulimit -c 0
+          if ! sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" GITHUB_SHA="$GITHUB_SHA" GITHUB_RUN_ID="$GITHUB_RUN_ID" \
+            GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" RUNNER_TEMP="$RUNNER_TEMP" \
+            IRONCELL_KVM_KERNEL_TRIAL="$KERNEL_TRIAL" IRONCELL_KVM_KERNEL_CONFIG_SHA256="$config_sha" \
+            IRONCELL_KVM_READONLY_ACCEPTANCE="$readonly_flag" \
+            IRONCELL_KVM_PRODUCTION_REMAP_ACCEPTANCE="$remap_flag" \
+            IRONCELL_KVM_BENCHMARK_PATH="$evidence/report.json" \
+            IRONCELL_KVM_BENCHMARK_SOURCE_COMMIT="$GITHUB_SHA" \
+            IRONCELL_KVM_BENCHMARK_RUN_ID="$GITHUB_RUN_ID" IRONCELL_KVM_BENCHMARK_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+            timeout 900 bash scripts/kvm-test.sh >/dev/null 2>&1; then
+            echo "Full normal kernel trial failed (raw diagnostics withheld)" >&2
+            exit 1
+          fi
+          python3 -B scripts/kvm-benchmark.py verify --source-commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" --guest-dir dist/guest --containerfile Containerfile --report "$evidence/report.json"
+      - name: Execute exact dedicated readonly or production-remap acceptance
+        run: |
+          set -euo pipefail
+          if [[ "$KERNEL_TRIAL" = hardened ]]; then cd "$RUNNER_TEMP/ironcell-kernel-trial"; fi
+          ulimit -c 0
+          if [[ "$KERNEL_FIXTURE" = readonly ]]; then
+            if ! sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+              GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" GITHUB_SHA="$GITHUB_SHA" GITHUB_RUN_ID="$GITHUB_RUN_ID" \
+              GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" RUNNER_TEMP="$RUNNER_TEMP" \
+              IRONCELL_KVM_KERNEL_TRIAL="$KERNEL_TRIAL" IRONCELL_KVM_READONLY_ACCEPTANCE=nginx-readonly \
+              timeout 900 bash scripts/kvm-readonly-candidate.sh 2>/dev/null |
+              grep -Ex 'Readonly profile dedicated KVM acceptance completed \(no write probe\)|Readonly profile KVM acceptance failed at (preflight|checked fresh typed deployment|actual HTTP and kernel mount observation|real cell restart and repeated observation|readonly cleanup and sticky schema|schema five named volume coexistence)'; then
+              echo "Dedicated kernel readonly trial failed (raw diagnostics withheld)" >&2; exit 1
+            fi
+          else
+            if ! sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+              GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" GITHUB_SHA="$GITHUB_SHA" GITHUB_RUN_ID="$GITHUB_RUN_ID" \
+              GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" RUNNER_TEMP="$RUNNER_TEMP" \
+              IRONCELL_BUILD_COMMIT="$GITHUB_SHA" IRONCELL_KVM_KERNEL_TRIAL="$KERNEL_TRIAL" \
+              IRONCELL_KVM_PRODUCTION_REMAP_ACCEPTANCE=production-v1 \
+              timeout 900 bash scripts/kvm-production-remap-candidate.sh 2>/dev/null |
+              grep -Ex 'Production remap KVM acceptance completed \(workload root only\)|Production remap KVM acceptance failed at (preflight|missing or wrong production bundle denial|exact checked deployment|actual HTTP and kernel namespace observation|real cell restart and repeated observation|ordinary guest remains independent|cleanup)'; then
+              echo "Dedicated kernel remap trial failed (raw diagnostics withheld)" >&2; exit 1
+            fi
+          fi
+          IRONCELL_KVM_KERNEL_TRIAL="$KERNEL_TRIAL" python3 -B scripts/kvm-kernel-live-evidence.py verify \
+            --mode "$KERNEL_TRIAL" --fixture "$KERNEL_FIXTURE"
+      - name: Preserve bounded kernel test evidence only after every gate passes
+        run: |
+          set -euo pipefail
+          if [[ "$KERNEL_TRIAL" = hardened ]]; then cd "$RUNNER_TEMP/ironcell-kernel-trial"; fi
+          evidence="$RUNNER_TEMP/ironcell-kernel-evidence"
+          for file in GUEST-BUILD.txt GUEST-RPMS.txt SHA256SUMS.txt; do
+            cp "dist/guest/$file" "$evidence/ordinary-$file"
+            if [[ "$KERNEL_FIXTURE" = readonly ]]; then
+              cp "dist/guest-readonly-fixture/$file" "$evidence/profile-$file"
+            else
+              cp "dist/guest-remap-v1/$file" "$evidence/profile-$file"
+            fi
+          done
+          if [[ "$KERNEL_TRIAL" = hardened ]]; then
+            for file in KERNEL-BUILD.txt KERNEL-CONFIG.txt KERNEL-BUILDER-RPMS.txt SHA256SUMS.txt; do
+              cp "$GITHUB_WORKSPACE/dist/guest-kernel-hardened/$file" "$evidence/kernel-$file"
+            done
+          fi
+          echo "Guest kernel matrix lane passed: $KERNEL_TRIAL / $KERNEL_FIXTURE. One observation per normal timing case; runner/cache/network uncontrolled. No installed, speedup or overlay runtime claim." >>"$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: guest-kernel-${{ matrix.kernel }}-${{ matrix.fixture }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ironcell-kernel-evidence/
+          if-no-files-found: error
           retention-days: 7

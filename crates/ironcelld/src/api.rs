@@ -1906,7 +1906,7 @@ mod persistence_tests {
             ("/v1/cells/iso-remap-test/start","{}",StatusCode::CONFLICT),
             ("/v1/cells/iso-remap-test/snapshots/fixture","{}",StatusCode::CONFLICT),
             ("/v1/cells/iso-remap-test/snapshots/fixture/restore","{}",StatusCode::CONFLICT),
-            ("/v1/containers",r#"{"name":"remap-test","image":"alpine","placement":{"named":"iso-remap-test"}}"#,StatusCode::CONFLICT),
+            ("/v1/containers",r#"{"name":"remap-test","image":"alpine","placement":{"named":"iso-remap-test"},"user":"101:101"}"#,StatusCode::CONFLICT),
             ("/v1/cells",r#"{"name":"new","guest_variant":"workload_root_remap_v1"}"#,StatusCode::BAD_REQUEST),
             ("/v1/containers",r#"{"name":"new","image":"alpine","runtime_profile":"http_echo_remap_v1"}"#,StatusCode::BAD_REQUEST),
         ] {let response=call(app.clone(),"POST",path,Some("fixture"),body).await;assert_eq!(response.status(),status,"{path}");}
@@ -2798,7 +2798,7 @@ mod persistence_tests {
         assert!(!state.cfg.runtime.run_dir.exists());
 
         // A whole-plan conflict prevents even the valid first entry.
-        let conflicting = serde_json::json!({"containers":[{"name":"new","image":"alpine","placement":"isolated"},{"name":"invalid","image":"alpine","privileged":true}]});
+        let conflicting = serde_json::json!({"containers":[{"name":"new","image":"alpine","placement":"isolated","user":"101:101"},{"name":"invalid","image":"alpine","privileged":true}]});
         let conflict = preview(app.clone(), "fixture", &conflicting).await;
         let body = serde_json::json!({"containers":conflicting["containers"],"plan_digest":conflict.plan_digest}).to_string();
         assert_eq!(call(app.clone(), "POST", path, Some("fixture"), &body).await.status(), StatusCode::CONFLICT);
@@ -2807,8 +2807,8 @@ mod persistence_tests {
         // A real first creation failure persists its isolated fixture
         // reservation and skips the remaining creates. No rollback or retry.
         let partial = serde_json::json!({"containers":[req,
-            {"name":"failure","image":"alpine","placement":"isolated"},
-            {"name":"never-run","image":"alpine","placement":"isolated"}]});
+            {"name":"failure","image":"alpine","placement":"isolated","user":"101:101"},
+            {"name":"never-run","image":"alpine","placement":"isolated","user":"101:101"}]});
         let plan = preview(app.clone(), "fixture", &partial).await;
         let body = serde_json::json!({"containers":partial["containers"],"plan_digest":plan.plan_digest}).to_string();
         let response = call(app.clone(), "POST", path, Some("fixture"), &body).await;
@@ -2837,7 +2837,7 @@ mod persistence_tests {
         let (_, viewer) = issue_scoped(app.clone(), "fixture", "viewer", 3600).await;
         let (_, operator) = issue_scoped(app.clone(), "fixture", "operator", 3600).await;
         let path = "/v1/containers/plan";
-        let body = r#"{"containers":[{"name":"first","image":"alpine","placement":"isolated","command":["SECRET_COMMAND"],"env":{"SECRET_KEY":"SECRET_VALUE"}},{"name":"second","image":"alpine","placement":"isolated"}]}"#;
+        let body = r#"{"containers":[{"name":"first","image":"alpine","placement":"isolated","user":"101:101","command":["SECRET_COMMAND"],"env":{"SECRET_KEY":"SECRET_VALUE"}},{"name":"second","image":"alpine","placement":"isolated","user":"101:101"}]}"#;
         assert_eq!(call(app.clone(), "POST", path, None, "{").await.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(call(app.clone(), "POST", path, Some(&viewer), "{").await.status(), StatusCode::FORBIDDEN);
         for invalid in [r#"{"containers":[]}"#, r#"{"containers":[{"name":"same","image":"alpine"},{"name":"same","image":"alpine"}]}"#, r#"{"containers":[{"name":"first","image":"alpine","env":{"SECRET_KEY":123}}]}"#] {
@@ -2883,7 +2883,7 @@ mod persistence_tests {
         let app=build_router(state.clone(),false);
         let good=serde_json::json!({"name":"first","image":"alpine","stack":"reviewed","user":"1000:1000"});
         let second=serde_json::json!({"name":"second","image":"alpine","stack":"reviewed","user":"1000:1000"});
-        let unknown=serde_json::json!({"name":"unknown","image":"alpine","stack":"reviewed"});
+        let unknown=serde_json::json!({"name":"unknown","image":"alpine","stack":"reviewed","placement":"isolated","identity_policy":"image_user_acknowledged"});
         let cap=serde_json::json!({"name":"cap","image":"alpine","stack":"reviewed","user":"1000:1000","cap_add":["NET_BIND_SERVICE"]});
         let secret=serde_json::json!({"name":"secret","image":"alpine","stack":"reviewed","user":"1000:1000","env":{"A":"secret"}});
         let shared=serde_json::json!({"name":"unsafe","image":"alpine","placement":"shared"});
@@ -3300,7 +3300,7 @@ mod persistence_tests {
         let error = axum::body::to_bytes(create.into_body(), 1024).await.unwrap();
         assert!(String::from_utf8_lossy(&error).contains("node capacity exceeded for cells"));
         let deploy = call(app.clone(), "POST", "/v1/containers", Some("fixture"),
-            r#"{"name":"cap-denied","image":"alpine"}"#).await;
+            r#"{"name":"cap-denied","image":"alpine","user":"101:101"}"#).await;
         assert_eq!(deploy.status(), StatusCode::CONFLICT);
         let error = axum::body::to_bytes(deploy.into_body(), 1024).await.unwrap();
         assert!(String::from_utf8_lossy(&error).contains("node capacity exceeded for cells"));
@@ -3355,7 +3355,7 @@ mod persistence_tests {
         let retry = call(app.clone(), "POST", &path, Some("fixture"), "").await;
         assert_eq!(retry.status(), StatusCode::SERVICE_UNAVAILABLE);
         state.store.write().await.cells.get_mut(&name).unwrap().state = CellState::Stopped;
-        let named = serde_json::json!({"name":"cap-reuse","image":"alpine","placement":{"named":name}}).to_string();
+        let named = serde_json::json!({"name":"cap-reuse","image":"alpine","placement":{"named":name},"user":"101:101"}).to_string();
         let reuse = call(app, "POST", "/v1/containers", Some("fixture"), &named).await;
         assert_eq!(reuse.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(state.store.read().await.cells.len(), 1);

@@ -765,7 +765,7 @@ mod tests {
     #[test]
     fn new_workload_vendor_seccomp_and_disabled_systemd_are_fixed_before_image() {
         let request: GuestRunRequest = serde_json::from_value(serde_json::json!({
-            "name":"fixed-security", "image":"alpine",
+            "name":"fixed-security", "image":"alpine", "user":"101:101",
             "command":["echo", "--security-opt=seccomp=unconfined", "--systemd=always"],
             "cap_add":[], "memory_mib":128, "vcpus":1
         })).unwrap();
@@ -805,7 +805,7 @@ mod tests {
         assert!(report.get("vendor_seccomp_policy").is_none());
         assert_eq!(report["admission_inventory"], 1);
         let request: GuestRunRequest = serde_json::from_value(serde_json::json!({
-            "name":"fixed-security", "image":"alpine"
+            "name":"fixed-security", "image":"alpine", "user":"101:101"
         })).unwrap();
         // Startup capability absent: return before fixed-path probes or
         // volume creation/Podman. No real /proc, /sys or runtime access.

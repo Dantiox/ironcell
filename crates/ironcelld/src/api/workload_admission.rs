@@ -712,7 +712,7 @@ mod tests {
         state.store.write().await.cells.get_mut("test-cell").unwrap().kind=CellKind::Isolated;
         mock.records.lock().await.push(GuestContainerSummary{name:"leftover".into(),image:"alpine".into(),status:"exited".into()});
         let app=build_router(state.clone(),true);
-        let body=r#"{"name":"new-isolated","image":"alpine","placement":{"named":"test-cell"}}"#;
+        let body=r#"{"name":"new-isolated","image":"alpine","placement":{"named":"test-cell"},"user":"101:101"}"#;
         let denied=request(app.clone(),"POST","/v1/containers",body).await;
         assert_eq!(denied.status(),StatusCode::CONFLICT);
         assert!(error_message(denied).await.contains("empty guest container inventory"));
@@ -991,7 +991,7 @@ mod tests {
             store.guest_tokens.insert("iso-volume-test".into(), token);
         }
         let app = build_router(state.clone(), true);
-        let body = r#"{"name":"volume-test","image":"alpine","placement":"isolated","volumes":["claim:/data"]}"#;
+        let body = r#"{"name":"volume-test","image":"alpine","placement":"isolated","identity_policy":"image_user_acknowledged","volumes":["claim:/data"]}"#;
         for version in [0, 2] {
             mock.named_volume_capability.store(version, Ordering::SeqCst);
             let result = request(app.clone(), "POST", "/v1/containers", body).await;
@@ -1034,7 +1034,7 @@ mod tests {
         assert!(store.cells.contains_key("iso-volume-test"));
         assert_eq!(store.cells["iso-volume-test"].volume_owner.as_deref(), Some("volume-test"));
         drop(store);
-        let other = r#"{"name":"other","image":"alpine","placement":{"named":"iso-volume-test"}}"#;
+        let other = r#"{"name":"other","image":"alpine","placement":{"named":"iso-volume-test"},"user":"101:101"}"#;
         let plan_body = serde_json::json!({"containers":[serde_json::from_str::<serde_json::Value>(other).unwrap()]}).to_string();
         let plan = request(app.clone(), "POST", "/v1/containers/plan", &plan_body).await;
         assert_eq!(plan.status(), StatusCode::OK);

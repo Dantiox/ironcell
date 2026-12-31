@@ -412,3 +412,19 @@ is not applicable to other images. First persisted use creates the sticky
 schema-v3 fence, even after deleting the cell, blocking managed stage/rollback
 until trusted OS/state compatibility is established. An existing staged boot
 is not automatically cancelled. Verify its compatibility before rebooting.
+
+### Explicit user identity for new container creation
+
+The ordinary deployment form requires canonical nonzero numeric UID:GID or
+the unchecked explicit USER compatibility acknowledgement. Compatibility
+may execute UID 0 inside a dedicated isolated microVM; it is not user-namespace
+remapping and is never implicit. SETUID/SETGID also require this compatibility
+acknowledgement. No numeric UID is forced on an unrelated image. Mutable local
+catalogue templates require explicit image USER acknowledgement before
+preview; the existing pinned readonly NGINX and typed Uptime Kuma identities
+are unchanged. Registry installers keep their existing explicit user-mode
+selection and acknowledgement. Requests still express intent, not measured
+runtime process identity or publisher authenticity. Existing workloads are
+neither recreated nor reclassified; exact legacy checked matches remain
+read-only and explicit lifecycle retains existing settings. New incompatible
+or unacknowledged requests are rejected rather than retried with more privileges.

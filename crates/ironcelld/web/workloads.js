@@ -517,7 +517,7 @@
         const image = textInput("image", { placeholder: "docker.io/library/nginx:alpine", maxlength: "256" });
         image.required = true;
         const placement = select("placement", [
-            ["auto", "Автоматически"], ["shared", "Общий пул"], ["isolated", "Отдельная изолированная микроВМ"], ["named", "Существующая микроВМ по имени"],
+            ["auto", "Автоматически (отдельная микроВМ)"], ["shared", "Общий пул"], ["isolated", "Отдельная изолированная микроВМ"], ["named", "Существующая микроВМ по имени"],
         ]);
         const named = select("named_cell", [["", "Выберите микроВМ"]]);
         const namedField = field("МикроВМ по имени", named, "Показаны предварительные кандидаты. Ячейки с сохранёнными томами доступны только заявленному владельцу; сервер проверяет ресурсы и политику.");

@@ -1216,7 +1216,7 @@ mod checked_tests {
     #[test]
     fn next_decision_refuses_changed_cell_even_when_create_still_fits() {
         let req: DeployContainerRequest =
-            serde_json::from_str(r#"{"name":"app","image":"alpine"}"#).unwrap();
+            serde_json::from_str(r#"{"name":"app","image":"alpine","user":"101:101"}"#).unwrap();
         let mut store = PersistedState::default();
         let mut entry = entry_for(1, &req, &store);
         classify(&Config::default(), &mut store, &req, &mut entry);

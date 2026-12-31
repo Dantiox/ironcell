@@ -50,6 +50,8 @@ dhcp_end_octet = 240
 nft_table = "ironcell"
 auto_port_forward = true
 external_interface = ""
+# Opt in to "internet_only" to block guest access to private/special IPv4 destinations.
+egress_policy = "unrestricted"
 
 [placement]
 shared_vcpus = 2

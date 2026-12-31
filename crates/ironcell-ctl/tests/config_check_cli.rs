@@ -85,7 +85,20 @@ fn shipped_examples_and_defaults_validate() {
         assert_eq!(report["live_node_checked"], false);
         assert_eq!(report["referenced_files_checked"], false);
         assert_eq!(report["network"]["guest_address_slots"], 231);
+        assert_eq!(report["network"]["egress_policy"], "unrestricted");
     }
+}
+
+#[test]
+fn explicit_egress_policy_is_projected_and_unknown_rejected() {
+    let f = Fixture::new();
+    let content = "[network]\negress_policy = 'internet_only'\n";
+    let input = f.file("input.toml", content);
+    let report = successful(&input);
+    assert_eq!(report["network"]["egress_policy"], "internet_only");
+    assert_eq!(report["live_node_checked"], false);
+    assert_eq!(fs::read_to_string(input).unwrap(), content);
+    failure(&f.file("input.toml", "[network]\negress_policy = 'SECRET_INVALID'"));
 }
 
 #[test]

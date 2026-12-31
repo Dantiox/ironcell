@@ -3,7 +3,7 @@
 //! paths named by the config and never constructs an API client.
 use anyhow::{Result, anyhow, ensure};
 use ironcell_core::{
-    Config, NetworkConfig,
+    Config, EgressPolicy, NetworkConfig,
     capacity::{AllocationUsage, CellAllocation},
 };
 use serde::Serialize;
@@ -49,6 +49,7 @@ struct Network {
     guest_address_slots: u16,
     auto_port_forward: bool,
     external_interface_restricted: bool,
+    egress_policy: EgressPolicy,
 }
 
 #[derive(Serialize)]
@@ -345,6 +346,7 @@ pub(crate) fn check(cfg: &Config) -> Result<Report> {
             guest_address_slots: slots,
             auto_port_forward: cfg.network.auto_port_forward,
             external_interface_restricted: !cfg.network.external_interface.is_empty(),
+            egress_policy: cfg.network.egress_policy,
         },
         capacity: Capacity {
             max_cells: limits.max_cells,

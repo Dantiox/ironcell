@@ -17,7 +17,7 @@ core configuration model. Empty TOML therefore means all defaults. The
 command does not modify any file or construct an API client.
 
 A successful check emits JSON schema 1 with a fixed set of fields:
-management/authentication mode, network address-pool size and auto-forwarding,
+management/authentication mode, network address-pool size, configured egress policy and auto-forwarding,
 logical allocation budgets, default placement sizes and whether they fit an
 **empty** logical budget, snapshot limits, audit retention and stable advisory
 warning codes. Paths, node name, interface names, actual addresses, ports,

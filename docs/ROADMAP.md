@@ -67,6 +67,8 @@ These are release blockers. Prioritize a correct single node over multi-node or 
 
 ### IC-05 — Network isolation and authenticated guest control (Kata / Firecracker / Proxmox)
 
+- Held optional node-wide [routed IPv4 egress policy](NETWORK-EGRESS.md): conservative special-use/private destination deny, with exact current DNAT reply exception; backward-compatible default. Offline rule tests are not hosted packet/KVM acceptance. Project-specific egress and vsock remain open.
+
 - [ ] Move agent control from HTTP on the workload bridge to per-cell virtio-vsock with authenticated sessions, explicit protocol version, bounded request/message limits, credential rotation and host/guest identity binding. Keep transport behind an abstraction and verify Cloud Hypervisor v55.0 capabilities; remove the legacy bridge listener in hardened mode.
 - [ ] Separate management and workload planes. Default-deny cross-cell traffic and host management access; implement project/zone policies, egress/DNS rules, explicit published-port exposure (address and protocol), anti-spoofing and an atomic nftables reconciler. Design IPv6 explicitly or disable it within managed zones until covered.
 - **Starting point:** `ironcelld/src/network.rs`, `vmm.rs`, `api.rs`, `ironcell-guestd/src/main.rs`, `scripts/build-guest.sh`. A shared bridge with an accepting forwarding chain and plain HTTP guest API is the current starting point, not the target isolation model.

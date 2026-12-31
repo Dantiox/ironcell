@@ -159,6 +159,17 @@ impl Default for RuntimeConfig {
     }
 }
 
+/// Node-wide IPv4 forwarding policy for guest-origin traffic.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EgressPolicy {
+    /// Historical forwarding behaviour; bridge and host isolation still apply.
+    #[default]
+    Unrestricted,
+    /// Deny conservative fixed special-use/private destination ranges.
+    InternetOnly,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NetworkConfig {
@@ -178,6 +189,7 @@ pub struct NetworkConfig {
     pub auto_port_forward: bool,
     /// External interface name (optional; empty means match any non-bridge incoming iface).
     pub external_interface: String,
+    pub egress_policy: EgressPolicy,
 }
 
 impl Default for NetworkConfig {
@@ -191,6 +203,7 @@ impl Default for NetworkConfig {
             nft_table: "ironcell".to_string(),
             auto_port_forward: true,
             external_interface: String::new(),
+            egress_policy: EgressPolicy::default(),
         }
     }
 }
@@ -321,6 +334,16 @@ mod tests {
         assert!(shipped.api.client_ca_cert.is_none());
         let client_ca: Config = toml::from_str("[api]\nclient_ca_cert = \"/etc/ironcell/client-ca.pem\"").unwrap();
         assert_eq!(client_ca.api.client_ca_cert, Some(PathBuf::from("/etc/ironcell/client-ca.pem")));
+    }
+
+    #[test]
+    fn egress_policy_is_closed_and_legacy_compatible() {
+        let legacy: Config = toml::from_str("[network]\nauto_port_forward = true").unwrap();
+        assert_eq!(legacy.network.egress_policy, EgressPolicy::Unrestricted);
+        let explicit: Config = toml::from_str("[network]\negress_policy = \"internet_only\"").unwrap();
+        assert_eq!(explicit.network.egress_policy, EgressPolicy::InternetOnly);
+        assert!(toml::from_str::<Config>("[network]\negress_policy = \"invalid\"").is_err());
+        assert_eq!(serde_json::to_value(explicit.network.egress_policy).unwrap(), "internet_only");
     }
 
     #[test]

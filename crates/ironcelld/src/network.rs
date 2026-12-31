@@ -3,7 +3,7 @@
 //! Every command uses explicit argv arrays (no shell interpolation).
 
 use anyhow::{bail, Context, Result};
-use ironcell_core::{NetworkConfig, PortForwardRule};
+use ironcell_core::{EgressPolicy, NetworkConfig, PortForwardRule};
 use std::collections::BTreeSet;
 use tokio::process::Command;
 use tracing::info;
@@ -65,6 +65,10 @@ fn validate_network(cfg: &NetworkConfig) -> Result<()> {
     Ok(())
 }
 
+// Conservative fixed IPv4 special-use ranges. Some individually globally
+// reachable exceptions within these aggregates are deliberately denied.
+const NON_PUBLIC_IPV4: &str = "0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.88.99.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/4, 240.0.0.0/4";
+
 fn base_rules(cfg: &NetworkConfig, replace: bool, replace_bridge: bool) -> Result<String> {
     validate_network(cfg)?;
     let t = &cfg.nft_table;
@@ -74,6 +78,15 @@ fn base_rules(cfg: &NetworkConfig, replace: bool, replace_bridge: bool) -> Resul
     if replace_bridge {
         script.push_str(&format!("delete table bridge {t}\n"));
     }
+    let egress = match cfg.egress_policy {
+        EgressPolicy::Unrestricted => String::new(),
+        EgressPolicy::InternetOnly => format!(r#"add rule inet {t} forward iifname "{bridge}" ct direction reply ct status dnat jump published_reply
+add rule inet {t} forward iifname "{bridge}" ct direction reply ct status dnat counter drop
+add rule inet {t} forward iifname "{bridge}" ct direction original ct original ip daddr {{ {NON_PUBLIC_IPV4} }} counter drop
+add rule inet {t} forward iifname "{bridge}" ip daddr {{ {NON_PUBLIC_IPV4} }} counter drop
+add rule inet {t} forward iifname "{bridge}" fib daddr type != unicast counter drop
+"#),
+    };
     script.push_str(&format!(r#"add table bridge {t}
 add chain bridge {t} prerouting {{ type filter hook prerouting priority -300; policy accept; }}
 add chain bridge {t} cell_ingress
@@ -85,6 +98,7 @@ add chain inet {t} postrouting {{ type nat hook postrouting priority srcnat; pol
 add chain inet {t} input {{ type filter hook input priority filter; policy accept; }}
 add chain inet {t} forward {{ type filter hook forward priority filter; policy accept; }}
 add chain inet {t} published
+add chain inet {t} published_reply
 add rule inet {t} input iifname "{bridge}" ct state established,related accept
 add rule inet {t} input iifname "{bridge}" drop
 add rule inet {t} forward iifname "{bridge}" oifname "{bridge}" drop
@@ -93,7 +107,7 @@ add rule inet {t} forward oifname "{bridge}" meta nfproto != ipv4 drop
 add rule inet {t} forward iifname "{bridge}" ct state invalid drop
 add rule inet {t} forward oifname "{bridge}" ct state invalid drop
 add rule inet {t} forward iifname "{bridge}" ip saddr != {subnet} drop
-add rule inet {t} forward oifname "{bridge}" ct status dnat jump published
+{egress}add rule inet {t} forward oifname "{bridge}" ct status dnat jump published
 add rule inet {t} forward oifname "{bridge}" ct status dnat drop
 add rule inet {t} forward oifname "{bridge}" ct state established,related accept
 add rule inet {t} forward oifname "{bridge}" drop
@@ -279,9 +293,17 @@ fn port_rules(cfg: &NetworkConfig, rule: &PortForwardRule) -> Result<String> {
     } else {
         format!(r#"iifname "{}""#, cfg.external_interface)
     };
-    Ok(format!(r#"add rule inet {t} prerouting {iface} fib daddr type local {proto} dport {host} dnat ip to {ip}:{guest} comment "{comment}"
+    let mut rules = format!(r#"add rule inet {t} prerouting {iface} fib daddr type local {proto} dport {host} dnat ip to {ip}:{guest} comment "{comment}"
 add rule inet {t} published {iface} ct status dnat ip daddr {ip} {proto} dport {guest} ct original proto-dst {host} accept comment "{comment}"
-"#, proto=rule.protocol, host=rule.host_port, guest=rule.host_port))
+"#, proto=rule.protocol, host=rule.host_port, guest=rule.host_port);
+    if cfg.egress_policy == EgressPolicy::InternetOnly {
+        let reply_iface = iface.replacen("iifname", "oifname", 1);
+        // Only the reply to a currently published mapping may bypass the
+        // destination deny, never arbitrary established guest-origin flows.
+        rules.push_str(&format!(r#"add rule inet {t} published_reply {reply_iface} fib daddr type unicast ct direction reply ct status dnat ip saddr {ip} {proto} sport {guest} ct original proto-dst {host} accept comment "{comment}"
+"#, proto=rule.protocol, host=rule.host_port, guest=rule.host_port));
+    }
+    Ok(rules)
 }
 
 // A caller can disconnect while nft is committing. Keep publication and
@@ -318,7 +340,7 @@ pub async fn remove_port_forward(cfg: &NetworkConfig, rule: &PortForwardRule) ->
     let comment = format!("ic:{}:{}:{}:{}", rule.cell_name, rule.container_name, rule.protocol, rule.host_port);
     let cfg = cfg.clone();
     serialized_port_mutation(move || async move {
-        let script = removal_batch(&cfg, "inet", &["prerouting", "published"], &comment).await?;
+        let script = removal_batch(&cfg, "inet", &["prerouting", "published", "published_reply"], &comment).await?;
         if !script.is_empty() { nft_batch(&script).await?; }
         Ok(())
     }).await
@@ -379,6 +401,16 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires explicit disposable network namespace; use scripts/test-network-namespace.sh"]
     async fn real_network_namespace_policy() {
+        real_network_namespace(EgressPolicy::Unrestricted).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires explicit disposable network namespace; use scripts/test-network-namespace.sh"]
+    async fn real_network_namespace_internet_only() {
+        real_network_namespace(EgressPolicy::InternetOnly).await;
+    }
+
+    async fn real_network_namespace(egress_policy: EgressPolicy) {
         let outer = std::env::var("IRONCELL_OUTER_NETNS").expect("missing outer namespace guard");
         let namespace = std::fs::read_link("/proc/self/ns/net").unwrap();
         assert_ne!(namespace.to_string_lossy(), outer);
@@ -387,6 +419,7 @@ mod tests {
             bridge_name: "icbrtest".into(),
             nft_table: "ic_test".into(),
             external_interface: "icext".into(),
+            egress_policy,
             ..NetworkConfig::default()
         };
         // Prove the transaction only replaces the designated table.
@@ -418,9 +451,44 @@ mod tests {
         };
         apply_port_forward(&cfg, &rule).await.unwrap();
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/network-packet-fixture.sh");
-        let result = Command::new("bash").arg(fixture).status().await.unwrap();
-        assert!(result.success(), "real packet-path checks failed");
-        remove_port_forward(&cfg, &rule).await.unwrap();
+        let mut command = Command::new("bash");
+        command.arg(fixture).kill_on_drop(true).env("IRONCELL_TEST_EGRESS_POLICY", match egress_policy {
+            EgressPolicy::Unrestricted => "unrestricted",
+            EgressPolicy::InternetOnly => "internet_only",
+        });
+        if egress_policy == EgressPolicy::InternetOnly {
+            // Coordinate actual Rust atomic removal while a published TCP
+            // connection remains open in the independently guarded fixture.
+            struct SignalDir(std::path::PathBuf);
+            impl Drop for SignalDir {
+                fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+            }
+            let temp = Command::new("mktemp").args(["-d", "/tmp/ironcell-egress-test.XXXXXXXX"]).output().await.unwrap();
+            assert!(temp.status.success());
+            let signals = SignalDir(std::path::PathBuf::from(String::from_utf8(temp.stdout).unwrap().trim()));
+            assert!(signals.0.is_dir());
+            command.env("IRONCELL_TEST_PUBLICATION_SIGNAL_DIR", &signals.0);
+            let mut child = command.spawn().unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(90), async {
+                loop {
+                    assert!(child.try_wait().unwrap().is_none(), "packet fixture exited before publication removal");
+                    if signals.0.join("ready").is_file() { break; }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }).await.expect("packet fixture readiness deadline");
+            remove_port_forward(&cfg, &rule).await.unwrap();
+            let out = Command::new("nft").args(["list", "table", "inet", "ic_test"]).output().await.unwrap();
+            assert!(out.status.success());
+            assert!(!String::from_utf8_lossy(&out.stdout).contains("ic:test:service"));
+            std::fs::write(signals.0.join("removed"), b"removed\n").unwrap();
+            let result = tokio::time::timeout(std::time::Duration::from_secs(30), child.wait()).await
+                .expect("packet fixture completion deadline").unwrap();
+            assert!(result.success(), "real packet-path checks failed");
+        } else {
+            let result = command.status().await.unwrap();
+            assert!(result.success(), "real packet-path checks failed");
+            remove_port_forward(&cfg, &rule).await.unwrap();
+        }
         let out = Command::new("nft").args(["list", "table", "inet", "ic_test"]).output().await.unwrap();
         assert!(out.status.success());
         assert!(!String::from_utf8_lossy(&out.stdout).contains("ic:test:service"));
@@ -456,6 +524,44 @@ mod tests {
         assert!(script.contains("ct status dnat ip daddr 10.77.0.10 tcp dport 8080 ct original proto-dst 8080"));
         rule.target_ip = "192.0.2.1".into();
         assert!(port_rules(&cfg, &rule).is_err());
+    }
+
+    #[test]
+    fn internet_only_filters_egress_before_ingress_established_accept() {
+        let cfg = NetworkConfig { egress_policy: EgressPolicy::InternetOnly, ..Default::default() };
+        let script = base_rules(&cfg, false, false).unwrap();
+        let reply = script.find(r#"iifname "irbr0" ct direction reply ct status dnat jump published_reply"#).unwrap();
+        let stale = script.find(r#"iifname "irbr0" ct direction reply ct status dnat counter drop"#).unwrap();
+        let original = script.find(r#"iifname "irbr0" ct direction original ct original ip daddr {"#).unwrap();
+        let current = script.find(r#"iifname "irbr0" ip daddr {"#).unwrap();
+        let unicast = script.find(r#"iifname "irbr0" fib daddr type != unicast counter drop"#).unwrap();
+        let established = script.find(r#"oifname "irbr0" ct state established,related accept"#).unwrap();
+        assert!(reply < stale && stale < original && original < current && current < unicast && unicast < established);
+        for prefix in ["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
+            "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24",
+            "192.88.99.0/24", "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24",
+            "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4"] {
+            assert!(NON_PUBLIC_IPV4.split(", ").any(|item| item == prefix));
+        }
+        assert_eq!(script.matches(NON_PUBLIC_IPV4).count(), 2);
+        let legacy = base_rules(&NetworkConfig::default(), false, false).unwrap();
+        assert!(!legacy.contains("jump published_reply"));
+        assert!(!legacy.contains("100.64.0.0/10"));
+    }
+
+    #[test]
+    fn restricted_reply_only_matches_current_publication_tuple() {
+        let cfg = NetworkConfig { egress_policy: EgressPolicy::InternetOnly,
+            external_interface: "eth0".into(), ..Default::default() };
+        let rule = PortForwardRule { host_port: 8080, container_port: 80, protocol: "tcp".into(),
+            cell_name: "test".into(), container_name: "workload".into(),
+            target_ip: "10.77.0.10".into(), active: false };
+        let script = port_rules(&cfg, &rule).unwrap();
+        assert!(script.contains(r#"published_reply oifname "eth0" fib daddr type unicast ct direction reply ct status dnat ip saddr 10.77.0.10 tcp sport 8080 ct original proto-dst 8080 accept comment "ic:test:workload:tcp:8080""#));
+        assert_eq!(script.matches("ic:test:workload:tcp:8080").count(), 3);
+        assert_eq!(port_rules(&NetworkConfig::default(), &rule).unwrap().matches("ic:test:workload:tcp:8080").count(), 2);
+        let all_ifaces = NetworkConfig { external_interface: String::new(), ..cfg };
+        assert!(port_rules(&all_ifaces, &rule).unwrap().contains(r#"published_reply oifname != "irbr0""#));
     }
 
     #[test]

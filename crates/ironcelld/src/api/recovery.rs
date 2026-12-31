@@ -324,6 +324,10 @@ async fn resume(state: &AppState, cell: &CellInfo, name: &str, token: &str) -> R
         crate::guest_assets::verify_for_variant(&state.cfg.runtime,cell.guest_variant).await
             .ok().and_then(|bundle|bundle.pin().ok()).is_some_and(|pin|Some(pin)==cell.guest_bundle_pin)
     };
+    resume_verified_bundle(state,cell,name,&client,bundle_valid).await
+}
+
+pub(super) async fn resume_verified_bundle(state:&AppState,cell:&CellInfo,name:&str,client:&ApiClient,bundle_valid:bool)->Result<(),String>{
     let path = format!("/guest/v1/containers/{name}/start");
     let mut started = if !bundle_valid{Err("remap guest bundle missing or changed; refusing start".into())}else{tokio::time::timeout(
         Duration::from_secs(30),
@@ -341,7 +345,7 @@ async fn resume(state: &AppState, cell: &CellInfo, name: &str, token: &str) -> R
     })};
     if !cell.guest_variant.is_standard() && started.is_ok() {
         let expected=state.store.read().await.remap_container_ids.get(name).cloned();
-        started=workload_admission::remap_proof(&client,name).await
+        started=workload_admission::remap_proof(client,name).await
             .map_err(|(_,message)|message).and_then(|proof|{
                 if expected.as_deref()==Some(proof.container_id_sha256.as_str()){Ok(())}
                 else{Err("remap stable identity mismatch".into())}
@@ -363,12 +367,12 @@ async fn resume(state: &AppState, cell: &CellInfo, name: &str, token: &str) -> R
             if rule.active {
                 continue;
             }
-            match apply_port_forward(&state.cfg.network, rule).await {
+            match publish_workload_port(state,rule).await {
                 Ok(()) => rule.active = true,
                 Err(e) => error = Some(format!("port forward {} failed: {e}", rule.host_port)),
             }
         } else if rule.active {
-            if let Err(e) = remove_port_forward(&state.cfg.network, rule).await {
+            if let Err(e) = withdraw_workload_port(state,rule).await {
                 error = Some(e.to_string());
                 if !cell.guest_variant.is_standard(){state.persistence_failed.store(true,Ordering::Release);}
                 continue;

@@ -172,7 +172,7 @@ pub fn decide_placement_with_context(req:&DeployContainerRequest, existing_cells
             };
         }
         PlacementMode::Isolated => {
-            let name = sanitize_cell_slug(&format!("iso-{}", req.name));
+            let name = isolated_cell_name(&req.name);
             let exists = existing_cells.iter().any(|c| c.name == name);
             return PlacementDecision {
                 cell_name: name,
@@ -201,7 +201,7 @@ pub fn decide_placement_with_context(req:&DeployContainerRequest, existing_cells
 
     // Auto mode step 1: isolate high-risk workloads in their own microVM.
     if req.sensitive || risk_score >= cfg.isolate_risk_threshold {
-        let name = sanitize_cell_slug(&format!("iso-{}", req.name));
+        let name = isolated_cell_name(&req.name);
         let exists = existing_cells.iter().any(|c| c.name == name);
         let why = if risk_factors.is_empty() {
             "policy threshold exceeded".to_string()
@@ -225,7 +225,7 @@ pub fn decide_placement_with_context(req:&DeployContainerRequest, existing_cells
 
     // Auto mode step 2: isolate memory-heavy containers so they do not starve shared cells.
     if requested_mem >= cfg.isolate_memory_threshold_mib {
-        let name = sanitize_cell_slug(&format!("iso-{}", req.name));
+        let name = isolated_cell_name(&req.name);
         let exists = existing_cells.iter().any(|c| c.name == name);
         return PlacementDecision {
             cell_name: name,
@@ -261,7 +261,7 @@ pub fn decide_placement_with_context(req:&DeployContainerRequest, existing_cells
     }
 
     // Default, including ad-hoc stack metadata, is a dedicated cell.
-    let name=sanitize_cell_slug(&format!("iso-{}",req.name));
+    let name=isolated_cell_name(&req.name);
     PlacementDecision{
         create_new_cell:!existing_cells.iter().any(|c|c.name==name),
         cell_name:name, cell_kind:CellKind::Isolated,
@@ -332,6 +332,11 @@ fn pick_or_create_shared(
             ),
         }
     }
+}
+
+/// Canonical dedicated cell identity used by both placement and durable owner validation.
+pub fn isolated_cell_name(owner:&str)->String{
+    sanitize_cell_slug(&format!("iso-{owner}"))
 }
 
 fn sanitize_cell_slug(raw: &str) -> String {

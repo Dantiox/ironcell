@@ -417,9 +417,7 @@ fn validate_remap_reservations(state:&PersistedState)->anyhow::Result<()> {
                 "unsupported active remap reservation; operator reconciliation required");
             continue;
         }
-        // Placement canonicalizes long/repeated-delimiter names; bind by the
-        // actual durable owner and selected cell rather than reimplementing its slug algorithm.
-        anyhow::ensure!(records.len()+pending.len()<=1
+        anyhow::ensure!(cell.name==ironcell_core::placement::isolated_cell_name(owner) && records.len()+pending.len()<=1
             && cell.container_count==records.len()
             && cell.reserved_memory_mib==records.iter().map(|item|item.memory_mib).sum::<u64>()
             && records.iter().all(|item|state.port_forwards.iter().filter(|rule|rule.container_name==item.name).all(|rule|rule.cell_name==cell.name))
@@ -1389,29 +1387,7 @@ async fn deploy_checked(
         privileged: body.privileged,
     };
     let observed = workload_admission::create_guest_workload(&client, &guest_req).await?;
-    if observed.name != body.name || observed.status != "running"
-        || (body.runtime_profile==Some(ironcell_core::RuntimeProfile::HttpEchoRemapV1) && observed.image!=body.image) {
-        return Err((StatusCode::BAD_GATEWAY, "guest did not confirm the requested running workload; pending admission retained".into()));
-    }
-    if body.runtime_profile==Some(ironcell_core::RuntimeProfile::HttpEchoRemapV1) {
-        let proof=workload_admission::remap_proof(&client,&body.name).await?;
-        state.store.write().await.remap_container_ids.insert(body.name.clone(),proof.container_id_sha256);
-        state.save_state().await?;
-    }
-    let mut last_error = None;
-
-    // Publish only the already durable, reserved rule identities.
-    for rule in &mut new_rules {
-        match apply_port_forward(&state.cfg.network, rule).await {
-            Ok(()) => rule.active = true,
-            Err(e) => {
-                warn!(port = rule.host_port, error = %e, "nftables port forward failed");
-                if last_error.is_none() {
-                    last_error = Some(format!("port forward {} failed: {e}", rule.host_port));
-                }
-            }
-        }
-    }
+    let last_error=confirm_and_publish_guest(state,&client,&body.name,&body.image,body.runtime_profile,&observed,&mut new_rules).await?;
 
     let req_mem = body.memory_mib.unwrap_or(128);
     let info = ContainerInfo {
@@ -1471,6 +1447,56 @@ async fn deploy_checked(
         return Err((StatusCode::BAD_GATEWAY, error));
     }
     Ok(info)
+}
+
+// Only after guest confirmation (and durable stable remap proof) may a
+// new workload's reserved managed ports be published.
+async fn confirm_and_publish_guest(
+    state:&AppState,client:&ApiClient,name:&str,image:&str,profile:Option<ironcell_core::RuntimeProfile>,
+    observed:&ironcell_core::GuestContainerSummary,rules:&mut [PortForwardRule],
+)->Result<Option<String>,(StatusCode,String)>{
+    if observed.name!=name || observed.status!="running"
+        || (profile==Some(ironcell_core::RuntimeProfile::HttpEchoRemapV1) && observed.image!=image){
+        return Err((StatusCode::BAD_GATEWAY,"guest did not confirm the requested running workload; pending admission retained".into()));
+    }
+    if profile==Some(ironcell_core::RuntimeProfile::HttpEchoRemapV1){
+        let proof=workload_admission::remap_proof(client,name).await?;
+        state.store.write().await.remap_container_ids.insert(name.into(),proof.container_id_sha256);
+        state.save_state().await?;
+    }
+    let mut last_error=None;
+    for rule in rules{
+        match publish_workload_port(state,rule).await{
+            Ok(())=>rule.active=true,
+            Err(e)=>{
+                warn!(port=rule.host_port,error=%e,"nftables port forward failed");
+                if last_error.is_none(){last_error=Some(format!("port forward {} failed: {e}",rule.host_port));}
+            }
+        }
+    }
+    Ok(last_error)
+}
+
+// The test seam counts requested network side effects, never touching the
+// laptop firewall. It is not compiled into production.
+#[cfg(test)]
+tokio::task_local!{
+    static TEST_WORKLOAD_PORT_CALLS: std::sync::Arc<(std::sync::atomic::AtomicUsize,std::sync::atomic::AtomicUsize)>;
+}
+async fn publish_workload_port(state:&AppState,rule:&PortForwardRule)->anyhow::Result<()>{
+    #[cfg(test)]
+    if TEST_WORKLOAD_PORT_CALLS.try_with(|calls|calls.0.fetch_add(1,Ordering::SeqCst)).is_ok(){
+        let durable=read_state(&state.cfg.state_dir.join("state.json"))?;
+        assert!(durable.remap_container_ids.contains_key(&rule.container_name),
+            "remap stable identity must already be durable before requesting publication");
+        return Ok(());
+    }
+    apply_port_forward(&state.cfg.network,rule).await
+}
+async fn withdraw_workload_port(state:&AppState,rule:&PortForwardRule)->anyhow::Result<()>{
+    #[cfg(test)]
+    if TEST_WORKLOAD_PORT_CALLS.try_with(|calls|calls.1.fetch_add(1,Ordering::SeqCst)).is_ok(){return Ok(());}
+    remove_port_forward(&state.cfg.network,rule).await
 }
 
 async fn stop_container(
@@ -1951,22 +1977,152 @@ mod persistence_tests {
     }
 
     #[tokio::test]
+    async fn remap_publication_and_recovery_require_valid_stable_proof(){
+        use ironcell_core::{GuestVariant,GuestBundlePin,RuntimeProfile};
+        use axum::{routing::{get,post},http::HeaderMap};
+        let dir=TestDir::new();
+        let state=fixture_state(&dir);
+        let req:DeployContainerRequest=serde_json::from_value(serde_json::json!({
+            "name":"echo","image":ironcell_core::HTTP_ECHO_REMAP_IMAGE,"placement":"isolated",
+            "identity_policy":"remapped_root_acknowledged","runtime_profile":"http_echo_remap_v1",
+            "user":"0:0","vcpus":1,"memory_mib":128,
+            "ports":[{"host_port":23007,"container_port":5678,"protocol":"tcp"}]
+        })).unwrap();
+        let decision=ironcell_core::placement::decide_placement(&req,&[],&state.cfg.placement);
+        let name=decision.cell_name.clone();
+        let mut cell=CellInfo{guest_variant:GuestVariant::WorkloadRootRemapV1,
+            guest_bundle_pin:Some(GuestBundlePin{manifest_sha256:"a".repeat(64),kernel_sha256:"b".repeat(64),rootfs_sha256:"c".repeat(64)}),
+            remap_owner:Some(req.name.clone()),name:name.clone(),kind:ironcell_core::CellKind::Isolated,state:CellState::Running,
+            vcpus:2,memory_mib:1024,reserved_memory_mib:0,disk_gib:8,ip_address:Some("10.77.0.10".into()),
+            socket_path:"unused".into(),pid:None,process_identity:None,container_count:0,pending_deployments:vec![],volume_owner:None,
+            created_at:Utc::now(),last_error:None};
+        let rule=PortForwardRule{host_port:23007,container_port:5678,protocol:"tcp".into(),
+            cell_name:name.clone(),target_ip:"10.77.0.10".into(),container_name:req.name.clone(),active:false};
+        {
+            let mut store=state.store.write().await;
+            store.schema_version=REMAP_PROFILE_STATE_SCHEMA_VERSION;
+            store.cells.insert(name.clone(),cell.clone());
+            store.pending_deployments.insert(req.name.clone(),workload_admission::PendingDeployment{
+                cell_name:name.clone(),vmm_identity:None,port_intents:vec![rule.clone()],named_volumes:false,
+                runtime_profile:req.runtime_profile,
+            });
+        }
+        state.save_state().await.unwrap();
+        let proof=serde_json::json!({"profile":"http_echo_remap_v1","version":1,"container_id_sha256":"a".repeat(64),
+            "manifest_digest":ironcell_core::HTTP_ECHO_REMAP_MANIFEST_DIGEST,"config_digest":ironcell_core::HTTP_ECHO_REMAP_CONFIG_DIGEST,
+            "outer_uid_count":131072,"outer_gid_count":131072,"child_uid_base":65536,"child_gid_base":65536,
+            "child_uid_count":65536,"child_gid_count":65536,"guest_uid":65536,"guest_gid":65536,
+            "distinct_user_namespace":true,"zero_capabilities":true,"no_new_privileges":true,"seccomp_filter":true,"pids_limit":512});
+        let mut bad=proof.clone();bad["zero_capabilities"]=false.into();
+        let reply=Arc::new(Mutex::new(bad));
+        let server=Router::new()
+            .route("/guest/v1/containers/echo/start",post(|headers:HeaderMap|async move{
+                assert_eq!(headers.get("authorization").unwrap(),"Bearer guest-fixture");
+                Json(serde_json::json!({"name":"echo","status":"running"}))
+            }))
+            .route("/guest/v1/containers/echo/remap-proof",get({
+                let reply=reply.clone();
+                move |headers:HeaderMap|{let reply=reply.clone();async move{
+                    assert_eq!(headers.get("authorization").unwrap(),"Bearer guest-fixture");
+                    Json(reply.lock().await.clone())
+                }}
+            }));
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr=listener.local_addr().unwrap();
+        let handle=tokio::spawn(async move{axum::serve(listener,server).await.unwrap()});
+        let client=ApiClient::new(&format!("http://{addr}"),Some("guest-fixture".into()),None,None).unwrap();
+        let calls=Arc::new((std::sync::atomic::AtomicUsize::new(0),std::sync::atomic::AtomicUsize::new(0)));
+        let observed=ironcell_core::GuestContainerSummary{name:req.name.clone(),image:req.image.clone(),status:"running".into()};
+        let mut rules=vec![rule.clone()];
+        let path=state.cfg.state_dir.join("state.json");
+        TEST_WORKLOAD_PORT_CALLS.scope(calls.clone(),async{
+            let before=std::fs::read(&path).unwrap();
+            assert_eq!(confirm_and_publish_guest(&state,&client,&req.name,&req.image,req.runtime_profile,&observed,&mut rules).await.unwrap_err().0,StatusCode::BAD_GATEWAY);
+            assert_eq!(calls.0.load(Ordering::SeqCst),0);
+            assert!(!rules[0].active);
+            assert_eq!(std::fs::read(&path).unwrap(),before);
+            let durable=read_state(&path).unwrap();
+            assert!(durable.pending_deployments.contains_key(&req.name));
+            assert!(durable.remap_container_ids.is_empty());
+            assert!(durable.containers.is_empty());
+            *reply.lock().await=proof.clone();
+            assert_eq!(confirm_and_publish_guest(&state,&client,&req.name,&req.image,req.runtime_profile,&observed,&mut rules).await.unwrap(),None);
+            assert_eq!(calls.0.load(Ordering::SeqCst),1);
+            assert!(rules[0].active);
+            assert_eq!(read_state(&path).unwrap().remap_container_ids["echo"],"a".repeat(64));
+            // Transition the already-proven reservation into a registered
+            // fixture, as the real deploy path does after publication.
+            {
+                let mut store=state.store.write().await;
+                cell.container_count=1;cell.reserved_memory_mib=128;
+                store.cells.insert(name.clone(),cell.clone());
+                store.pending_deployments.remove("echo");
+                store.containers.insert(req.name.clone(),ContainerInfo{runtime_profile:Some(RuntimeProfile::HttpEchoRemapV1),
+                    colocation_verified:false,name:req.name.clone(),image:req.image.clone(),cell_name:name.clone(),state:"running".into(),
+                    ports:req.ports.clone(),volumes:vec![],stack:None,memory_mib:128,vcpus:Some(1),placement:decision,created_at:Utc::now(),last_error:None});
+                store.desired_cells.insert(name.clone());
+                store.desired_containers.insert(req.name.clone());
+                store.port_forwards=rules.clone();
+            }
+            state.save_state().await.unwrap();
+            let mut foreign=proof.clone();foreign["container_id_sha256"]="b".repeat(64).into();*reply.lock().await=foreign;
+            let result=recovery::resume_verified_bundle(&state,&cell,"echo",&client,true).await;
+            assert_eq!(result.unwrap_err(),"remap stable identity mismatch");
+            assert_eq!(calls.0.load(Ordering::SeqCst),1);
+            assert_eq!(calls.1.load(Ordering::SeqCst),1);
+            state.save_state().await.unwrap();
+            let durable=read_state(&path).unwrap();
+            assert_eq!(durable.containers["echo"].state,"unknown");
+            assert!(!durable.port_forwards[0].active);
+            assert!(!durable.desired_containers.contains("echo"));
+            assert!(!durable.desired_cells.contains(&name));
+            assert_eq!(durable.remap_container_ids["echo"],"a".repeat(64));
+            assert_eq!(durable.cells[&name].remap_owner.as_deref(),Some("echo"));
+            let mut invalid=proof;invalid["guest_gid"]=0.into();*reply.lock().await=invalid;
+            assert!(recovery::resume_verified_bundle(&state,&cell,"echo",&client,true).await.is_err());
+            assert_eq!(calls.0.load(Ordering::SeqCst),1);
+            assert_eq!(calls.1.load(Ordering::SeqCst),1);
+            assert!(!state.store.read().await.desired_containers.contains("echo"));
+        }).await;
+        handle.abort();
+    }
+
+    #[tokio::test]
     async fn remap_missing_variant_denied_before_durable_reservation(){
+        let _fixture=CHECKED_PLAN_FIXTURE.lock().await;
         let dir=TestDir::new();
         let mut state=fixture_state(&dir);
         Arc::make_mut(&mut state.cfg).runtime.run_dir=dir.0.join("run");
         state.save_state().await.unwrap();
         let before=std::fs::read(state.cfg.state_dir.join("state.json")).unwrap();
-        let body=serde_json::json!({"name":"echo","image":ironcell_core::HTTP_ECHO_REMAP_IMAGE,
-            "placement":"isolated","runtime_profile":"http_echo_remap_v1","identity_policy":"remapped_root_acknowledged",
-            "user":"0:0","vcpus":1,"memory_mib":128});
         let app=build_router(state.clone(),false);
-        let response=crate::guest_assets::REMAP_BUNDLE_UNAVAILABLE.scope(true,
-            call(app,"POST","/v1/containers",Some("fixture"),&body.to_string())).await;
-        assert_eq!(response.status(),StatusCode::SERVICE_UNAVAILABLE);
-        assert!(state.store.read().await.cells.is_empty());
-        assert!(state.store.read().await.pending_deployments.is_empty());
-        assert_eq!(std::fs::read(state.cfg.state_dir.join("state.json")).unwrap(),before);
+        for owner in ["echo".into(),"echo--next".into(),"a".repeat(48)]{
+            let body=serde_json::json!({"name":owner,"image":ironcell_core::HTTP_ECHO_REMAP_IMAGE,
+                "placement":"isolated","runtime_profile":"http_echo_remap_v1","identity_policy":"remapped_root_acknowledged",
+                "user":"0:0","vcpus":1,"memory_mib":128});
+            let plan=serde_json::json!({"containers":[body.clone()]});
+            let preview=call(app.clone(),"POST","/v1/containers/plan",Some("fixture"),&plan.to_string()).await;
+            let parsed:serde_json::Value=serde_json::from_slice(&axum::body::to_bytes(preview.into_body(),8192).await.unwrap()).unwrap();
+            let cell_name=ironcell_core::placement::isolated_cell_name(&owner);
+            assert_eq!(parsed["entries"][0]["action"],"create");
+            assert_eq!(parsed["entries"][0]["proposed_cell"],cell_name);
+            let response=crate::guest_assets::REMAP_BUNDLE_UNAVAILABLE.scope(true,
+                call(app.clone(),"POST","/v1/containers",Some("fixture"),&body.to_string())).await;
+            assert_eq!(response.status(),StatusCode::SERVICE_UNAVAILABLE);
+            assert!(state.store.read().await.cells.is_empty());
+            assert!(state.store.read().await.pending_deployments.is_empty());
+            assert_eq!(std::fs::read(state.cfg.state_dir.join("state.json")).unwrap(),before);
+            assert!(!state.persistence_failed.load(Ordering::Acquire));
+            let mut projected=PersistedState{schema_version:REMAP_PROFILE_STATE_SCHEMA_VERSION,..Default::default()};
+            projected.cells.insert(cell_name.clone(),CellInfo{guest_variant:ironcell_core::GuestVariant::WorkloadRootRemapV1,
+                guest_bundle_pin:Some(ironcell_core::GuestBundlePin{manifest_sha256:"a".repeat(64),kernel_sha256:"b".repeat(64),rootfs_sha256:"c".repeat(64)}),
+                remap_owner:Some(owner),name:cell_name.clone(),kind:ironcell_core::CellKind::Isolated,state:CellState::Starting,
+                vcpus:2,memory_mib:1024,reserved_memory_mib:0,disk_gib:8,ip_address:Some("10.77.0.10".into()),socket_path:"unused".into(),
+                pid:None,process_identity:None,container_count:0,pending_deployments:vec![],volume_owner:None,created_at:Utc::now(),last_error:None});
+            let path=dir.0.join("projection.json");
+            write_state(&path,&projected).unwrap();
+            assert!(read_state(&path).unwrap().cells.contains_key(&cell_name));
+        }
         assert!(!state.cfg.runtime.run_dir.exists());
         assert!(!state.cfg.state_dir.join("vms").exists());
     }

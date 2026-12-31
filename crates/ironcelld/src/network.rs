@@ -137,20 +137,106 @@ async fn nft_batch(script: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct BridgeMac {
+    ifindex: u64,
+    address: String,
+}
+
+fn parsed_mac(value: &str) -> Option<[u8; 6]> {
+    let parts: Vec<_> = value.split(':').collect();
+    if parts.len() != 6 || parts.iter().any(|part| part.len() != 2 || !part.bytes().all(|c| c.is_ascii_hexdigit())) {
+        return None;
+    }
+    let mut bytes = [0; 6];
+    for (out, part) in bytes.iter_mut().zip(parts) { *out = u8::from_str_radix(part, 16).ok()?; }
+    Some(bytes)
+}
+
+fn link_inventory(raw: &[u8]) -> Result<Vec<serde_json::Value>> {
+    anyhow::ensure!(raw.len() <= 4 * 1024 * 1024, "network link inventory is too large");
+    let links: Vec<serde_json::Value> = serde_json::from_slice(raw).context("decode network link inventory")?;
+    let mut names = BTreeSet::new();
+    let mut indices = BTreeSet::new();
+    for link in &links {
+        let name = link["ifname"].as_str().context("missing network link name")?;
+        let index = link["ifindex"].as_u64().context("missing network link index")?;
+        anyhow::ensure!(index > 0 && names.insert(name) && indices.insert(index), "ambiguous network link inventory");
+    }
+    Ok(links)
+}
+
+fn bridge_mac_candidate(bridge: &str, links: &[serde_json::Value], known_taps: &BTreeSet<String>) -> Result<BridgeMac> {
+    let link = links.iter().find(|link| link["ifname"] == bridge).context("configured bridge missing")?;
+    anyhow::ensure!(link["linkinfo"]["info_kind"] == "bridge" && link["link_type"] == "ether" && link["master"].is_null(),
+        "configured interface is not an independent Ethernet bridge");
+    let mac = link["address"].as_str().and_then(parsed_mac).context("invalid bridge MAC")?;
+    anyhow::ensure!(mac != [0; 6] && mac[0] & 1 == 0 && mac[..3] != [0x02, 0x49, 0x43],
+        "bridge MAC is not a valid unicast address distinct from reserved guest identities");
+    let mut inherited_port = false;
+    for other in links.iter().filter(|other| other["ifname"] != bridge) {
+        let attached = other["master"] == bridge;
+        if attached {
+            let name = other["ifname"].as_str().context("missing bridge port name")?;
+            anyhow::ensure!(known_taps.contains(name) && other["linkinfo"]["info_kind"] == "tun" &&
+                other["linkinfo"]["info_data"]["type"] == "tap", "unregistered or non-TAP bridge port; operator reconciliation required");
+        }
+        if other["address"].as_str().and_then(parsed_mac) == Some(mac) {
+            // Linux's automatic bridge MAC may be inherited from one of its
+            // existing registered host TAPs. Pin that same value; an unrelated
+            // duplicate or a second duplicate port is not a valid identity.
+            anyhow::ensure!(attached && !inherited_port, "bridge MAC collides with another network link");
+            inherited_port = true;
+        }
+    }
+    Ok(BridgeMac { ifindex: link["ifindex"].as_u64().context("missing bridge index")?,
+        address: mac.map(|byte| format!("{byte:02x}")).join(":") })
+}
+
+fn validate_existing_bridge_gateway(cfg: &NetworkConfig, raw: &[u8], ifindex: u64) -> Result<()> {
+    anyhow::ensure!(raw.len() <= 64 * 1024, "bridge address inventory too large");
+    let addresses: Vec<serde_json::Value> = serde_json::from_slice(raw).context("decode bridge address inventory")?;
+    anyhow::ensure!(addresses.len() == 1 && addresses[0]["ifname"] == cfg.bridge_name && addresses[0]["ifindex"] == ifindex,
+        "ambiguous bridge address inventory");
+    let ipv4 = addresses[0]["addr_info"].as_array().context("missing bridge address inventory")?;
+    let (gateway, _) = cfg.bridge_cidr.split_once('/').context("missing configured bridge gateway")?;
+    anyhow::ensure!(ipv4.len() == 1 && ipv4[0]["family"] == "inet" && ipv4[0]["local"] == gateway && ipv4[0]["prefixlen"] == 24,
+        "existing bridge has unexpected IPv4 ownership; operator reconciliation required");
+    Ok(())
+}
+
+async fn inspect_links() -> Result<Vec<serde_json::Value>> {
+    let output = Command::new("ip").args(["-j", "-d", "link", "show"]).output().await.context("inspect network links")?;
+    anyhow::ensure!(output.status.success(), "unable to inspect network links");
+    link_inventory(&output.stdout)
+}
+
+fn bridge_pin_argv<'a>(bridge: &'a str, mac: &'a BridgeMac) -> [&'a str; 6] {
+    ["link", "set", "dev", bridge, "address", &mac.address]
+}
+
 /// The daemon exclusively owns its configured nft table. A restart installs a
 /// closed baseline; publishing is not inferred from stale persisted records.
-pub async fn ensure_bridge_and_nft(cfg: &NetworkConfig) -> Result<()> {
+pub async fn ensure_bridge_and_nft(cfg: &NetworkConfig, known_taps: &BTreeSet<String>) -> Result<()> {
     validate_network(cfg)?;
-    let link_check = Command::new("ip").args(["link", "show", &cfg.bridge_name]).output().await
-        .context("inspect configured bridge")?;
-    if !link_check.status.success() {
+    let mut links = inspect_links().await?;
+    let fresh = !links.iter().any(|link| link["ifname"] == cfg.bridge_name);
+    if fresh {
         run_checked("ip", &["link", "add", "name", &cfg.bridge_name, "type", "bridge"]).await?;
+        links = inspect_links().await?;
     }
-    let detail = Command::new("ip").args(["-j", "-d", "link", "show", &cfg.bridge_name])
-        .output().await.context("inspect bridge type")?;
-    let links: serde_json::Value = serde_json::from_slice(&detail.stdout).context("decode bridge type")?;
-    anyhow::ensure!(detail.status.success() && links[0]["linkinfo"]["info_kind"] == "bridge",
-        "configured interface is not a Linux bridge");
+    let mac = bridge_mac_candidate(&cfg.bridge_name, &links, known_taps)?;
+    if !fresh {
+        let addresses = Command::new("ip").args(["-j", "-4", "addr", "show", "dev", &cfg.bridge_name]).output().await
+            .context("inspect existing bridge address")?;
+        anyhow::ensure!(addresses.status.success(), "unable to inspect existing bridge address");
+        validate_existing_bridge_gateway(cfg, &addresses.stdout, mac.ifindex)?;
+    }
+    // Explicitly setting even unchanged bytes marks NET_ADDR_SET; the
+    // kernel no longer changes bridge_id when lower-MAC ports join/leave.
+    run_checked("ip", &bridge_pin_argv(&cfg.bridge_name, &mac)).await?;
+    let verified = bridge_mac_candidate(&cfg.bridge_name, &inspect_links().await?, known_taps)?;
+    anyhow::ensure!(verified == mac, "bridge identity changed while pinning MAC");
     run_checked("ip", &["addr", "replace", &cfg.bridge_cidr, "dev", &cfg.bridge_name]).await?;
     // Install policy before bringing the bridge up or enabling forwarding.
     let listing = Command::new("nft").args(["list", "tables"]).output().await.context("inspect nft table inventory")?;
@@ -248,6 +334,17 @@ pub async fn create_tap(cfg: &NetworkConfig, tap: &str, ip: &str, mac: &str) -> 
     if exists { bail!("TAP already exists; refusing to reuse unowned interface"); }
     run_checked("ip", &["tuntap", "add", "dev", tap, "mode", "tap"]).await?;
     let setup = async {
+        let links = inspect_links().await?;
+        let bridge_link = links.iter().find(|link| link["ifname"] == cfg.bridge_name).context("bridge missing before TAP attach")?;
+        let tap_link = links.iter().find(|link| link["ifname"] == tap).context("new TAP missing before attach")?;
+        anyhow::ensure!(bridge_link["linkinfo"]["info_kind"] == "bridge" && bridge_link["master"].is_null(),
+            "configured bridge changed before TAP attach");
+        let bridge_address = bridge_link["address"].as_str().and_then(parsed_mac).context("invalid bridge MAC")?;
+        let tap_address = tap_link["address"].as_str().and_then(parsed_mac).context("invalid new TAP MAC")?;
+        anyhow::ensure!(bridge_address != [0; 6] && bridge_address[0] & 1 == 0 &&
+            bridge_address[..3] != [0x02, 0x49, 0x43], "invalid bridge MAC before TAP attach");
+        anyhow::ensure!(tap_address != [0; 6] && tap_address[0] & 1 == 0 && bridge_address != tap_address,
+            "new TAP MAC is invalid or collides with pinned bridge");
         run_checked("ip", &["link", "set", tap, "master", &cfg.bridge_name]).await?;
         // Isolated bridge ports cannot forward directly to other isolated
         // ports; routed traffic is separately filtered by the inet chain.
@@ -425,8 +522,8 @@ mod tests {
         // Prove the transaction only replaces the designated table.
         run_checked("nft", &["add", "table", "inet", "unrelated_test"]).await.unwrap();
         run_checked("nft", &["add", "table", "bridge", "unrelated_test"]).await.unwrap();
-        ensure_bridge_and_nft(&cfg).await.unwrap();
-        ensure_bridge_and_nft(&cfg).await.unwrap();
+        ensure_bridge_and_nft(&cfg, &BTreeSet::new()).await.unwrap();
+        ensure_bridge_and_nft(&cfg, &BTreeSet::new()).await.unwrap();
         run_checked("nft", &["list", "table", "inet", "unrelated_test"]).await.unwrap();
         run_checked("nft", &["list", "table", "bridge", "unrelated_test"]).await.unwrap();
         // Create veth pairs before the fixture moves the peers. Bind actual
@@ -497,6 +594,57 @@ mod tests {
         let out = Command::new("nft").args(["list", "chain", "bridge", "ic_test", "cell_ingress"]).output().await.unwrap();
         assert!(out.status.success());
         assert!(!String::from_utf8_lossy(&out.stdout).contains("ic:identity:"));
+    }
+
+    #[test]
+    fn bridge_mac_pin_preserves_bytes_and_checks_ownership() {
+        let cfg = NetworkConfig::default();
+        let mut links = vec![serde_json::json!({"ifindex":4,"ifname":"irbr0","link_type":"ether",
+            "address":"06:AB:cd:01:02:03","linkinfo":{"info_kind":"bridge"}}),
+            serde_json::json!({"ifindex":1,"ifname":"lo","address":"00:00:00:00:00:00"})];
+        let known = BTreeSet::from(["irtap-1234".to_owned()]);
+        let mac = bridge_mac_candidate(&cfg.bridge_name, &links, &known).unwrap();
+        assert_eq!(mac.ifindex, 4);
+        assert_eq!(bridge_pin_argv(&cfg.bridge_name, &mac),
+            ["link","set","dev","irbr0","address","06:ab:cd:01:02:03"]);
+        // Legacy auto MAC can equal exactly one registered attached host TAP.
+        links.push(serde_json::json!({"ifindex":8,"ifname":"irtap-1234","master":"irbr0",
+            "address":"06:ab:cd:01:02:03","linkinfo":{"info_kind":"tun","info_data":{"type":"tap"}}}));
+        assert_eq!(bridge_mac_candidate(&cfg.bridge_name, &links, &known).unwrap(), mac);
+        assert!(bridge_mac_candidate(&cfg.bridge_name, &links, &BTreeSet::new()).is_err());
+        let mut wrong = links.clone();
+        wrong[2]["linkinfo"]["info_data"]["type"] = serde_json::json!("tun");
+        assert!(bridge_mac_candidate(&cfg.bridge_name, &wrong, &known).is_err());
+        let mut unrelated = links.clone();
+        unrelated.push(serde_json::json!({"ifindex":9,"ifname":"eth0","address":"06:ab:cd:01:02:03"}));
+        assert!(bridge_mac_candidate(&cfg.bridge_name, &unrelated, &known).is_err());
+        for invalid in ["00:00:00:00:00:00","ff:ff:ff:ff:ff:ff","01:02:03:04:05:06","02:49:43:aa:bb:cc","junk"] {
+            let mut bad = links.clone();
+            bad[0]["address"] = serde_json::json!(invalid);
+            assert!(bridge_mac_candidate(&cfg.bridge_name, &bad, &known).is_err());
+        }
+        let mut bad = links.clone();
+        bad[0]["master"] = serde_json::json!("eth0");
+        assert!(bridge_mac_candidate(&cfg.bridge_name, &bad, &known).is_err());
+        let mut duplicate = links.clone();
+        duplicate.push(links[0].clone());
+        assert!(link_inventory(&serde_json::to_vec(&duplicate).unwrap()).is_err());
+    }
+
+    #[test]
+    fn existing_bridge_requires_exact_configured_gateway() {
+        let cfg = NetworkConfig::default();
+        let valid = br#"[{"ifindex":4,"ifname":"irbr0","addr_info":[{"family":"inet","local":"10.77.0.1","prefixlen":24}]}]"#;
+        assert!(validate_existing_bridge_gateway(&cfg, valid, 4).is_ok());
+        assert!(validate_existing_bridge_gateway(&cfg, valid, 5).is_err());
+        for invalid in [
+            br#"[{"ifindex":4,"ifname":"irbr0","addr_info":[]}]"#.as_slice(),
+            br#"[{"ifindex":4,"ifname":"irbr0","addr_info":[{"family":"inet","local":"10.77.0.2","prefixlen":24}]}]"#,
+            br#"[{"ifindex":4,"ifname":"irbr0","addr_info":[{"family":"inet","local":"10.77.0.1","prefixlen":25}]}]"#,
+            br#"[{"ifindex":4,"ifname":"irbr0","addr_info":[{"family":"inet","local":"10.77.0.1","prefixlen":24},{"family":"inet","local":"10.77.0.2","prefixlen":24}]}]"#,
+        ] {
+            assert!(validate_existing_bridge_gateway(&cfg, invalid, 4).is_err());
+        }
     }
 
     #[test]

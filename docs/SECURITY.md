@@ -44,6 +44,7 @@ bridge ports, rejects new guest-to-host inbound traffic, and restricts new
 ingress to explicitly published ports. The initial policy closes previous
 publications at daemon restart rather than trusting persisted status; beta recovery republishes only after confirming the workload is running. It does not erase unrelated
 firewall tables. The explicitly commissioned management firewall rule remains managed by the beta setup workflow.
+The [managed bridge MAC](NETWORK-BRIDGE-IDENTITY.md) is pinned without replacing valid current addresses, to preserve gateway identity through TAP changes.
 The optional node-wide [IPv4 egress restriction](NETWORK-EGRESS.md) blocks guest-origin private/special destinations and preserves exact managed publication replies; the legacy/default routed egress remains unrestricted. This is not a per-workload, DNS or physical Internet-only policy.
 The disposable Linux network-namespace fixture exercises actual nftables, isolated bridge ports and six allowed/denied TCP paths. Real Cloud Hypervisor guest packet tests remain required before release. Run `bash scripts/test-network-namespace.sh` on a Linux development host with unprivileged user namespaces.
 

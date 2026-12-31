@@ -9,7 +9,7 @@ mod vmm;
 
 use crate::api::{build_router, write_secret_file, AppState, CredentialStore, MaintenanceStore};
 use crate::audit::AuditLog;
-use crate::network::ensure_bridge_and_nft;
+use crate::network::{ensure_bridge_and_nft, tap_name_for_cell};
 use anyhow::{Context, Result};
 use clap::Parser;
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -61,7 +61,10 @@ async fn main() -> Result<()> {
     audit.prepare().await.context("prepare secure local audit log")?;
 
     // Do not admit workloads until enforcing network policy has been installed.
-    ensure_bridge_and_nft(&cfg.network).await.context("configure IronCell network policy")?;
+    let known_taps: std::collections::BTreeSet<_> = persisted.cells.values()
+        .map(|cell| tap_name_for_cell(&cell.name)).collect();
+    anyhow::ensure!(known_taps.len() == persisted.cells.len(), "registered TAP identities collide");
+    ensure_bridge_and_nft(&cfg.network, &known_taps).await.context("configure IronCell network policy")?;
     // Never claim a prior port is active after a closed-baseline restart.
     for rule in &mut persisted.port_forwards { rule.active = false; }
 

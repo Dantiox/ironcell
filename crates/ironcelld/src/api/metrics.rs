@@ -551,6 +551,7 @@ mod tests {
 
     fn test_container(name: String, state: &str) -> ContainerInfo {
         ContainerInfo {
+            colocation_verified: false,
             runtime_profile: None,
             name,
             image: "private-registry.example/custom-workload".into(),

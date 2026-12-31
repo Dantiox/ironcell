@@ -382,6 +382,7 @@ mod tests {
             last_error: None,
         };
         let item = ContainerInfo {
+            colocation_verified: false,
             runtime_profile: None,
             name: request.name.clone(),
             image: request.image.clone(),

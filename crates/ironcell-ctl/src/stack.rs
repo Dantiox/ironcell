@@ -138,6 +138,7 @@ pub fn preflight(request: &BatchDeployRequest, config: &Config, policy: &str) ->
     let mut entries = Vec::new();
     for (i, entry) in request.containers.iter().enumerate() {
         validate_deploy_request(entry, &config.placement, api_port, config.runtime.guest_agent_port)
+            .and_then(|_|ironcell_core::validate::validate_new_placement(entry,&config.placement))
             .map_err(|e| {
                 use ironcell_core::validate::ValidationError::*;
                 let reason = match e {
@@ -153,7 +154,8 @@ pub fn preflight(request: &BatchDeployRequest, config: &Config, policy: &str) ->
         let memory = entry.memory_mib.unwrap_or(128);
         let isolated = entry.sensitive || risk_score >= config.placement.isolate_risk_threshold ||
             memory >= config.placement.isolate_memory_threshold_mib ||
-            matches!(entry.placement, PlacementMode::Isolated);
+            matches!(entry.placement, PlacementMode::Isolated) || (entry.placement==PlacementMode::Auto
+                && (entry.stack.is_none() || !ironcell_core::placement::colocation_eligible(entry,&config.placement)));
         entries.push(json!({
             "name": entry.name,
             "requested_placement": entry.placement.to_string(),

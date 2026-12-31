@@ -63,6 +63,7 @@ const VOLUME_STATE_SCHEMA_VERSION: u32 = 2;
 // reject it, not silently lose the policy from pending/registered records.
 const RUNTIME_PROFILE_STATE_SCHEMA_VERSION: u32 = 3;
 const REMAP_STATE_SCHEMA_VERSION: u32 = 4;
+const COLOCATION_STATE_SCHEMA_VERSION:u32=5;
 
 // Bound secret-bearing registry input and output identically. This is a
 // file-format safety limit, not a physical node capacity guarantee.
@@ -279,11 +280,12 @@ fn read_state(path: &std::path::Path) -> anyhow::Result<PersistedState> {
         "persisted IronCell state changed while reading; operator recovery required");
     let state: PersistedState = serde_json::from_slice(&bytes)
         .context("invalid persisted IronCell state; refusing to initialize empty state")?;
-    anyhow::ensure!(matches!(state.schema_version, STATE_SCHEMA_VERSION | VOLUME_STATE_SCHEMA_VERSION | RUNTIME_PROFILE_STATE_SCHEMA_VERSION | REMAP_STATE_SCHEMA_VERSION),
+    anyhow::ensure!(matches!(state.schema_version, STATE_SCHEMA_VERSION | VOLUME_STATE_SCHEMA_VERSION | RUNTIME_PROFILE_STATE_SCHEMA_VERSION | REMAP_STATE_SCHEMA_VERSION | COLOCATION_STATE_SCHEMA_VERSION),
         "unsupported persisted state schema {}", state.schema_version);
-    anyhow::ensure!(!state.has_runtime_profile_state() || matches!(state.schema_version,RUNTIME_PROFILE_STATE_SCHEMA_VERSION|REMAP_STATE_SCHEMA_VERSION),
+    anyhow::ensure!(!state.has_runtime_profile_state() || matches!(state.schema_version,RUNTIME_PROFILE_STATE_SCHEMA_VERSION|REMAP_STATE_SCHEMA_VERSION|COLOCATION_STATE_SCHEMA_VERSION),
         "runtime profile state requires the durable v3 downgrade fence");
     validate_remap_reservations(&state)?;
+    validate_colocation_markers(&state)?;
     for item in state.containers.values().filter(|item| item.runtime_profile.is_some()) {
         anyhow::ensure!(item.image == ironcell_core::NGINX_READONLY_IMAGE && item.volumes.is_empty()
             && item.memory_mib == 128 && item.vcpus == Some(1) && item.stack.is_none()
@@ -363,7 +365,7 @@ fn validate_remap_reservations(state:&PersistedState)->anyhow::Result<()> {
             anyhow::ensure!(cell.guest_bundle_pin.is_none() && cell.remap_owner.is_none(),"standard cell carries unexpected remap metadata");
             continue;
         }
-        anyhow::ensure!(state.schema_version==REMAP_STATE_SCHEMA_VERSION
+        anyhow::ensure!(matches!(state.schema_version,REMAP_STATE_SCHEMA_VERSION|COLOCATION_STATE_SCHEMA_VERSION)
             && cell.kind==ironcell_core::CellKind::Isolated
             && cell.remap_owner.as_ref().is_some_and(|owner| validate_container_name(owner).is_ok())
             && cell.guest_bundle_pin.as_ref().is_some_and(ironcell_core::GuestBundlePin::valid)
@@ -377,6 +379,17 @@ fn validate_remap_reservations(state:&PersistedState)->anyhow::Result<()> {
             && !state.pending_deployments.values().any(|item|item.cell_name==cell.name)
             && !state.port_forwards.iter().any(|item|item.cell_name==cell.name),
             "unsupported or incomplete remap reservation; operator reconciliation required");
+    }
+    Ok(())
+}
+
+fn validate_colocation_markers(state:&PersistedState)->anyhow::Result<()>{
+    for item in state.containers.values().filter(|item|item.colocation_verified){
+        anyhow::ensure!(state.schema_version==COLOCATION_STATE_SCHEMA_VERSION
+            && item.runtime_profile.is_none() && item.volumes.is_empty()
+            && state.cells.get(&item.cell_name).is_some_and(|cell|cell.guest_variant.is_standard()
+                && matches!(cell.kind,ironcell_core::CellKind::Shared|ironcell_core::CellKind::Stack)),
+            "invalid co-location admission marker or missing durable v5 downgrade fence");
     }
     Ok(())
 }
@@ -400,9 +413,10 @@ impl std::io::Write for BoundedStateBuffer {
 
 fn write_state_with_limit(path: &std::path::Path, state: &PersistedState, limit: usize) -> anyhow::Result<()> {
     validate_remap_reservations(state)?;
-    anyhow::ensure!(!state.has_named_volume_state() || matches!(state.schema_version, VOLUME_STATE_SCHEMA_VERSION | RUNTIME_PROFILE_STATE_SCHEMA_VERSION | REMAP_STATE_SCHEMA_VERSION),
+    validate_colocation_markers(state)?;
+    anyhow::ensure!(!state.has_named_volume_state() || matches!(state.schema_version, VOLUME_STATE_SCHEMA_VERSION | RUNTIME_PROFILE_STATE_SCHEMA_VERSION | REMAP_STATE_SCHEMA_VERSION | COLOCATION_STATE_SCHEMA_VERSION),
         "named volume state requires the durable v2 downgrade fence");
-    anyhow::ensure!(!state.has_runtime_profile_state() || matches!(state.schema_version,RUNTIME_PROFILE_STATE_SCHEMA_VERSION|REMAP_STATE_SCHEMA_VERSION),
+    anyhow::ensure!(!state.has_runtime_profile_state() || matches!(state.schema_version,RUNTIME_PROFILE_STATE_SCHEMA_VERSION|REMAP_STATE_SCHEMA_VERSION|COLOCATION_STATE_SCHEMA_VERSION),
         "runtime profile state requires the durable v3 downgrade fence");
     let mut buffer = BoundedStateBuffer { bytes: Vec::new(), limit };
     serde_json::to_writer_pretty(&mut buffer, state)?;
@@ -1099,7 +1113,7 @@ async fn deploy_one(
     meta: &RequestMeta,
 ) -> std::result::Result<ContainerInfo, (StatusCode, String)> {
     let name = body.name.clone();
-    let result = deploy_checked(state, body, meta).await;
+    let result = deploy_checked(state, body, meta,false).await;
     if let Err((_, message)) = &result {
         state.audit.record(&AuditEvent::new(
             &meta.request_id, &meta.actor, &meta.source, "container.deploy", &name,
@@ -1113,6 +1127,7 @@ async fn deploy_checked(
     state: &AppState,
     body: DeployContainerRequest,
     meta: &RequestMeta,
+    reviewed_stack:bool,
 ) -> std::result::Result<ContainerInfo, (StatusCode, String)> {
     if state.persistence_failed.load(Ordering::Acquire) {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "persistent state unavailable; operator recovery required".to_string()));
@@ -1173,6 +1188,8 @@ async fn deploy_checked(
         return Ok(result);
     }
 
+    ironcell_core::validate::validate_new_placement(&body,&state.cfg.placement)
+        .map_err(|e|(StatusCode::BAD_REQUEST,e.to_string()))?;
     if state.cfg.network.auto_port_forward && body.ports.len() > workload_admission::MAX_PENDING_PORT_INTENTS {
         return Err((StatusCode::BAD_REQUEST, "too many port publication intents".into()));
     }
@@ -1181,11 +1198,13 @@ async fn deploy_checked(
     let decision = {
         let store = state.store.read().await;
         let existing: Vec<CellInfo> = store.cells.values().cloned().collect();
-        ironcell_core::placement::decide_placement_with_reuse_filter(&body, &existing, &state.cfg.placement, |cell| {
+        ironcell_core::placement::decide_placement_with_context(&body, &existing, &state.cfg.placement,reviewed_stack, |cell| {
             workload_admission::check_existing(&store, cell, body.memory_mib.unwrap_or(128), body.vcpus.unwrap_or(1), state.cfg.placement.shared_max_containers).is_ok()
         })
     };
     validate_cell_name(&decision.cell_name).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    ironcell_core::validate::validate_selected_placement(&body,&state.cfg.placement,decision.cell_kind)
+        .map_err(|e|(StatusCode::BAD_REQUEST,e.to_string()))?;
     if body.runtime_profile.is_some() && (!decision.create_new_cell || !stack_plan::fresh_cell_paths(&state.cfg, &decision.cell_name)) {
         return Err((StatusCode::CONFLICT, "nginx_readonly_v1 requires a fresh isolated cell; retained data recovery is manual".into()));
     }
@@ -1312,6 +1331,7 @@ async fn deploy_checked(
 
     let req_mem = body.memory_mib.unwrap_or(128);
     let info = ContainerInfo {
+        colocation_verified: decision.cell_kind!=ironcell_core::CellKind::Isolated,
         runtime_profile: body.runtime_profile,
         name: body.name.clone(),
         image: body.image,
@@ -2660,6 +2680,7 @@ mod persistence_tests {
                 container_count: 1, pending_deployments: Vec::new(), volume_owner: None, created_at: Utc::now(), last_error: None,
             });
             store.containers.insert(req.name.clone(), ContainerInfo {
+                colocation_verified: false,
                 runtime_profile: None,
                 name: req.name.clone(), image: req.image.clone(), cell_name: "fixture-cell".into(),
                 state:"stopped".into(), ports:Vec::new(), stack:None, memory_mib:128, vcpus:Some(1),
@@ -2785,6 +2806,51 @@ mod persistence_tests {
     }
 
     #[tokio::test]
+    async fn checked_stack_groups_only_reviewed_low_risk_and_direct_auto_isolated(){
+        let _fixture_epoch=CHECKED_PLAN_FIXTURE.lock().await;
+        let dir=TestDir::new();
+        let mut state=fixture_state(&dir);
+        let cfg=Arc::make_mut(&mut state.cfg);
+        cfg.runtime.guest_kernel=dir.0.join("missing-kernel");
+        cfg.runtime.guest_rootfs=dir.0.join("missing-rootfs");
+        cfg.runtime.run_dir=dir.0.join("run");
+        cfg.placement.shared_vcpus=3;
+        let app=build_router(state.clone(),false);
+        let good=serde_json::json!({"name":"first","image":"alpine","stack":"reviewed","user":"1000:1000"});
+        let second=serde_json::json!({"name":"second","image":"alpine","stack":"reviewed","user":"1000:1000"});
+        let unknown=serde_json::json!({"name":"unknown","image":"alpine","stack":"reviewed"});
+        let cap=serde_json::json!({"name":"cap","image":"alpine","stack":"reviewed","user":"1000:1000","cap_add":["NET_BIND_SERVICE"]});
+        let secret=serde_json::json!({"name":"secret","image":"alpine","stack":"reviewed","user":"1000:1000","env":{"A":"secret"}});
+        let shared=serde_json::json!({"name":"unsafe","image":"alpine","placement":"shared"});
+        let body=serde_json::json!({"containers":[good.clone(),second,unknown,cap,secret,shared]});
+        let response=call(app.clone(),"POST","/v1/containers/plan",Some("fixture"),&body.to_string()).await;
+        assert_eq!(response.status(),StatusCode::OK);
+        let plan:serde_json::Value=serde_json::from_slice(&axum::body::to_bytes(response.into_body(),65536).await.unwrap()).unwrap();
+        for (i,cell) in ["stack-reviewed","stack-reviewed","iso-unknown","iso-cap","iso-secret"].into_iter().enumerate(){
+            assert_eq!(plan["entries"][i]["action"],"create");
+            assert_eq!(plan["entries"][i]["proposed_cell"],cell);
+        }
+        assert_eq!(plan["entries"][1]["creates_cell"],false);
+        assert_eq!(plan["entries"][5]["action"],"conflict");
+        let before=serde_json::to_vec(&*state.store.read().await).unwrap();
+        let apply=serde_json::json!({"containers":body["containers"],"plan_digest":plan["plan_digest"]});
+        assert_eq!(call(app.clone(),"POST","/v1/containers/apply",Some("fixture"),&apply.to_string()).await.status(),StatusCode::CONFLICT);
+        assert_eq!(serde_json::to_vec(&*state.store.read().await).unwrap(),before);
+        for bad in [serde_json::json!({"name":"bad","image":"alpine","placement":"shared","user":"0:0"}),
+            serde_json::json!({"name":"bad","image":"alpine","placement":{"named":"target"},"cap_add":["CHOWN"]})]{
+            assert_eq!(call(app.clone(),"POST","/v1/containers",Some("fixture"),&bad.to_string()).await.status(),StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(serde_json::to_vec(&*state.store.read().await).unwrap(),before);
+        // Missing assets safely stop the real create path after durable cell
+        // allocation; direct Auto does not honor checked composition grouping.
+        assert_eq!(call(app,"POST","/v1/containers",Some("fixture"),&good.to_string()).await.status(),StatusCode::SERVICE_UNAVAILABLE);
+        let store=state.store.read().await;
+        assert!(store.cells.contains_key("iso-first"));
+        assert!(!store.cells.contains_key("stack-reviewed"));
+        assert!(store.containers.is_empty());
+    }
+
+    #[tokio::test]
     async fn stack_plan_registered_exact_digest_legacy_pending_ports_and_workload_projection() {
         let _fixture_epoch = CHECKED_PLAN_FIXTURE.lock().await;
         let dir = TestDir::new();
@@ -2802,6 +2868,7 @@ mod persistence_tests {
             container_count: 1, pending_deployments: Vec::new(), volume_owner: None, created_at: Utc::now(), last_error: None,
         });
         store.containers.insert(req.name.clone(), ContainerInfo {
+            colocation_verified: false,
             runtime_profile: None,
             name: req.name.clone(), image: req.image.clone(), cell_name: "fixture-cell".into(),
             state: "running".into(), ports: Vec::new(), volumes: vec![], stack: None, memory_mib: 128, vcpus: Some(1),
@@ -2821,8 +2888,8 @@ mod persistence_tests {
         let body = serde_json::json!({"containers":[req.clone(),
             {"name":"pending","image":"alpine"},
             {"name":"port-clash","image":"alpine","ports":[{"host_port":18080,"container_port":8080}]},
-            {"name":"fits","image":"alpine","placement":{"named":"fixture-cell"}},
-            {"name":"over","image":"alpine","placement":{"named":"fixture-cell"}}
+            {"name":"fits","image":"alpine","user":"1000:1000","placement":{"named":"fixture-cell"}},
+            {"name":"over","image":"alpine","user":"1000:1000","placement":{"named":"fixture-cell"}}
         ]}).to_string();
         let response = call(app.clone(), "POST", "/v1/containers/plan", Some("fixture"), &body).await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -2830,12 +2897,13 @@ mod persistence_tests {
         assert!(!String::from_utf8_lossy(&bytes).contains("SECRET_"));
         let plan: ironcell_core::stack_plan::StackPlan = serde_json::from_slice(&bytes).unwrap();
         use ironcell_core::stack_plan::PlanAction::*;
-        assert_eq!(plan.entries.iter().map(|e| e.action).collect::<Vec<_>>(), [Match, Conflict, Conflict, Create, Conflict]);
+        assert_eq!(plan.entries.iter().map(|e| e.action).collect::<Vec<_>>(), [Match, Conflict, Conflict, Conflict, Conflict]);
         assert_eq!(plan.entries[0].registered_cell.as_deref(), Some("fixture-cell"));
         assert_eq!(plan.entries[1].pending_cell.as_deref(), Some("other-cell"));
         assert!(plan.entries[2].reason.contains("held by unfinished deployment"));
         assert_eq!(plan.entries[3].creates_cell, Some(false));
-        assert!(plan.entries[4].reason.contains("vCPUs"));
+        assert!(plan.entries[3].reason.contains("unverified co-residents"));
+        assert!(plan.entries[4].reason.contains("unverified co-residents"));
         assert_eq!(serde_json::to_vec(&*state.store.read().await).unwrap(), before);
         let mut changed = req.clone();
         changed.env.insert("SECRET_KEY".into(), "OTHER_SECRET".into());
@@ -2913,6 +2981,7 @@ mod persistence_tests {
                 volume_owner: Some(req.name.clone()), created_at: Utc::now(), last_error: None,
             });
             store.containers.insert(req.name.clone(), ContainerInfo {
+                colocation_verified: false,
                 runtime_profile: None,
                 name: req.name.clone(), image: req.image.clone(), cell_name: cell_name.clone(),
                 state:"stopped".into(), ports:vec![], stack:None, memory_mib:128, vcpus:Some(1),

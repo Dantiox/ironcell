@@ -186,3 +186,39 @@ The disposable KVM remap experiment is not production admission. The future
 workload-root remap mode must independently prove kernel UID/GID mapping and
 identity on creation/restart before service publication. This does not make
 the Podman engine rootless.
+
+### Default dedicated placement and explicit co-location
+
+New ad-hoc workloads using omitted/Auto placement now default to a dedicated
+isolated cell, including a direct request that supplies stack metadata.
+Only an explicitly reviewed checked stack with a named composition may
+auto-group eligible workloads into a stack cell. Explicit Shared or a
+Named request resolving to a shared/stack cell is narrowly admitted only
+with explicit nonzero numeric UID:GID, no added capabilities, environment
+overrides, managed volume claims or sensitive flag, and the existing
+risk/memory/capacity policy. These are request-level safeguards, not proof
+that an arbitrary image's process or persistent state is safe. Added
+capabilities require literal isolated placement or Auto resolving to an
+isolated cell; Named/Shared cannot select such an exception. No implicit
+fallback changes identity, adds privileges or broadens resource admission.
+
+Existing registered workloads retain exact reapply/start/stop/delete
+semantics; this is a prospective admission rule, not migration. A
+new co-located workload records a durable `colocation_verified` admission
+marker (not a kernel attestation) only after guest confirmation.
+The node fences state at schema 5 before the guest POST, even if the
+outcome is ambiguous or the workload is subsequently deleted. Older
+daemons that cannot understand schema 5 refuse startup; ordinary
+volume/runtime-profile state updates cannot lower the fence. New isolated admissions also require empty guest container inventory. Unmarked
+legacy co-residents or untracked guest inventory, including inactive
+leftovers, prevent adding new co-residents. Explicit Shared can choose a
+new suitable pool instead; direct Named refuses the unsafe target. Checked
+plan/apply use the same policy and projected marker, and re-check actual
+registered state before each effect. There is no claim of automatic
+migration or isolated storage for previously co-located workloads.
+
+New guest workload admission also requires the authenticated exact
+`managed_image_volume_policy: 1` capability. Missing/unknown/incorrect
+capability rejects before durable workload reservation and guest run
+(a newly allocated VM may already exist for the readiness check). Older
+registered lifecycle/reconciliation is not blocked by this new-only gate.

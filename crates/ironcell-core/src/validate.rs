@@ -183,6 +183,24 @@ pub fn validate_deploy_request(
     validate_guest_fields(req.memory_mib, req.vcpus, &req.env, &req.ports, reserved_api_port, guest_port)
 }
 
+/// New-admission-only restrictions. Do not retroactively invalidate an
+/// exact registered legacy request or existing lifecycle management.
+pub fn validate_new_placement(req:&DeployContainerRequest,cfg:&PlacementConfig)->Result<(),ValidationError>{
+    if !req.cap_add.is_empty() && matches!(req.placement,PlacementMode::Shared|PlacementMode::Named(_)){
+        return Err(ValidationError::InvalidWorkload("added capabilities require dedicated isolated placement"));
+    }
+    if matches!(req.placement,PlacementMode::Shared) && !crate::placement::colocation_eligible(req,cfg){
+        return Err(ValidationError::InvalidWorkload("shared placement requires explicit nonzero numeric UID:GID and no capabilities, environment values, volumes or elevated risk"));
+    }
+    Ok(())
+}
+pub fn validate_selected_placement(req:&DeployContainerRequest,cfg:&PlacementConfig,kind:crate::CellKind)->Result<(),ValidationError>{
+    if kind!=crate::CellKind::Isolated && !crate::placement::colocation_eligible(req,cfg){
+        return Err(ValidationError::InvalidWorkload("co-location requires explicit nonzero numeric UID:GID and no capabilities, environment values, volumes or elevated risk"));
+    }
+    Ok(())
+}
+
 /// Defense in depth: the guest independently validates the subset of the
 /// same contract that it executes.
 pub fn validate_guest_request(req: &GuestRunRequest, guest_port: u16) -> Result<(), ValidationError> {

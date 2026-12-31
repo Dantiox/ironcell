@@ -17,7 +17,7 @@ use ironcell_core::{
     DeployContainerRequest, PortForwardRule,
     capacity::CellAllocation,
     catalog::{KumaCatalogApply, KumaCatalogRequest, PublicCatalogApply, PublicCatalogRequest},
-    placement::decide_placement_with_reuse_filter,
+    placement::decide_placement_with_context,
     stack_plan::{
         ApplyAction, ApplyEntry, CheckedStackApply, CheckedStackApplyRequest, PlanAction,
         PlanEntry, StackPlan,
@@ -549,7 +549,7 @@ async fn execute_checked(
                 // single-deploy reapply path, which can boot/resume a guest.
                 (ApplyAction::Matched, "registered_spec_matches_noop", None)
             } else {
-                match deploy_checked(state, req, meta).await {
+                match deploy_checked(state, req, meta,true).await {
                     Ok(info)
                         if info.name == name
                             && expected.proposed_cell.as_deref()
@@ -908,6 +908,7 @@ fn classify_checked(
             )),
         };
     }
+    ironcell_core::validate::validate_new_placement(req,&cfg.placement).map_err(|e|conflict(e.to_string()))?;
     if cfg.network.auto_port_forward
         && req.ports.len() > workload_admission::MAX_PENDING_PORT_INTENTS
     {
@@ -926,8 +927,9 @@ fn classify_checked(
         .map(|p| p.cell_name.as_str())
         .collect();
     let existing: Vec<CellInfo> = store.cells.values().cloned().collect();
-    let decision = decide_placement_with_reuse_filter(req, &existing, &cfg.placement, |cell| {
+    let decision = decide_placement_with_context(req, &existing, &cfg.placement,true, |cell| {
         !pending_cells.contains(cell.name.as_str())
+            && by_cell.get(cell.name.as_str()).is_none_or(|records|records.iter().all(|item|item.colocation_verified))
             && WorkloadUsage::from_records(
                 by_cell
                     .get(cell.name.as_str())
@@ -942,6 +944,7 @@ fn classify_checked(
     });
     validate_cell_name(&decision.cell_name)
         .map_err(|_| conflict("invalid selected cell identifier"))?;
+    ironcell_core::validate::validate_selected_placement(req,&cfg.placement,decision.cell_kind).map_err(|e|conflict(e.to_string()))?;
     entry.proposed_cell = Some(decision.cell_name.clone());
     entry.creates_cell = Some(decision.create_new_cell);
     if req.runtime_profile.is_some() && (!decision.create_new_cell || !fresh_cell_paths(cfg, &decision.cell_name)) {
@@ -1041,6 +1044,7 @@ fn classify_checked(
     store.containers.insert(
         req.name.clone(),
         ContainerInfo {
+            colocation_verified: decision.cell_kind!=ironcell_core::CellKind::Isolated,
             runtime_profile: req.runtime_profile,
             name: req.name.clone(),
             image: String::new(),

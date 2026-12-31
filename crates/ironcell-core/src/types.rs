@@ -210,8 +210,13 @@ pub struct DeployContainerRequest {
     pub devices: Vec<String>,
 }
 
+fn is_false(value:&bool)->bool{!*value}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContainerInfo {
+    /// Proof only of the host request-level co-location admission policy.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub colocation_verified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_profile: Option<RuntimeProfile>,
     pub name: String,

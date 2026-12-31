@@ -63,6 +63,9 @@ pub(super) fn check_existing(
     {
         return Err((StatusCode::CONFLICT, format!("cell has unfinished deployment '{name}'; explicitly reconcile before new admission")));
     }
+    if cell.kind!=ironcell_core::CellKind::Isolated && store.containers.values().any(|item|item.cell_name==cell.name && !item.colocation_verified){
+        return Err((StatusCode::CONFLICT,"cell contains legacy or unverified co-residents; no new co-location".into()));
+    }
     WorkloadUsage::from_records(
         store
             .containers
@@ -115,6 +118,9 @@ async fn inventory(client: &ApiClient, new_deploy: bool, profile: Option<ironcel
     }
     if new_deploy && health["fixed_pids_limit"] != ironcell_core::FIXED_WORKLOAD_PIDS_LIMIT {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "guest does not support the fixed workload PID limit; update/recreate guest before new deployment".into()));
+    }
+    if new_deploy && health["managed_image_volume_policy"] != 1 {
+        return Err((StatusCode::SERVICE_UNAVAILABLE,"guest does not support managed image volume policy; update/recreate guest before new deployment".into()));
     }
     if new_deploy && health["vendor_seccomp_policy"] != ironcell_core::VENDOR_SECCOMP_POLICY_VERSION {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "guest does not support the fixed vendor seccomp policy; update/recreate guest before new deployment".into()));
@@ -248,6 +254,11 @@ pub(super) async fn reserve(
             return Err((StatusCode::CONFLICT, "nginx_readonly_v1 requires an empty fresh isolated guest".into()));
         }
 
+        let colocated=current_cell.kind!=ironcell_core::CellKind::Isolated;
+        if !colocated && !records.is_empty(){
+            return Err((StatusCode::CONFLICT,"new isolated workload requires empty guest container inventory; reconcile retained workloads".into()));
+        }
+
         if named_volumes && current_cell.kind != ironcell_core::CellKind::Isolated {
             return Err((StatusCode::CONFLICT, "named volumes require an isolated cell".into()));
         }
@@ -281,6 +292,13 @@ pub(super) async fn reserve(
             // owner pin; the fence survives deletion and reconciliation.
             store.schema_version = store.schema_version.max(super::VOLUME_STATE_SCHEMA_VERSION);
             store.cells.get_mut(&cell.name).expect("checked above").volume_owner = Some(name.into());
+        }
+        if colocated {
+            if records.iter().any(|record|!store.containers.get(&record.name).is_some_and(|item|item.cell_name==cell.name && item.colocation_verified)){
+                return Err((StatusCode::CONFLICT,"guest has untracked or unverified co-resident storage; reconcile before new co-location".into()));
+            }
+            // Fence pre-POST, including ambiguous results and cancellation.
+            store.schema_version=store.schema_version.max(super::COLOCATION_STATE_SCHEMA_VERSION);
         }
         if request.runtime_profile.is_some() {
             store.schema_version = store.schema_version.max(super::RUNTIME_PROFILE_STATE_SCHEMA_VERSION);
@@ -428,7 +446,7 @@ async fn cleanup_pending_checked(state: &AppState, name: &str) -> Result<(), (St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{api::build_router, audit::AuditLog};
+    use crate::{api::{build_router,read_state,write_private_file}, audit::AuditLog};
     use axum::{
         body::{to_bytes, Body},
         extract::State,
@@ -474,8 +492,10 @@ mod tests {
         minimal_capability_version: Arc<AtomicU8>,
         fixed_pids_limit: Arc<std::sync::atomic::AtomicU16>,
         vendor_seccomp_policy: Arc<AtomicU8>,
+        managed_image_volume_policy:Arc<AtomicU8>,
         nginx_readonly_profile: Arc<AtomicU8>,
         observe_profile_fence: Arc<Mutex<Option<PathBuf>>>,
+        observe_colocation_fence:Arc<Mutex<Option<PathBuf>>>,
         volume_requests: Arc<Mutex<Vec<Vec<String>>>>,
         observe_volume_fence: Arc<Mutex<Option<PathBuf>>>,
     }
@@ -485,6 +505,9 @@ mod tests {
         let pids = mock.fixed_pids_limit.load(Ordering::SeqCst);
         let seccomp = mock.vendor_seccomp_policy.load(Ordering::SeqCst);
         let mut report = serde_json::json!({"status":"ok","admission_inventory":1});
+        let volume_policy=mock.managed_image_volume_policy.load(Ordering::SeqCst);
+        if volume_policy==u8::MAX{report["managed_image_volume_policy"]=serde_json::json!("1");}
+        else if volume_policy!=0{report["managed_image_volume_policy"]=serde_json::json!(volume_policy);}
         if version != 0 { report["named_volume_mounts"] = serde_json::json!(version); }
         if minimal != 0 { report["minimal_capabilities"] = serde_json::json!(minimal); }
         if pids == u16::MAX {
@@ -513,6 +536,11 @@ mod tests {
         Json(req): Json<GuestRunRequest>,
     ) -> Response {
         mock.runs.fetch_add(1, Ordering::SeqCst);
+        if let Some(path)=mock.observe_colocation_fence.lock().await.as_ref(){
+            let durable:serde_json::Value=serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(durable["schema_version"],5);
+            assert!(durable["pending_deployments"][&req.name].is_object());
+        }
         mock.volume_requests.lock().await.push(req.volumes.clone());
         if !req.volumes.is_empty() {
             if let Some(path) = mock.observe_volume_fence.lock().await.as_ref() {
@@ -589,6 +617,7 @@ mod tests {
         mock.minimal_capability_version.store(1, Ordering::SeqCst);
         mock.fixed_pids_limit.store(ironcell_core::FIXED_WORKLOAD_PIDS_LIMIT as u16, Ordering::SeqCst);
         mock.vendor_seccomp_policy.store(ironcell_core::VENDOR_SECCOMP_POLICY_VERSION as u8, Ordering::SeqCst);
+        mock.managed_image_volume_policy.store(1,Ordering::SeqCst);
         let server = Router::new()
             .route("/guest/v1/health", get(guest_health))
             .route("/guest/v1/containers", get(guest_list).post(guest_run))
@@ -662,11 +691,65 @@ mod tests {
         .unwrap()
     }
     #[tokio::test]
+    async fn new_isolated_workload_denies_inactive_untracked_guest_record(){
+        let dir=TestDir::new();
+        let (state,mock,task)=fixture(&dir).await;
+        state.store.write().await.cells.get_mut("test-cell").unwrap().kind=CellKind::Isolated;
+        mock.records.lock().await.push(GuestContainerSummary{name:"leftover".into(),image:"alpine".into(),status:"exited".into()});
+        let app=build_router(state.clone(),true);
+        let body=r#"{"name":"new-isolated","image":"alpine","placement":{"named":"test-cell"}}"#;
+        let denied=request(app.clone(),"POST","/v1/containers",body).await;
+        assert_eq!(denied.status(),StatusCode::CONFLICT);
+        assert!(error_message(denied).await.contains("empty guest container inventory"));
+        assert_eq!(mock.runs.load(Ordering::SeqCst),0);
+        assert!(state.store.read().await.pending_deployments.is_empty());
+        assert_eq!(mock.records.lock().await.len(),1);
+        mock.records.lock().await.clear();
+        assert_eq!(request(app,"POST","/v1/containers",body).await.status(),StatusCode::CREATED);
+        assert_eq!(state.store.read().await.schema_version,1);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn managed_image_volume_gate_is_new_only_and_colocation_fence_durable(){
+        let dir=TestDir::new();
+        let (state,mock,task)=fixture(&dir).await;
+        let app=build_router(state.clone(),true);
+        let body=r#"{"name":"volume-policy","image":"alpine","placement":{"named":"test-cell"},"user":"1000:1000"}"#;
+        for version in [0,2,u8::MAX]{
+            mock.managed_image_volume_policy.store(version,Ordering::SeqCst);
+            let result=request(app.clone(),"POST","/v1/containers",body).await;
+            assert_eq!(result.status(),StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(mock.runs.load(Ordering::SeqCst),0);
+            let store=state.store.read().await;
+            assert!(store.pending_deployments.is_empty());
+            assert_eq!(store.schema_version,1);
+        }
+        mock.managed_image_volume_policy.store(1,Ordering::SeqCst);
+        *mock.observe_colocation_fence.lock().await=Some(state.cfg.state_dir.join("state.json"));
+        let result=request(app.clone(),"POST","/v1/containers",body).await;
+        assert_eq!(result.status(),StatusCode::CREATED);
+        let path=state.cfg.state_dir.join("state.json");
+        let durable=read_state(&path).unwrap();
+        assert_eq!(durable.schema_version,5);
+        assert!(durable.containers["volume-policy"].colocation_verified);
+        let mut downgraded:serde_json::Value=serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        downgraded["schema_version"]=4.into();
+        let invalid=dir.0.join("invalid.json");
+        write_private_file(&invalid,&serde_json::to_vec(&downgraded).unwrap()).unwrap();
+        assert!(read_state(&invalid).is_err());
+        mock.managed_image_volume_policy.store(0,Ordering::SeqCst);
+        assert_eq!(request(app,"DELETE","/v1/containers/volume-policy","").await.status(),StatusCode::OK);
+        assert_eq!(read_state(&path).unwrap().schema_version,5);
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn minimal_capabilities_requires_exact_guest_version_and_rejects_bad_wire() {
         let dir = TestDir::new();
         let (state, mock, task) = fixture(&dir).await;
         let app = build_router(state.clone(), true);
-        let body = r#"{"name":"minimal","image":"alpine","placement":{"named":"test-cell"}}"#;
+        let body = r#"{"name":"minimal","image":"alpine","placement":{"named":"test-cell"},"user":"1000:1000"}"#;
         for version in [0, 2] {
             mock.minimal_capability_version.store(version, Ordering::SeqCst);
             let result = request(app.clone(), "POST", "/v1/containers", body).await;
@@ -677,9 +760,9 @@ mod tests {
         mock.minimal_capability_version.store(1, Ordering::SeqCst);
         for bad in [
             r#"{"name":"minimal","image":"alpine","placement":{"named":"test-cell"},"user":"private invalid"}"#,
-            r#"{"name":"minimal","image":"alpine","placement":{"named":"test-cell"},"cap_add":["NET_BIND_SERVICE","NET_BIND_SERVICE"]}"#,
-            r#"{"name":"minimal","image":"alpine","placement":{"named":"test-cell"},"cap_add":["SYS_ADMIN"]}"#,
-            r#"{"name":"minimal","image":"alpine","placement":{"named":"test-cell"},"security_opt":"private"}"#,
+            r#"{"name":"minimal","image":"alpine","placement":{"named":"test-cell"},"user":"1000:1000","cap_add":["NET_BIND_SERVICE","NET_BIND_SERVICE"]}"#,
+            r#"{"name":"minimal","image":"alpine","placement":{"named":"test-cell"},"user":"1000:1000","cap_add":["SYS_ADMIN"]}"#,
+            r#"{"name":"minimal","image":"alpine","placement":{"named":"test-cell"},"user":"1000:1000","security_opt":"private"}"#,
         ] {
             let result = request(app.clone(), "POST", "/v1/containers", bad).await;
             assert_eq!(result.status(), StatusCode::BAD_REQUEST);
@@ -698,7 +781,7 @@ mod tests {
         let dir = TestDir::new();
         let (state, mock, task) = fixture(&dir).await;
         let app = build_router(state.clone(), true);
-        let body = r#"{"name":"fixed-pids","image":"alpine","placement":{"named":"test-cell"}}"#;
+        let body = r#"{"name":"fixed-pids","image":"alpine","placement":{"named":"test-cell"},"user":"1000:1000"}"#;
         let client = ApiClient::new(
             &format!("http://127.0.0.1:{}", state.cfg.runtime.guest_agent_port),
             Some("fixture-guest-token".into()), None, None,
@@ -717,7 +800,7 @@ mod tests {
         }
         mock.fixed_pids_limit.store(ironcell_core::FIXED_WORKLOAD_PIDS_LIMIT as u16, Ordering::SeqCst);
         let refused = request(app.clone(), "POST", "/v1/containers",
-            r#"{"name":"fixed-pids","image":"alpine","placement":{"named":"test-cell"},"pids_limit":-1}"#).await;
+            r#"{"name":"fixed-pids","image":"alpine","placement":{"named":"test-cell"},"user":"1000:1000","pids_limit":-1}"#).await;
         assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
         assert_eq!(mock.runs.load(Ordering::SeqCst), 0);
         let result = request(app, "POST", "/v1/containers", body).await;
@@ -731,7 +814,7 @@ mod tests {
         let dir = TestDir::new();
         let (state, mock, task) = fixture(&dir).await;
         let app = build_router(state.clone(), true);
-        let body = r#"{"name":"fixed-seccomp","image":"alpine","placement":{"named":"test-cell"}}"#;
+        let body = r#"{"name":"fixed-seccomp","image":"alpine","placement":{"named":"test-cell"},"user":"1000:1000"}"#;
         let client = ApiClient::new(
             &format!("http://127.0.0.1:{}", state.cfg.runtime.guest_agent_port),
             Some("fixture-guest-token".into()), None, None,
@@ -747,10 +830,11 @@ mod tests {
             assert!(inventory(&client, false, None).await.is_ok()); // legacy recovery is not fenced
         }
         mock.vendor_seccomp_policy.store(ironcell_core::VENDOR_SECCOMP_POLICY_VERSION as u8, Ordering::SeqCst);
+        mock.managed_image_volume_policy.store(1,Ordering::SeqCst);
         for bad in [
-            r#"{"name":"fixed-seccomp","image":"alpine","placement":{"named":"test-cell"},"security_opt":"seccomp=unconfined"}"#,
-            r#"{"name":"fixed-seccomp","image":"alpine","placement":{"named":"test-cell"},"seccomp_profile":"/tmp/custom"}"#,
-            r#"{"name":"fixed-seccomp","image":"alpine","placement":{"named":"test-cell"},"systemd":true}"#,
+            r#"{"name":"fixed-seccomp","image":"alpine","placement":{"named":"test-cell"},"user":"1000:1000","security_opt":"seccomp=unconfined"}"#,
+            r#"{"name":"fixed-seccomp","image":"alpine","placement":{"named":"test-cell"},"user":"1000:1000","seccomp_profile":"/tmp/custom"}"#,
+            r#"{"name":"fixed-seccomp","image":"alpine","placement":{"named":"test-cell"},"user":"1000:1000","systemd":true}"#,
         ] {
             assert_eq!(request(app.clone(), "POST", "/v1/containers", bad).await.status(), StatusCode::BAD_REQUEST);
             assert_eq!(mock.runs.load(Ordering::SeqCst), 0);
@@ -800,6 +884,7 @@ mod tests {
         registered.pending_deployments.clear();
         let decision=ironcell_core::decide_placement(&req,&[],&state.cfg.placement);
         registered.containers.insert(req.name.clone(),ironcell_core::ContainerInfo {
+            colocation_verified: false,
             runtime_profile:req.runtime_profile,name:req.name.clone(),image:req.image.clone(),
             cell_name:cell.name.clone(),state:"running".into(),ports:vec![],volumes:vec![],stack:None,
             memory_mib:128,vcpus:Some(1),placement:decision,created_at:Utc::now(),last_error:None
@@ -971,7 +1056,7 @@ mod tests {
             "POST",
             "/v1/containers",
             &serde_json::json!({
-                "name":name, "image":"alpine", "placement":{"named":"test-cell"}
+                "name":name, "image":"alpine", "placement":{"named":"test-cell"},"user":"1000:1000"
             })
             .to_string(),
         )
@@ -1161,6 +1246,15 @@ mod tests {
             deploy(app.clone(), "unknown-guest").await.status(),
             StatusCode::CONFLICT
         );
+        // A stopped untracked record also blocks adding another co-resident.
+        let denied=deploy(app.clone(),"different").await;
+        assert_eq!(denied.status(),StatusCode::CONFLICT);
+        assert!(error_message(denied).await.contains("untracked or unverified"));
+        assert_eq!(mock.records.lock().await.len(),1);
+        assert_eq!(mock.runs.load(Ordering::SeqCst),0);
+        // Model explicit reconciliation in the isolated mock only; the
+        // daemon did not delete the leftover automatically.
+        mock.records.lock().await.clear();
         mock.mode.store(2, Ordering::SeqCst);
         let failed = deploy(app.clone(), "uncertain-active").await;
         assert_eq!(failed.status(), StatusCode::BAD_GATEWAY);
@@ -1192,7 +1286,7 @@ mod tests {
             .await
             .iter()
             .any(|record| record.name == "uncertain-active"));
-        assert!(mock
+        assert!(!mock
             .records
             .lock()
             .await
@@ -1244,7 +1338,7 @@ mod tests {
         mock.mode.store(2, Ordering::SeqCst); // guest created but POST failed
         let app = build_router(state.clone(), true);
         let body = |name| serde_json::json!({
-            "name": name, "image":"alpine", "placement":{"named":"test-cell"},
+            "name": name, "image":"alpine", "placement":{"named":"test-cell"},"user":"1000:1000",
             "ports":[{"host_port":18080,"container_port":8080,"protocol":"tcp"}]
         }).to_string();
         let failed = request(app.clone(), "POST", "/v1/containers", &body("pending-port")).await;

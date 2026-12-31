@@ -40,6 +40,7 @@ pub enum PlacementReason {
     ExplicitNamed,
     HighRiskIsolated,
     HighMemoryIsolated,
+    DefaultIsolated,
     StackGrouped,
     SharedPacked,
     NewSharedPool,
@@ -107,6 +108,20 @@ pub fn compute_risk_score(req: &DeployContainerRequest) -> (u32, Vec<&'static st
     (score, factors)
 }
 
+/// Conservative request-level eligibility, not proof of image trust or
+/// process identity. Require both explicit nonzero numeric UID and GID.
+#[must_use]
+pub fn colocation_eligible(req:&DeployContainerRequest,cfg:&PlacementConfig)->bool{
+    let nonzero=|part:&str|!part.is_empty() && part.bytes().all(|b|b.is_ascii_digit())
+        && part.parse::<u32>().is_ok_and(|id| id!=0 && id!=u32::MAX);
+    req.user.as_deref().and_then(|u|u.split_once(':')).is_some_and(|(uid,gid)|nonzero(uid)&&nonzero(gid))
+        && req.cap_add.is_empty() && req.env.is_empty() && req.volumes.is_empty()
+        && !req.sensitive && !req.privileged && !req.host_network && req.devices.is_empty()
+        && req.runtime_profile.is_none()
+        && compute_risk_score(req).0 < cfg.isolate_risk_threshold
+        && req.memory_mib.unwrap_or(128) < cfg.isolate_memory_threshold_mib
+}
+
 /// Chooses (or plans creation of) a Cloud Hypervisor microVM for `req`.
 #[must_use]
 pub fn decide_placement(
@@ -127,6 +142,13 @@ pub fn decide_placement_with_reuse_filter(
     cfg: &PlacementConfig,
     reuse_allowed: impl Fn(&CellInfo) -> bool,
 ) -> PlacementDecision {
+    decide_placement_with_context(req,existing_cells,cfg,false,reuse_allowed)
+}
+/// Only a reviewed checked stack may opt into grouping via its explicit
+/// stack name; direct/default Auto requests never co-locate implicitly.
+#[must_use]
+pub fn decide_placement_with_context(req:&DeployContainerRequest, existing_cells:&[CellInfo], cfg:&PlacementConfig,
+    reviewed_stack:bool,reuse_allowed:impl Fn(&CellInfo)->bool)->PlacementDecision {
     let (risk_score, risk_factors) = compute_risk_score(req);
     let requested_mem = req.memory_mib.unwrap_or(128);
     let requested_vcpus = req.vcpus.unwrap_or(1);
@@ -221,7 +243,7 @@ pub fn decide_placement_with_reuse_filter(
     }
 
     // Auto mode step 3: group containers declaring the same stack into a dedicated stack microVM.
-    if let Some(stack) = req.stack.as_deref().filter(|s| !s.trim().is_empty()) {
+    if let Some(stack) = req.stack.as_deref().filter(|s| reviewed_stack && colocation_eligible(req,cfg) && !s.trim().is_empty()) {
         let name = sanitize_cell_slug(&format!("stack-{stack}"));
         let exists = existing_cells.iter().any(|c| c.name == name);
         return PlacementDecision {
@@ -238,16 +260,16 @@ pub fn decide_placement_with_reuse_filter(
         };
     }
 
-    // Auto mode step 4: pack normal low-risk workloads into an existing shared microVM (or create one).
-    pick_or_create_shared(
-        existing_cells,
-        cfg,
-        requested_mem,
-        requested_vcpus,
-        risk_score,
-        (PlacementReason::SharedPacked, "auto-packed low-risk container into shared microVM pool"),
-        &reuse_allowed,
-    )
+    // Default, including ad-hoc stack metadata, is a dedicated cell.
+    let name=sanitize_cell_slug(&format!("iso-{}",req.name));
+    PlacementDecision{
+        create_new_cell:!existing_cells.iter().any(|c|c.name==name),
+        cell_name:name, cell_kind:CellKind::Isolated,
+        vcpus:requested_vcpus.max(cfg.isolated_vcpus),
+        memory_mib:requested_mem.max(cfg.isolated_memory_mib),
+        reason:PlacementReason::DefaultIsolated,risk_score,
+        explanation:"auto-isolated: dedicated cell is the default for new workloads".into(),
+    }
 }
 
 fn pick_or_create_shared(
@@ -402,25 +424,28 @@ mod tests {
     }
 
     #[test]
-    fn auto_creates_and_packs_shared_for_low_risk_containers() {
-        let cfg = PlacementConfig::default();
-        let req = sample_req("hello", "docker.io/library/nginx:alpine");
-        let d1 = decide_placement(&req, &[], &cfg);
-        assert!(d1.create_new_cell);
-        assert_eq!(d1.cell_name, "shared-1");
-        assert_eq!(d1.reason, PlacementReason::NewSharedPool);
-
-        let existing = vec![sample_shared_cell("shared-1", 1, 256)];
-        let d2 = decide_placement(&req, &existing, &cfg);
-        assert!(!d2.create_new_cell);
-        assert_eq!(d2.cell_name, "shared-1");
-        assert_eq!(d2.reason, PlacementReason::SharedPacked);
+    fn auto_defaults_isolated_even_with_available_shared_cells() {
+        let cfg=PlacementConfig::default();
+        let mut req=sample_req("hello","docker.io/library/nginx:alpine");
+        req.user=Some("1000:1000".into());
+        let existing=vec![sample_shared_cell("shared-1",1,256)];
+        for cells in [&[][..],&existing[..]]{
+            let result=decide_placement(&req,cells,&cfg);
+            assert!(result.create_new_cell);
+            assert_eq!(result.cell_name,"iso-hello");
+            assert_eq!(result.reason,PlacementReason::DefaultIsolated);
+        }
+        req.placement=PlacementMode::Shared;
+        let result=decide_placement(&req,&existing,&cfg);
+        assert!(!result.create_new_cell);
+        assert_eq!(result.cell_name,"shared-1");
     }
 
     #[test]
     fn runtime_reuse_filter_skips_cells_but_preserves_all_existing_names() {
         let cfg = PlacementConfig::default();
-        let req = sample_req("next", "alpine");
+        let mut req = sample_req("next", "alpine");
+        req.placement=PlacementMode::Shared; req.user=Some("1000:1000".into());
         let cells = [sample_shared_cell("shared-1", 1, 128), sample_shared_cell("shared-2", 0, 0)];
         let reused = decide_placement_with_reuse_filter(&req, &cells, &cfg, |cell| cell.name == "shared-2");
         assert!(!reused.create_new_cell);
@@ -450,16 +475,19 @@ mod tests {
         let cfg = PlacementConfig::default();
         let mut req = sample_req("api", "ghcr.io/example/api:1");
         req.stack = Some("webapp".to_string());
-        let d = decide_placement(&req, &[], &cfg);
+        req.user=Some("1000:1000".into());
+        assert_eq!(decide_placement(&req,&[],&cfg).cell_kind,CellKind::Isolated);
+        let d = decide_placement_with_context(&req,&[],&cfg,true,|_|true);
         assert_eq!(d.cell_kind, CellKind::Stack);
         assert_eq!(d.cell_name, "stack-webapp");
         assert_eq!(d.reason, PlacementReason::StackGrouped);
     }
 
     #[test]
-    fn auto_rolls_over_when_shared_is_full() {
+    fn explicit_shared_rolls_over_when_shared_is_full() {
         let cfg = PlacementConfig::default();
-        let req = sample_req("worker", "docker.io/library/alpine:latest");
+        let mut req = sample_req("worker", "docker.io/library/alpine:latest");
+        req.placement=PlacementMode::Shared;req.user=Some("1000:1000".into());
         let existing = vec![sample_shared_cell("shared-1", cfg.shared_max_containers, 512)];
         let d = decide_placement(&req, &existing, &cfg);
         assert!(d.create_new_cell);

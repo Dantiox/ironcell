@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import subprocess
@@ -240,7 +241,7 @@ class PairedBenchmark(unittest.TestCase):
         self.assertNotIn("diagnostics/",block)
         self.assertIn("guest-hardened-kernel-build-attempt-",block)
         self.assertNotIn("kernel-paired-performance",workflow.split("  kernel-comparison:",1)[1].split("  kernel-comparison-evidence:",1)[0])
-        compile_only=workflow.split("  kernel-compile-check:",1)[1].split("  kernel-pinned-reuse-performance:",1)[0]
+        compile_only=re.split(r"(?m)^  [a-z][a-z0-9-]*:[ \t]*$",workflow.split("  kernel-compile-check:",1)[1],maxsplit=1)[0]
         self.assertIn("inputs.guest_kernel_compile_check",compile_only.split("run: |",1)[0])
         self.assertIn("inputs.guest_kernel_candidate || inputs.guest_kernel_performance",compile_only.split("run: |",1)[0])
         self.assertIn("inputs.container_start_candidate",compile_only.split("run: |",1)[0])

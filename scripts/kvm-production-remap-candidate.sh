@@ -63,9 +63,9 @@ api_post() {
     --request POST --data-binary "$body" "http://localhost$path"
 }
 api_status() {
-  local method=$1 path=$2 body=$3
+  local method=$1 path=$2 body=$3 output=${4:-/dev/null}
   auth_header | curl -q --noproxy '*' --header @- --unix-socket /run/ironcell/api.sock \
-    --max-time 60 --max-filesize 1048576 -sS -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' \
+    --max-time 60 --max-filesize 4096 -sS -o "$output" -w '%{http_code}' -H 'Content-Type: application/json' \
     --request "$method" --data-binary "$body" "http://localhost$path"
 }
 api_get() {
@@ -183,10 +183,31 @@ jq -e --arg proof "$proof_id" '.remap_container_ids=={"remap-production":$proof}
 # The stable private fingerprint is never projected in public inventory.
 if ctl container list | grep -Fq "$proof_id"; then exit 1; fi
 stage='real cell restart and repeated observation'
-# Snapshot APIs are unsupported for remap variants; refuse before changes.
-test "$(api_status POST /v1/cells/iso-remap-production/snapshots/fixture '{}')" = 409
-test "$(api_status POST /v1/cells/iso-remap-production/snapshots/fixture/restore '{}')" = 409
-ctl cell stop iso-remap-production | jq -e '.state=="stopped"' >/dev/null
+ctl cell stop iso-remap-production | jq -e --arg incarnation "$incarnation" '.state=="stopped" and .created_at==$incarnation
+  and .pid==null and .process_identity==null' >/dev/null
+# A running-cell rejection could mask the special remap fence. Establish a
+# genuinely stopped cell, then demand the exact remap-only denial without
+# changing the registry, data disk or creating any snapshot artifacts.
+jq -e --arg proof "$proof_id" '
+  .cells["iso-remap-production"].state=="stopped"
+  and .containers["remap-production"].state=="stopped"
+  and (.desired_cells|index("iso-remap-production")|not)
+  and (.desired_containers|index("remap-production")!=null)
+  and (.pending_deployments|length==0)
+  and (.port_forwards|length==1 and all(.active==false))
+  and .remap_container_ids=={"remap-production":$proof}
+' "$state_file" >/dev/null
+snapshot_before=$(sha256sum "$state_file")
+snapshot_disk_identity=$(stat -c '%d:%i' /var/lib/ironcell/vms/iso-remap-production/rootfs.ext4)
+snapshot_path=/var/lib/ironcell/snapshots/iso-remap-production
+test ! -e "$snapshot_path"; test ! -L "$snapshot_path"
+for route in /v1/cells/iso-remap-production/snapshots/fixture /v1/cells/iso-remap-production/snapshots/fixture/restore; do
+  test "$(api_status POST "$route" '{}' /tmp/ironcell-remap-snapshot-denial.json)" = 409
+  jq -e '.error=="remap cell snapshots and restore are unsupported"' /tmp/ironcell-remap-snapshot-denial.json >/dev/null
+  test "$(sha256sum "$state_file")" = "$snapshot_before"
+  test "$(stat -c '%d:%i' /var/lib/ironcell/vms/iso-remap-production/rootfs.ext4)" = "$snapshot_disk_identity"
+  test ! -e "$snapshot_path"; test ! -L "$snapshot_path"
+done
 if ip netns exec client curl -q --noproxy '*' --connect-timeout 2 --max-time 3 \
   -fsS -o /dev/null http://192.0.2.1:23009/; then exit 1; fi
 ctl cell start iso-remap-production | jq -e --arg incarnation "$incarnation" '.state=="running" and .created_at==$incarnation' >/dev/null

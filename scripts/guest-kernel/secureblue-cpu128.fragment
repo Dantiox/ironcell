@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Held one-variable scalability experiment; merge after ironcell.fragment
+# and secureblue-full.fragment on the same exactly patched source/toolchain.
+# Preserve SMP and every existing security requirement. This is not a host
+# kernel or a production cell limit change.
+# CONFIG_MAXSMP is not set
+CONFIG_NR_CPUS=128

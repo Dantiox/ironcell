@@ -43,6 +43,22 @@ class ProductionRemapContract(unittest.TestCase):
             self.assertNotEqual(run(changed),0,key)
         self.assertNotEqual(run(dict(receipt, unknown=True)),0)
 
+    def test_stopped_snapshot_probe_requires_remap_specific_denial(self):
+        text = SCRIPT.read_text()
+        stop = text.index("ctl cell stop iso-remap-production")
+        start = text.index("ctl cell start iso-remap-production")
+        fixture = text[stop:start]
+        for marker in ('state=="stopped"', 'and (.desired_cells|index("iso-remap-production")|not)',
+                       'and (.port_forwards|length==1 and all(.active==false))',
+                       'snapshots/fixture/restore', 'api_status POST "$route" \'{}\'',
+                       '.error=="remap cell snapshots and restore are unsupported"',
+                       'test "$(sha256sum "$state_file")" = "$snapshot_before"',
+                       'test "$(stat -c \'%d:%i\' /var/lib/ironcell/vms/iso-remap-production/rootfs.ext4)" = "$snapshot_disk_identity"',
+                       'test ! -e "$snapshot_path"; test ! -L "$snapshot_path"'):
+            self.assertIn(marker,fixture)
+        self.assertNotIn("snapshots/fixture",text[:stop])
+        self.assertLess(stop,start)
+
     def test_release_only_and_no_config_override(self):
         workflow = (ROOT / ".github/workflows/kvm.yml").read_text()
         start = workflow.index("      - name: Build exact opt-in production remap-v1 release guest")

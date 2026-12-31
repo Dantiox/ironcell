@@ -31,6 +31,11 @@ impl PersistedState {
             }
         }
         for item in self.containers.values_mut() {
+            if checked_start::fenced(item){
+                self.desired_containers.remove(&item.name);
+                item.state="unknown".into();
+                continue;
+            }
             if item.state == "running" && item.runtime_profile!=Some(ironcell_core::RuntimeProfile::HttpEchoRemapV1) {
                 self.desired_containers.insert(item.name.clone());
             }
@@ -57,7 +62,7 @@ impl PersistedState {
             && item.runtime_profile==Some(ironcell_core::RuntimeProfile::HttpEchoRemapV1)){
             if self.desired_containers.remove(&item.name){
                 item.state="unknown".into();
-                item.last_error=Some(message.into());
+                if !checked_start::fenced(item){item.last_error=Some(message.into());}
             }
         }
     }
@@ -72,7 +77,7 @@ impl PersistedState {
     fn workloads(&self, cell: &str) -> Vec<String> {
         self.containers
             .values()
-            .filter(|c| c.cell_name == cell && self.desired_containers.contains(&c.name))
+            .filter(|c| c.cell_name == cell && self.desired_containers.contains(&c.name) && !checked_start::fenced(c))
             .map(|c| c.name.clone())
             .collect()
     }

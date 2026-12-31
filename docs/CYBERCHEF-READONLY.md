@@ -28,8 +28,10 @@ a different profile's snapshot.
 
 Direct repeated deployment is not an implicit restart of an existing
 typed workload. Cell stop/start preserves desired workload intent;
-explicit container stop clears it. No public per-container typed-profile
-start route is added here.
+explicit container stop clears it. The separate held checked-start
+operation can start a registered stopped workload in an already running
+verified cell, but older unlabeled standard profile objects may be
+refused. See [checked start](TYPED-START.md).
 
 This independently tested code remains held until its dedicated real
 KVM acceptance observes expected kernel/mount/UID/security constraints,

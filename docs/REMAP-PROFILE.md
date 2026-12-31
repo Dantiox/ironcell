@@ -26,10 +26,11 @@ owner pin. Do not manually boot an older image on that state format.
 
 Lifecycle scope: a **cell stop/start** preserves its desired workload
 intent and rechecks evidence on recovery. An explicit **container stop**
-clears intent. There is no public typed-profile container start route;
-re-POST of an existing typed workload is refused. After explicit
-container stop, delete the workload and its dedicated cell and review a
-new creation if needed. A quarantined workload likewise requires explicit
-management/reconciliation, not retrying deployment or falling back to
-standard guest. The current held candidate requires full isolated KVM
+clears intent. The held explicit checked-start endpoint can start this
+registered stopped workload only in its existing verified running cell
+and only after matching the private stable remap proof. Re-POST of an
+existing typed workload remains refused. A quarantined workload requires
+a verified explicit stop or deletion/reconciliation before another start;
+never retry deployment or fall back to the standard guest.
+See [checked start](TYPED-START.md). The current held candidate requires full isolated KVM
 acceptance before claiming production runtime support.

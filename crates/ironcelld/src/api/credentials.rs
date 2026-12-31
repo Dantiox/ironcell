@@ -98,7 +98,8 @@ pub(super) fn required_role(method: &Method, matched_path: &str) -> Option<Role>
             | "/v1/catalog/quay/apply"
             | "/v1/catalog/ghcr/plan"
             | "/v1/catalog/ghcr/apply"
-            | "/v1/containers/{name}/stop",
+            | "/v1/containers/{name}/stop"
+            | "/v1/containers/{name}/start",
         ) => Some(Operator),
         (
             &Method::DELETE,

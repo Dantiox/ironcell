@@ -47,6 +47,7 @@ mod host_telemetry;
 pub use maintenance::MaintenanceStore;
 mod snapshots;
 mod recovery;
+mod checked_start;
 mod workload_admission;
 mod volume_observation;
 mod stack_plan;
@@ -581,6 +582,7 @@ pub fn build_router(state: AppState, is_unix: bool) -> Router {
         .route("/v1/catalog/public/plan", post(stack_plan::public_preview))
         .route("/v1/catalog/public/apply", post(stack_plan::public_apply))
         .route("/v1/containers/{name}/stop", post(stop_container))
+        .route("/v1/containers/{name}/start", post(checked_start::start))
         .route("/v1/containers/{name}", delete(delete_container))
         .route("/v1/containers/{name}/logs", get(container_logs))
         .route("/v1/containers/{name}/volumes", get(volume_observation::observe))
@@ -1523,6 +1525,7 @@ async fn stop_container(
         let tok = store.guest_tokens.get(&c.cell_name).cloned().unwrap_or_default();
         (c, cell, tok)
     };
+    let checked_quarantined=checked_start::fenced(&info);
     let offline = state.maintenance.read().await.enabled() &&
         cell.as_ref().is_some_and(|cell| cell.state == CellState::Stopped && cell.pid.is_none());
     if offline {
@@ -1535,7 +1538,11 @@ async fn stop_container(
             }
         }
     } else {
-        let Some(ip) = cell.and_then(|cell| cell.ip_address) else {
+        if checked_quarantined && !cell.as_ref().is_some_and(|c|c.state==CellState::Running
+            && crate::vmm::recover_process_identity(&state.cfg,c).unwrap_or(false)){
+            return json_err(StatusCode::CONFLICT,"checked-start reconciliation requires a verified live guest",&meta.request_id);
+        }
+        let Some(ip) = cell.as_ref().and_then(|cell| cell.ip_address.clone()) else {
             return json_err(StatusCode::SERVICE_UNAVAILABLE, "cell IP unavailable", &meta.request_id);
         };
         let Ok(client) = ApiClient::new(
@@ -1544,7 +1551,14 @@ async fn stop_container(
         ) else {
             return json_err(StatusCode::INTERNAL_SERVER_ERROR, "invalid guest endpoint", &meta.request_id);
         };
-        if let Err(e) = client.guest_stop(&name).await {
+        if checked_quarantined {
+            let stopped=tokio::time::timeout(std::time::Duration::from_secs(30),
+                client.request_with_response_limit::<(),serde_json::Value>("POST",&format!("/guest/v1/containers/{name}/stop"),None,4096)).await;
+            if !matches!(stopped,Ok(Ok(ref receipt)) if receipt["name"]==name && receipt["status"]=="stopped")
+                || !cell.as_ref().is_some_and(|c|crate::vmm::recover_process_identity(&state.cfg,c).unwrap_or(false)){
+                return json_err(StatusCode::BAD_GATEWAY,"checked-start reconciliation stop not confirmed",&meta.request_id);
+            }
+        } else if let Err(e) = client.guest_stop(&name).await {
             return json_err(StatusCode::BAD_GATEWAY, &e.to_string(), &meta.request_id);
         }
     }
@@ -1558,17 +1572,28 @@ async fn stop_container(
     };
     let mut network_error = None;
     for rule in rules {
-        if let Err(e) = remove_port_forward(&state.cfg.network, &rule).await {
+        let withdrawn=if checked_quarantined{checked_start::withdraw(&state,&rule).await}else{remove_port_forward(&state.cfg.network,&rule).await};
+        if let Err(e) = withdrawn {
             network_error = Some(e.to_string());
             if let Some(record) = state.store.write().await.port_forwards.iter_mut().find(|r| r.host_port == rule.host_port && r.protocol == rule.protocol) {
                 record.active = true;
             }
         }
     }
+    // An uncertain checked start is cleared only after an authenticated live
+    // guest stop and all recognized forwarding identities were withdrawn.
+    if checked_quarantined && !offline && network_error.is_none(){
+        info.last_error=None;
+        if let Some(item)=state.store.write().await.containers.get_mut(&name){item.last_error=None;}
+    } else if checked_quarantined && network_error.is_some(){
+        info.state="unknown".into();
+        if let Some(item)=state.store.write().await.containers.get_mut(&name){item.state="unknown".into();}
+    }
     if let Err((status, message)) = state.save_state().await {
         return json_err(status, &message, &meta.request_id);
     }
     if let Some(message) = network_error {
+        if checked_quarantined{state.persistence_failed.store(true,Ordering::Release);return json_err(StatusCode::SERVICE_UNAVAILABLE,"checked-start port withdrawal uncertain; operator recovery required",&meta.request_id);}
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, &message, &meta.request_id);
     }
     state.audit.record(&AuditEvent::new(
@@ -3569,6 +3594,7 @@ mod persistence_tests {
             ("POST", "/v1/cells"), ("POST", "/v1/cells/no-such-cell/start"),
             ("POST", "/v1/cells/no-such-cell/stop"), ("POST", "/v1/containers"),
             ("POST", "/v1/containers/batch"), ("POST", "/v1/containers/no-such-cont/stop"),
+            ("POST", "/v1/containers/no-such-cont/start"),
             ("GET", "/v1/containers/no-such-cont/logs"),
             ("GET", "/v1/containers/no-such-cont/volumes"),
         ];

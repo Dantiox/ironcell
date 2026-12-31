@@ -12,6 +12,7 @@ pub mod diagnostics;
 pub mod management;
 pub mod metrics;
 pub mod placement;
+pub mod security_observation;
 pub mod stack_plan;
 pub mod types;
 pub mod validate;

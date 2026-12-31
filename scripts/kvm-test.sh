@@ -139,8 +139,8 @@ test -S /run/ironcell/api.sock && test -s /var/lib/ironcell/state.json
 ctl status | jq -e '.cells_total == 0 and .containers_total == 0 and .port_forwards_total == 0'
 export IRONCELL_TLS_PIN=$(jq -r .tls_fingerprint_sha256 /run/ironcell/api.info)
 IRONCELL_TOKEN=$(cat /etc/ironcell/auth/bootstrap-token) ctl --api-url https://127.0.0.1:9443 status
-# Exposing Redis raises its risk score: auto placement must isolate it.
-sed '/name = "web-b"/a ports = [{host_port=8081, container_port=80}]
+# Publish both reviewed frontend workloads and the explicitly isolated data services.
+sed '/name = "web-b"/a ports = [{host_port=8081, container_port=8080}]
      /name = "cache"/,/memory_mib/ {
        /name = "cache"/a ports = [{host_port=6379, container_port=6379}]
      }' config/stack.example.toml >/tmp/stack.toml
@@ -168,7 +168,13 @@ curl -fsS --max-time 5 http://10.77.0.10:8080/ | grep -i nginx || true
 for name in web-a web-b cache db; do ctl container logs "$name" || true; done
 test "${failed:-0}" = 0
 ctl container list | jq -e 'length == 4 and all(.state == "running")'
-ctl cell list | jq -e 'length == 3 and all(.state == "running")'
+ctl cell list | jq -e 'length == 3 and all(.state == "running")
+  and any(.[]; .name == "stack-frontend" and .kind == "stack" and .container_count == 2 and .volume_owner == null)
+  and any(.[]; .name == "iso-cache" and .kind == "isolated" and .volume_owner == "cache")
+  and any(.[]; .name == "iso-db" and .kind == "isolated" and .volume_owner == "db")'
+ctl container list | jq -e 'any(.[]; .name == "cache" and .volumes == ["data:/data"])
+  and any(.[]; .name == "db" and .volumes == ["data:/var/lib/postgresql/data"])
+  and all(.[]; if (.name == "web-a" or .name == "web-b") then .cell_name == "stack-frontend" else true end)'
 ctl ports | jq -e 'length == 4 and all(.active)'
 for port in 8080 8081; do
   ip netns exec client curl --retry 5 --retry-connrefused --max-time 10 -fsS "http://192.0.2.1:$port/" | grep -i nginx
@@ -275,10 +281,11 @@ assert_consumed_plan /tmp/stack.toml "$replay_digest" /tmp/ironcell-replay-consu
 cat >/tmp/exit.toml <<'TOML'
 [[containers]]
 name = "exit-test"
-image = "docker.io/library/nginx:alpine"
+image = "docker.io/nginx/nginx-unprivileged@sha256:eacb615ec4fa54e6b5d0781606f43b015fcee40016a309be63f22b41464d0ec8"
 stack = "frontend"
+user = "101:101"
 command = ["/bin/sh", "-c", "exit 42"]
-ports = [{host_port=8082, container_port=80}]
+ports = [{host_port=8082, container_port=8080}]
 TOML
 exit_digest=$(checked_plan /tmp/exit.toml create 1 /tmp/ironcell-exit-plan.json)
 if ctl stack /tmp/exit.toml --apply-plan "$exit_digest" >/tmp/exit.json; then
@@ -311,6 +318,24 @@ ctl container delete web-a
 ctl ports | jq -e 'all(.host_port != 8080)'
 if nft list chain inet ironcell prerouting | grep -q 'dport 8080 '; then exit 1; fi
 ip netns exec client curl -fsS --max-time 5 http://192.0.2.1:8081/ | grep -i nginx
+# The already-run Redis image is demonstrably in this exact disposable
+# guest's local store. An unmatched declared VOLUME must fail here without
+# creating a workload, independent of host registry admission.
+cache_ip=$(ctl cell list | jq -er '.[] | select(.name == "iso-cache") | .ip_address')
+cache_token=$(jq -er '.guest_tokens["iso-cache"]' /var/lib/ironcell/state.json)
+cache_guest_request='{"name":"unclaimed-cache","image":"docker.io/library/redis:7-alpine"}'
+cache_state_before=$(sha256sum /var/lib/ironcell/state.json)
+cache_guest_status=$(curl --silent --show-error --max-time 120 --max-filesize 4096 \
+  -o /tmp/ironcell-cache-unclaimed.json -w '%{http_code}' \
+  -H "Authorization: Bearer $cache_token" -H 'Content-Type: application/json' \
+  --request POST --data-binary "$cache_guest_request" "http://$cache_ip:9444/guest/v1/containers")
+test "$cache_guest_status" = 502
+jq -e '.error | contains("image selection or declared volume policy not verified; no workload created")' \
+  /tmp/ironcell-cache-unclaimed.json
+curl -fsS --max-time 10 -H "Authorization: Bearer $cache_token" \
+  "http://$cache_ip:9444/guest/v1/containers" | jq -e 'length == 1 and .[0].name == "cache" and .[0].status == "running"'
+unset cache_token
+test "$(sha256sum /var/lib/ironcell/state.json)" = "$cache_state_before"
 for cell in stack-frontend iso-cache iso-db; do ctl cell delete "$cell"; done
 ctl status | jq -e '.cells_total == 0 and .containers_total == 0 and .port_forwards_total == 0'
 
@@ -546,10 +571,11 @@ cap_probe() {
     --max-filesize 128 -fsS "http://192.0.2.1:$host_port/" | grep -Fxq 'ironcell-capability-profile-verified'
 }
 cap_zero=$(jq -cn --arg image "$volume_image" --arg script "$cap_script" --arg check "$cap_awk" --arg mount_check "$cap_mount_awk" '
-  {name:"cap-zero",image:$image,placement:"isolated",vcpus:1,memory_mib:128,
+  {name:"cap-zero",image:$image,stack:"frontend",vcpus:1,memory_mib:128,
    user:"1000:1000",ports:[{host_port:18100,container_port:8080,protocol:"tcp"}],
    command:["/bin/sh","-ec",$script,"ironcell-cap-test","1000","0000000000000000",$check,"8080",$mount_check]}')
-# Omit cap_add to exercise the actual zero-cap default. The fixture proves
+# Omit both placement and cap_add: direct Auto with stack metadata must
+# still isolate, and the actual capability default must be zero. The fixture proves
 # a non-root process identity, not that the whole Podman engine is rootless.
 store_api /v1/containers "$cap_zero" 300 |
   jq -e --arg image "$volume_image" '.name == "cap-zero" and .image == $image
@@ -557,28 +583,74 @@ store_api /v1/containers "$cap_zero" 300 |
 cap_probe 18100
 ctl container delete cap-zero
 
-# Reuse the same surviving non-volume cell, with UID 0 only for this fixed
+# A separate dedicated cell, with UID 0 only for this fixed
 # low-port test. Linux CAP_NET_BIND_SERVICE is bit 10 (0x400); no other
 # effective, permitted or bounding capability is accepted. Do not infer
 # missing-cap denial of port 80 from a guest's unprivileged-port sysctl.
 cap_bind=$(jq -cn --arg image "$volume_image" --arg script "$cap_script" --arg check "$cap_awk" --arg mount_check "$cap_mount_awk" '
-  {name:"cap-bind",image:$image,placement:{named:"iso-cap-zero"},vcpus:1,memory_mib:128,
+  {name:"cap-bind",image:$image,placement:"isolated",vcpus:1,memory_mib:128,
    user:"0:0",cap_add:["NET_BIND_SERVICE"],ports:[{host_port:18101,container_port:80,protocol:"tcp"}],
    command:["/bin/sh","-ec",$script,"ironcell-cap-test","0","0000000000000400",$check,"80",$mount_check]}')
+# Named placement cannot sneak a capability-bearing workload into any
+# pre-existing cell, even the empty dedicated zero-cap fixture cell.
+cap_before=$(sha256sum /var/lib/ironcell/state.json)
+cap_named=$(jq -c '.placement={named:"iso-cap-zero"}' <<<"$cap_bind")
+cap_denied=$(curl --unix-socket /run/ironcell/api.sock --max-time 20 --silent --show-error \
+  -o /tmp/ironcell-cap-denied.json -w '%{http_code}' \
+  -H "Authorization: Bearer $(cat /etc/ironcell/auth/bootstrap-token)" \
+  -H 'Content-Type: application/json' --request POST --data-binary "$cap_named" http://localhost/v1/containers)
+test "$cap_denied" = 400
+test "$(sha256sum /var/lib/ironcell/state.json)" = "$cap_before"
+ctl ports | jq -e 'length == 0'
 store_api /v1/containers "$cap_bind" 300 |
   jq -e --arg image "$volume_image" '.name == "cap-bind" and .image == $image
-    and .cell_name == "iso-cap-zero" and .state == "running" and .last_error == null'
+    and .cell_name == "iso-cap-bind" and .state == "running" and .last_error == null'
 cap_probe 18101
 ctl container delete cap-bind
+ctl cell delete iso-cap-bind
 ctl cell delete iso-cap-zero
 ctl status | jq -e '.cells_total == 0 and .containers_total == 0 and .port_forwards_total == 0'
 test ! -e /var/lib/ironcell/vms/iso-cap-zero
 test ! -e /run/ironcell/vms/iso-cap-zero.sock
+test ! -e /var/lib/ironcell/vms/iso-cap-bind
+test ! -e /run/ironcell/vms/iso-cap-bind.sock
 if nft list chain inet ironcell prerouting | grep -Eq 'dport (18100|18101) '; then
   echo "Capability fixture left a stale DNAT rule" >&2
   exit 1
 fi
 echo "Guest zero-cap non-root high-port and explicit NET_BIND_SERVICE low-port profiles verified with NoNewPrivs, Seccomp mode 2, pids.max=512, readonly mount and masked-proc checks, and real HTTP"
+
+# Universal image VOLUME policy on a real ordinary deployment, even for
+# an existing supported image: no implicit anonymous volume or workload.
+# Redis was exercised with an explicit managed /data claim above. The
+# unclaimed request must fail before Podman run, and the host must leave
+# only its own recoverable pending reservation (no inventory or DNAT).
+unclaimed='{"name":"volume-unclaimed","image":"docker.io/library/redis:7-alpine","placement":"isolated","vcpus":1,"memory_mib":128,"ports":[{"host_port":18102,"container_port":6379}]}'
+unclaimed_status=$(curl --unix-socket /run/ironcell/api.sock --max-time 300 --silent --show-error \
+  --max-filesize 4096 -o /tmp/ironcell-unclaimed-denial.json -w '%{http_code}' \
+  -H "Authorization: Bearer $(cat /etc/ironcell/auth/bootstrap-token)" \
+  -H 'Content-Type: application/json' --request POST --data-binary "$unclaimed" http://localhost/v1/containers)
+test "$unclaimed_status" = 502
+ctl container list | jq -e 'length == 0'
+ctl ports | jq -e 'length == 0'
+ctl cell list | jq -e 'length == 1 and .[0].name == "iso-volume-unclaimed"
+  and .[0].container_count == 0 and .[0].volume_owner == null'
+unclaimed_ip=$(ctl cell list | jq -er '.[0].ip_address')
+unclaimed_token=$(jq -er '.guest_tokens["iso-volume-unclaimed"]' /var/lib/ironcell/state.json)
+# The authenticated guest inventory is independent of host registration.
+curl -fsS --max-time 10 -H "Authorization: Bearer $unclaimed_token" \
+  "http://$unclaimed_ip:9444/guest/v1/containers" | jq -e 'length == 0'
+unset unclaimed_token
+ctl container delete volume-unclaimed
+ctl cell delete iso-volume-unclaimed
+ctl status | jq -e '.cells_total == 0 and .containers_total == 0 and .port_forwards_total == 0'
+test ! -e /var/lib/ironcell/vms/iso-volume-unclaimed
+test ! -e /run/ironcell/vms/iso-volume-unclaimed.sock
+if nft list chain inet ironcell prerouting | grep -Eq 'dport 18102 '; then
+  echo "Unclaimed image volume fixture left a stale DNAT rule" >&2
+  exit 1
+fi
+echo "Ordinary Redis declared volume denied without a matched owner-scoped claim; guest inventory empty and cleanup verified"
 
 if [[ -n "$benchmark_log" ]]; then
   python3 -B scripts/kvm-benchmark.py write --acceptance-passed \

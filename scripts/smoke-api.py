@@ -292,6 +292,22 @@ with tempfile.TemporaryDirectory() as tmp:
         assert json.loads(cli(local, "token", "revoke", cli_id))["revoked"]
         assert "401" in cli(remote, "status", secret=cli_viewer, success=False)
         print("Scoped credential API and real CLI role checks passed")
+        # Direct Auto must not pack a workload just because it has stack
+        # metadata, even when its explicit non-root identity is low-risk.
+        code, _, _ = unix_request("POST", "/v1/containers", secret=token, body={
+            "name": "direct-safe", "image": "nginx", "stack": "frontend",
+            "user": "101:101"})
+        assert code == 503
+        direct_cells = json.loads(cli(local, "cell", "list"))
+        assert len(direct_cells) == 1 and direct_cells[0]["name"] == "iso-direct-safe"
+        assert direct_cells[0]["kind"] == "isolated"
+        cli(local, "cell", "delete", "iso-direct-safe")
+        assert not json.loads(cli(local, "cell", "list"))
+        # Explicit shared admission must not bypass the numeric non-root gate.
+        code, _, _ = unix_request("POST", "/v1/containers", secret=token, body={
+            "name": "direct-unsafe", "image": "nginx", "placement": "shared"})
+        assert code == 400
+        assert not json.loads(cli(local, "cell", "list"))
         # The configured guest asset paths are under this disposable
         # temporary directory and deliberately absent. Checked apply should
         # reserve only the first failed cell, then skip the remaining entries.
@@ -300,7 +316,10 @@ with tempfile.TemporaryDirectory() as tmp:
         assert all(entry["action"] == "create" for entry in example_plan["entries"])
         assert len(example_plan["entries"]) == 4
         first_cell = example_plan["entries"][0]["proposed_cell"]
-        assert first_cell and example_plan["entries"][0]["creates_cell"] is True
+        assert first_cell == "stack-frontend" and example_plan["entries"][0]["creates_cell"] is True
+        assert [entry["proposed_cell"] for entry in example_plan["entries"]] == [
+            "stack-frontend", "stack-frontend", "iso-cache", "iso-db"]
+        assert example_plan["entries"][1]["creates_cell"] is False
         digest = example_plan["plan_digest"]
         assert len(digest) == 64
         result = subprocess.run(
@@ -325,7 +344,7 @@ with tempfile.TemporaryDirectory() as tmp:
         cli(local, "cell", "stop", first_cell)
         # Reuse the same stopped fixture cell, not a second reservation.
         assert "503" in cli(local, "container", "deploy", "--name", "retry",
-                            "--image", "nginx", "--placement", f"named:{first_cell}", success=False)
+                            "--image", "nginx", "--user", "101:101", "--placement", f"named:{first_cell}", success=False)
         assert len(json.loads(cli(local, "cell", "list"))) == 1
         assert not json.loads(cli(local, "container", "list"))
         metrics = json.loads(cli(local, "metrics"))
@@ -531,6 +550,7 @@ with tempfile.TemporaryDirectory() as tmp:
             # Use a real child process to check procfd transport, without
             # launching any host containers or changing host configuration.
             script.write_text(f"#!{sys.executable}\n" + """
+import json
 import os
 from pathlib import Path
 import stat
@@ -538,7 +558,22 @@ import sys
 args = sys.argv[1:]
 with open(os.environ["TRACE"], "a") as trace:
     trace.write("\\n".join(args) + "\\n")
+if args[:1] == ["pull"]:
+    assert args[:4] == ["pull", "--policy=missing", "--quiet", "--"]
+    assert args[-1] in ("nginx", "redis")
+    # Use distinct fixed identities; the inspect call must target exactly the
+    # local image object returned by pull and not repeat a mutable tag.
+    print("a" * 64 if args[-1] == "nginx" else "c" * 64)
+if args[:2] == ["image", "inspect"]:
+    assert args[-1] in ("sha256:" + "a" * 64, "sha256:" + "c" * 64)
+    assert args[2] == "--format"
+    assert ".Config.Volumes" in args[3]
+    print(json.dumps({"id": args[-1], "digest": "sha256:" + "b" * 64,
+                      "repo_digests": [], "volumes": None if args[-1].endswith("a")
+                      else {"/data": {}}}))
 if args[:1] == ["run"]:
+    assert "--pull=never" in args and "--image-volume=ignore" in args
+    assert args[-1] == "sha256:" + "a" * 64
     path = Path(args[args.index("--env-file") + 1])
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert path.read_text() == "DEMO=  sample-secret=with-spaces  \\nLD_PRELOAD=#workload-only\\n"
@@ -547,7 +582,12 @@ if args[:1] == ["run"]:
         print("sample-secret=with-spaces", file=sys.stderr)
         sys.exit(42)
 if args[:2] == ["container", "inspect"]:
-    print("running")
+    if args[3] == '{"id":{{json .Image}},"digest":{{json .ImageDigest}}}':
+        print(json.dumps({"id": "sha256:" + "a" * 64, "digest": "sha256:" + "b" * 64}))
+    elif args[3] == "{{json .Mounts}}":
+        print("[]")
+    else:
+        print("running")
 """)
         script.chmod(0o700)
 
@@ -636,6 +676,7 @@ else:
         assert response.status == 200
         health = json.loads(response.read())
         assert health["status"] == "ok" and health["admission_inventory"] == 1
+        assert health["managed_image_volume_policy"] == 1
         for field, expected in (("vendor_seccomp_policy", 1), ("fixed_pids_limit", 512)):
             if field in health:
                 assert type(health[field]) is int and health[field] == expected, field
@@ -667,6 +708,8 @@ else:
             assert args.count("--security-opt=seccomp=/usr/share/containers/seccomp.json") == 2
             assert args.count("--systemd=false") == 2
             assert args.count("--pids-limit=512") == 2
+            assert args.count("--pull=never") == 2
+            assert args.count("--image-volume=ignore") == 2
             assert args.count("--cap-drop=ALL") == 2
             assert [arg for arg in args if arg.startswith("--cap-add=")] == ["--cap-add=NET_BIND_SERVICE"]
             assert [arg for arg in args if arg.startswith("--user=")] == ["--user=0:0"]
@@ -678,6 +721,19 @@ else:
             assert all("sample-secret" not in arg and "LD_PRELOAD" not in arg for arg in args)
         else:
             print("Host guest preflight absent; verified exact 503 and no Podman call (positive argv fixture is in Rust tests)")
+        if capable:
+            before_volume = trace.read_text().splitlines()
+            body = json.dumps(dict(name="unclaimed", image="redis"))
+            conn.request("POST", "/guest/v1/containers", body,
+                         {"Content-Type": "application/json", "Authorization": "Bearer guest-test"})
+            response = conn.getresponse()
+            denied = response.read()
+            assert response.status == 502
+            assert b"image selection or declared volume policy not verified; no workload created" in denied
+            assert b"/data" not in denied
+            extra = trace.read_text().splitlines()[len(before_volume):]
+            assert extra[0] == "pull" and "inspect" in extra
+            assert "run" not in extra and "volume" not in extra
         before = trace.read_text() if trace.exists() else None
         def unchanged_trace():
             return (trace.read_text() if trace.exists() else None) == before

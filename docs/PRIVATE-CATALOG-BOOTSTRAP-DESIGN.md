@@ -1,0 +1,234 @@
+# Held design: private-first stateful catalog bootstrap
+
+Status: source/metadata review only, base `46e6f5d`. No new route, runtime
+policy, catalog card, app deployment or production acceptance here. Do not
+ship or imply private ingress until the packet-path and application gates
+below pass.
+
+## Current boundary
+
+- `PortMapping` in `ironcell-core/src/types.rs` contains host_port,
+  container_port and protocol only; `PortForwardRule` is the durable DNAT
+  tuple plus cell/container identity and active flag. No per-workload bind
+  address, source CIDR or private/public exposure enum exists.
+- `network.rs:port_rules` matches the single node-wide configured
+  external_interface, or any non-bridge incoming interface if unset, and
+  any local destination IP of that host port. No source-address test. A
+  selected LAN interface is not authenticated access and cannot prevent a
+  first-account race from an untrusted device on that segment.
+- `InternetOnly` is an opt-in guest-origin IPv4 destination policy.
+  It is not ingress restriction, no-exfiltration or application login.
+  The exact currently published DNAT reply exception intentionally permits
+  legitimate private source clients; it does not make an advertised port
+  Internet-only or private. See [NETWORK-EGRESS.md](NETWORK-EGRESS.md).
+- `auto_port_forward=false` is node-wide: `api.rs:deploy_checked` still
+  passes all requested port mappings to the guest (and guestd binds the
+  guest-local port), but builds no host DNAT rules. An omitted mapping
+  instead creates neither publication nor a usable guest listener. The
+  management API and nftables host/cross-cell protections remain separate.
+
+Existing manual break-glass hypothesis: on an already dedicated node
+intentionally configured and verified with auto_port_forward=false before
+deployment, the trusted host operator could use an existing authorized
+SSH connection with local forwarding bound to the operator's loopback,
+targeting the exact guest IP and mapped port. That is a local-admin
+operation, not a feature of IronCell or proof that SSH is available. It
+assumes a trusted workstation and node, requires actual reachability and
+external-denial tests, and must not require changing SSH settings. No
+automatic node-wide setting change or enabling SSH: disabling DNAT can
+interrupt all other published workloads. A plain LAN port is not a
+substitute for private bootstrap. Do not configure this on a user host
+for experimentation.
+
+## Smallest prospective closed scope
+
+1. Add an optional closed host publication scope to stored/request port
+   mappings. Absent means the historical node-DNAT behavior and omits the
+   field from serialization to preserve historical request hashes. The
+   only new value in the first accepted slice is `guest_only`: still
+   bind one fixed guest-local TCP port, never emit host DNAT. Start with
+   one fresh dedicated isolated stateful preset, not generic port
+   forwarding or arbitrary addresses/protocols. A request to publish its
+   first-admin port must be rejected before reservation or guest effects,
+   not silently converted or secretly exposed. The default card would
+   remain without external publication.
+2. Persist a sticky next state schema fence (base currently supports v1
+   through v8; prospective v9 if still the next unused version) and the
+   exact new scope and pending intent durably before any guest workload
+   request. A prior binary that ignores the new field or reconstructs
+   public mappings must refuse the newer state rather than migrate/reset
+   or start it. The OS-update stage/rollback gate must remain fail closed
+   on unknown state compatibility. Include volume/snapshot/backup
+   compatibility and old hash replay; do not silently alter existing
+   desired state, stop legacy workloads or weaken existing profiles.
+3. Checked plan/apply binds scope, candidate image/config, cell and owner,
+   exact fixed port, authenticated actor, policy, live state/epoch and
+   no-publication invariant. Plan creates no VM/reservation; stale or
+   altered scope is refused before effects. The mutation transaction
+   must derive DNAT rules exclusively from explicitly public legacy
+   mappings; never from an arbitrary guest port list. Guest-only is a
+   host-enforced property, not a container's advertised ExposedPorts.
+4. Keep guest listener and host publication separate in state and UI.
+   Guest-only requires **zero** permanent/pending DNAT tuples for that
+   mapping, including collision with stale records and former owner
+   rules; do not mark it active/public merely because application health
+   is good. Guest-local bind ownership remains cell-specific; public node
+   port reservation logic must not accidentally convert it. Initially
+   prohibit co-location, concurrent setup owner, arbitrary host bind,
+   and any mixed public/guest-only mapping on that closed preset.
+5. Every lifecycle path must preserve the absence: cancellation after
+   durable reservation, checked apply, exact matching reapply, cell and
+   daemon restart, failure/recovery, delete, same-owner retained volume
+   recreation and snapshot restore. No automatically added `published`
+   or `published_reply` rules on restart, configuration toggle, profile
+   upgrade or app registration. Inspect `api.rs`,
+   `api/stack_plan.rs`, `api/workload_admission.rs`,
+   `api/recovery.rs`, `api/checked_start.rs`, state validation and
+   diagnostics/UI/CLI together before implementation. A reserved but
+   failed/uncertain effect must fail closed under the existing recovery
+   semantics; no blind automatic retries or rollback.
+6. No publication promotion in this slice. Even successful app setup
+   doesn't change network scope. A future transition would need a separate
+   operator-reviewed authenticated transaction, actual admin and
+   registration proof, durable intended scope, stale-binding protection,
+   bounded rollback/withdrawal, and independent tests. Memos still needs
+   authenticated app-level access and HTTP transport safety if ever made
+   reachable externally.
+
+## Prospective setup access, not an unrestricted proxy
+
+Do not serve untrusted app JavaScript on the management/admin HTTPS origin
+or put management tokens in its cookies, query parameters, browser storage
+or forwarded headers. It could otherwise access same-origin APIs or steal
+operator credentials. Do not introduce user-supplied IP/URL/host/port
+destinations or generic TCP forwarding.
+
+Prefer a bounded, typed setup session (Operator/Admin only) tied to one
+exact eligible catalog owner/cell, registered guest-only TCP5230,
+verified live isolated VMM and maintenance/persistence policy, current
+actor and state generation. If such a session cannot safely provide the
+actual supported Memos HTTP protocol, leave the catalog held. No
+additional guest privilege or management-plane access is required.
+An initial candidate design is a local CLI-owned loopback-only browser
+front end with a short-lived high-entropy local login challenge and
+HttpOnly SameSite cookie (trusted local workstation remains a prerequisite).
+The CLI uses the existing verified authenticated management transport;
+the server's dedicated HTTP setup handler resolves only the registered
+preset's exact guest application destination, never a caller-selected
+target. App pages live on the separate loopback origin, not /admin.
+Operator credentials stay exclusively with the CLI/management transport,
+and the app receives its own credentials only. This is a design proposal,
+not an implemented reverse proxy or transport security guarantee.
+
+Require explicit begin/terminate, one session per owner, fixed finite
+deadline and request/response/body/redirect limits, no wildcard origin,
+no forwarding management auth, no raw URLs/query/body/cookie/password
+logs, no app account generated/stored by IronCell, no automatic retry
+or external egress enlargement. Check session actor/role, cell, guest
+identity and publication invariant each request, revoke immediately on
+stop/delete/maintenance/credential revocation/unknown policy. No
+unrestricted CONNECT, arbitrary upgrades or destination redirects.
+Review actual browser request/streaming, CSRF, local-origin/host binding,
+and app authentication behavior before choosing a supported subset.
+The first app-admin account is created explicitly by the operator in
+the app UI. A setup session timing out or failing leaves the app
+guest-only; no public fallback or silent second attempt.
+
+## Held Memos exact candidate
+
+Source and prior anonymously verified OCI metadata:
+[26.11.3 release](https://github.com/usememos/memos/releases/tag/26.11.3),
+[tagged Dockerfile](https://raw.githubusercontent.com/usememos/memos/26.11.3/scripts/Dockerfile),
+[tagged entrypoint](https://raw.githubusercontent.com/usememos/memos/26.11.3/scripts/entrypoint.sh),
+[tagged registration test](https://raw.githubusercontent.com/usememos/memos/26.11.3/server/api/test/user_service_registration_test.go),
+[instance storage source](https://raw.githubusercontent.com/usememos/memos/26.11.3/store/instance_setting.go).
+No new image pull or app execution.
+
+- `docker.io/neosmemo/memos@sha256:5466b9cc0b652b7f93bba3a3e5f4d77fd8552420c6e98ea07508a04d4bcef86a`,
+  Linux/amd64, config
+  sha256:a950c1e80f4f9df9baf7f65a21590b076bab594045b588e2b92aea8e155a3eb3.
+  Stock USER root; fixed explicit UID:GID 10001:10001 bypasses the root
+  ownership-repair branch, but successful nonroot managed-volume
+  initialization and subsequent ownership are NOT proven.
+- One local SQLite/attachments data target `/var/opt/memos`, TCP5230;
+  initial 1 vCPU / 512 MiB resource hypothesis, isolated sensitive
+  workload, fixed managed claim `data:/var/opt/memos`, zero added
+  capabilities, no arbitrary env/args/host mounts. Fixed app argument
+  hypothesis: --data=/var/opt/memos --driver=sqlite --port=5230
+  --trusted-proxies=none --config-apply=off. No S3/AI/SMTP/SSO credentials.
+  Keep reference pinned; no root or capability fallback.
+- First account becomes admin, ordinary signup enabled by default even
+  with private memo visibility. Require actual private-first setup
+  boundary and explicit self-signup disable with anonymous subsequent
+  creation refused, including after app/cell restart and recovery.
+  Do not auto-create account/password or assume merely private visibility
+  prevents takeover.
+
+Acceptance before any card or setup transport activation:
+
+- Offline typed plan/apply, actor/scope replay, stale/pending, exact old
+  JSON/TOML/hash compatibility, sticky schema/new state old binary
+  refusal, OS-update fence, lifecycle/cancellation/recovery and UI
+  distinguish guest listener from public port; no publication side
+  effects on invalid or unconfirmed requests.
+- Actual dedicated disposable KVM: denied new LAN/WAN packets to host
+  listener and direct routed guest destination (before setup, during,
+  after, and after restart/recovery); no managed DNAT or reply rule;
+  deny wrong source/cross-cell, existing unrelated public mappings
+  unaffected, optional InternetOnly reply policy remains correct.
+  Verify authorized operator-only exact setup transport and denial of
+  Viewer/wrong actor/expired session/maintenance, destination/path
+  bypass, host/control-plane access, management token leakage, same
+  admin origin, and repeated setup attempts. Use a disposable network,
+  not installed/live host.
+- Actual pinned image inspect and runtime kernel UID:GID10001:10001,
+  zero added caps, NNP and vendor seccomp, local managed volume owner and
+  bytes (no chown/root fallback, no anonymous mounts), /healthz, app admin
+  creation over the private setup path, explicit self-signup disable and
+  anonymous second-account denial. Create synthetic private memo and
+  attachment, verify exact contents through authenticated app after
+  cell restart and same-owner explicit recovery; reject cross-owner
+  access. Snapshot/restore and disk-retention capacity remain separate
+  gates. No real user credentials or external app services in tests.
+  Test bounded egress under actual node policy; do not claim no app
+  outbound or exfiltration.
+
+## Excalidraw official client: low state complexity, not a nonroot preset
+
+Anonymous exact OCI manifest/config metadata on 2026-12-31, no image
+layers fetched or code executed:
+
+- Official [self-hosting documentation](https://github.com/excalidraw/excalidraw/blob/master/dev-docs/docs/introduction/development.mdx)
+  identifies `docker.io/excalidraw/excalidraw:latest`. Index
+  sha256:f7ee194addd607bf831d2af0f0a34463dd4225e426cf35199ef0b12a803398e9
+  (2385 bytes); unique linux/amd64 child
+  sha256:4542f30bea392b833822d0e7db4fa2220e6706ca962c082add2665159fa91758
+  (2002 bytes); config
+  sha256:5c520cb1dfcc982b16c490c0c0f2a666f1baafce8ea3b5de6085e03ec26744dc
+  (11362 bytes). Raw SHA and child/config descriptor sizes verified.
+  Config: Linux/amd64, unset USER (root default), exposed TCP80,
+  no declared Volume; stock /docker-entrypoint.sh,
+  nginx -g daemon off;. No source/revision pin label.
+- Upstream [Dockerfile](https://github.com/excalidraw/excalidraw/blob/master/Dockerfile)
+  uses standard nginx stable alpine slim, not nginx-unprivileged;
+  no final USER override. This corroborates the OCI config but is not
+  independent provenance of the exact latest child build. Do not force
+  UID101 into stock entrypoint/port80/pid/cache paths and pretend it
+  succeeds, or broaden capabilities. The exact current official image
+  therefore fails the requested minimum-privilege nonroot criterion.
+- The upstream documented image is only the static browser client;
+  sharing/collaboration is not supported by this self-hosted image.
+  Drawing export/local files or browser storage, not server-side
+  persistent collaboration. Browser-origin outbound behavior is not
+  constrained by guest InternetOnly. Do not promise offline-only,
+  private cloud integrations, or server backup of drawings.
+- No new curated card for this exact stock image yet. A separately
+  reviewed exact-source build using an unprivileged static server and
+  8080 could be useful, but would need authenticated source/build
+  provenance, immutable signed artifact, actual least-privilege
+  NGINX/HTTP/browser and no writable application state proof. It is not
+  currently an upstream official nonroot image. No third-party image
+  substitution or arbitrary cap override.
+
+Both paths remain held. Existing validated templates and ordinary catalog
+provider behavior are unchanged.

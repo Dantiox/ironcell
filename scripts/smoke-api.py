@@ -567,7 +567,7 @@ if args[:1] == ["pull"]:
 if args[:2] == ["image", "inspect"]:
     assert args[-1] in ("sha256:" + "a" * 64, "sha256:" + "c" * 64)
     assert args[2] == "--format"
-    assert ".Config.Volumes" in args[3]
+    assert args[3] == '{"id":{{json .ID}},"digest":{{json .Digest}},"repo_digests":{{json .RepoDigests}},"volumes":{{json .Config.Volumes}}}'
     print(json.dumps({"id": args[-1], "digest": "sha256:" + "b" * 64,
                       "repo_digests": [], "volumes": None if args[-1].endswith("a")
                       else {"/data": {}}}))

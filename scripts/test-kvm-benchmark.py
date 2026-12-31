@@ -282,6 +282,9 @@ benchmark_finish fixture "$actual_started"
         self.assertEqual(len(stack), declared["workload_count"])
         self.assertEqual([entry["image"] for entry in stack], declared["requested_images"])
         self.assertEqual([entry["memory_mib"] for entry in stack], declared["requested_workload_memory_mib"])
+        self.assertEqual([entry["placement"] for entry in stack], declared["requested_workload_placement"])
+        self.assertEqual([entry.get("user") for entry in stack], declared["requested_workload_user"])
+        self.assertEqual([entry.get("volumes", []) for entry in stack], declared["requested_workload_volume_claims"])
         self.assertTrue(all("vcpus" not in entry for entry in stack))
         config = tomllib.loads((ROOT / "config/config.toml").read_text())["placement"]
         self.assertEqual(config["shared_memory_mib"], declared["shared_cell_memory_mib"])

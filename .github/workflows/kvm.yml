@@ -49,11 +49,16 @@ on:
         required: false
         type: boolean
         default: false
+      guest_kernel_performance:
+        description: "Opt in to same-runner repeated stock/hardened direct-boot kernel microbenchmark"
+        required: false
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
   integration:
-    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.guest_kernel_candidate) }}
+    if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.guest_kernel_candidate || inputs.guest_kernel_performance)) }}
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate) && 45 || 25 }}
     env:
@@ -514,7 +519,7 @@ jobs:
   # Build once. Both hardened lanes must verify the exact same downloaded
   # image and provenance artifact; independent builds cannot be conflated.
   kernel-build:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_candidate }}
+    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.guest_kernel_candidate || inputs.guest_kernel_performance) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 170
     steps:
@@ -818,5 +823,82 @@ jobs:
         with:
           name: guest-kernel-matrix-summary-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ironcell-kernel-summary/report.json
+          if-no-files-found: error
+          retention-days: 7
+  # Independent optional perf-only lane; selecting the original matrix alone
+  # never launches this benchmark. Both can intentionally share the one build.
+  kernel-paired-performance:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_performance }}
+    needs: kernel-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - name: Require independent hosted kernel performance dispatch
+        env:
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate) && 'selected' || '' }}
+        run: |
+          test "$GITHUB_ACTIONS" = true
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test -z "$OTHER_CANDIDATE"
+          test "$(uname -m)" = x86_64
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Provision isolated direct-boot benchmark prerequisites
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y podman e2fsprogs build-essential libc6-dev binutils curl
+          test -c /dev/kvm
+          sudo python3 - <<'PY'
+          import fcntl, os
+          with open('/dev/kvm', 'rb+') as kvm:
+              assert fcntl.ioctl(kvm, 0xAE00) == 12
+              os.close(fcntl.ioctl(kvm, 0xAE01, 0))
+          PY
+          python3 -B scripts/test-paired-kernel-benchmark.py
+          rustup toolchain install 1.99.1 --profile minimal
+          rustup override set 1.99.1
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: guest-hardened-kernel-build-attempt-${{ github.run_attempt }}
+          path: dist/guest-kernel-hardened
+      - name: Build one verified stock Fedora rootfs and pin VMM
+        run: |
+          set -euo pipefail
+          python3 -B scripts/verify-hardened-kernel.py verify --source-commit "$GITHUB_SHA"
+          cargo build --locked -p ironcell-guestd
+          mkdir -p dist/bin
+          version=$(sed -n 's/^ARG CH_VERSION=//p' Containerfile)
+          for pair in cloud-hypervisor:CH_SHA256 ch-remote:CH_REMOTE_SHA256; do
+            bin=${pair%:*}
+            digest=$(sed -n "s/^ARG ${pair#*:}=//p" Containerfile)
+            curl --retry 3 -fsSL "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/$version/$bin-static" -o "dist/bin/$bin"
+            echo "$digest  dist/bin/$bin" | sha256sum -c -
+            chmod +x "dist/bin/$bin"
+          done
+          sudo env IRONCELL_BUILD_COMMIT="$GITHUB_SHA" bash scripts/build-guest.sh dist/guest target/debug/ironcell-guestd
+          sudo chown -R "$(id -u):$(id -g)" dist/guest
+          python3 -B scripts/verify-guest-assets.py dist/guest --production-variant standard --expected-source "$GITHUB_SHA"
+      - name: Execute six paired direct-boot kernel repetitions
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/ironcell-kernel-paired"
+          mkdir -m 700 "$evidence"
+          ulimit -c 0
+          sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" \
+            IRONCELL_KVM_PAIRED_KERNEL=v1 timeout 2700 python3 -B scripts/kvm-paired-kernel-benchmark.py run \
+            --source-commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --report "$evidence/report.json"
+          python3 -B scripts/kvm-paired-kernel-benchmark.py verify \
+            --source-commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --report "$evidence/report.json"
+          echo "Six paired stock/hardened direct-boot observations completed on one runner, plus excluded warmups. Verify raw pairs/variability; not installed, Podman, overlay or SLO evidence." >>"$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: guest-paired-kernel-performance-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ironcell-kernel-paired/report.json
           if-no-files-found: error
           retention-days: 7

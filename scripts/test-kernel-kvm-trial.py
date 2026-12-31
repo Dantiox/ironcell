@@ -148,7 +148,7 @@ class KernelTrial(unittest.TestCase):
     def test_manual_matrix_is_separate_and_old_modes_are_exclusive(self):
         workflow = (ROOT / ".github/workflows/kvm.yml").read_text()
         self.assertIn("guest_kernel_candidate:", workflow)
-        self.assertIn("integration:\n    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.guest_kernel_candidate) }}", workflow)
+        self.assertIn("integration:\n    if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.guest_kernel_candidate || inputs.guest_kernel_performance)) }}", workflow)
         block = workflow.split("  kernel-comparison:", 1)[1]
         self.assertIn("github.event_name == 'workflow_dispatch' && inputs.guest_kernel_candidate", block)
         self.assertIn("kernel: [stock, hardened]", block)

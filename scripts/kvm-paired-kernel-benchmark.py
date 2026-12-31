@@ -1,0 +1,418 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Paired direct-boot microbenchmark. Hosted manual KVM only, never production."""
+import argparse
+import hashlib
+import importlib.util
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import stat
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT=Path(__file__).resolve().parents[1]
+def module(name, filename):
+    spec=importlib.util.spec_from_file_location(name,ROOT/"scripts"/filename)
+    value=importlib.util.module_from_spec(spec);spec.loader.exec_module(value);return value
+bench=module("paired_bench","kvm-benchmark.py")
+builder=module("paired_builder","verify-hardened-kernel.py")
+stock=module("paired_stock","verify-guest-assets.py")
+live=module("paired_live","kvm-kernel-live-evidence.py")
+PAIR_COUNT=6
+CPU_ITERS=100_000_000
+MEMORY_BYTES=64*1024*1024
+MEMORY_SUM=534773760
+DISK_BYTES=32*1024*1024
+HTTP_COUNT=128
+HTTP_BYTES=4096
+MAX_NS=120*1_000_000_000
+MAX_LOG=512*1024
+METRICS=("boot_ns","cpu_ns","memory_ns","disk_write_ns","disk_read_ns","http_ns","vmm_hwm_bytes")
+READY=re.compile(rb"^IRONCELL_BENCH_READY v1 ([A-Za-z0-9._+~-]{1,128})$")
+RESULT=re.compile(rb"^IRONCELL_BENCH_RESULT v1 ([0-9]{1,20}) ([0-9]{1,20}) ([0-9]{1,20}) ([0-9]{1,20}) ([0-9]{1,20}) ([0-9a-f]{16}) ([0-9]{1,20})$")
+SOURCE=ROOT/"scripts/guest-kernel/paired-bench-init.c"
+CONDITIONS={"vcpus":1,"memory_mib":512,"vmm_affinity_logical_cpu_count":2,
+            "guest_rootfs":"same instrumented ext4 byte image cloned and SHA-256 verified before each VM; original Fedora userland retained; direct benchmark PID1 only",
+            "boot":"host monotonic spawn to observed serial READY, includes VMM/startup/direct boot; polling resolution about 10ms",
+            "cpu":"100000000 xorshift64 dependent iterations, deterministic checksum",
+            "memory":"64MiB anonymous mmap, first touch one byte per cache line, four read passes, munmap; duration not RSS",
+            "disk_write":"32MiB deterministic fresh file, buffered write plus fdatasync; guest/host cache uncontrolled",
+            "disk_read":"32MiB same file, advisory DONTNEED then buffered read + byte verification; not guaranteed cold",
+            "http":"128 sequential fresh TCP loopback HTTP connections with exact 4096-byte body; no virtual NIC, no external traffic",
+            "vmm_hwm":"maximum observed host /proc child VmHWM before teardown; includes VMM/guest mappings, not guest working set",
+            "protocol":"one warmup per kernel excluded; six paired AB/BA alternating order; one VMM at a time; fixed one-second rest; no host cache/sysctl/clock changes",
+            "scope":"direct-boot microbenchmark, not Podman workload latency, installed appliance, overlay, capacity or SLO; hosted CPU/noise/thermal/cache uncontrolled"}
+
+def require(ok,message):
+    if not ok: raise ValueError(message)
+
+CANCELLED=False
+class UnreapedVMM(RuntimeError):
+    """Preserve private trial files and abort if the owned child cannot exit."""
+
+def cancel(_signum,_frame):
+    global CANCELLED
+    CANCELLED=True
+
+def require_running():
+    require(not CANCELLED,"benchmark interrupted")
+
+def reap_owned(process):
+    try:
+        if process.poll() is None:
+            process.terminate()
+            try:process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill();process.wait(timeout=5)
+        if process.poll() is None:
+            raise UnreapedVMM("owned VMM child remains")
+    except (OSError,subprocess.SubprocessError) as error:
+        if process.poll() is None:
+            raise UnreapedVMM("owned VMM could not be reaped") from error
+
+def xorshift(x):
+    mask=(1<<64)-1
+    x ^= (x<<13)&mask
+    x ^= x>>7
+    x ^= (x<<17)&mask
+    return x&mask
+
+def apply_matrix(columns,x):
+    out=0
+    while x:
+        bit=(x&-x).bit_length()-1
+        out^=columns[bit];x&=x-1
+    return out
+
+def cpu_checksum(n):
+    columns=[xorshift(1<<i) for i in range(64)]
+    value=0x9e3779b97f4a7c15
+    while n:
+        if n&1:value=apply_matrix(columns,value)
+        columns=[apply_matrix(columns,v) for v in columns];n>>=1
+    return f"{value:016x}"
+CPU_SUM=cpu_checksum(CPU_ITERS)
+
+def digest(path,limit):
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+    with os.fdopen(fd,"rb") as stream:
+        info=os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and 0<info.st_size<=limit,"invalid benchmark input")
+        h=hashlib.sha256();size=0
+        while chunk:=stream.read(1024*1024):
+            size+=len(chunk);require(size<=info.st_size,"benchmark input changed");h.update(chunk)
+        require(size==info.st_size,"benchmark input changed")
+        return h.hexdigest(),size
+
+def checked(command,timeout=60,cwd=None):
+    require_running()
+    completed=subprocess.run(command,cwd=cwd,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL,timeout=timeout,check=False)
+    require(completed.returncode==0,"fixed benchmark prerequisite failed")
+    require_running()
+
+def tool_version(command):
+    raw=subprocess.check_output(command,stdin=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
+    require(0<len(raw)<=256,"invalid compiler/tool version output")
+    value=raw.decode("ascii").strip()
+    require(re.fullmatch(r"[A-Za-z0-9.+:~_-]{1,128}",value),"invalid compiler/tool version")
+    return value
+
+def static_x86_elf(path):
+    # Independent ELF header/program-table check: exact x86_64, no interpreter.
+    with path.open("rb") as stream:
+        header=stream.read(64)
+        require(len(header)==64 and header[:6]==bytes((0x7f,0x45,0x4c,0x46,2,1))
+                and int.from_bytes(header[18:20],"little")==62,"not an x86_64 ELF")
+        offset=int.from_bytes(header[32:40],"little")
+        entsize=int.from_bytes(header[54:56],"little")
+        number=int.from_bytes(header[56:58],"little")
+        require(entsize==56 and 0<number<=128 and 64<=offset<=65536,"invalid ELF program headers")
+        stream.seek(offset)
+        table=stream.read(entsize*number)
+    types=[int.from_bytes(table[i:i+4],"little") for i in range(0,len(table),entsize)]
+    require(len(table)==entsize*number and 1 in types and 3 not in types,"guest executable requires dynamic interpreter")
+
+def inputs(commit):
+    guest=ROOT/"dist/guest"
+    candidate=ROOT/"dist/guest-kernel-hardened"
+    stock.verify(guest);stock.production_evidence(guest,"standard",commit)
+    evidence=builder.verify(candidate,commit)
+    meta=bench.guest_artifacts(guest,ROOT/"Containerfile",commit)
+    stock_sha,stock_size=digest(guest/"vmlinux",128<<20)
+    hard_sha,hard_size=digest(candidate/"bzImage",128<<20)
+    root_sha,root_size=digest(guest/"rootfs.ext4",8<<30)
+    vmm_sha,_=digest(ROOT/"dist/bin/cloud-hypervisor",128<<20)
+    remote_sha,_=digest(ROOT/"dist/bin/ch-remote",128<<20)
+    require(stock_sha==live.STOCK_SHA and hard_sha==evidence["kernel_sha256"] and hard_size==int(evidence["kernel_size_bytes"])
+            and root_sha==meta["guest_rootfs_sha256"] and vmm_sha==meta["cloud_hypervisor_expected_sha256"]
+            and remote_sha==meta["ch_remote_expected_sha256"],"verified benchmark inputs mismatch")
+    return {"stock_kernel":{"sha256":stock_sha,"bytes":stock_size},
+            "hardened_kernel":{"sha256":hard_sha,"bytes":hard_size,"config_sha256":evidence["final_config_sha256"]},
+            "stock_rootfs":{"sha256":root_sha,"bytes":root_size,"rpms_sha256":meta["guest_rpms_sha256"]},
+            "vmm":{"version":meta["cloud_hypervisor_version"],"sha256":vmm_sha,"remote_sha256":remote_sha},
+            "init_source_sha256":digest(SOURCE,65536)[0],
+            "compiler":{"cc_version":tool_version(["/usr/bin/cc","-dumpfullversion","-dumpversion"]),
+                        "cc_sha256":digest(Path("/usr/bin/cc").resolve(strict=True),128<<20)[0],
+                        "libc6_dev_version":tool_version(["dpkg-query","-W","-f=${Version}","libc6-dev"]),
+                        "binutils_version":tool_version(["dpkg-query","-W","-f=${Version}","binutils"]),
+                        "flags":"-std=c17 -O2 -Wall -Wextra -Werror -static"}}
+
+def prepare(base,work):
+    binary=work/"bench-init"
+    checked(["/usr/bin/cc","-std=c17","-O2","-Wall","-Wextra","-Werror","-static",str(SOURCE),"-o",str(binary)])
+    static_x86_elf(binary)
+    selftest=subprocess.check_output([str(binary),"--selftest"],stdin=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=5).decode("ascii").strip()
+    require(selftest==cpu_checksum(1024),"guest deterministic compute selftest mismatch")
+    image,identity,init_sha=inject_benchmark(base,work,binary)
+    raw=subprocess.check_output(["tune2fs","-l",str(image)],stdin=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
+    require(len(raw)<=65536,"ext4 capacity metadata exceeds bound")
+    free=re.search(rb"(?m)^Free blocks:\s*([0-9]{1,12})$",raw)
+    block=re.search(rb"(?m)^Block size:\s*([0-9]{1,8})$",raw)
+    require(free and block and int(free[1])*int(block[1])>=DISK_BYTES+(8<<20),
+            "benchmark rootfs lacks fixed synthetic disk working space")
+    return image,identity,init_sha
+
+def inject_benchmark(base,work,binary):
+    image=work/"benchmark.ext4"
+    checked(["cp","--reflink=auto","--",str(base),str(image)],timeout=120)
+    # Private file-only ext4 edit. No host mount, no installed guest mutation.
+    checked(["debugfs","-w","-R",f"write {binary} /ironcell-kernel-bench",str(image)])
+    checked(["debugfs","-w","-R","set_inode_field /ironcell-kernel-bench mode 0100755",str(image)])
+    info=subprocess.check_output(["debugfs","-R","stat /ironcell-kernel-bench",str(image)],
+                                 stdin=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
+    require(len(info)<=4096 and re.search(rb"Mode:\s+0755\b",info),"benchmark init mode mismatch")
+    extracted=work/"extracted-init"
+    checked(["debugfs","-R",f"dump /ironcell-kernel-bench {extracted}",str(image)])
+    require(digest(extracted,16<<20)==digest(binary,16<<20),"benchmark init extraction mismatch")
+    checked(["e2fsck","-fn",str(image)],timeout=120)
+    return image,digest(image,8<<30),digest(binary,16<<20)[0]
+
+def parse_serial(line,mode):
+    if line.startswith(b"IRONCELL_BENCH_FAILED"):
+        raise ValueError("fixed guest workload failed")
+    if line.startswith(b"IRONCELL_BENCH_READY"):
+        m=READY.fullmatch(line)
+        require(m is not None,"invalid guest readiness marker")
+        version=m[1].decode("ascii")
+        require(live.observed_version(f"Linux version {version} x".encode("ascii"),mode)==version,"guest version mismatch")
+        return "ready",version
+    if line.startswith(b"IRONCELL_BENCH_RESULT"):
+        m=RESULT.fullmatch(line)
+        require(m is not None,"invalid fixed guest result")
+        durations=list(map(int,m.groups()[:5]))
+        require(all(0<x<=MAX_NS for x in durations) and m[6].decode("ascii")==CPU_SUM
+                and int(m[7])==MEMORY_SUM,"guest benchmark checksum or duration mismatch")
+        return "result",dict(zip(METRICS[1:6],durations))
+    return None
+
+def observed_hwm(pid):
+    try:
+        with open(f"/proc/{pid}/status","rb") as stream: raw=stream.read(65537)
+        m=re.search(rb"(?m)^VmHWM:\s*([0-9]{1,12}) kB$",raw)
+        return int(m[1])*1024 if m and len(raw)<=65536 else 0
+    except OSError:return 0
+
+def run_trial(work,base,base_identity,mode,kernel_identity,affinity):
+    kernel=ROOT/("dist/guest/vmlinux" if mode=="stock" else "dist/guest-kernel-hardened/bzImage")
+    require(digest(kernel,128<<20)==(kernel_identity["sha256"],kernel_identity["bytes"]),"kernel changed")
+    require_running()
+    result=None
+    trial=Path(tempfile.mkdtemp(prefix="vm-",dir=work))
+    disk=trial/"rootfs.ext4";sock=trial/"api.sock";serial=trial/"serial.log"
+    process=None
+    try:
+        checked(["cp","--reflink=auto","--",str(base),str(disk)],timeout=120)
+        require(digest(disk,8<<30)==base_identity,"trial rootfs differs")
+        args=["taskset","-c",",".join(map(str,affinity)),str(ROOT/"dist/bin/cloud-hypervisor"),
+              "--api-socket",str(sock),"--kernel",str(kernel),
+              "--cmdline","console=ttyS0 root=/dev/vda rw panic=1 rootwait init=/ironcell-kernel-bench",
+              "--disk",f"path={disk},image_type=raw","--cpus","boot=1","--memory","size=512M",
+              "--serial",f"file={serial}","--console","off"]
+        require_running()
+        start=time.monotonic_ns()
+        process=subprocess.Popen(args,cwd=trial,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        offset=0;pending=b"";ready=None;version=None;hwm=0
+        deadline=time.monotonic()+120
+        while time.monotonic()<deadline and result is None:
+            require_running()
+            require(process.poll() is None,"VMM exited before verified result")
+            hwm=max(hwm,observed_hwm(process.pid))
+            try:
+                fd=os.open(serial,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+            except FileNotFoundError:pass
+            else:
+                with os.fdopen(fd,"rb") as stream:
+                    info=os.fstat(stream.fileno())
+                    require(stat.S_ISREG(info.st_mode) and offset<=info.st_size<=MAX_LOG,"serial evidence exceeds bound")
+                    stream.seek(offset)
+                    chunk=stream.read(MAX_LOG-offset+1)
+                offset+=len(chunk);require(offset<=MAX_LOG,"serial evidence exceeds bound")
+                pending+=chunk
+                lines=pending.split(b"\n");pending=lines.pop()
+                for line in lines:
+                    marker=parse_serial(line.rstrip(b"\r"),mode)
+                    if marker is None:continue
+                    if marker[0]=="ready":
+                        require(ready is None and result is None,"duplicate readiness")
+                        ready=time.monotonic_ns();version=marker[1]
+                    else:
+                        require(ready is not None and result is None,"out-of-order/duplicate result")
+                        result=marker[1]
+            if ready is not None:require(ready-start<=60*1_000_000_000,"guest boot exceeded bound")
+            if result is None:time.sleep(.01)
+        require_running()
+        require(result is not None and ready is not None and version is not None,"guest benchmark timed out")
+        hwm=max(hwm,observed_hwm(process.pid))
+        require(hwm>0,"VMM memory observation unavailable")
+        result.update(boot_ns=ready-start,vmm_hwm_bytes=hwm,linux_release=version)
+        # Graceful shutdown of only the directly owned child, no global
+        # process lookup/host-network state. A failed shutdown is not a sample.
+        require(sock.is_socket(),"VMM API socket missing")
+        checked([str(ROOT/"dist/bin/ch-remote"),"--api-socket",str(sock),"shutdown"],timeout=10)
+        require(process.wait(timeout=10)==0,"VMM did not exit cleanly")
+    finally:
+        if process is not None:reap_owned(process)
+        # If reap_owned failed, preserve the private live disk and abort;
+        # never remove a trial's files while its VMM remains alive.
+        for path in (disk,sock,serial):
+            path.unlink(missing_ok=True)
+        require(not any(p.exists() or p.is_symlink() for p in (disk,sock,serial)),"trial resource remains")
+        shutil.rmtree(trial)
+    require(not trial.exists(),"trial directory remains")
+    require_running()
+    return result
+
+def order(pair):
+    return ["stock","hardened"] if pair%2==0 else ["hardened","stock"]
+
+def validate_sample(sample,mode):
+    require(type(sample) is dict and set(sample)==set(METRICS)|{"linux_release"},"sample schema mismatch")
+    version=sample["linux_release"]
+    require(isinstance(version,str) and live.observed_version(f"Linux version {version} x".encode("ascii"),mode)==version,"sample version mismatch")
+    for metric in METRICS:
+        limit=1<<40 if metric=="vmm_hwm_bytes" else MAX_NS
+        require(type(sample[metric]) is int and 0<sample[metric]<=limit,"invalid metric value")
+    require(sample["boot_ns"]<=60*1_000_000_000,"boot exceeds bound")
+
+def summarize(pairs):
+    require(type(pairs) is list and len(pairs)==PAIR_COUNT,"incomplete paired repetitions")
+    for index,pair in enumerate(pairs):
+        require(type(pair) is dict and set(pair)=={"pair","order","stock","hardened"}
+                and type(pair["pair"]) is int and pair["pair"]==index+1 and pair["order"]==order(index),
+                "pair order mismatch")
+        for mode in ("stock","hardened"):validate_sample(pair[mode],mode)
+    metrics={}
+    for metric in METRICS:
+        stock_values=[p["stock"][metric] for p in pairs]
+        hard_values=[p["hardened"][metric] for p in pairs]
+        effects=[100*(b/a-1) for a,b in zip(stock_values,hard_values)]
+        med=statistics.median(effects);mad=statistics.median(abs(x-med) for x in effects)
+        worse=sum(x>0 for x in effects);better=sum(x<0 for x in effects)
+        if med>10 and worse>=5 and med-mad>10: verdict="material_regression_observed"
+        elif med< -10 and better>=5 and med+mad< -10: verdict="material_improvement_observed"
+        elif abs(med)>10 or mad>10: verdict="noise_dependent_or_inconclusive"
+        else:verdict="no_clear_material_regression_observed"
+        item={"stock_median":round(statistics.median(stock_values)),"hardened_median":round(statistics.median(hard_values)),
+              "paired_effect_percent":[round(x,1) for x in effects],"median_effect_percent":round(med,1),
+              "median_absolute_deviation_percentage_points":round(mad,1),"worse_pairs":worse,
+              "classification":verdict,"effect_direction":"positive means slower or more host RSS"}
+        if metric in ("disk_write_ns","disk_read_ns","http_ns"):
+            amount=HTTP_COUNT if metric=="http_ns" else DISK_BYTES
+            scale=1 if metric=="http_ns" else 1/(1024*1024)
+            item.update(throughput_unit="requests/s" if metric=="http_ns" else "MiB/s",
+                        stock_median_throughput=round(statistics.median(amount*1e9/x*scale for x in stock_values),1),
+                        hardened_median_throughput=round(statistics.median(amount*1e9/x*scale for x in hard_values),1),
+                        median_paired_throughput_effect_percent=round(statistics.median(100*(a/b-1) for a,b in zip(stock_values,hard_values)),1))
+        metrics[metric]=item
+    return metrics
+
+def validate_report(report,ci,expected):
+    require(type(report) is dict and set(report)=={"schema","kind","complete","ci","inputs","host_environment",
+                                                  "instrumented_rootfs","init_binary_sha256","conditions","warmups","pairs","metrics"}
+            and type(report["schema"]) is int and report["schema"]==1 and report["kind"]=="ironcell_paired_guest_kernel_microbenchmark"
+            and report["complete"] is True and bench.exact_equal(report["ci"],ci)
+            and bench.exact_equal(report["inputs"],expected) and bench.exact_equal(report["conditions"],CONDITIONS),
+            "report identity/scope mismatch")
+    bench.validate_environment(report["host_environment"])
+    root=report["instrumented_rootfs"]
+    require(type(root) is dict and set(root)=={"sha256","bytes"} and re.fullmatch(r"[0-9a-f]{64}",root["sha256"])
+            and type(root["bytes"]) is int and root["bytes"]==expected["stock_rootfs"]["bytes"]
+            and root["sha256"]!=expected["stock_rootfs"]["sha256"]
+            and re.fullmatch(r"[0-9a-f]{64}",report["init_binary_sha256"]),"instrumented rootfs evidence mismatch")
+    warm=report["warmups"]
+    require(type(warm) is dict and set(warm)=={"stock","hardened"},"warmup scope mismatch")
+    for mode in warm:validate_sample(warm[mode],mode)
+    require(bench.exact_equal(report["metrics"],summarize(report["pairs"])),"computed metrics mismatch")
+    for mode in warm:
+        require(all(pair[mode]["linux_release"]==warm[mode]["linux_release"] for pair in report["pairs"]),
+                "same-kernel sample observed another release")
+
+def run(ci,expected,output):
+    require(os.environ.get("GITHUB_ACTIONS")=="true" and os.environ.get("RUNNER_ENVIRONMENT")=="github-hosted"
+            and os.environ.get("GITHUB_EVENT_NAME")=="workflow_dispatch" and os.environ.get("IRONCELL_KVM_PAIRED_KERNEL")=="v1"
+            and os.geteuid()==0 and Path("/dev/kvm").is_char_device(),"requires disposable hosted manual KVM")
+    require(not Path("/var/lib/ironcell").exists(),"refusing an existing IronCell host")
+    affinity=sorted(os.sched_getaffinity(0))[:2];require(len(affinity)==2,"requires two available logical CPUs")
+    require_running()
+    work=Path(tempfile.mkdtemp(prefix="ironcell-kernel-paired-",dir="/tmp"))
+    preserved=False
+    try:
+        image,identity,init_sha=prepare(ROOT/"dist/guest/rootfs.ext4",work)
+        warmup={}
+        for mode in order(0):
+            warmup[mode]=run_trial(work,image,identity,mode,expected[f"{mode}_kernel"],affinity);time.sleep(1)
+        pairs=[]
+        for i in range(PAIR_COUNT):
+            entry={"pair":i+1,"order":order(i)}
+            for mode in entry["order"]:
+                entry[mode]=run_trial(work,image,identity,mode,expected[f"{mode}_kernel"],affinity);time.sleep(1)
+            pairs.append(entry)
+        require(digest(image,8<<30)==identity,"instrumented base changed")
+    except UnreapedVMM:
+        preserved=True
+        raise
+    finally:
+        if not preserved:shutil.rmtree(work)
+    require_running()
+    report={"schema":1,"kind":"ironcell_paired_guest_kernel_microbenchmark","complete":True,"ci":ci,
+            "inputs":expected,"host_environment":bench.host_environment(),
+            "instrumented_rootfs":{"sha256":identity[0],"bytes":identity[1]},"init_binary_sha256":init_sha,
+            "conditions":CONDITIONS,"warmups":warmup,"pairs":pairs,"metrics":summarize(pairs)}
+    validate_report(report,ci,expected);bench.write_report(output,report)
+    print("Completed six paired direct-boot kernel microbenchmark repetitions; no installed or workload SLO claim")
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
+    parser.add_argument("command",choices=("run","verify"))
+    parser.add_argument("--source-commit",required=True);parser.add_argument("--run-id",required=True)
+    parser.add_argument("--run-attempt",required=True);parser.add_argument("--report",required=True,type=Path)
+    args=parser.parse_args()
+    try:
+        ci=bench.expected_ci(args.source_commit,args.run_id,args.run_attempt)
+        if args.command=="run":
+            # Reject local invocation before reading guest artifacts.
+            require(os.environ.get("GITHUB_ACTIONS")=="true" and os.environ.get("RUNNER_ENVIRONMENT")=="github-hosted"
+                    and os.environ.get("GITHUB_EVENT_NAME")=="workflow_dispatch" and os.environ.get("IRONCELL_KVM_PAIRED_KERNEL")=="v1",
+                    "requires hosted manual KVM")
+        if args.command=="run":
+            # Signal handler only marks cancellation; the owned child handle
+            # is always available to the finally/reap path before cleanup.
+            signal.signal(signal.SIGTERM,cancel)
+            signal.signal(signal.SIGINT,cancel)
+        expected=inputs(args.source_commit)
+        if args.command=="run":run(ci,expected,args.report)
+        else:
+            validate_report(bench.load_report(args.report),ci,expected)
+            print("Verified complete paired kernel report and exact input pins")
+    except (OSError,ValueError,TypeError,KeyError,UnicodeError,RuntimeError,subprocess.SubprocessError):
+        print("paired guest-kernel benchmark: fixed input, trial, teardown or report verification failed",file=sys.stderr)
+        return 1
+    return 0
+if __name__=="__main__":raise SystemExit(main())

@@ -118,6 +118,19 @@ bytes checks and detached fsck remain mandatory. Real synthetic
 unmounted ext4 tests both exact layouts through full prepare and
 restoration offline, and separately rejects other first/second links.
 
+The authenticated, empty prefetch POST is attempted once. HTTP failure
+diagnostics are fixed codes for status 400/401/409/503/other, transport,
+protocol, deadline, response bound or invalid success JSON. A prefetch
+503 may supply one category only through the exact bounded fixture
+error object with keys error/category, the fixed failure message and
+one of the compiled category enums (namespace, environment, storage,
+inventory, auth preparation, fixed image pull/inspect, cleanup, sync,
+deadline). Unknown bodies, extra or duplicate keys and unknown
+categories remain generic 503. Halt cannot supply a prefetch category.
+No raw response, exception, credential, tool output or network
+destination is emitted. Error categorization changes neither the
+success receipt nor any acceptance, retry, cleanup or egress rule.
+
 The authenticated fixed prefetch receipt must prove exact two image
 identities, empty containers/external containers/volumes/mounted
 images, vfs graphroot, anonymous pull and sync. The authenticated

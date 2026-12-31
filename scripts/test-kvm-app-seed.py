@@ -240,4 +240,50 @@ class SeedDiagnostic(unittest.TestCase):
             path.symlink_to(target)
             self.assertIsNone(seed.inner_failure(root))
 
+
+class SeedHttpDiagnostic(unittest.TestCase):
+    def setUp(self):seed.stage("inner-prefetch")
+    def error(self,category):
+        return json.dumps({"error":seed.PREFETCH_ERROR_TEXT,"category":category}).encode()
+    def test_exact_guest_category_and_status(self):
+        for category,cause in seed.PREFETCH_ERROR_CODES.items():
+            failure=seed.seed_http_failure(503,self.error(category),"prefetch")
+            self.assertEqual((failure.phase,failure.cause),("inner-prefetch",cause))
+            self.assertEqual(seed.decode_inner_failure({"phase":failure.phase,"cause":cause}).cause,cause)
+            self.assertIsNone(seed.decode_inner_failure({"phase":"inner-halt","cause":cause}))
+        for status,cause in ((400,"seed-http-400"),(401,"seed-http-401"),(409,"seed-http-409"),
+                             (404,"seed-http-other"),(500,"seed-http-other")):
+            self.assertEqual(seed.seed_http_failure(status,self.error("namespace"),"prefetch").cause,cause)
+        self.assertEqual(seed.seed_http_failure(503,self.error("namespace"),"halt").cause,"seed-http-503")
+    def test_unknown_or_malformed_error_never_echoed(self):
+        for data in (self.error("secret/path/token"),self.error(["namespace"]),
+                     b'{"error":"secret","category":"namespace"}',
+                     b'{"error":"fixed app prefetch not verified; discard preparation VM","category":"namespace","extra":"secret"}',
+                     b'{"error":"fixed app prefetch not verified; discard preparation VM","category":"namespace","category":"ambient"}',
+                     b'{"error":"fixed app prefetch not verified; discard preparation VM","category":NaN}',
+                     b'bad private reply',self.error("namespace")+b" "*513):
+            failure=seed.seed_http_failure(503,data,"prefetch")
+            self.assertEqual(failure.cause,"seed-http-503")
+            self.assertNotIn("secret",str(failure))
+    def test_one_request_fixed_empty_and_failure_closed(self):
+        token="not-printed"
+        cases=((None,(503,self.error("pre_mounts")),"seed-prefetch-pre-mounts"),
+               (TimeoutError("secret"),None,"seed-http-timeout"),
+               (ConnectionError("secret"),None,"seed-http-transport"),
+               (seed.http.client.BadStatusLine("secret"),None,"seed-http-protocol"),
+               (ValueError("response-bound"),None,"seed-http-response-bound"),
+               (None,(200,b'{"result":1,"result":2}'),"seed-http-json"),
+               (None,(200,b'{"result":NaN}'),"seed-http-json"))
+        for raised,response,cause in cases:
+            with mock.patch.object(seed.direct,"http_raw",side_effect=raised,return_value=response) as http:
+                with self.assertRaises(seed.SeedFailure) as result:seed.seed_post(token,"prefetch")
+                self.assertEqual(result.exception.cause,cause)
+                http.assert_called_once_with(9444,"/guest/v1/kvm/app-prefetch","POST",token=token,timeout=365)
+        with mock.patch.object(seed.direct,"http_raw",return_value=(200,b'{"halt_ready":true}')) as http:
+            self.assertEqual(seed.seed_post(token,"halt"),{"halt_ready":True})
+            http.assert_called_once_with(9444,"/guest/v1/kvm/app-prefetch-halt","POST",token=token,timeout=8)
+        with mock.patch.object(seed.direct,"http_raw") as http:
+            with self.assertRaises(ValueError):seed.seed_post(token,"other")
+            http.assert_not_called()
+
 if __name__=="__main__":unittest.main()

@@ -45,6 +45,37 @@ STAGES=frozenset((
     "inner-preflight","inner-stock","inner-net-guard","inner-vmm-pin",
     "inner-tap-relay","inner-vmm-ready","inner-prefetch","inner-halt",
     "inner-ro-shutdown","inner-teardown","inner-evidence"))
+# Fixed host diagnostics for authenticated seed POST only. Guest category
+# is accepted exclusively from the precise fixture 503 schema, never an
+# arbitrary error string or unrecognized body. The values, not the input,
+# are our compile-time diagnostic codes.
+PREFETCH_ERROR_TEXT="fixed app prefetch not verified; discard preparation VM"
+PREFETCH_ERROR_CODES={
+    "namespace":"seed-prefetch-namespace",
+    "ambient":"seed-prefetch-ambient",
+    "storage_info":"seed-prefetch-storage-info",
+    "storage_path":"seed-prefetch-storage-path",
+    "pre_containers":"seed-prefetch-pre-containers",
+    "pre_mounts":"seed-prefetch-pre-mounts",
+    "pre_volumes":"seed-prefetch-pre-volumes",
+    "pre_images":"seed-prefetch-pre-images",
+    "authfile":"seed-prefetch-authfile",
+    "nginx_pull":"seed-prefetch-nginx-pull",
+    "nginx_inspect":"seed-prefetch-nginx-inspect",
+    "postgres_pull":"seed-prefetch-postgres-pull",
+    "postgres_inspect":"seed-prefetch-postgres-inspect",
+    "auth_cleanup":"seed-prefetch-auth-cleanup",
+    "post_ambient":"seed-prefetch-post-ambient",
+    "post_storage_info":"seed-prefetch-post-storage-info",
+    "post_storage_path":"seed-prefetch-post-storage-path",
+    "post_containers":"seed-prefetch-post-containers",
+    "post_mounts":"seed-prefetch-post-mounts",
+    "post_volumes":"seed-prefetch-post-volumes",
+    "post_images":"seed-prefetch-post-images",
+    "sync":"seed-prefetch-sync",
+    "timeout":"seed-prefetch-timeout",
+}
+HTTP_STATUS_CODES={400:"seed-http-400",401:"seed-http-401",409:"seed-http-409",503:"seed-http-503"}
 CONTRACT_CAUSES=frozenset((
     "explicit-seed-only","hosted-manual-only","workspace-identity","disposable-host-required",
     "seed-network-namespace","source-identity","seed-work-identity","seed-no-arguments",
@@ -68,7 +99,9 @@ CONTRACT_CAUSES=frozenset((
     "seed-release-restore","seed-fixture-remains","seed-seccomp-drift","seed-final-stock-or-size",
     "seed-fixture-copy","seed-final-handoff","command-timeout","command-failed",
     "command-output-bound","command-input-bound","stock-pin-mismatch","tool-version-shape",
-    "io-failure","schema-rejected","contract-rejected","interrupted"))
+    "io-failure","schema-rejected","contract-rejected","interrupted",
+    "seed-http-other","seed-http-timeout","seed-http-transport","seed-http-protocol",
+    "seed-http-response-bound","seed-http-json"))|frozenset(PREFETCH_ERROR_CODES.values())|frozenset(HTTP_STATUS_CODES.values())
 CURRENT_STAGE="host-preflight"
 def stage(name):
     global CURRENT_STAGE
@@ -103,7 +136,8 @@ def decode_inner_failure(obj):
     if (type(obj) is dict and obj.keys()=={"phase","cause"}
             and type(obj["phase"]) is str and type(obj["cause"]) is str
             and (obj["phase"].startswith("inner-") or obj["phase"].startswith("stock-"))
-            and obj["phase"] in STAGES and obj["cause"] in CONTRACT_CAUSES):
+            and obj["phase"] in STAGES and obj["cause"] in CONTRACT_CAUSES
+            and (obj["cause"] not in PREFETCH_ERROR_CODES.values() or obj["phase"]=="inner-prefetch")):
         return SeedFailure(obj["phase"],obj["cause"])
     return None
 
@@ -209,6 +243,44 @@ def ready(process,token):
         return
     raise ValueError("seed-ready-timeout")
 
+def strict_seed_json(data):
+    return json.loads(data,object_pairs_hook=ev.unique_pairs,
+                      parse_constant=lambda _:require(False,"seed-http-json"))
+
+def seed_http_failure(status,data,kind):
+    code=HTTP_STATUS_CODES.get(status,"seed-http-other")
+    if status==503 and kind=="prefetch" and type(data) is bytes and 0<len(data)<=512:
+        try:
+            obj=strict_seed_json(data)
+            if (type(obj) is dict and obj.keys()=={"error","category"}
+                    and obj["error"]==PREFETCH_ERROR_TEXT and type(obj["category"]) is str):
+                code=PREFETCH_ERROR_CODES.get(obj["category"],code)
+        except (ValueError,TypeError,UnicodeError,RecursionError):pass
+    return SeedFailure(CURRENT_STAGE,code)
+
+def seed_post(token,kind):
+    # Exactly one request, empty body, no query, fixed authenticated fixture
+    # paths. No retry or fallback even for transport or malformed response.
+    if kind=="prefetch":path,timeout="/guest/v1/kvm/app-prefetch",365
+    elif kind=="halt":path,timeout="/guest/v1/kvm/app-prefetch-halt",8
+    else:raise ValueError("invalid fixed seed operation")
+    try:
+        status,data=direct.http_raw(9444,path,"POST",token=token,timeout=timeout)
+    except TimeoutError:
+        raise SeedFailure(CURRENT_STAGE,"seed-http-timeout") from None
+    except http.client.HTTPException:
+        raise SeedFailure(CURRENT_STAGE,"seed-http-protocol") from None
+    except OSError:
+        raise SeedFailure(CURRENT_STAGE,"seed-http-transport") from None
+    except ValueError as error:
+        cause="seed-http-response-bound" if error.args==("response-bound",) else "seed-http-protocol"
+        raise SeedFailure(CURRENT_STAGE,cause) from None
+    if status!=200:
+        raise seed_http_failure(status,data,kind) from None
+    try:return strict_seed_json(data)
+    except (ValueError,TypeError,UnicodeError,RecursionError):
+        raise SeedFailure(CURRENT_STAGE,"seed-http-json") from None
+
 def serial_ro(serial,process):
     deadline=time.monotonic()+35
     while time.monotonic()<deadline:
@@ -267,10 +339,10 @@ def inner(ci,temp,work):
             ready(process,token)
             # Exact no-input one-shot seed fixture, not a general pull API.
             stage("inner-prefetch")
-            receipt=direct.api(token,"/kvm/app-prefetch","POST",timeout=365)
+            receipt=seed_post(token,"prefetch")
             require(ev.canonical_equal(receipt,direct.seed_receipt()),"seed-receipt-mismatch")
             stage("inner-halt")
-            halt=direct.api(token,"/kvm/app-prefetch-halt","POST",timeout=8)
+            halt=seed_post(token,"halt")
             require(ev.canonical_equal(halt,{"halt_ready":True}),"seed-halt-receipt")
             stage("inner-ro-shutdown")
             serial_ro(serial,process)

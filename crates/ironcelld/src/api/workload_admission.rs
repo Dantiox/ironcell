@@ -128,9 +128,11 @@ async fn inventory(client: &ApiClient, new_deploy: bool, profile: Option<ironcel
     if new_deploy && health["explicit_identity_policy"] != ironcell_core::EXPLICIT_IDENTITY_POLICY_VERSION {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "guest does not support explicit workload identity policy; update/recreate guest before new deployment".into()));
     }
-    if new_deploy && profile.is_some()
-        && health["nginx_readonly_profile"] != ironcell_core::NGINX_READONLY_PROFILE_VERSION {
-        return Err((StatusCode::SERVICE_UNAVAILABLE, "guest does not support nginx_readonly_v1; use an upgraded guest before deploying".into()));
+    if let Some(profile)=profile.filter(|_|new_deploy) {
+        let spec=profile.spec();
+        if health[spec.health_key]!=spec.health_version {
+            return Err((StatusCode::SERVICE_UNAVAILABLE,format!("guest does not support {}; use an upgraded guest before deploying",spec.name)));
+        }
     }
     let records = tokio::time::timeout(
         Duration::from_secs(10),
@@ -251,10 +253,10 @@ pub(super) async fn reserve(
         let mut store = state.store.write().await;
         let current_cell = store.cells.get(&cell.name).ok_or((StatusCode::CONFLICT, "selected cell no longer exists".into()))?;
         check_volume_owner(current_cell, name)?;
-        if request.runtime_profile.is_some() && (current_cell.kind != ironcell_core::CellKind::Isolated
+        if let Some(profile)=request.runtime_profile.filter(|_|current_cell.kind!=ironcell_core::CellKind::Isolated
             || current_cell.volume_owner.is_some() || !records.is_empty()
-            || store.containers.values().any(|item| item.cell_name == cell.name)) {
-            return Err((StatusCode::CONFLICT, "nginx_readonly_v1 requires an empty fresh isolated guest".into()));
+            || store.containers.values().any(|item|item.cell_name==cell.name)) {
+            return Err((StatusCode::CONFLICT,format!("{} requires an empty fresh isolated guest",profile.spec().name)));
         }
 
         let colocated=current_cell.kind!=ironcell_core::CellKind::Isolated;
@@ -310,8 +312,12 @@ pub(super) async fn reserve(
             // Fence pre-POST, including ambiguous results and cancellation.
             store.schema_version=store.schema_version.max(super::COLOCATION_STATE_SCHEMA_VERSION);
         }
-        if request.runtime_profile.is_some() {
-            store.schema_version = store.schema_version.max(super::RUNTIME_PROFILE_STATE_SCHEMA_VERSION);
+        if let Some(profile)=request.runtime_profile {
+            let floor=match profile{
+                ironcell_core::RuntimeProfile::NginxReadonlyV1=>super::RUNTIME_PROFILE_STATE_SCHEMA_VERSION,
+                ironcell_core::RuntimeProfile::WhoamiReadonlyV1=>super::WHOAMI_PROFILE_STATE_SCHEMA_VERSION,
+            };
+            store.schema_version=store.schema_version.max(floor);
         }
         store.pending_deployments.insert(
             name.into(),
@@ -504,6 +510,7 @@ mod tests {
         vendor_seccomp_policy: Arc<AtomicU8>,
         managed_image_volume_policy:Arc<AtomicU8>,
         nginx_readonly_profile: Arc<AtomicU8>,
+        whoami_readonly_profile:Arc<AtomicU8>,
         explicit_identity_version: Arc<AtomicU8>,
         observe_profile_fence: Arc<Mutex<Option<PathBuf>>>,
         observe_colocation_fence:Arc<Mutex<Option<PathBuf>>>,
@@ -540,6 +547,9 @@ mod tests {
         } else if profile != 0 {
             report["nginx_readonly_profile"] = serde_json::json!(profile);
         }
+        let whoami=mock.whoami_readonly_profile.load(Ordering::SeqCst);
+        if whoami==u8::MAX{report["whoami_readonly_profile"]=serde_json::json!("1");}
+        else if whoami!=0{report["whoami_readonly_profile"]=serde_json::json!(whoami);}
         Json(report)
     }
     async fn guest_list(State(mock): State<MockGuest>) -> Json<Vec<GuestContainerSummary>> {
@@ -568,11 +578,11 @@ mod tests {
                 assert_eq!(durable["cells"][cell]["volume_owner"], req.name);
             }
         }
-        if req.runtime_profile.is_some() {
+        if let Some(profile)=req.runtime_profile {
             if let Some(path) = mock.observe_profile_fence.lock().await.as_ref() {
                 let durable: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-                assert_eq!(durable["schema_version"], 3);
-                assert_eq!(durable["pending_deployments"][&req.name]["runtime_profile"], "nginx_readonly_v1");
+                assert_eq!(durable["schema_version"],if profile==ironcell_core::RuntimeProfile::WhoamiReadonlyV1{6}else{3});
+                assert_eq!(durable["pending_deployments"][&req.name]["runtime_profile"], profile.spec().name);
             }
         }
         let mode = mock.mode.load(Ordering::SeqCst);
@@ -890,6 +900,80 @@ mod tests {
         let result = request(app, "POST", "/v1/containers", body).await;
         assert_eq!(result.status(), StatusCode::CREATED);
         assert_eq!(mock.runs.load(Ordering::SeqCst), 1);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn whoami_profile_exact_health_fence_and_legacy_schema_coexistence(){
+        let dir=TestDir::new();
+        let (state,mock,task)=fixture(&dir).await;
+        {
+            let mut store=state.store.write().await;
+            store.cells.get_mut("test-cell").unwrap().kind=CellKind::Isolated;
+            store.schema_version=5;
+        }
+        let cell=state.store.read().await.cells["test-cell"].clone();
+        let client=ApiClient::new(&format!("http://127.0.0.1:{}",state.cfg.runtime.guest_agent_port),
+            Some("fixture-guest-token".into()),None,None).unwrap();
+        let req:DeployContainerRequest=serde_json::from_value(serde_json::json!({
+            "name":"whoami-test","image":ironcell_core::WHOAMI_READONLY_IMAGE,
+            "runtime_profile":"whoami_readonly_v1","identity_policy":"non_root_numeric","user":"65534:65534",
+            "command":["--port=8080"],"placement":"isolated","vcpus":1,"memory_mib":128
+        })).unwrap();
+        // NGINX-only health is not proof of Whoami support.
+        mock.nginx_readonly_profile.store(1,Ordering::SeqCst);
+        for bad in [0,2,u8::MAX]{
+            mock.whoami_readonly_profile.store(bad,Ordering::SeqCst);
+            assert_eq!(reserve(&state,&cell,&client,&req,&[]).await.unwrap_err().0,StatusCode::SERVICE_UNAVAILABLE);
+            assert!(state.store.read().await.pending_deployments.is_empty());
+            assert_eq!(state.store.read().await.schema_version,5);
+            assert_eq!(mock.runs.load(Ordering::SeqCst),0);
+            assert!(inventory(&client,false,None).await.is_ok());
+        }
+        mock.whoami_readonly_profile.store(1,Ordering::SeqCst);
+        *mock.observe_profile_fence.lock().await=Some(state.cfg.state_dir.join("state.json"));
+        reserve(&state,&cell,&client,&req,&[]).await.unwrap();
+        let guest:GuestRunRequest=serde_json::from_value(serde_json::json!({
+            "name":req.name,"image":req.image,"runtime_profile":"whoami_readonly_v1",
+            "identity_policy":"non_root_numeric","user":"65534:65534","command":["--port=8080"]
+        })).unwrap();
+        assert_eq!(create_guest_workload(&client,&guest).await.unwrap().status,"running");
+        let durable=AppState::load_state(&state.cfg).unwrap();
+        assert_eq!(durable.schema_version,6);
+        assert_eq!(durable.pending_deployments["whoami-test"].runtime_profile,Some(ironcell_core::RuntimeProfile::WhoamiReadonlyV1));
+        let path=dir.0.join("registered.json");
+        let mut registered:PersistedState=serde_json::from_value(serde_json::to_value(&durable).unwrap()).unwrap();
+        registered.pending_deployments.clear();
+        let mut decision=ironcell_core::decide_placement(&req,&[],&state.cfg.placement);
+        decision.cell_name=cell.name.clone();
+        registered.containers.insert(req.name.clone(),ironcell_core::ContainerInfo{
+            colocation_verified:false,runtime_profile:req.runtime_profile,name:req.name.clone(),image:req.image.clone(),
+            cell_name:cell.name.clone(),state:"running".into(),ports:vec![],volumes:vec![],stack:None,memory_mib:128,
+            vcpus:Some(1),placement:decision,created_at:Utc::now(),last_error:None
+        });
+        super::super::write_state(&path,&registered).unwrap();
+        assert_eq!(super::super::read_state(&path).unwrap().schema_version,6);
+        for version in 1..=5{
+            registered.schema_version=version;
+            assert!(super::super::write_state(&path,&registered).is_err());
+            super::super::write_private_file(&path,&serde_json::to_vec(&registered).unwrap()).unwrap();
+            assert!(super::super::read_state(&path).is_err());
+        }
+        registered.schema_version=6;
+        registered.containers.get_mut("whoami-test").unwrap().image=ironcell_core::NGINX_READONLY_IMAGE.into();
+        assert!(super::super::write_state(&path,&registered).is_err());
+        super::super::write_private_file(&path,&serde_json::to_vec(&registered).unwrap()).unwrap();
+        assert!(super::super::read_state(&path).is_err());
+        // Retiring the actual pending profile does not remove the fence.
+        mock.whoami_readonly_profile.store(0,Ordering::SeqCst);
+        cleanup_pending_checked(&state,"whoami-test").await.unwrap();
+        assert_eq!(AppState::load_state(&state.cfg).unwrap().schema_version,6);
+        let mut nginx=req.clone();nginx.name="nginx-next".into();
+        nginx.image=ironcell_core::NGINX_READONLY_IMAGE.into();
+        nginx.runtime_profile=Some(ironcell_core::RuntimeProfile::NginxReadonlyV1);
+        nginx.identity_policy=None;nginx.user=None;nginx.command.clear();
+        reserve(&state,&cell,&client,&nginx,&[]).await.unwrap();
+        assert_eq!(AppState::load_state(&state.cfg).unwrap().schema_version,6);
         task.abort();
     }
 

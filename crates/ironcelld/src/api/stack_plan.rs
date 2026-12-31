@@ -886,8 +886,8 @@ fn classify_checked(
         }
     }
     if let Some(record) = store.containers.get(&req.name) {
-        if req.runtime_profile.is_some() {
-            return Err(conflict("nginx_readonly_v1 requires a fresh workload; existing data is preserved"));
+        if let Some(profile)=req.runtime_profile {
+            return Err(conflict(format!("{} requires a fresh workload; existing data is preserved",profile.spec().name)));
         }
 
         let digest = super::recovery::spec_hash(req)
@@ -949,8 +949,8 @@ fn classify_checked(
     ironcell_core::validate::validate_selected_placement(req,&cfg.placement,decision.cell_kind).map_err(|e|conflict(e.to_string()))?;
     entry.proposed_cell = Some(decision.cell_name.clone());
     entry.creates_cell = Some(decision.create_new_cell);
-    if req.runtime_profile.is_some() && (!decision.create_new_cell || !fresh_cell_paths(cfg, &decision.cell_name)) {
-        return Err(conflict("nginx_readonly_v1 requires a fresh isolated cell; retained data recovery is manual"));
+    if let Some(profile)=req.runtime_profile.filter(|_|!decision.create_new_cell || !fresh_cell_paths(cfg,&decision.cell_name)) {
+        return Err(conflict(format!("{} requires a fresh isolated cell; retained data recovery is manual",profile.spec().name)));
     }
 
     let usage = if let Some(cell) = store.cells.get(&decision.cell_name) {

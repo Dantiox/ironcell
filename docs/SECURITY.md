@@ -256,3 +256,31 @@ blocked. Absence of the new JSON field preserves the exact historical
 serialized request digest so exact existing reapply/match still works; an
 omitted user policy on a new ordinary request is rejected. No existing
 containers, images, volume ownership or data are rewritten.
+
+### Held fixed Whoami read-only profile
+
+The separate typed `whoami_readonly_v1` profile describes only
+`ghcr.io/traefik/whoami@sha256:4f90b33ddca9c4d4f06527070d6e503b16d71016edea036842be2a84e60c91cb`
+and exact OCI config digest
+`sha256:6fee7566e4273ee6078f08e167e36434b35f72152232a5e6f1446288817dabe5`.
+It fixes numeric UID:GID 65534:65534 with explicit non-root policy and
+the single reviewed entrypoint argument `--port=8080`, one vCPU, 128 MiB,
+fresh isolated placement and optional single TCP 8080 publication.
+No arbitrary argument, image, env, capability, managed volume, writable
+tmpfs or device override is accepted. The typed profile is distinct from
+ordinary deployments and from the existing fixed NGINX profile.
+
+The node requires the authenticated exact Whoami guest capability version
+before durable workload reservation; the new profile sets sticky schema
+6 before guest POST. Schemas 1 through 5 remain valid for their earlier
+contracts; ordinary co-location, remap reservations, NGINX and named-volume
+state cannot lower schema 6. The profile's snapshot identity additionally
+binds its exact closed descriptor; older ordinary/NGINX snapshot identity
+remains unchanged. No treated-as-match or implicit retained-data reuse is
+allowed. Existing workload lifecycle does not recreate or silently
+change the profile.
+
+Do not infer compatibility or measured read-only mounts from this host
+descriptor alone. The fixed guest runtime flags, exact selected local
+image config, and real dedicated KVM observer must prove the policy on
+the actual running workload before catalog promotion.

@@ -503,9 +503,22 @@ async fn stopped_identity(
     // Preserve the exact old digest for unpinned legacy cells. Once a cell
     // has retained volume ownership, snapshots from before that pin (or
     // another owner) must never be restored into its data-bearing disk.
-    let config_bytes = match &cell.volume_owner {
-        Some(owner) => serde_json::to_vec(&(legacy_allocation, "named-volume-owner-v1", owner)),
-        None => serde_json::to_vec(&legacy_allocation),
+    // Keep existing NGINX and ordinary snapshot identities byte-for-byte.
+    // The new profile's snapshots explicitly bind its closed descriptor,
+    // so even equal cell/workload incarnations cannot cross profile domains.
+    let whoami=store.containers.values().find(|item|item.cell_name==name
+        && item.runtime_profile==Some(ironcell_core::RuntimeProfile::WhoamiReadonlyV1));
+    if whoami.is_some() {
+        super::validate_runtime_profiles(&store).map_err(|_|(StatusCode::CONFLICT,"runtime profile snapshot identity uncertain".into()))?;
+    }
+    let config_bytes = match (&cell.volume_owner,whoami) {
+        (Some(owner),None) => serde_json::to_vec(&(legacy_allocation, "named-volume-owner-v1", owner)),
+        (None,Some(item)) => {
+            let spec=ironcell_core::RuntimeProfile::WhoamiReadonlyV1.spec();
+            serde_json::to_vec(&(legacy_allocation,"runtime-profile-snapshot-v1",&item.name,spec.name,spec.image,spec.config_digest))
+        },
+        (None,None) => serde_json::to_vec(&legacy_allocation),
+        (Some(_),Some(_)) => return Err((StatusCode::CONFLICT,"runtime profile snapshot ownership uncertain".into())),
     }
     .map_err(|_| {
         (
@@ -1400,6 +1413,46 @@ mod tests {
         assert!(create_snapshot(&f.cfg, &f.cell, "blocked").is_err());
         assert!(fs::read_dir(outside).unwrap().next().is_none());
         assert_eq!(fs::read(f.disk()).unwrap(), initial);
+    }
+
+    #[tokio::test]
+    async fn whoami_snapshot_identity_binds_closed_profile_without_changing_nginx_legacy(){
+        use ironcell_core::{ContainerInfo,DeployContainerRequest,RuntimeProfile};
+        let f=Fixture::new();f.write_initial();
+        let state=app_state(&f);
+        let req:DeployContainerRequest=serde_json::from_value(serde_json::json!({
+            "name":"whoami-test","image":ironcell_core::WHOAMI_READONLY_IMAGE,
+            "runtime_profile":"whoami_readonly_v1","identity_policy":"non_root_numeric","user":"65534:65534",
+            "command":["--port=8080"],"placement":"isolated","vcpus":1,"memory_mib":128
+        })).unwrap();
+        {
+            let mut store=state.store.write().await;
+            store.schema_version=6;
+            let cell=store.cells.get_mut("alpha").unwrap();
+            cell.container_count=1;cell.reserved_memory_mib=128;
+            let mut decision=ironcell_core::decide_placement(&req,&[],&state.cfg.placement);
+            decision.cell_name="alpha".into();
+            store.containers.insert(req.name.clone(),ContainerInfo{
+                colocation_verified:false,runtime_profile:req.runtime_profile,name:req.name.clone(),image:req.image.clone(),
+                cell_name:"alpha".into(),state:"stopped".into(),ports:vec![],volumes:vec![],stack:None,
+                memory_mib:128,vcpus:Some(1),placement:decision,created_at:Utc::now(),last_error:None
+            });
+        }
+        let whoami=stopped_identity(&state,"alpha").await.unwrap();
+        create_snapshot(&f.cfg,&whoami,"whoami").unwrap();
+        {
+            let mut store=state.store.write().await;
+            let item=store.containers.get_mut("whoami-test").unwrap();
+            item.runtime_profile=Some(RuntimeProfile::NginxReadonlyV1);item.image=ironcell_core::NGINX_READONLY_IMAGE.into();
+        }
+        let nginx=stopped_identity(&state,"alpha").await.unwrap();
+        assert_ne!(nginx.config_sha256,whoami.config_sha256);
+        let mut uncertain=false;
+        assert!(restore_snapshot(&f.cfg,&nginx,"whoami",&mut uncertain).is_err());
+        assert!(!uncertain);
+        state.store.write().await.containers.get_mut("whoami-test").unwrap().runtime_profile=None;
+        let ordinary=stopped_identity(&state,"alpha").await.unwrap();
+        assert_eq!(ordinary.config_sha256,nginx.config_sha256);
     }
 
     #[tokio::test]

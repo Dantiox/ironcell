@@ -64,11 +64,12 @@ const VOLUME_STATE_SCHEMA_VERSION: u32 = 2;
 const RUNTIME_PROFILE_STATE_SCHEMA_VERSION: u32 = 3;
 const REMAP_STATE_SCHEMA_VERSION: u32 = 4;
 const COLOCATION_STATE_SCHEMA_VERSION:u32=5;
+const WHOAMI_PROFILE_STATE_SCHEMA_VERSION:u32=6;
 /// Exact supported schemas with the durable named-volume downgrade fence.
 /// Do not infer support from a numerically higher unknown version.
 fn schema_allows_named_volumes(version: u32) -> bool {
     matches!(version, VOLUME_STATE_SCHEMA_VERSION | RUNTIME_PROFILE_STATE_SCHEMA_VERSION
-        | REMAP_STATE_SCHEMA_VERSION | COLOCATION_STATE_SCHEMA_VERSION)
+        | REMAP_STATE_SCHEMA_VERSION | COLOCATION_STATE_SCHEMA_VERSION | WHOAMI_PROFILE_STATE_SCHEMA_VERSION)
 }
 
 
@@ -121,10 +122,6 @@ impl Default for PersistedState {
 }
 
 impl PersistedState {
-    fn has_runtime_profile_state(&self) -> bool {
-        self.containers.values().any(|item| item.runtime_profile.is_some())
-            || self.pending_deployments.values().any(|pending| pending.runtime_profile.is_some())
-    }
 
     fn has_named_volume_state(&self) -> bool {
         self.cells.values().any(|cell| cell.volume_owner.is_some())
@@ -287,21 +284,11 @@ fn read_state(path: &std::path::Path) -> anyhow::Result<PersistedState> {
         "persisted IronCell state changed while reading; operator recovery required");
     let state: PersistedState = serde_json::from_slice(&bytes)
         .context("invalid persisted IronCell state; refusing to initialize empty state")?;
-    anyhow::ensure!(matches!(state.schema_version, STATE_SCHEMA_VERSION | VOLUME_STATE_SCHEMA_VERSION | RUNTIME_PROFILE_STATE_SCHEMA_VERSION | REMAP_STATE_SCHEMA_VERSION | COLOCATION_STATE_SCHEMA_VERSION),
+    anyhow::ensure!(matches!(state.schema_version, STATE_SCHEMA_VERSION | VOLUME_STATE_SCHEMA_VERSION | RUNTIME_PROFILE_STATE_SCHEMA_VERSION | REMAP_STATE_SCHEMA_VERSION | COLOCATION_STATE_SCHEMA_VERSION | WHOAMI_PROFILE_STATE_SCHEMA_VERSION),
         "unsupported persisted state schema {}", state.schema_version);
-    anyhow::ensure!(!state.has_runtime_profile_state() || matches!(state.schema_version,RUNTIME_PROFILE_STATE_SCHEMA_VERSION|REMAP_STATE_SCHEMA_VERSION|COLOCATION_STATE_SCHEMA_VERSION),
-        "runtime profile state requires the durable v3 downgrade fence");
+    validate_runtime_profiles(&state)?;
     validate_remap_reservations(&state)?;
     validate_colocation_markers(&state)?;
-    for item in state.containers.values().filter(|item| item.runtime_profile.is_some()) {
-        anyhow::ensure!(item.image == ironcell_core::NGINX_READONLY_IMAGE && item.volumes.is_empty()
-            && item.memory_mib == 128 && item.vcpus == Some(1) && item.stack.is_none()
-            && item.ports.len() <= 1 && item.ports.iter().all(|p| p.protocol == "tcp" && p.container_port == 8080)
-            && state.cells.get(&item.cell_name).is_some_and(|cell| cell.kind == ironcell_core::CellKind::Isolated
-                && cell.volume_owner.is_none())
-            && state.containers.values().filter(|record| record.cell_name == item.cell_name).count() == 1,
-            "invalid retained runtime profile; operator reconciliation required");
-    }
     for cell in state.cells.values() {
         if let Some(owner) = &cell.volume_owner {
             anyhow::ensure!(
@@ -332,13 +319,6 @@ fn read_state(path: &std::path::Path) -> anyhow::Result<PersistedState> {
             "invalid pending deployment reservation; operator reconciliation required"
         );
         let cell = &state.cells[&pending.cell_name];
-        anyhow::ensure!(pending.runtime_profile.is_none() ||
-            (!pending.named_volumes && cell.kind == ironcell_core::CellKind::Isolated
-                && cell.volume_owner.is_none()
-                && pending.port_intents.len() <= 1
-                && pending.port_intents.iter().all(|p| p.protocol == "tcp" && p.container_port == 8080)
-                && !state.containers.values().any(|record| record.cell_name == pending.cell_name)),
-            "invalid pending runtime profile; operator reconciliation required");
 
         anyhow::ensure!(
             !pending.named_volumes || (cell.volume_owner.as_ref() == Some(name)
@@ -362,6 +342,45 @@ fn read_state(path: &std::path::Path) -> anyhow::Result<PersistedState> {
     Ok(state)
 }
 
+fn profile_schema_allowed(version:u32,profile:ironcell_core::RuntimeProfile)->bool {
+    match profile {
+        ironcell_core::RuntimeProfile::NginxReadonlyV1=>matches!(version,RUNTIME_PROFILE_STATE_SCHEMA_VERSION|REMAP_STATE_SCHEMA_VERSION|COLOCATION_STATE_SCHEMA_VERSION|WHOAMI_PROFILE_STATE_SCHEMA_VERSION),
+        ironcell_core::RuntimeProfile::WhoamiReadonlyV1=>version==WHOAMI_PROFILE_STATE_SCHEMA_VERSION,
+    }
+}
+fn validate_runtime_profiles(state:&PersistedState)->anyhow::Result<()> {
+    for item in state.containers.values(){
+        let Some(profile)=item.runtime_profile else{continue};
+        let spec=profile.spec();
+        anyhow::ensure!(profile_schema_allowed(state.schema_version,profile)
+            && item.image==spec.image && item.volumes.is_empty() && !item.colocation_verified
+            && item.memory_mib==spec.memory_mib && item.vcpus==Some(spec.vcpus) && item.stack.is_none()
+            && (profile!=ironcell_core::RuntimeProfile::WhoamiReadonlyV1
+                || (item.placement.cell_name==item.cell_name
+                    && item.placement.cell_kind==ironcell_core::CellKind::Isolated
+                    && item.placement.create_new_cell))
+            && item.ports.len()<=1 && item.ports.iter().all(|p|p.protocol=="tcp" && p.container_port==spec.container_port
+                && (profile!=ironcell_core::RuntimeProfile::WhoamiReadonlyV1||p.host_port!=0))
+            && state.cells.get(&item.cell_name).is_some_and(|cell|cell.kind==ironcell_core::CellKind::Isolated
+                && cell.guest_variant.is_standard() && cell.volume_owner.is_none())
+            && state.containers.values().filter(|record|record.cell_name==item.cell_name).count()==1
+            && !state.pending_deployments.values().any(|pending|pending.cell_name==item.cell_name),
+            "invalid retained runtime profile or downgrade fence; operator reconciliation required");
+    }
+    for pending in state.pending_deployments.values(){
+        let Some(profile)=pending.runtime_profile else{continue};
+        let spec=profile.spec();
+        anyhow::ensure!(profile_schema_allowed(state.schema_version,profile)
+            && !pending.named_volumes && state.cells.get(&pending.cell_name).is_some_and(|cell|
+                cell.kind==ironcell_core::CellKind::Isolated && cell.guest_variant.is_standard() && cell.volume_owner.is_none())
+            && pending.port_intents.len()<=1 && pending.port_intents.iter().all(|p|p.protocol=="tcp"&&p.container_port==spec.container_port)
+            && !state.containers.values().any(|record|record.cell_name==pending.cell_name)
+            && state.pending_deployments.values().filter(|other|other.cell_name==pending.cell_name).count()==1,
+            "invalid pending runtime profile or downgrade fence; operator reconciliation required");
+    }
+    Ok(())
+}
+
 /// Phase A persists only complete inert reservations. No public admission
 /// creates one, and an active or incomplete remap record is refused rather
 /// than silently becoming a standard guest. Phase B must add observed
@@ -372,7 +391,7 @@ fn validate_remap_reservations(state:&PersistedState)->anyhow::Result<()> {
             anyhow::ensure!(cell.guest_bundle_pin.is_none() && cell.remap_owner.is_none(),"standard cell carries unexpected remap metadata");
             continue;
         }
-        anyhow::ensure!(matches!(state.schema_version,REMAP_STATE_SCHEMA_VERSION|COLOCATION_STATE_SCHEMA_VERSION)
+        anyhow::ensure!(matches!(state.schema_version,REMAP_STATE_SCHEMA_VERSION|COLOCATION_STATE_SCHEMA_VERSION|WHOAMI_PROFILE_STATE_SCHEMA_VERSION)
             && cell.kind==ironcell_core::CellKind::Isolated
             && cell.remap_owner.as_ref().is_some_and(|owner| validate_container_name(owner).is_ok())
             && cell.guest_bundle_pin.as_ref().is_some_and(ironcell_core::GuestBundlePin::valid)
@@ -392,7 +411,7 @@ fn validate_remap_reservations(state:&PersistedState)->anyhow::Result<()> {
 
 fn validate_colocation_markers(state:&PersistedState)->anyhow::Result<()>{
     for item in state.containers.values().filter(|item|item.colocation_verified){
-        anyhow::ensure!(state.schema_version==COLOCATION_STATE_SCHEMA_VERSION
+        anyhow::ensure!(matches!(state.schema_version,COLOCATION_STATE_SCHEMA_VERSION|WHOAMI_PROFILE_STATE_SCHEMA_VERSION)
             && item.runtime_profile.is_none() && item.volumes.is_empty()
             && state.cells.get(&item.cell_name).is_some_and(|cell|cell.guest_variant.is_standard()
                 && matches!(cell.kind,ironcell_core::CellKind::Shared|ironcell_core::CellKind::Stack)),
@@ -423,8 +442,7 @@ fn write_state_with_limit(path: &std::path::Path, state: &PersistedState, limit:
     validate_colocation_markers(state)?;
     anyhow::ensure!(!state.has_named_volume_state() || schema_allows_named_volumes(state.schema_version),
         "named volume state requires the durable v2 downgrade fence");
-    anyhow::ensure!(!state.has_runtime_profile_state() || matches!(state.schema_version,RUNTIME_PROFILE_STATE_SCHEMA_VERSION|REMAP_STATE_SCHEMA_VERSION|COLOCATION_STATE_SCHEMA_VERSION),
-        "runtime profile state requires the durable v3 downgrade fence");
+    validate_runtime_profiles(state)?;
     let mut buffer = BoundedStateBuffer { bytes: Vec::new(), limit };
     serde_json::to_writer_pretty(&mut buffer, state)?;
     write_private_file(path, &buffer.bytes)
@@ -1184,8 +1202,8 @@ async fn deploy_checked(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let existing = state.store.read().await.containers.get(&body.name).cloned();
     if let Some(info) = existing {
-        if body.runtime_profile.is_some() {
-            return Err((StatusCode::CONFLICT, "nginx_readonly_v1 requires a fresh workload; use lifecycle management for existing containers".into()));
+        if let Some(profile)=body.runtime_profile {
+            return Err((StatusCode::CONFLICT, format!("{} requires a fresh workload; use lifecycle management for existing containers",profile.spec().name)));
         }
         let result = recovery::reapply(state, info, &digest).await?;
         state.audit.record(&AuditEvent::new(
@@ -1214,8 +1232,8 @@ async fn deploy_checked(
     validate_cell_name(&decision.cell_name).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     ironcell_core::validate::validate_selected_placement(&body,&state.cfg.placement,decision.cell_kind)
         .map_err(|e|(StatusCode::BAD_REQUEST,e.to_string()))?;
-    if body.runtime_profile.is_some() && (!decision.create_new_cell || !stack_plan::fresh_cell_paths(&state.cfg, &decision.cell_name)) {
-        return Err((StatusCode::CONFLICT, "nginx_readonly_v1 requires a fresh isolated cell; retained data recovery is manual".into()));
+    if let Some(profile)=body.runtime_profile.filter(|_|!decision.create_new_cell || !stack_plan::fresh_cell_paths(&state.cfg,&decision.cell_name)) {
+        return Err((StatusCode::CONFLICT, format!("{} requires a fresh isolated cell; retained data recovery is manual",profile.spec().name)));
     }
 
     {
@@ -2654,6 +2672,54 @@ mod persistence_tests {
     }
 
     #[tokio::test]
+    async fn whoami_readonly_plan_exact_pin_and_fresh_only_before_any_effect(){
+        let _fixture_epoch=CHECKED_PLAN_FIXTURE.lock().await;
+        let dir=TestDir::new();
+        let mut state=fixture_state(&dir);
+        Arc::make_mut(&mut state.cfg).runtime.run_dir=dir.0.join("run");
+        let body=serde_json::json!({"name":"whoami-demo","image":ironcell_core::WHOAMI_READONLY_IMAGE,
+            "runtime_profile":"whoami_readonly_v1","identity_policy":"non_root_numeric","user":"65534:65534",
+            "command":["--port=8080"],"placement":"isolated","vcpus":1,"memory_mib":128,
+            "ports":[{"host_port":23007,"container_port":8080,"protocol":"tcp"}]});
+        let input=serde_json::json!({"containers":[body.clone()]});
+        let app=build_router(state.clone(),false);
+        let before=serde_json::to_vec(&*state.store.read().await).unwrap();
+        async fn plan(app:Router,input:&serde_json::Value)->serde_json::Value{
+            let response=call(app,"POST","/v1/containers/plan",Some("fixture"),&input.to_string()).await;
+            assert_eq!(response.status(),StatusCode::OK);
+            serde_json::from_slice(&axum::body::to_bytes(response.into_body(),8192).await.unwrap()).unwrap()
+        }
+        let ready=plan(app.clone(),&input).await;
+        assert_eq!(ready["entries"][0]["action"],"create");
+        assert_eq!(ready["entries"][0]["proposed_cell"],"iso-whoami-demo");
+        assert_eq!(ready["entries"][0]["creates_cell"],true);
+        for (field,value) in [("image",serde_json::json!(ironcell_core::NGINX_READONLY_IMAGE)),
+            ("command",serde_json::json!([])),("runtime_profile",serde_json::json!("nginx_readonly_v1")),
+            ("user",serde_json::json!("0:0")),("identity_policy",serde_json::json!(null))]{
+            let mut altered=input.clone();altered["containers"][0][field]=value.clone();
+            let response=call(app.clone(),"POST","/v1/containers/plan",Some("fixture"),&altered.to_string()).await;
+            if response.status()==StatusCode::OK {
+                let denied:serde_json::Value=serde_json::from_slice(&axum::body::to_bytes(response.into_body(),8192).await.unwrap()).unwrap();
+                assert_eq!(denied["entries"][0]["action"],"conflict");
+            }else{assert_eq!(response.status(),StatusCode::BAD_REQUEST);}
+            altered["plan_digest"]=ready["plan_digest"].clone();
+            assert!(matches!(call(app.clone(),"POST","/v1/containers/apply",Some("fixture"),&altered.to_string()).await.status(),StatusCode::CONFLICT|StatusCode::BAD_REQUEST));
+            let mut direct=body.clone();direct[field]=value;
+            assert_eq!(call(app.clone(),"POST","/v1/containers",Some("fixture"),&direct.to_string()).await.status(),StatusCode::BAD_REQUEST);
+        }
+        let retained=state.cfg.state_dir.join("vms/iso-whoami-demo");
+        std::fs::create_dir_all(&retained).unwrap();
+        std::fs::write(retained.join("rootfs.ext4"),b"retained").unwrap();
+        let denied=plan(app.clone(),&input).await;
+        assert_eq!(denied["entries"][0]["action"],"conflict");
+        let apply=serde_json::json!({"containers":[body],"plan_digest":ready["plan_digest"]});
+        assert_eq!(call(app,"POST","/v1/containers/apply",Some("fixture"),&apply.to_string()).await.status(),StatusCode::CONFLICT);
+        assert_eq!(std::fs::read(retained.join("rootfs.ext4")).unwrap(),b"retained");
+        assert_eq!(serde_json::to_vec(&*state.store.read().await).unwrap(),before);
+        assert!(!state.cfg.runtime.run_dir.exists());
+    }
+
+    #[tokio::test]
     async fn nginx_readonly_profile_plan_refuses_retained_storage_before_any_effect() {
         let _fixture_epoch = CHECKED_PLAN_FIXTURE.lock().await;
         let dir = TestDir::new();
@@ -3069,13 +3135,13 @@ mod persistence_tests {
         assert_eq!(observed, serde_json::json!({"name":"owner","declared_claims":["claim"],"status":"unknown","reason":"workload_not_running"}));
         assert_eq!(before, serde_json::to_vec(&*state.store.read().await).unwrap());
         for version in [VOLUME_STATE_SCHEMA_VERSION, RUNTIME_PROFILE_STATE_SCHEMA_VERSION,
-            REMAP_STATE_SCHEMA_VERSION, COLOCATION_STATE_SCHEMA_VERSION] {
+            REMAP_STATE_SCHEMA_VERSION, COLOCATION_STATE_SCHEMA_VERSION, WHOAMI_PROFILE_STATE_SCHEMA_VERSION] {
             state.store.write().await.schema_version = version;
             let before = serde_json::to_vec(&*state.store.read().await).unwrap();
             assert_eq!(read(app.clone()).await, observed);
             assert_eq!(before, serde_json::to_vec(&*state.store.read().await).unwrap());
         }
-        for version in [0, STATE_SCHEMA_VERSION, COLOCATION_STATE_SCHEMA_VERSION + 1, u32::MAX] {
+        for version in [0, STATE_SCHEMA_VERSION, WHOAMI_PROFILE_STATE_SCHEMA_VERSION + 1, u32::MAX] {
             state.store.write().await.schema_version = version;
             assert_eq!(read(app.clone()).await["reason"], "invalid_registry");
         }

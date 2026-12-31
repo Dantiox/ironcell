@@ -174,7 +174,11 @@
         if (keys.has(name)) throw observationResponseError();
         keys.add(name);
         take(":"); space();
-        if (raw[offset] === "{") object(depth + 1);
+        // Keep version's raw numeric token identical to the Rust u64
+        // receipt. JSON.parse would round some fractions to Number(1).
+        if (depth === 1 && name === "version") {
+          if (readToken(primitiveToken) !== "1") throw observationResponseError();
+        } else if (raw[offset] === "{") object(depth + 1);
         else if (raw[offset] === '"') readToken(stringToken);
         else readToken(primitiveToken);
         space();
@@ -270,10 +274,22 @@
               throw new ApiError(0, "Размер ответа API управления превысил допустимый предел.");
             }
             try { raw += decoder.decode(value, { stream: true }); }
-            catch (error) { if (initObservation) throw observationResponseError(); throw error; }
+            catch (error) {
+              if (initObservation) {
+                void reader.cancel().catch(() => {});
+                throw observationResponseError();
+              }
+              throw error;
+            }
           }
           try { raw += decoder.decode(); }
-          catch (error) { if (initObservation) throw observationResponseError(); throw error; }
+          catch (error) {
+            if (initObservation) {
+              void reader.cancel().catch(() => {});
+              throw observationResponseError();
+            }
+            throw error;
+          }
         } finally { reader.releaseLock(); }
       } else {
         raw = initObservation ? "" : await response.text();

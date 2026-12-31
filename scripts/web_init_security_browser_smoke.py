@@ -11,7 +11,7 @@ import json
 def exercise_init_security(cdp, navigate, click, mark, writes_since):
     cdp.evaluate("""(() => {
         const original=window.fetch;
-        const fixture={original,mode:"matches",reads:[],release:null,delayedSignal:null,oversizeCancelled:false};
+        const fixture={original,mode:"matches",reads:[],release:null,delayedSignal:null,oversizeCancelled:false,invalidUtf8Cancelled:false};
         window.__initSecurityFixture=fixture;
         const records=["web-init-first","web-init-stopped"].map((name,i)=>({
             name,image:"alpine",cell_name:"mock-cell",state:i?"stopped":"running",
@@ -62,7 +62,15 @@ def exercise_init_security(cdp, navigate, click, mark, writes_since):
                 cancel(){fixture.oversizeCancelled=true;}
             }));
             if(mode==="bom") return rawPayload(String.fromCharCode(0xfeff)+raw);
-            if(mode==="invalid-utf8") return rawPayload(new Uint8Array([0xff,0xfe]));
+            if(mode==="invalid-utf8") return rawPayload(new ReadableStream({
+                start(controller){controller.enqueue(new Uint8Array([0xff,0xfe]));},
+                cancel(){fixture.invalidUtf8Cancelled=true;}
+            }));
+            if(mode==="version-decimal") return rawPayload(raw.replace('"version":1','"version":1.0'));
+            if(mode==="version-exponent") return rawPayload(raw.replace('"version":1','"version":1e0'));
+            if(mode==="version-rounded") return rawPayload(raw.replace('"version":1','"version":1.0000000000000001'));
+            if(mode==="version-escaped-rounded") return rawPayload(raw.replace('"version":1','"versi'+slash+'u006fn":1.0000000000000001'));
+            if(mode==="version-escaped-valid") return rawPayload(raw.replace('"version":1','"versi'+slash+'u006fn":1'));
             return payload(result);
         };
         return true;
@@ -100,6 +108,11 @@ def exercise_init_security(cdp, navigate, click, mark, writes_since):
             ("oversize", "invalid-response", "Не удалось подтвердить"),
             ("bom", "invalid-response", "Не удалось подтвердить"),
             ("invalid-utf8", "invalid-response", "Не удалось подтвердить"),
+            ("version-decimal", "invalid-response", "Не удалось подтвердить"),
+            ("version-exponent", "invalid-response", "Не удалось подтвердить"),
+            ("version-rounded", "invalid-response", "Не удалось подтвердить"),
+            ("version-escaped-rounded", "invalid-response", "Не удалось подтвердить"),
+            ("version-escaped-valid", "observed", "не оценка безопасности"),
         )
         for mode, expected, message in cases:
             cdp.evaluate("window.__initSecurityFixture.mode="+json.dumps(mode))
@@ -109,7 +122,7 @@ def exercise_init_security(cdp, navigate, click, mark, writes_since):
             if expected=="observed":
                 assert cdp.evaluate("document.querySelectorAll('#init-security-facts [data-security-fact]').length===8")
                 assert cdp.evaluate("document.querySelector('#init-security-panel').innerText.includes('не к эффективному пределу предков')")
-                identity = {"matches":"Совпадает", "escaped-valid":"Совпадает", "root":"Отличается", "not-numeric":"Не сравнивалось"}[mode]
+                identity = {"matches":"Совпадает", "escaped-valid":"Совпадает", "version-escaped-valid":"Совпадает", "root":"Отличается", "not-numeric":"Не сравнивалось"}[mode]
                 assert cdp.evaluate("document.querySelector('[data-security-fact=configured_numeric_identity]').innerText.includes("+json.dumps(identity)+")")
                 if mode=="root":
                     assert cdp.evaluate("document.querySelector('[data-security-fact=guest_uid_nonzero]').innerText.includes('UID равен 0') && "
@@ -120,6 +133,8 @@ def exercise_init_security(cdp, navigate, click, mark, writes_since):
             assert cdp.evaluate("!document.querySelector('#init-security-panel').innerText.includes('PRIVATE_RAW_ERROR')")
             if mode=="oversize":
                 assert cdp.evaluate("window.__initSecurityFixture.oversizeCancelled")
+            if mode=="invalid-utf8":
+                assert cdp.evaluate("window.__initSecurityFixture.invalidUtf8Cancelled")
         click(stopped)
         cdp.wait("!!"+status("unknown"),"stopped selected init unknown")
         assert cdp.evaluate(status("unknown")+".innerText.includes('не работает')")

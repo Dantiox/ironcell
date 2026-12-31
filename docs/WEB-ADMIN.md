@@ -550,8 +550,8 @@ may still complete at the node, but its result is not displayed after
 selection change, close, refresh, navigation or session change.
 No polling resumes; request another sample explicitly if needed.
 Only exact HTTP 200, at most 4096 response bytes in strict UTF-8 without
-BOM, and duplicate-free JSON object keys (including escaped equivalence)
-are eligible for typed validation. Unknown, unsupported, malformed or
+BOM, duplicate-free JSON object keys (including escaped equivalence),
+and the exact literal integer version 1 are eligible for typed validation. Unknown, unsupported, malformed or
 stale responses show no individual facts. See
 [the precise endpoint contract](INIT-SECURITY-OBSERVATION.md).
 

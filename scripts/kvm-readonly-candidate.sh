@@ -120,10 +120,12 @@ http_probe() {
   ip netns exec client curl -q --noproxy '*' --retry 5 --retry-connrefused --max-time 10 \
     --max-filesize 65536 -fsS http://192.0.2.1:23005/ | grep -iq 'Welcome to nginx'
 }
-stage='actual HTTP and kernel mount observation'
+stage='initial HTTP response'
 http_probe
+stage='authenticated kernel mount observation'
 guest_observe
 if [[ -n "${IRONCELL_KVM_KERNEL_TRIAL:-}" ]]; then
+  stage='live kernel boot identity evidence'
   python3 -B scripts/kvm-kernel-live-evidence.py record --mode "$IRONCELL_KVM_KERNEL_TRIAL" --stage readonly
 fi
 stage='real cell restart and repeated observation'

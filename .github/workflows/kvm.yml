@@ -300,7 +300,7 @@ jobs:
             sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
               GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" IRONCELL_KVM_READONLY_ACCEPTANCE=nginx-readonly \
               timeout 900 bash scripts/kvm-readonly-candidate.sh
-          ) 2>/dev/null | grep -Ex 'Readonly profile dedicated KVM acceptance completed \(no write probe\)|Readonly profile KVM acceptance failed at (preflight|checked fresh typed deployment|actual HTTP and kernel mount observation|real cell restart and repeated observation|readonly cleanup and sticky schema|schema three legacy named volume coexistence)'; then
+          ) 2>/dev/null | grep -Ex 'Readonly profile dedicated KVM acceptance completed \(no write probe\)|Readonly profile KVM acceptance failed at (preflight|checked fresh typed deployment|initial HTTP response|authenticated kernel mount observation|live kernel boot identity evidence|real cell restart and repeated observation|readonly cleanup and sticky schema|schema five named volume coexistence)'; then
             echo "Dedicated readonly profile fixture failed (raw diagnostics withheld)" >&2
             exit 1
           fi
@@ -786,7 +786,7 @@ jobs:
               GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" RUNNER_TEMP="$RUNNER_TEMP" \
               IRONCELL_KVM_KERNEL_TRIAL="$KERNEL_TRIAL" IRONCELL_KVM_READONLY_ACCEPTANCE=nginx-readonly \
               timeout 900 bash scripts/kvm-readonly-candidate.sh 2>/dev/null |
-              grep -Ex 'Readonly profile dedicated KVM acceptance completed \(no write probe\)|Readonly profile KVM acceptance failed at (preflight|checked fresh typed deployment|actual HTTP and kernel mount observation|real cell restart and repeated observation|readonly cleanup and sticky schema|schema five named volume coexistence)'; then
+              grep -Ex 'Readonly profile dedicated KVM acceptance completed \(no write probe\)|Readonly profile KVM acceptance failed at (preflight|checked fresh typed deployment|initial HTTP response|authenticated kernel mount observation|live kernel boot identity evidence|real cell restart and repeated observation|readonly cleanup and sticky schema|schema five named volume coexistence)'; then
               echo "Dedicated kernel readonly trial failed (raw diagnostics withheld)" >&2; exit 1
             fi
           else

@@ -4,6 +4,7 @@
 import hashlib
 import importlib.util
 import json
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -112,6 +113,35 @@ class MatrixEvidence(unittest.TestCase):
         script=(ROOT/"scripts/kvm-test.sh").read_text()
         self.assertIn("zcat /proc/config.gz | head -c 2097153 | sha256sum",script)
         self.assertIn("timeout 5 head -c 16 /proc/sys/kernel/ostype",script)
+
+    def test_readonly_diagnostics_distinguish_all_initial_gates(self):
+        script=(ROOT/"scripts/kvm-readonly-candidate.sh").read_text()
+        start=script.index("stage='initial HTTP response'")
+        end=script.index("stage='real cell restart and repeated observation'",start)
+        fixture=script[start:end]
+        cleanup=script[script.index("cleanup() {"):script.index("ctl() {")]
+        workflow=(ROOT/".github/workflows/kvm.yml").read_text()
+        patterns=[line.split("grep -Ex '",1)[1].split("'; then",1)[0]
+                  for line in workflow.splitlines()
+                  if "Readonly profile KVM acceptance failed at (" in line]
+        self.assertEqual(len(patterns),2)
+        cases={"http":"initial HTTP response","observer":"authenticated kernel mount observation",
+               "evidence":"live kernel boot identity evidence"}
+        for fail,stage in cases.items():
+            body=("set -euo pipefail\ndaemon=''\n" + cleanup +
+                  'http_probe() { [[ "$FAIL" != http ]]; }\n' +
+                  'guest_observe() { [[ "$FAIL" != observer ]]; }\n' +
+                  'python3() { [[ "$FAIL" != evidence ]]; }\n' +
+                  "IRONCELL_KVM_KERNEL_TRIAL=stock\nFAIL="+fail+"\n"+fixture)
+            proc=subprocess.run(["bash","-c",body],capture_output=True,text=True,check=False)
+            self.assertNotEqual(proc.returncode,0)
+            expected="Readonly profile KVM acceptance failed at "+stage+"\n"
+            self.assertEqual(proc.stdout,expected)
+            for pattern in patterns:
+                matched=subprocess.run(["grep","-Ex",pattern],
+                                       input=expected+"not a fixed diagnostic\n",capture_output=True,text=True)
+                self.assertEqual(matched.returncode,0)
+                self.assertEqual(matched.stdout,expected)
 
     def test_exact_four_lanes_two_samples_no_performance_claim(self):
         result=self.verify()

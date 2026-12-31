@@ -11,7 +11,7 @@ import sys
 
 STOCK_RELEASE = "ch-release-v7.2.8-20261223"
 STOCK_SHA = "e9ddc7a90e57e9b193b8b00c9ab2d4df979f161277db9a912104f2e4c6330cdf"
-CANDIDATE_RELEASE = "7.3.11-ironcell-hardened-v1"
+CANDIDATE_RELEASE = "7.3.11-ironcell-hardened-min-v1"
 RUST = "crates/ironcelld/src/guest_assets.rs"
 PYTHON = "scripts/verify-guest-assets.py"
 LIMIT = 128 * 1024 * 1024

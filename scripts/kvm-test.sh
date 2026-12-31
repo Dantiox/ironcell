@@ -648,7 +648,7 @@ if [[ -n "${IRONCELL_KVM_KERNEL_TRIAL:-}" ]]; then
   case "$IRONCELL_KVM_KERNEL_TRIAL" in
     stock) cap_script+='case "$(uname -r)" in 7.2.8|7.2.8[-+._]*) ;; *) exit 1 ;; esac; ' ;;
     hardened)
-      cap_script+='test "$(uname -r)" = 7.3.11-ironcell-hardened-v1; '
+      cap_script+='test "$(uname -r)" = 7.3.11-ironcell-hardened-min-v1; '
       # The builder verified the embedded config. Independently compare
       # the running kernel's bounded decompression and exact config hash.
       cap_script+=$'actual_config=$(timeout 8 sh -c \'zcat /proc/config.gz | head -c 2097153 | sha256sum\'); actual_config=${actual_config%% *}; '

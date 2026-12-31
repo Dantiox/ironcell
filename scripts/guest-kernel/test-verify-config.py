@@ -2,12 +2,15 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Offline synthetic fixtures exercise actual verifier entrypoint and parser."""
 import importlib.util
+import hashlib
+import json
 import os
 import pathlib
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = pathlib.Path(__file__).parent
 EXE = HERE / "verify-config.py"
@@ -45,6 +48,7 @@ class Contract(unittest.TestCase):
         for symbol in (
             "CONFIG_X86_64", "CONFIG_PCI", "CONFIG_VIRTIO_BLK", "CONFIG_VIRTIO_NET",
             "CONFIG_VIRTIO_CONSOLE", "CONFIG_HW_RANDOM_VIRTIO", "CONFIG_SERIAL_8250_CONSOLE",
+            "CONFIG_NET_CORE", "CONFIG_INPUT", "CONFIG_ACPI_BUTTON", "CONFIG_RTC_CLASS", "CONFIG_RTC_DRV_CMOS",
             "CONFIG_EXT4_FS", "CONFIG_OVERLAY_FS", "CONFIG_FUSE_FS", "CONFIG_TMPFS", "CONFIG_PROC_FS", "CONFIG_SYSCTL",
             "CONFIG_USER_NS", "CONFIG_NET_NS", "CONFIG_CGROUP_PIDS", "CONFIG_MEMCG",
             "CONFIG_CGROUP_BPF", "CONFIG_SECCOMP_FILTER", "CONFIG_TUN", "CONFIG_INET",
@@ -58,7 +62,8 @@ class Contract(unittest.TestCase):
                        "CONFIG_KVM","CONFIG_DEBUG_FS","CONFIG_USB_SUPPORT","CONFIG_KEXEC_FILE",
                        "CONFIG_KEXEC_HANDOVER","CONFIG_PAGE_OWNER","CONFIG_SUNRPC_DEBUG",
                        "CONFIG_BLK_DEV_IO_TRACE","CONFIG_GPIO_VIRTUSER","CONFIG_VCAP_KUNIT_TEST",
-                       "CONFIG_KUNIT_ALL_TESTS"):
+                       "CONFIG_KUNIT_ALL_TESTS","CONFIG_ETHERNET","CONFIG_INPUT_KEYBOARD","CONFIG_INPUT_MOUSE",
+                       "CONFIG_INPUT_JOYSTICK","CONFIG_INPUT_TABLET","CONFIG_INPUT_TOUCHSCREEN","CONFIG_SERIO_I8042"):
             self.assertEqual(POLICY[symbol], "n")
             self.assert_invalid(fixture({symbol: "y"}), symbol)
 
@@ -87,6 +92,39 @@ class Contract(unittest.TestCase):
             fixture({"CONFIG_SYSTEM_TRUSTED_KEYS": '"foreign.pem"'}),
         ):
             self.assert_invalid(bad)
+
+    def test_module_normalization_is_exact_and_fail_closed(self):
+        raw = (b"# signed base comment CONFIG_UNUSED=m\nCONFIG_MODULES=y\nCONFIG_DRIVER=m\n"
+               b"CONFIG_FONT_8x8=m\nCONFIG_VIRTIO=y\nCONFIG_STRING=\"m\"\n# CONFIG_UNUSED is not set\n")
+        expected = (b"# signed base comment CONFIG_UNUSED=m\nCONFIG_MODULES=y\n# CONFIG_DRIVER is not set\n"
+                    b"# CONFIG_FONT_8x8 is not set\nCONFIG_VIRTIO=y\nCONFIG_STRING=\"m\"\n# CONFIG_UNUSED is not set\n")
+        self.assertEqual(ver.normalize_modules(raw), (expected, 2))
+        for bad in (raw + b"CONFIG_DRIVER=y\n", raw + b"CONFIG_UNKNOWN=maybe\n", raw[:-1],
+                    raw.replace(b"CONFIG_DRIVER=m", b"CONFIG_DRIVER=y").replace(b"CONFIG_FONT_8x8=m", b"CONFIG_FONT_8x8=y")):
+            with self.assertRaises(ver.InvalidConfig):
+                ver.normalize_modules(bad)
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = pathlib.Path(tmp)
+            source, output = directory / "base", directory / "out"
+            source.write_bytes(raw)
+            pins = directory / "source-pins.json"
+            pins.write_text(json.dumps({"base_config_sha256": hashlib.sha256(raw).hexdigest()}))
+            with mock.patch.object(ver, "FRAGMENT", directory / "ironcell.fragment"):
+                digest, count = ver.normalize_signed_base(source, output)
+                self.assertEqual((digest, count), (hashlib.sha256(expected).hexdigest(), 2))
+                self.assertEqual(output.read_bytes(), expected)
+                with self.assertRaises(FileExistsError):
+                    ver.normalize_signed_base(source, output)
+                source.write_bytes(raw + b"CONFIG_NEW=y\n")
+                with self.assertRaises(ver.InvalidConfig):
+                    ver.normalize_signed_base(source, directory / "untrusted")
+                self.assertFalse((directory / "untrusted").exists())
+                source.write_bytes(raw)
+                link = directory / "link"
+                link.symlink_to(output)
+                with self.assertRaises(OSError):
+                    ver.normalize_signed_base(source, link)
+                self.assertEqual(output.read_bytes(), expected)
 
     def test_cli_regular_bound_no_symlink_or_fifo(self):
         with tempfile.TemporaryDirectory() as tmp:

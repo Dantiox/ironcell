@@ -8,6 +8,10 @@ CONFIG_SMP=y
 CONFIG_HYPERVISOR_GUEST=y
 CONFIG_KVM_GUEST=y
 CONFIG_ACPI=y
+CONFIG_INPUT=y
+CONFIG_ACPI_BUTTON=y
+CONFIG_RTC_CLASS=y
+CONFIG_RTC_DRV_CMOS=y
 CONFIG_X86_X2APIC=y
 CONFIG_PCI=y
 CONFIG_PCI_MSI=y
@@ -90,6 +94,7 @@ CONFIG_BPF_UNPRIV_DEFAULT_OFF=y
 # Preserve proven IPv4/pasta-only guest behavior. No effect on the host's
 # nftables, anti-spoofing or network stack.
 CONFIG_NET=y
+CONFIG_NET_CORE=y
 CONFIG_INET=y
 CONFIG_UNIX=y
 CONFIG_PACKET=y
@@ -197,6 +202,16 @@ CONFIG_SYSTEM_TRUSTED_KEYS=""
 # CONFIG_KUNIT_ALL_TESTS is not set
 # CONFIG_VCAP_KUNIT_TEST is not set
 # CONFIG_KGDB is not set
+# Physical Ethernet driver menu is independent of net core/virtio-net.
+# CONFIG_ETHERNET is not set
+# Serial console does not use physical keyboard/mouse/joystick/tablet.
+# Retain generic INPUT + ACPI_BUTTON for power-control events.
+# CONFIG_INPUT_KEYBOARD is not set
+# CONFIG_INPUT_MOUSE is not set
+# CONFIG_INPUT_JOYSTICK is not set
+# CONFIG_INPUT_TABLET is not set
+# CONFIG_INPUT_TOUCHSCREEN is not set
+# CONFIG_SERIO_I8042 is not set
 # CONFIG_USB_SUPPORT is not set
 # CONFIG_HID is not set
 # CONFIG_SOUND is not set

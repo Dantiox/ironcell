@@ -52,7 +52,8 @@ extracting the final config, and source/asset provenance. Conceptually:
 
 ```sh
 # In the verified Fedora kernel source tree (never host /boot).
-scripts/kconfig/merge_config.sh -m /path/to/verified-fedora-config /path/to/ironcell.fragment
+python3 /path/to/verify-config.py /path/to/verified-fedora-config --normalize-signed-base .config
+scripts/kconfig/merge_config.sh -m .config /path/to/ironcell.fragment
 make ARCH=x86_64 olddefconfig
 python3 /path/to/verify-config.py .config
 ```
@@ -65,6 +66,38 @@ but Linux 7.3.11 removed that separate switch. In the exact upstream
 builds `proc_sysctl.o` under that switch. Thus require both `PROC_FS=y` and
 `SYSCTL=y`, not the obsolete symbol; hosted KVM must still prove a bounded
 read of the actual fixed, non-sensitive `/proc/sys` interface.
+
+### Minimized Fedora input
+
+With MODULES disabled, feeding the signed Fedora modular config directly to
+Kconfig had the unintended consequence of promoting 2,386 previously modular
+symbols to built-ins. The actual resolved configuration had 5,016 `=y`
+symbols, including many physical NICs, sensors, input, platform, I2C/SPI,
+and other unused drivers. This defeats the point of a small microVM.
+
+The normalizer verifies the exact signed Fedora base digest from policy,
+rewrites only its 4,610 explicit `=m` records to explicit off, preserves all
+other source config bytes/settings, and refuses pre-existing outputs. The
+reviewed fragment then explicitly enables required built-ins and olddefconfig
+may still select their dependencies. The resolved local check against the
+same verified signed source reduced enabled symbols from 5,016 to 1,904,
+with zero modules; only seven original modular settings became built-ins:
+virtio-net, FUSE, overlay, TUN, veth and networking failover dependencies.
+These are **symbol counts, not binary size, RAM, boot-time or throughput**.
+
+The physical Ethernet driver menu is independent of net core/virtio-net
+(`drivers/net/Kconfig` and `drivers/net/Makefile`); turn it off. Physical
+keyboard/mouse/joystick/tablet/touchscreen and PS/2 controller submenus are
+unused with the serial console, but preserve generic INPUT, ACPI_BUTTON,
+PCI, virtio, KVM paravirtual clock and CMOS RTC. General ACPI, thermal,
+I2C/SPI infrastructure and other uncertain built-ins are not broadly
+removed. The current VMM does not configure optional virtio balloon/memory
+hotplug, virtio-fs, vsock, MMIO transport or arbitrary physical pass-through;
+their support is not promised by this candidate. New OCI workloads needing
+additional kernel facilities require explicit built-in review and KVM
+compatibility, not a module-loading fallback. The distinct candidate
+release is `7.3.11-ironcell-hardened-min-v1`; exact source/config/kernel
+hashes also prevent conflating it with the earlier broad trial.
 
 All required features must explicitly resolve to built-in `y`, not `m`.
 The parser recognizes authoritative generated Linux configuration syntax,

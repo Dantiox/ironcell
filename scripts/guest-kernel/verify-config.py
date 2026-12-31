@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
+import os
 import pathlib
 import re
 import stat
@@ -24,7 +26,6 @@ def read_bounded(path: pathlib.Path) -> bytes:
     # The build input is an ordinary local output, not a device/FIFO/symlink.
     # Open with O_NOFOLLOW + O_NONBLOCK to avoid replacement with a FIFO
     # between metadata checks; do not read non-regular files.
-    import os
     fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
         before = os.fstat(stream.fileno())
@@ -106,18 +107,59 @@ def verify(data: bytes, policy: dict[str, str]) -> tuple[str, int, int]:
         raise InvalidConfig("built-in command line override forbidden")
     return hashlib.sha256(data).hexdigest(), enabled, disabled
 
+def normalize_modules(data: bytes) -> tuple[bytes, int]:
+    """Turn only explicit modules off before merge; preserve every other byte."""
+    before = parse(data, generated=False)
+    lines = data.decode("utf-8").split("\n")
+    count = 0
+    for i, line in enumerate(lines):
+        match = ASSIGN.fullmatch(line)
+        if match and match.group(2) == "m":
+            lines[i] = f"# {match.group(1)} is not set"
+            count += 1
+    normalized = "\n".join(lines).encode("utf-8")
+    after = parse(normalized, generated=False)
+    expected = {name: "n" if value == "m" else value for name, value in before.items()}
+    if not count or after != expected or count != sum(value == "m" for value in before.values()):
+        raise InvalidConfig("module normalization did not preserve the exact base config")
+    return normalized, count
+
+def normalize_signed_base(source: pathlib.Path, destination: pathlib.Path) -> tuple[str, int]:
+    # The source pins file is the same reviewed input used by the signed
+    # SRPM verifier. No caller-supplied digest or unsigned fallback.
+    pins = json.loads(read_bounded(FRAGMENT.with_name("source-pins.json")))
+    expected = pins.get("base_config_sha256") if isinstance(pins, dict) else None
+    data = read_bounded(source)
+    if not isinstance(expected, str) or not re.fullmatch(r"[a-f0-9]{64}", expected) or hashlib.sha256(data).hexdigest() != expected:
+        raise InvalidConfig("signed Fedora base config digest mismatch")
+    normalized, count = normalize_modules(data)
+    # The builder must start from a fresh source tree; never overwrite a
+    # prior config, symlink, device or another candidate's scratch file.
+    fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(normalized)
+        stream.flush()
+        os.fsync(stream.fileno())
+    return hashlib.sha256(normalized).hexdigest(), count
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=pathlib.Path)
+    parser.add_argument("--normalize-signed-base", type=pathlib.Path, metavar="OUTPUT",
+                        help="write a new module-disabled baseline from the exact signed Fedora config")
     args = parser.parse_args()
     try:
+        if args.normalize_signed_base is not None:
+            digest, count = normalize_signed_base(args.config, args.normalize_signed_base)
+            print(f"guest kernel normalized signed base: sha256={digest} modules_disabled={count}")
+            return 0
         policy = parse(read_bounded(FRAGMENT), generated=False)
         if not policy:
             raise InvalidConfig("empty reviewed config policy")
         digest, enabled, disabled = verify(read_bounded(args.config), policy)
-    except (OSError, InvalidConfig) as exc:
+    except (OSError, InvalidConfig, json.JSONDecodeError, UnicodeError) as exc:
         # External paths and contents are not needed by CI to diagnose failures.
-        detail = str(exc) if isinstance(exc, InvalidConfig) else "cannot read bounded config input"
+        detail = str(exc) if isinstance(exc, InvalidConfig) else "cannot read/write bounded config input"
         print(f"guest kernel config refused: {detail}", file=sys.stderr)
         return 2
     print(f"guest kernel config verified: sha256={digest} builtins={enabled} disabled={disabled}")

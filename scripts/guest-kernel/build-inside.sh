@@ -60,9 +60,11 @@ with open("/work/SECUREBLUE-PATCH-CHECK.txt","w",encoding="ascii") as output:
         status="applies" if result.returncode==0 else "check_failed"
         output.write(f"{name} {digest} {status}"+chr(10))
 CHECK
-cp /work/payload/kernel-x86_64-fedora.config .config
+# Fedora's modular base must not be interpreted with MODULES=n directly:
+# Kconfig would promote thousands of previously modular drivers to builtin.
+python3 /policy/verify-config.py /work/payload/kernel-x86_64-fedora.config --normalize-signed-base .config
 scripts/kconfig/merge_config.sh -m .config /policy/ironcell.fragment
-export ARCH=x86_64 LOCALVERSION=-ironcell-hardened-v1
+export ARCH=x86_64 LOCALVERSION=-ironcell-hardened-min-v1
 export SOURCE_DATE_EPOCH="$(pin source_date_epoch)"
 export KBUILD_BUILD_TIMESTAMP="$(date --utc --date="@$SOURCE_DATE_EPOCH" '+%a %b %d %T UTC %Y')"
 export KBUILD_BUILD_USER=ironcell KBUILD_BUILD_HOST=hosted-ci KBUILD_BUILD_VERSION=1

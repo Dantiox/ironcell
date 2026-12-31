@@ -32,7 +32,10 @@ No packages are installed on the actual user's computer. The compile
 runs in a bounded, isolated, no-network container with only private build
 work and a read-only policy mounted. Kbuild timestamp/user/host and local
 release are explicit; the only supported output release is
-7.3.11-ironcell-hardened-v1.
+7.3.11-ironcell-hardened-min-v1. This is a distinct minimized follow-up,
+not the earlier broad 7.3.11-ironcell-hardened-v1 configuration; never
+substitute artifacts based only on the source NVR. Source revision, config
+hash, kernel hash and exact observed release must all correlate.
 
 ## Secureblue comparison and deliberate differences
 

@@ -83,10 +83,11 @@ class KernelTrial(unittest.TestCase):
 
     def test_exact_live_version_and_only_bounded_version_projection(self):
         secret = b"ironcell.token_hash=" + b"f"*64
-        log = b"[    0.000000] Linux version 7.3.11-ironcell-hardened-v1 (builder@example)\n" + secret
+        log = b"[    0.000000] Linux version 7.3.11-ironcell-hardened-min-v1 (builder@example)\n" + secret
         self.assertEqual(live.observed_version(log, "hardened"), trial.CANDIDATE_RELEASE)
         self.assertEqual(live.observed_version(b"Linux version 7.2.8+ (upstream)\n", "stock"), "7.2.8+")
         for bad in (secret, log.replace(b"7.3.11", b"7.3.12"),
+                    log.replace(b"-hardened-min-v1", b"-hardened-v1"),
                     log+b"\nLinux version 7.2.8 (stock)\n", log.replace(b"-v1 ", b"-v1+ ")):
             with self.assertRaises(ValueError):
                 live.observed_version(bad, "hardened")
@@ -126,7 +127,7 @@ class KernelTrial(unittest.TestCase):
                 (guest / "vmlinux").write_bytes(data)
                 (guest / "GUEST-BUILD.txt").write_text(config)
                 (root / cell).mkdir()
-                (root / cell / "serial.log").write_bytes(b"Linux version 7.3.11-ironcell-hardened-v1 (private)\n"+secret)
+                (root / cell / "serial.log").write_bytes(b"Linux version 7.3.11-ironcell-hardened-min-v1 (private)\n"+secret)
                 stages[stage]=(cell,guest)
             ci={"source_commit":self.commit,"run_id":"42","run_attempt":"1","mode":"hardened"}
             with patch.object(live,"ROOT",root),patch.object(live,"STAGES",stages),patch.object(live,"context",return_value=(evidence,ci)):

@@ -1369,6 +1369,7 @@ jobs:
           sudo apt-get install -y podman curl gnupg
           python3 -B scripts/guest-kernel/test-verify-config.py
           python3 -B scripts/test-hardened-kernel.py
+          python3 -B scripts/guest-kernel/test-verify-secureblue-config.py
           python3 -B scripts/test-secureblue-kernel.py
           python3 -B scripts/test-secureblue-kernel-benchmark.py
       - name: Build exact verified full Secureblue guest kernel once

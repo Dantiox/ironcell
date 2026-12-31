@@ -102,6 +102,47 @@ class SecureblueBenchmark(unittest.TestCase):
                     with patch.dict(evidence,{key:wrong}):
                         with self.assertRaises(paired.PhaseFailure):secure.inputs("a"*40)
 
+    def test_actual_release_verifier_integrates_synthetic_embedded_config(self):
+        # Synthetic bzImage framing and exact generated-policy text only;
+        # use the real verifier, including its subprocess config check.
+        fixture=secure.module("release_fixture",ROOT/"scripts/test-secureblue-kernel.py")
+        configtest=secure.module("release_config_fixture",ROOT/"scripts/guest-kernel/test-verify-secureblue-config.py")
+        verifier=fixture.secureblue
+        config=configtest.generated(configtest.SecureblueConfig().config())
+        with tempfile.TemporaryDirectory() as work:
+            path=Path(work)
+            (path/"bzImage").write_bytes(fixture.fixture(config))
+            (path/"KERNEL-CONFIG.txt").write_bytes(config)
+            (path/"KERNEL-BUILDER-RPMS.txt").write_text("gcc\t0:1-1.fc45.x86_64\n")
+            (path/"SECUREBLUE-PATCH-CHECK.txt").write_text("".join(fixture.FullSecureblue().report()))
+            sha=lambda name:hashlib.sha256((path/name).read_bytes()).hexdigest()
+            commit="1"*40
+            evidence=dict(verifier.PINS,schema="1",ironcell_source_commit=commit,
+                          fragment_sha256=verifier.base.digest(verifier.POLICY/"ironcell.fragment",65536),
+                          secureblue_fragment_sha256=verifier.base.digest(verifier.POLICY/"secureblue-full.fragment",65536),
+                          final_config_sha256=sha("KERNEL-CONFIG.txt"),kernel_sha256=sha("bzImage"),
+                          builder_rpms_sha256=sha("KERNEL-BUILDER-RPMS.txt"),
+                          secureblue_patch_check_sha256=sha("SECUREBLUE-PATCH-CHECK.txt"),
+                          kernel_size_bytes=str((path/"bzImage").stat().st_size))
+            def write():
+                (path/"KERNEL-BUILD.txt").write_text("".join(f"{key}={value}\n" for key,value in evidence.items()))
+                (path/"SHA256SUMS.txt").write_text("".join(f"{sha(name)}  {name}\n" for name in verifier.base.ARTIFACTS))
+            write()
+            with patch.object(secure,"CANDIDATE",path),patch.object(paired,"stock_inputs",side_effect=lambda _:{"stock_kernel":{"sha256":"c"*64}}):
+                result=secure.inputs(commit)["secureblue_kernel"]
+                self.assertEqual(result["source_commit"],commit)
+                self.assertEqual(result["patch_report_sha256"],evidence["secureblue_patch_check_sha256"])
+                self.assertEqual(result["config_sha256"],evidence["final_config_sha256"])
+                self.assertEqual(result["manifest_sha256"],sha("SHA256SUMS.txt"))
+                # Rehash a substituted config and synthetic image: the
+                # actual config policy must still deny a missing feature.
+                bad=config.replace(b"CONFIG_OPENPAX=y",b"CONFIG_OPENPAX=n")
+                (path/"bzImage").write_bytes(fixture.fixture(bad))
+                (path/"KERNEL-CONFIG.txt").write_bytes(bad)
+                evidence.update(final_config_sha256=sha("KERNEL-CONFIG.txt"),kernel_sha256=sha("bzImage"),
+                                kernel_size_bytes=str((path/"bzImage").stat().st_size));write()
+                with self.assertRaises(paired.PhaseFailure):secure.inputs(commit)
+
     def test_run_calls_only_exact_fourteen_trials_and_report(self):
         report,ci,expected=self.report()
         expected["stock_kernel"]={"sha256":"d"*64,"bytes":42}

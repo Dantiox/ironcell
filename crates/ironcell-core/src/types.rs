@@ -143,6 +143,10 @@ pub const NGINX_READONLY_PROFILE_VERSION: u64 = 1;
 pub const WHOAMI_READONLY_IMAGE:&str="ghcr.io/traefik/whoami@sha256:4f90b33ddca9c4d4f06527070d6e503b16d71016edea036842be2a84e60c91cb";
 pub const WHOAMI_READONLY_CONFIG_DIGEST:&str="sha256:6fee7566e4273ee6078f08e167e36434b35f72152232a5e6f1446288817dabe5";
 pub const WHOAMI_READONLY_PROFILE_VERSION:u64=1;
+pub const CYBERCHEF_READONLY_IMAGE:&str="ghcr.io/gchq/cyberchef@sha256:5b13e8c8bd766da40d9905987a6dc84059975535aa1f313bc82fe668ce3b9947";
+pub const CYBERCHEF_READONLY_MANIFEST_DIGEST:&str="sha256:5b13e8c8bd766da40d9905987a6dc84059975535aa1f313bc82fe668ce3b9947";
+pub const CYBERCHEF_READONLY_CONFIG_DIGEST:&str="sha256:c21d0616c2f70dbfc4298ed914ad945528a7b3b6d9ad9b5116a80b09f520226a";
+pub const CYBERCHEF_READONLY_PROFILE_VERSION:u64=1;
 pub const HTTP_ECHO_REMAP_IMAGE:&str="docker.io/hashicorp/http-echo@sha256:2c213d6c05a0f68adfe9c7fe1a78a314e5c4fee783e2ee8592d49f10d0c4513f";
 pub const HTTP_ECHO_REMAP_MANIFEST_DIGEST:&str="sha256:2c213d6c05a0f68adfe9c7fe1a78a314e5c4fee783e2ee8592d49f10d0c4513f";
 pub const HTTP_ECHO_REMAP_CONFIG_DIGEST:&str="sha256:04fa556e62bddac2a783622a3cccc35d6d5c599199eecf75b6b4f2bc76c8c825";
@@ -156,6 +160,7 @@ pub enum RuntimeProfile {
     NginxReadonlyV1,
     WhoamiReadonlyV1,
     HttpEchoRemapV1,
+    CyberchefReadonlyV1,
 }
 /// Canonical immutable request descriptor, not a caller-supplied policy.
 #[derive(Debug,Clone,Copy)]
@@ -187,6 +192,13 @@ impl RuntimeProfile {
                 config_digest:WHOAMI_READONLY_CONFIG_DIGEST,
                 command:&["--port=8080"],user:Some("65534:65534"),identity_policy:Some(IdentityPolicy::NonRootNumeric),
                 health_key:"whoami_readonly_profile",health_version:WHOAMI_READONLY_PROFILE_VERSION,
+                memory_mib:128,vcpus:1,container_port:8080,
+            },
+            Self::CyberchefReadonlyV1=>RuntimeProfileSpec{
+                name:"cyberchef_readonly_v1",image:CYBERCHEF_READONLY_IMAGE,
+                config_digest:CYBERCHEF_READONLY_CONFIG_DIGEST,
+                command:&[],user:Some("101:101"),identity_policy:Some(IdentityPolicy::NonRootNumeric),
+                health_key:"cyberchef_readonly_profile",health_version:CYBERCHEF_READONLY_PROFILE_VERSION,
                 memory_mib:128,vcpus:1,container_port:8080,
             },
             Self::HttpEchoRemapV1=>RuntimeProfileSpec{

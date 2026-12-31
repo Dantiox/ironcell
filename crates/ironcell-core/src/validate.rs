@@ -221,7 +221,7 @@ fn validate_new_identity(
     use crate::IdentityPolicy::*;
     let invalid = || ValidationError::InvalidWorkload("new workload requires explicit nonzero numeric UID:GID, or acknowledged image/explicit USER compatibility");
     if let Some(profile)=profile {
-        // Closed fixed identity for both reviewed profiles; never infer or
+        // Closed fixed identity for each reviewed profile; never infer or
         // override the pinned NGINX image USER.
         let spec=profile.spec();
         return if (policy,user)==(spec.identity_policy,spec.user){Ok(false)}else{Err(invalid())};

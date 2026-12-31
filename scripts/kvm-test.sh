@@ -172,6 +172,7 @@ ctl cell list | jq -e 'length == 3 and all(.state == "running")
   and any(.[]; .name == "stack-frontend" and .kind == "stack" and .container_count == 2 and .volume_owner == null)
   and any(.[]; .name == "iso-cache" and .kind == "isolated" and .volume_owner == "cache")
   and any(.[]; .name == "iso-db" and .kind == "isolated" and .volume_owner == "db")'
+jq -e '.schema_version == 5' /var/lib/ironcell/state.json
 ctl container list | jq -e 'any(.[]; .name == "cache" and .volumes == ["data:/data"])
   and any(.[]; .name == "db" and .volumes == ["data:/var/lib/postgresql/data"])
   and all(.[]; if (.name == "web-a" or .name == "web-b") then .cell_name == "stack-frontend" else true end)'
@@ -746,7 +747,7 @@ if [[ "$provider_candidate" == nginx-dual ]]; then
 fi
 
 # The dedicated read-only observer runs in a later workflow step, using a
-# separate instrumented guest build and the preserved empty schema-2 state.
+# separate instrumented guest build and the preserved empty schema-5 state.
 # Finish the normal daemon shutdown before that opt-in step can start.
 if [[ "$readonly_candidate" == nginx-readonly || "$remap_candidate" == fixture-v1 ]]; then
   ctl status | jq -e '.cells_total==0 and .containers_total==0 and .port_forwards_total==0' >/dev/null

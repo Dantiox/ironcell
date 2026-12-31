@@ -25,8 +25,9 @@ cleanup() {
 trap cleanup EXIT
 ctl() { target/debug/ironcellctl --json "$@"; }
 state_file=/var/lib/ironcell/state.json
-# Default suite has cleaned up all workloads; no state reset.
-jq -e '.schema_version == 2 and (.cells|length==0) and (.containers|length==0)
+# Default suite has cleaned up all workloads; retain the sticky checked
+# shared-admission schema 5 across the fixture (no state reset).
+jq -e '.schema_version == 5 and (.cells|length==0) and (.containers|length==0)
   and (.pending_deployments|length==0) and (.port_forwards|length==0)' "$state_file" >/dev/null
 test ! -e /var/lib/ironcell/vms/iso-remap-demo
 grep -Fq "$PWD/dist/guest/" /etc/ironcell/config.toml
@@ -42,7 +43,7 @@ for i in {1..100}; do
   sleep .2
 done
 ctl status | jq -e '.cells_total==0 and .containers_total==0 and .port_forwards_total==0' >/dev/null
-jq -e '.schema_version == 2' "$state_file" >/dev/null
+jq -e '.schema_version == 5' "$state_file" >/dev/null
 auth_header() {
   (
     set +x
@@ -74,7 +75,7 @@ api_post /v1/containers/apply "$apply" 300 | jq -e '.complete and .entries[0].ac
 assert_registry() {
   ctl container list | jq -e --arg image "$image" 'length==1 and .[0].name=="remap-demo" and .[0].image==$image
     and .[0].cell_name=="iso-remap-demo" and .[0].state=="running" and ((.[0].volumes // [])|length==0)' >/dev/null
-  jq -e '.schema_version==2 and (.cells|length==1) and (.containers|length==1) and (.pending_deployments|length==0)' "$state_file" >/dev/null
+  jq -e '.schema_version==5 and (.cells|length==1) and (.containers|length==1) and (.pending_deployments|length==0)' "$state_file" >/dev/null
 }
 assert_registry
 incarnation=$(ctl cell list | jq -er '.[0] | select(.name=="iso-remap-demo" and .state=="running") | .created_at')
@@ -117,7 +118,7 @@ ctl cell delete iso-remap-demo >/dev/null
 ctl status | jq -e '.cells_total==0 and .containers_total==0 and .port_forwards_total==0' >/dev/null
 test ! -e /var/lib/ironcell/vms/iso-remap-demo
 test ! -e /run/ironcell/vms/iso-remap-demo.sock
-jq -e '.schema_version==2 and (.cells|length==0) and (.containers|length==0)
+jq -e '.schema_version==5 and (.cells|length==0) and (.containers|length==0)
   and (.pending_deployments|length==0) and (.port_forwards|length==0)' "$state_file" >/dev/null
 if nft list chain inet ironcell prerouting | grep -q 'dport 23006 '; then exit 1; fi
 if ip netns exec client curl -q --noproxy '*' --connect-timeout 2 --max-time 3 \

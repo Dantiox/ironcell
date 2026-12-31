@@ -25,9 +25,10 @@ cleanup() {
 trap cleanup EXIT
 ctl() { target/debug/ironcellctl --json "$@"; }
 state_file=/var/lib/ironcell/state.json
-# No state reset or deletion. The preceding real volume fixture established
-# sticky schema 2; retain it and prove profile admission advances to 3.
-jq -e '.schema_version == 2 and (.cells|length==0) and (.containers|length==0)
+# No state reset or deletion. The preceding real checked shared stack
+# established sticky schema 5; typed profile and named volume admission
+# must retain that newer fence rather than downgrade the registry.
+jq -e '.schema_version == 5 and (.cells|length==0) and (.containers|length==0)
   and (.pending_deployments|length==0) and (.port_forwards|length==0)' "$state_file" >/dev/null
 test ! -e /var/lib/ironcell/vms/iso-readonly-demo
 test ! -e /var/lib/ironcell/vms/iso-readonly-schema-volume
@@ -44,7 +45,7 @@ for i in {1..100}; do
   sleep .2
 done
 ctl status | jq -e '.cells_total==0 and .containers_total==0 and .port_forwards_total==0' >/dev/null
-jq -e '.schema_version == 2' "$state_file" >/dev/null
+jq -e '.schema_version == 5' "$state_file" >/dev/null
 auth_header() {
   (
     set +x
@@ -88,7 +89,7 @@ assert_registry() {
     and .[0].image==$image and .[0].runtime_profile=="nginx_readonly_v1"
     and .[0].cell_name=="iso-readonly-demo" and .[0].state=="running" and .[0].last_error==null
     and ((.[0].volumes // [])|length==0)' >/dev/null
-  jq -e '.schema_version==3 and (.cells|length==1) and (.containers|length==1)
+  jq -e '.schema_version==5 and (.cells|length==1) and (.containers|length==1)
     and .containers["readonly-demo"].runtime_profile=="nginx_readonly_v1"
     and (.pending_deployments|length==0)' "$state_file" >/dev/null
   ctl ports | jq -e 'length==1 and .[0].container_name=="readonly-demo" and .[0].active
@@ -134,11 +135,11 @@ stage='readonly cleanup and sticky schema'
 ctl container delete readonly-demo >/dev/null
 ctl cell delete iso-readonly-demo >/dev/null
 ctl status | jq -e '.cells_total==0 and .containers_total==0 and .port_forwards_total==0' >/dev/null
-jq -e '.schema_version==3 and (.cells|length==0) and (.containers|length==0)' "$state_file" >/dev/null
+jq -e '.schema_version==5 and (.cells|length==0) and (.containers|length==0)' "$state_file" >/dev/null
 test ! -e /var/lib/ironcell/vms/iso-readonly-demo
 test ! -e /run/ironcell/vms/iso-readonly-demo.sock
 if nft list chain inet ironcell prerouting | grep -q 'dport 23005 '; then exit 1; fi
-stage='schema three legacy named volume coexistence'
+stage='schema five named volume coexistence'
 volume_image='docker.io/library/busybox@sha256:b7f3d86d6e84fc17718c48bcde1450807faa2d56704205c697b4bd5df7b9e29f'
 volume=$(jq -cn --arg image "$volume_image" '
   {name:"readonly-schema-volume",image:$image,placement:"isolated",vcpus:1,memory_mib:128,
@@ -148,11 +149,11 @@ api_post /v1/containers "$volume" 300 |
     and .volumes==["data:/data"]' >/dev/null
 api_get /v1/containers/readonly-schema-volume/volumes |
   jq -e '.status=="verified_metadata" and .declared_claims==["data"]' >/dev/null
-jq -e '.schema_version==3 and .cells["iso-readonly-schema-volume"].volume_owner=="readonly-schema-volume"' "$state_file" >/dev/null
+jq -e '.schema_version==5 and .cells["iso-readonly-schema-volume"].volume_owner=="readonly-schema-volume"' "$state_file" >/dev/null
 ctl container delete readonly-schema-volume >/dev/null
 ctl cell delete iso-readonly-schema-volume >/dev/null
 ctl status | jq -e '.cells_total==0 and .containers_total==0 and .port_forwards_total==0' >/dev/null
-jq -e '.schema_version==3 and (.cells|length==0) and (.containers|length==0)
+jq -e '.schema_version==5 and (.cells|length==0) and (.containers|length==0)
   and (.pending_deployments|length==0)' "$state_file" >/dev/null
 test ! -e /var/lib/ironcell/vms/iso-readonly-schema-volume
 printf 'Readonly profile dedicated KVM acceptance completed (no write probe)\n'

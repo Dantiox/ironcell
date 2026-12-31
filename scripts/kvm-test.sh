@@ -326,6 +326,15 @@ cache_ip=$(ctl cell list | jq -er '.[] | select(.name == "iso-cache") | .ip_addr
 cache_token=$(jq -er '.guest_tokens["iso-cache"]' /var/lib/ironcell/state.json)
 cache_guest_request='{"name":"unclaimed-cache","image":"docker.io/library/redis:7-alpine","user":"1000:1000"}'
 cache_state_before=$(sha256sum /var/lib/ironcell/state.json)
+# The compatibility exception also cannot be added to an occupied guest.
+# No pull/run may follow this guard; the existing Redis service stays intact.
+cache_compat_request=$(jq -c 'del(.user) + {identity_policy:"image_user_acknowledged"}' <<<"$cache_guest_request")
+cache_compat_status=$(curl --silent --show-error --max-time 30 --max-filesize 4096 \
+  -o /tmp/ironcell-cache-compatibility.json -w '%{http_code}' \
+  -H "Authorization: Bearer $cache_token" -H 'Content-Type: application/json' \
+  --request POST --data-binary "$cache_compat_request" "http://$cache_ip:9444/guest/v1/containers")
+test "$cache_compat_status" = 409
+jq -e '.error | contains("empty guest inventory")' /tmp/ironcell-cache-compatibility.json
 cache_guest_status=$(curl --silent --show-error --max-time 120 --max-filesize 4096 \
   -o /tmp/ironcell-cache-unclaimed.json -w '%{http_code}' \
   -H "Authorization: Bearer $cache_token" -H 'Content-Type: application/json' \

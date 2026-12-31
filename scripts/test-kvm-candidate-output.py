@@ -3,6 +3,7 @@
 """Actual synthetic producer exit/marker gates, never KVM or network."""
 import importlib.util
 import pathlib
+import re
 import subprocess
 import sys
 import unittest
@@ -51,6 +52,52 @@ class Gate(unittest.TestCase):
                 self.assertNotEqual(p.returncode,0)
                 self.assertIn(marker+"\n",p.stdout)
                 self.assertNotIn(gate.SPECS[mode][0],p.stdout)
+    def test_typed_start_closed_stage_markers_linked_to_fixture(self):
+        fixture=(ROOT/"scripts/kvm-container-start-candidate.sh").read_text()
+        # Explicit expectations are independent of the gate regex. Derive the
+        # producer's actual literals as a second check so an unlisted stage
+        # cannot disappear into the generic withheld-diagnostics message.
+        profiles={"nginx","whoami","cyberchef","remap"}
+        phases={"deploy","initial identity","initial state and HTTP","running denial",
+                "explicit stop","authentication denial","maintenance denial",
+                "maintenance recovery","checked start","same object and VMM",
+                "restarted state and HTTP","restarted inventory and sibling",
+                "cell stop and denial","cell restart keeps workload stopped","profile teardown"}
+        special={"cyberchef restarted asset","remap initial proof","remap initial durable pin",
+                 "remap restarted proof","remap restarted durable pin"}
+        expected={"preflight","generic denial","cleanup"} | special | {
+            f"{profile} {phase}" for profile in profiles for phase in phases | {"request"}}
+        actual_profiles=set(re.findall(r"^    [a-z0-9_]+\) profile_stage=([a-z]+) ;;$",fixture,re.M))
+        actual_phases=set(re.findall(r'^  stage="\$profile_stage ([a-zA-Z ]+)"$',fixture,re.M))
+        literal=set()
+        for value in re.findall(r"^ *stage=(.*)$",fixture,re.M):
+            if not value.startswith('"$profile_stage '):
+                literal.add(value.strip("'"+'"'))
+        self.assertEqual(actual_profiles,profiles)
+        self.assertEqual(actual_phases,phases)
+        self.assertEqual(literal,special | {"preflight","generic denial","cleanup"} | {
+            f"{profile} request" for profile in profiles})
+        success,allowed=gate.SPECS["typed-start"]
+        prefix="Typed container start KVM acceptance failed at "
+        for phase in sorted(expected):
+            marker=prefix+phase
+            self.assertIsNotNone(re.fullmatch(allowed,marker))
+            # Failure label even with zero exit and a forged success is never
+            # enough; a nonzero producer status cannot be hidden either.
+            for status,body in ((0,marker+"\n"+success+"\n"),(1,marker+"\n")):
+                with self.subTest(phase=phase,status=status):
+                    result=self.execute("typed-start",body,status)
+                    self.assertNotEqual(result.returncode,0)
+                    self.assertEqual(result.stderr,"")
+                    self.assertEqual(result.stdout,marker+"\nDedicated KVM acceptance did not produce one verified success marker\n")
+        for forged in ("nginx restarted proof","whoami restarted asset","remap restarted asset",
+                       "unknown deploy","nginx checked start secret-token","standard profiles","remap profile"):
+            marker=prefix+forged
+            self.assertIsNone(re.fullmatch(allowed,marker))
+            result=self.execute("typed-start",marker+"\n",0)
+            self.assertNotEqual(result.returncode,0)
+            self.assertNotIn(marker,result.stdout)
+            self.assertEqual(result.stderr,"")
     def test_mixed_success_failure_never_prints_success(self):
         success=gate.SPECS["guest-only"][0]
         fail="Guest-only KVM acceptance failed at preflight"

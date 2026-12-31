@@ -164,64 +164,96 @@ operator=$(jq -er '.token' <<<"$operator_issued")
 no_change /v1/containers/unknown-start/start 404
 exercise() {
   local request=$1 name=$2 port=$3 target=$4 pattern=$5 profile=$6 cell="iso-$2" identity before after
+  # Only these literal fixture profiles may contribute diagnostic labels.
+  # Each shared phase is assigned before its original assertion(s).
+  local profile_stage
+  case "$profile" in
+    nginx_readonly_v1) profile_stage=nginx ;;
+    whoami_readonly_v1) profile_stage=whoami ;;
+    cyberchef_readonly_v1) profile_stage=cyberchef ;;
+    http_echo_remap_v1) profile_stage=remap ;;
+    *) exit 1 ;;
+  esac
+  stage="$profile_stage deploy"
   deploy "$request"
+  stage="$profile_stage initial identity"
   identity=$(cell_identity "$cell")
   before=$(ctl container list | jq -Sce --arg n "$name" '.[]|select(.name==$n)|{name,created_at,image,runtime_profile,cell_name,ports}')
+  stage="$profile_stage initial state and HTTP"
   assert_state "$name" "$port" "$target" running
   http_up "$port" "$pattern"
+  stage="$profile_stage running denial"
   no_change "/v1/containers/$name/start" 409 "$operator"
   if [[ "$profile" = http_echo_remap_v1 ]]; then
+    stage="remap initial proof"
     proof_id=$(guest_observe)
+    stage="remap initial durable pin"
     jq -e --arg proof "$proof_id" --arg manifest "$bundle_manifest" --arg kernel "$bundle_kernel" --arg rootfs "$bundle_rootfs" '
       .schema_version==8 and .remap_container_ids["start-remap"]==$proof and .cells["iso-start-remap"].remap_owner=="start-remap"
       and .cells["iso-start-remap"].guest_bundle_pin=={manifest_sha256:$manifest,kernel_sha256:$kernel,rootfs_sha256:$rootfs}' "$state_file" >/dev/null
   fi
+  stage="$profile_stage explicit stop"
   ctl container stop "$name" >/dev/null
   assert_state "$name" "$port" "$target" stopped
   http_down "$port"
   test "$(cell_identity "$cell")" = "$identity"
+  stage="$profile_stage authentication denial"
   test "$(curl -q --noproxy '*' --unix-socket /run/ironcell/api.sock --request POST -H 'Content-Type: application/json' --data-binary '{}' --max-time 10 -sS -o /dev/null -w '%{http_code}' "http://localhost/v1/containers/$name/start")" = 401
   no_change "/v1/containers/$name/start" 403 "$viewer"
+  stage="$profile_stage maintenance denial"
   ctl maintenance enable >/dev/null
   no_change "/v1/containers/$name/start" 503 "$operator"
   ctl maintenance disable >/dev/null
+  stage="$profile_stage maintenance recovery"
   assert_state "$name" "$port" "$target" stopped
   http_down "$port"
   check_sibling
+  stage="$profile_stage checked start"
   post "/v1/containers/$name/start" '{}' 90 "$operator" | jq -e --arg name "$name" --arg profile "$profile" '.name==$name and .state=="running" and .runtime_profile==$profile' >/dev/null
+  stage="$profile_stage same object and VMM"
   after=$(ctl container list | jq -Sce --arg n "$name" '.[]|select(.name==$n)|{name,created_at,image,runtime_profile,cell_name,ports}')
   test "$before" = "$after"
   test "$(cell_identity "$cell")" = "$identity"
+  stage="$profile_stage restarted state and HTTP"
   assert_state "$name" "$port" "$target" running
   http_up "$port" "$pattern"
   if [[ "$profile" = cyberchef_readonly_v1 ]]; then
+    stage="cyberchef restarted asset"
     timeout 45 ip netns exec client /usr/bin/python3 -B scripts/kvm-cyberchef-http.py
   fi
+  stage="$profile_stage restarted inventory and sibling"
   guest_inventory "$cell" | jq -e --arg n "$name" 'length==1 and .[0].name==$n and .[0].status=="running"' >/dev/null
   check_sibling
   if [[ "$profile" = http_echo_remap_v1 ]]; then
+    stage="remap restarted proof"
     test "$(guest_observe)" = "$proof_id"
+    stage="remap restarted durable pin"
     jq -e --arg proof "$proof_id" '.remap_container_ids["start-remap"]==$proof and .cells["iso-start-remap"].remap_owner=="start-remap"' "$state_file" >/dev/null
   fi
+  stage="$profile_stage cell stop and denial"
   ctl container stop "$name" >/dev/null
   ctl cell stop "$cell" >/dev/null
   no_change "/v1/containers/$name/start" 409 "$operator"
   http_down "$port"
+  stage="$profile_stage cell restart keeps workload stopped"
   ctl cell start "$cell" >/dev/null
   assert_state "$name" "$port" "$target" stopped
   http_down "$port"
+  stage="$profile_stage profile teardown"
   ctl container delete "$name" >/dev/null
   ctl cell delete "$cell" >/dev/null
   check_sibling
 }
-stage='standard profiles'
+stage='nginx request'
 nginx=$(jq -cn '{name:"start-nginx",image:"docker.io/nginx/nginx-unprivileged@sha256:eacb615ec4fa54e6b5d0781606f43b015fcee40016a309be63f22b41464d0ec8",runtime_profile:"nginx_readonly_v1",placement:"isolated",vcpus:1,memory_mib:128,ports:[{host_port:23014,container_port:8080,protocol:"tcp"}]}')
 exercise "$nginx" start-nginx 23014 8080 'Welcome to nginx!' nginx_readonly_v1
+stage="whoami request"
 whoami=$(jq -cn '{name:"start-whoami",image:"ghcr.io/traefik/whoami@sha256:4f90b33ddca9c4d4f06527070d6e503b16d71016edea036842be2a84e60c91cb",runtime_profile:"whoami_readonly_v1",identity_policy:"non_root_numeric",user:"65534:65534",command:["--port=8080"],placement:"isolated",vcpus:1,memory_mib:128,ports:[{host_port:23015,container_port:8080,protocol:"tcp"}]}')
 exercise "$whoami" start-whoami 23015 8080 'Hostname:' whoami_readonly_v1
+stage="cyberchef request"
 cyber=$(jq -cn '{name:"start-cyberchef",image:"ghcr.io/gchq/cyberchef@sha256:5b13e8c8bd766da40d9905987a6dc84059975535aa1f313bc82fe668ce3b9947",runtime_profile:"cyberchef_readonly_v1",identity_policy:"non_root_numeric",user:"101:101",placement:"isolated",vcpus:1,memory_mib:128,ports:[{host_port:23011,container_port:8080,protocol:"tcp"}]}')
 exercise "$cyber" start-cyberchef 23011 8080 '<title>CyberChef</title>' cyberchef_readonly_v1
-stage='remap profile'
+stage='remap request'
 remap=$(jq -cn --arg image "$echo_image" '{name:"start-remap",image:$image,user:"0:0",identity_policy:"remapped_root_acknowledged",runtime_profile:"http_echo_remap_v1",placement:"isolated",vcpus:1,memory_mib:128,ports:[{host_port:23016,container_port:5678,protocol:"tcp"}]}')
 exercise "$remap" start-remap 23016 5678 hello-world http_echo_remap_v1
 stage=cleanup

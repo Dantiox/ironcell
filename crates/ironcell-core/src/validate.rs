@@ -141,8 +141,9 @@ fn validate_runtime_profile(
     let (volumes,cap_add)=storage_and_caps;
     if image!=spec.image || !command.iter().map(String::as_str).eq(spec.command.iter().copied()) || !env.is_empty()
         || !volumes.is_empty() || !cap_add.is_empty() || identity!=(spec.identity_policy,spec.user)
-        || ports.len()>1 || ports.iter().any(|port|port.container_port!=spec.container_port || port.protocol!="tcp"){
-        return Err(ValidationError::InvalidWorkload("runtime profile requires its exact pinned image, identity and fixed argv, no overrides or volumes, and at most one TCP 8080 publication"));
+        || ports.len()>1 || ports.iter().any(|port|port.container_port!=spec.container_port || port.protocol!="tcp"
+            || (profile==crate::RuntimeProfile::HttpEchoRemapV1 && port.host_port<1024)){
+        return Err(ValidationError::InvalidWorkload("runtime profile requires its exact pinned image, identity and fixed argv, no overrides or volumes, and at most one approved TCP publication"));
     }
     Ok(())
 }
@@ -423,6 +424,40 @@ image = "docker.io/library/alpine:latest""#).unwrap()
         typed["runtime_profile"]=serde_json::Value::Null;
         let null: DeployContainerRequest=serde_json::from_value(typed).unwrap();
         assert_eq!(serde_json::to_vec(&old).unwrap(),serde_json::to_vec(&null).unwrap());
+    }
+
+    #[test]
+    fn remap_profile_and_evidence_are_closed(){
+        let cfg=PlacementConfig::default();
+        let base=serde_json::json!({"name":"remap-test","image":crate::HTTP_ECHO_REMAP_IMAGE,
+            "runtime_profile":"http_echo_remap_v1","identity_policy":"remapped_root_acknowledged","user":"0:0",
+            "placement":"isolated","vcpus":1,"memory_mib":128,
+            "ports":[{"host_port":23007,"container_port":5678,"protocol":"tcp"}]});
+        let req:DeployContainerRequest=serde_json::from_value(base.clone()).unwrap();
+        assert!(validate_deploy_request(&req,&cfg,9443,9444).is_ok());
+        assert!(validate_new_workload_identity(&req).is_ok());
+        let mut generic=req.clone();generic.runtime_profile=None;
+        assert!(validate_new_workload_identity(&generic).is_err());
+        for (field,val) in [("identity_policy",serde_json::json!("explicit_user_acknowledged")),
+            ("user",serde_json::json!("1000:1000")),("image",serde_json::json!(crate::WHOAMI_READONLY_IMAGE)),
+            ("command",serde_json::json!(["sh"])),("env",serde_json::json!({"A":"B"})),
+            ("cap_add",serde_json::json!(["NET_BIND_SERVICE"])),("volumes",serde_json::json!(["data:/tmp"])),
+            ("ports",serde_json::json!([{"host_port":80,"container_port":5678}])),("placement",serde_json::json!("auto"))]{
+            let mut item=base.clone();item[field]=val;
+            assert!(validate_deploy_request(&serde_json::from_value(item).unwrap(),&cfg,9443,9444).is_err(),"{field}");
+        }
+        let proof=serde_json::json!({"profile":"http_echo_remap_v1","version":1,"container_id_sha256":"a".repeat(64),
+            "manifest_digest":crate::HTTP_ECHO_REMAP_MANIFEST_DIGEST,"config_digest":crate::HTTP_ECHO_REMAP_CONFIG_DIGEST,
+            "outer_uid_count":131072,"outer_gid_count":131072,"child_uid_base":65536,"child_gid_base":65536,
+            "child_uid_count":65536,"child_gid_count":65536,"guest_uid":65536,"guest_gid":65536,
+            "distinct_user_namespace":true,"zero_capabilities":true,"no_new_privileges":true,"seccomp_filter":true,"pids_limit":512});
+        assert!(serde_json::from_value::<crate::RemapEvidence>(proof.clone()).unwrap().valid());
+        for (field,val) in [("guest_uid",serde_json::json!(0)),("outer_gid_count",serde_json::json!(65536)),
+            ("container_id_sha256",serde_json::json!("invalid")),("pids_limit",serde_json::json!(0)),
+            ("seccomp_filter",serde_json::json!(false)),("manifest_digest",serde_json::json!("sha256:bad"))]{
+            let mut bad=proof.clone();bad[field]=val;
+            assert!(!serde_json::from_value::<crate::RemapEvidence>(bad).unwrap().valid(),"{field}");
+        }
     }
 
     #[test]

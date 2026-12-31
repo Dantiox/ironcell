@@ -143,6 +143,10 @@ pub const NGINX_READONLY_PROFILE_VERSION: u64 = 1;
 pub const WHOAMI_READONLY_IMAGE:&str="ghcr.io/traefik/whoami@sha256:4f90b33ddca9c4d4f06527070d6e503b16d71016edea036842be2a84e60c91cb";
 pub const WHOAMI_READONLY_CONFIG_DIGEST:&str="sha256:6fee7566e4273ee6078f08e167e36434b35f72152232a5e6f1446288817dabe5";
 pub const WHOAMI_READONLY_PROFILE_VERSION:u64=1;
+pub const HTTP_ECHO_REMAP_IMAGE:&str="docker.io/hashicorp/http-echo@sha256:2c213d6c05a0f68adfe9c7fe1a78a314e5c4fee783e2ee8592d49f10d0c4513f";
+pub const HTTP_ECHO_REMAP_MANIFEST_DIGEST:&str="sha256:2c213d6c05a0f68adfe9c7fe1a78a314e5c4fee783e2ee8592d49f10d0c4513f";
+pub const HTTP_ECHO_REMAP_CONFIG_DIGEST:&str="sha256:04fa556e62bddac2a783622a3cccc35d6d5c599199eecf75b6b4f2bc76c8c825";
+pub const HTTP_ECHO_REMAP_PROFILE_VERSION:u64=1;
 
 /// Deliberately closed set of reviewed runtime policies. No caller-supplied
 /// mount path, tmpfs options, flags or arbitrary image read-only mode.
@@ -151,6 +155,7 @@ pub const WHOAMI_READONLY_PROFILE_VERSION:u64=1;
 pub enum RuntimeProfile {
     NginxReadonlyV1,
     WhoamiReadonlyV1,
+    HttpEchoRemapV1,
 }
 /// Canonical immutable request descriptor, not a caller-supplied policy.
 #[derive(Debug,Clone,Copy)]
@@ -184,6 +189,13 @@ impl RuntimeProfile {
                 health_key:"whoami_readonly_profile",health_version:WHOAMI_READONLY_PROFILE_VERSION,
                 memory_mib:128,vcpus:1,container_port:8080,
             },
+            Self::HttpEchoRemapV1=>RuntimeProfileSpec{
+                name:"http_echo_remap_v1",image:HTTP_ECHO_REMAP_IMAGE,
+                config_digest:HTTP_ECHO_REMAP_CONFIG_DIGEST,
+                command:&[],user:Some("0:0"),identity_policy:Some(IdentityPolicy::RemappedRootAcknowledged),
+                health_key:"http_echo_remap_profile",health_version:HTTP_ECHO_REMAP_PROFILE_VERSION,
+                memory_mib:128,vcpus:1,container_port:5678,
+            },
         }
     }
 }
@@ -197,6 +209,46 @@ pub enum IdentityPolicy {
     NonRootNumeric,
     ImageUserAcknowledged,
     ExplicitUserAcknowledged,
+    RemappedRootAcknowledged,
+}
+
+/// Bounded authenticated guest observation. Never expose the private
+/// container ID fingerprint through the public host management API.
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemapEvidence {
+    pub profile:RuntimeProfile,
+    pub version:u64,
+    pub container_id_sha256:String,
+    pub manifest_digest:String,
+    pub config_digest:String,
+    pub outer_uid_count:u32,
+    pub outer_gid_count:u32,
+    pub child_uid_base:u32,
+    pub child_gid_base:u32,
+    pub child_uid_count:u32,
+    pub child_gid_count:u32,
+    pub guest_uid:u32,
+    pub guest_gid:u32,
+    pub distinct_user_namespace:bool,
+    pub zero_capabilities:bool,
+    pub no_new_privileges:bool,
+    pub seccomp_filter:bool,
+    pub pids_limit:u32,
+}
+impl RemapEvidence {
+    pub fn valid(&self)->bool{
+        self.profile==RuntimeProfile::HttpEchoRemapV1 && self.version==HTTP_ECHO_REMAP_PROFILE_VERSION
+        && self.container_id_sha256.len()==64
+        && self.container_id_sha256.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))
+        && self.manifest_digest==HTTP_ECHO_REMAP_MANIFEST_DIGEST && self.config_digest==HTTP_ECHO_REMAP_CONFIG_DIGEST
+        && self.outer_uid_count==131072 && self.outer_gid_count==131072
+        && self.child_uid_base==65536 && self.child_gid_base==65536
+        && self.child_uid_count==65536 && self.child_gid_count==65536
+        && self.guest_uid==65536 && self.guest_gid==65536
+        && self.distinct_user_namespace && self.zero_capabilities && self.no_new_privileges && self.seccomp_filter
+        && self.pids_limit==crate::FIXED_WORKLOAD_PIDS_LIMIT as u32
+    }
 }
 
 /// Explicitly requested, allowlisted capabilities; none are granted by IronCell by default.

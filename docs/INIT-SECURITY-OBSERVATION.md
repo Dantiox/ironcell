@@ -121,3 +121,10 @@ command exits nonzero. Malformed, mismatched, unsupported, rejected or
 unavailable responses exit nonzero without echoing upstream response
 content, credentials or partial facts. The client uses one eight-second
 deadline including transport and reads at most 4096 response bytes.
+Only HTTP/1.1 status 200 and a complete unambiguous JSON response are
+accepted: exactly one canonical Content-Length or plain chunked framing
+(with complete delimiters and no extensions/trailers). Redirects,
+informational responses, other statuses, malformed or conflicting
+headers, unsupported encodings and trailing/truncated data are never
+interpreted as observation receipts. Connection-configuration errors
+also omit endpoint and certificate path values.

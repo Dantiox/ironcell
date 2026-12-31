@@ -3902,6 +3902,29 @@ mod persistence_tests {
         assert_eq!(read(app.clone(),&viewer).await["reason"],"vmm_unverified");
         assert_eq!(seen.load(Ordering::SeqCst),2);
         task.abort();
+
+        // Existing Axum host route, real production TLS builder and Hyper
+        // connection adapter, with only disposable loopback and temp keys.
+        // This verifies the actual API response framing is accepted by the
+        // new strict client; it performs no VM/guest/host mutation.
+        let mut tls_cfg=(*state.cfg).clone();
+        tls_cfg.api.tls_cert=dir.0.join("strict-fixture-cert.pem");
+        tls_cfg.api.tls_key=dir.0.join("strict-fixture-key.pem");
+        let (acceptor,fingerprint)=crate::load_or_generate_tls(&tls_cfg).await.unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address=listener.local_addr().unwrap();
+        let handler=app.clone();
+        let serve=tokio::spawn(async move {
+            use hyper_util::{rt::{TokioExecutor,TokioIo},server::conn::auto::Builder,service::TowerToHyperService};
+            let (stream,_)=listener.accept().await.unwrap();
+            let tls=acceptor.accept(stream).await.unwrap();
+            Builder::new(TokioExecutor::new()).serve_connection(TokioIo::new(tls),TowerToHyperService::new(handler)).await.unwrap();
+        });
+        let client=ApiClient::new(&format!("https://{address}"),Some(viewer),None,Some(&fingerprint)).unwrap();
+        let observation:serde_json::Value=tokio::time::timeout(std::time::Duration::from_secs(8),
+            client.get_strict_json_200(path,4096)).await.unwrap().unwrap();
+        assert_eq!(observation,serde_json::json!({"name":"owner","status":"unknown","reason":"vmm_unverified","observation":null}));
+        serve.await.unwrap();
     }
 
     #[tokio::test]

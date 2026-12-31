@@ -339,7 +339,7 @@ impl ApiClient {
         path: &str,
         body: Option<&B>,
     ) -> Result<R> {
-        self.request_inner(method, path, body, None).await
+        self.request_inner(method, path, body, None, false).await
     }
 
     /// Bound a response from an untrusted guest before parsing HTTP or JSON.
@@ -352,7 +352,26 @@ impl ApiClient {
         max_response_bytes: usize,
     ) -> Result<R> {
         anyhow::ensure!(max_response_bytes > 0, "response limit must be positive");
-        self.request_inner(method, path, body, Some(max_response_bytes)).await
+        self.request_inner(method, path, body, Some(max_response_bytes), false).await
+    }
+
+    /// One bounded, exact HTTP/1.1 200 JSON GET. Explicitly opt in for
+    /// observations that must not otherwise accept redirects, incomplete
+    /// framing or ambiguous transfer coding. Existing request paths are
+    /// deliberately unchanged. No upstream body or transport error is
+    /// retained in the returned error; valid error HTTP status is preserved.
+    pub async fn get_strict_json_200<R: DeserializeOwned>(
+        &self, path: &str, max_response_bytes: usize,
+    ) -> Result<R> {
+        anyhow::ensure!(max_response_bytes > 0, "response limit must be positive");
+        self.request_inner::<(),R>("GET", path, None, Some(max_response_bytes), true).await
+            .map_err(|error| {
+                if let Some(http) = error.downcast_ref::<ApiHttpError>() {
+                    ApiHttpError { status: http.status, body: "values omitted".into() }.into()
+                } else {
+                    anyhow::anyhow!("strict JSON request unavailable or invalid; values omitted")
+                }
+            })
     }
 
     async fn request_inner<B: Serialize, R: DeserializeOwned>(
@@ -361,6 +380,7 @@ impl ApiClient {
         path: &str,
         body: Option<&B>,
         response_limit: Option<usize>,
+        strict_response: bool,
     ) -> Result<R> {
         if !matches!(method, "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE")
             || !path.starts_with('/') || path.bytes().any(|b| !(0x21..=0x7e).contains(&b)) {
@@ -427,6 +447,13 @@ impl ApiClient {
             }
         };
 
+        if strict_response {
+            let (status, resp_body) = parse_strict_http_response(&resp_bytes)?;
+            if status != 200 {
+                return Err(ApiHttpError { status, body: "values omitted".into() }.into());
+            }
+            return serde_json::from_slice(&resp_body).context("invalid bounded JSON response");
+        }
         let (status, resp_body) = parse_http_response(&resp_bytes)?;
         if status >= 400 {
             return Err(ApiHttpError { status, body: String::from_utf8_lossy(&resp_body).into_owned() }.into());
@@ -458,6 +485,91 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
         stream.read_to_end(&mut out).await?;
     }
     Ok(out)
+}
+
+/// A deliberately narrow HTTP/1.1 response grammar for a request using
+/// Connection: close. Require exactly one explicit framing mode. Reject
+/// unsupported extensions/trailers/encodings rather than guessing or
+/// treating EOF as a successful body delimiter.
+fn parse_strict_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>)> {
+    let sep = raw.windows(4).position(|w| w == b"\r\n\r\n")
+        .context("missing HTTP header terminator")?;
+    let head = std::str::from_utf8(&raw[..sep]).context("invalid HTTP header bytes")?;
+    let body = &raw[sep+4..];
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().context("missing HTTP status line")?;
+    let status_tail = status_line.strip_prefix("HTTP/1.1 ").context("unsupported HTTP version")?;
+    let (status, reason) = status_tail.split_once(' ').context("invalid HTTP status line")?;
+    anyhow::ensure!(status.len() == 3 && status.bytes().all(|b| b.is_ascii_digit())
+        && reason.bytes().all(|b| b == b'\t' || (0x20..=0x7e).contains(&b)), "invalid HTTP status line");
+    let status: u16 = status.parse()?;
+    anyhow::ensure!((100..=599).contains(&status), "invalid HTTP status");
+
+    let mut length = None;
+    let mut chunked = false;
+    let mut content_type = None;
+    let mut connection_close = false;
+    for line in lines {
+        let (name,value) = line.split_once(':').context("malformed HTTP header")?;
+        anyhow::ensure!(!name.is_empty() && name.bytes().all(|b|
+            b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_\x60|~".contains(&b)),
+            "invalid HTTP header name");
+        anyhow::ensure!(value.bytes().all(|b| b == b'\t' || (0x20..=0x7e).contains(&b)),
+            "invalid HTTP header value");
+        let value = value.trim_matches([' ', '\t']);
+        if name.eq_ignore_ascii_case("content-length") {
+            anyhow::ensure!(length.is_none() && !value.is_empty()
+                && value.bytes().all(|b| b.is_ascii_digit())
+                && (value == "0" || !value.starts_with('0')), "ambiguous or invalid HTTP length");
+            length = Some(value.parse::<usize>().context("invalid HTTP length")?);
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            anyhow::ensure!(!chunked && value.eq_ignore_ascii_case("chunked"),
+                "ambiguous or unsupported HTTP transfer coding");
+            chunked = true;
+        } else if name.eq_ignore_ascii_case("content-type") {
+            anyhow::ensure!(content_type.replace(value).is_none(), "ambiguous HTTP content type");
+        } else if name.eq_ignore_ascii_case("connection") {
+            anyhow::ensure!(!connection_close && value.eq_ignore_ascii_case("close"),
+                "ambiguous or unsupported HTTP connection option");
+            connection_close = true;
+        } else if name.eq_ignore_ascii_case("trailer") || name.eq_ignore_ascii_case("content-encoding")
+            || name.eq_ignore_ascii_case("upgrade") {
+            bail!("unsupported HTTP trailers, content encoding or protocol upgrade");
+        }
+    }
+    anyhow::ensure!(length.is_some() != chunked, "missing or ambiguous HTTP body framing");
+    if status == 200 {
+        anyhow::ensure!(content_type.is_some_and(|value| value.eq_ignore_ascii_case("application/json")),
+            "unsupported HTTP content type");
+    }
+    let decoded = if let Some(length) = length {
+        anyhow::ensure!(body.len() == length, "incomplete or trailing HTTP body");
+        body.to_vec()
+    } else {
+        decode_strict_chunked(body)?
+    };
+    Ok((status, decoded))
+}
+
+fn decode_strict_chunked(mut data: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let pos = data.windows(2).position(|w| w == b"\r\n").context("missing chunk size terminator")?;
+        let size = &data[..pos];
+        anyhow::ensure!(!size.is_empty() && size.iter().all(|b| b.is_ascii_hexdigit())
+            && (size == b"0" || !size.starts_with(b"0")), "ambiguous or invalid chunk size");
+        let size = usize::from_str_radix(std::str::from_utf8(size)?,16).context("invalid chunk size")?;
+        data = &data[pos+2..];
+        if size == 0 {
+            anyhow::ensure!(data == b"\r\n", "nonempty trailers, truncated or trailing chunk framing");
+            return Ok(out);
+        }
+        let end = size.checked_add(2).context("chunk size overflow")?;
+        anyhow::ensure!(data.len() >= end && &data[size..end] == b"\r\n",
+            "incomplete or invalid chunk terminator");
+        out.extend_from_slice(&data[..size]);
+        data = &data[end..];
+    }
 }
 
 fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>)> {

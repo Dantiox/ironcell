@@ -85,7 +85,7 @@ pub(super) async fn execute(client: &ApiClient, name: &str, json: bool) -> Resul
     let path = format!("/v1/containers/{name}/security");
     let receipt: Receipt = tokio::time::timeout(
         REQUEST_TIMEOUT,
-        client.request_with_response_limit::<(), Receipt>("GET", &path, None, RESPONSE_BYTES),
+        client.get_strict_json_200::<Receipt>(&path, RESPONSE_BYTES),
     ).await.map_err(|_| anyhow!("security observation timed out; no automatic retry"))?
         .map_err(|error| {
             let status = error.downcast_ref::<ApiHttpError>().map(|error| error.status);

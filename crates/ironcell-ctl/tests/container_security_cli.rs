@@ -34,6 +34,11 @@ impl Fixture {
         command.args(["container","security",name]).output().unwrap()
     }
     fn serve(&self, status: u16, result: String) -> std::thread::JoinHandle<()> {
+        self.serve_raw((status!=0).then(|| format!(
+            "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{result}", result.len()
+        ).into_bytes()))
+    }
+    fn serve_raw(&self, result: Option<Vec<u8>>) -> std::thread::JoinHandle<()> {
         let listener = self.listener.try_clone().unwrap();
         std::thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -73,7 +78,7 @@ impl Fixture {
                     break;
                 }
             }
-            if status==0 {
+            if result.is_none() {
                 // Deliberately never send a reply. The actual CLI's one
                 // request deadline must close this exact connection.
                 socket.set_read_timeout(Some(Duration::from_secs(12))).unwrap();
@@ -81,8 +86,7 @@ impl Fixture {
                 assert_eq!(socket.read(&mut byte).unwrap(),0);
                 return;
             }
-            let response = result;
-            let _ = write!(socket,"HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len());
+            let _ = socket.write_all(&result.unwrap());
         })
     }
     fn assert_no_extra(&self) {
@@ -226,4 +230,103 @@ fn stalled_transport_exits_with_fixed_timeout_and_no_repeat() {
     assert!(reply.stdout.is_empty());
     assert!(String::from_utf8_lossy(&reply.stderr).contains("security observation timed out; no automatic retry"));
     f.assert_no_extra();
+}
+
+fn raw_response(status: &str, headers: &str, body: &str) -> Vec<u8> {
+    format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n{headers}\r\n{body}").into_bytes()
+}
+fn framed_chunk(body:&str)->String {
+    let split=body.len()/2;
+    format!("{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",split,&body[..split],body.len()-split,&body[split..])
+}
+
+#[test]
+fn actual_http_response_requires_exact_200_and_complete_unambiguous_framing() {
+    let body=observed().to_string();
+    let length=body.len();
+    let cl=format!("Content-Length: {length}\r\n");
+    let te="Transfer-Encoding: chunked\r\n";
+    for accepted in [
+        raw_response("200 OK",&cl,&body),
+        raw_response("200 OK",te,&framed_chunk(&body)),
+    ] {
+        let f=Fixture::new();
+        let server=f.serve_raw(Some(accepted));
+        let reply=f.cli("typed-fixture",true);
+        server.join().unwrap();
+        assert!(reply.status.success());
+        assert_eq!(serde_json::from_slice::<Value>(&reply.stdout).unwrap(),observed());
+        f.assert_no_extra();
+    }
+    let mut invalid=Vec::new();
+    for code in ["101 Switching Protocols","204 No Content","302 Found","201 Created"] {
+        invalid.push(raw_response(code,&cl,&body));
+    }
+    // Even otherwise intact JSON cannot escape invalid HTTP framing.
+    for headers in [
+        "".into(),format!("Content-Length: {}\r\n",length+1),format!("Content-Length: {}\r\n",length-1),
+        format!("{cl}content-length: {length}\r\n"),
+        format!("{cl}Content-Length: {}\r\n",length+1),
+        format!("{cl}{te}"),format!("Content-Length: {length}, {length}\r\n"),
+        format!("Content-Length: +{length}\r\n"),format!("Content-Length: 0{length}\r\n"),
+        format!("Content-Length : {length}\r\n"),format!(" {cl}"),
+        format!("{cl}broken header\r\n"),format!("{cl}X-Injected: PRIVATE_RESPONSE_BODY\x00\r\n"),
+        format!("{cl}X-LF: a\nb\r\n"),format!("{cl}Content-Type: application/json\r\n"),
+        format!("{cl}Content-Encoding: gzip\r\n"),
+        format!("{cl}Connection: Upgrade\r\nUpgrade: websocket\r\n"),
+        format!("{cl}Connection: close\r\nConnection: close\r\n"),
+        format!("{cl}Connection: content-length\r\n"),
+    ] {
+        invalid.push(raw_response("200 OK",&headers,&body));
+    }
+    for coding in ["xchunked","gzip, chunked","chunked, gzip","chunked;foo=x","chunked\r\nTransfer-Encoding: chunked"] {
+        invalid.push(raw_response("200 OK",&format!("Transfer-Encoding: {coding}\r\n"),&framed_chunk(&body)));
+    }
+    let chunk=format!("{length:x}\r\n{body}\r\n");
+    for malformed in [
+        format!("{chunk}0\r\n"),format!("{chunk}0\r\n\r\nEXTRA"),
+        format!("{chunk}0\r\nX-Secret: PRIVATE_RESPONSE_BODY\r\n\r\n"),
+        format!("{chunk}0\r\n\r\nHTTP/1.1 200 OK\r\n\r\n"),
+        format!("{length:x}\r\n{body}XX0\r\n\r\n"),
+        format!("{length:x};hidden=yes\r\n{body}\r\n0\r\n\r\n"),
+        format!("{length:x}\r\n{body}\r\n"),format!("{:x}\r\n{body}\r\n0\r\n\r\n",length+1),
+        format!("{:x}\r\n{body}",usize::MAX),
+        "ffffffffffffffffffffffffffffffff\r\n".into(),
+    ] {
+        invalid.push(raw_response("200 OK",te,&malformed));
+    }
+    invalid.push(raw_response("200 OK",&format!("{te}Trailer: X-Secret\r\n"),&framed_chunk(&body)));
+    invalid.push(raw_response("200 OK",&cl,&format!("{body} ")));
+    invalid.push(raw_response("200 OK",&cl,&body[..body.len()-1]));
+    invalid.push(format!("HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n{cl}\r\n{body}").into_bytes());
+    invalid.push(format!("malformed 200 OK\r\nContent-Type: application/json\r\n{cl}\r\n{body}").into_bytes());
+    invalid.push(format!("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{cl}\r\n{body}").into_bytes());
+    for bytes in invalid {
+        let f=Fixture::new();
+        let server=f.serve_raw(Some(bytes));
+        let reply=f.cli("typed-fixture",true);
+        server.join().unwrap();
+        assert!(!reply.status.success());
+        assert!(reply.stdout.is_empty());
+        let error=String::from_utf8_lossy(&reply.stderr);
+        assert!(!error.contains("PRIVATE_RESPONSE_BODY") && !error.contains("fixture-viewer") && !error.contains("panicked"));
+        f.assert_no_extra();
+    }
+}
+
+#[test]
+fn connection_configuration_errors_omit_url_tls_paths_and_token() {
+    for args in [
+        vec!["--api-url","bad://PRIVATE_ENDPOINT_CREDENTIAL@node","container","security","typed-fixture"],
+        vec!["--api-url","https://127.0.0.1:9443","--ca-cert","/PRIVATE_TLS_PATH/ca.pem","container","security","typed-fixture"],
+        vec!["--api-url","bad://PRIVATE_ENDPOINT_CREDENTIAL@node","container","security","../PRIVATE_NAME"],
+    ] {
+        let reply=Command::new(env!("CARGO_BIN_EXE_ironcellctl")).env("IRONCELL_TOKEN","PRIVATE_BEARER").args(args).output().unwrap();
+        assert!(!reply.status.success());
+        assert!(reply.stdout.is_empty());
+        let text=String::from_utf8_lossy(&reply.stderr);
+        assert!(!text.contains("PRIVATE_ENDPOINT_CREDENTIAL") && !text.contains("PRIVATE_TLS_PATH") &&
+            !text.contains("PRIVATE_BEARER") && !text.contains("PRIVATE_NAME"));
+        assert!(text.contains("security observation connection configuration invalid") || text.contains("invalid workload name"));
+    }
 }

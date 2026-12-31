@@ -463,6 +463,10 @@ async fn main() -> Result<()> {
         ironcell_core::catalog::KumaCatalogRequest { name: name.clone(), host_port: *host_port }.workload()
             .map_err(|_| anyhow::anyhow!("invalid catalog name or host port; no deployment sent"))?;
     }
+    let is_security = if let Cmd::Container { action: ContainerCmd::Security { name } } = &cli.cmd {
+        ironcell_core::validate_container_name(name).map_err(|_| anyhow::anyhow!("invalid workload name"))?;
+        true
+    } else { false };
     if cli.api_url.starts_with("http://") {
         anyhow::bail!("remote administration requires HTTPS");
     }
@@ -480,6 +484,8 @@ async fn main() -> Result<()> {
     ).map_err(|error| {
         if is_support {
             anyhow::anyhow!("support bundle connection configuration invalid; no report produced")
+        } else if is_security {
+            anyhow::anyhow!("security observation connection configuration invalid; values omitted")
         } else {
             error
         }

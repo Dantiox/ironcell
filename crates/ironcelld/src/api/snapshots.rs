@@ -932,6 +932,9 @@ pub(super) async fn delete(
             return json_err(StatusCode::BAD_REQUEST, &e.to_string(), &meta.request_id);
         }
     }
+    if state.store.read().await.cells.get(&name).is_some_and(|cell|cell.state==CellState::RecoveryRequired) {
+        return json_err(StatusCode::CONFLICT,"interrupted VM launch; operator reconciliation required",&meta.request_id);
+    }
     // Safe even for running or deleted cells: deletion only touches a
     // validated published snapshot's private namespace, never the VM tree.
     // The mutation middleware serializes this against creates and restores.

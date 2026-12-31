@@ -21,6 +21,8 @@ pub enum CellState {
     Starting,
     Running,
     Degraded,
+    /// Interrupted launch with no durable process identity. No online clear.
+    RecoveryRequired,
 }
 
 /// Linux process identity across daemon restarts; a PID alone is not safe.

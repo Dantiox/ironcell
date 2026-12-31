@@ -888,6 +888,9 @@ fn classify_checked(
         }
     }
     if let Some(record) = store.containers.get(&req.name) {
+        if store.cells.get(&record.cell_name).is_some_and(|cell|cell.state==CellState::RecoveryRequired) {
+            return Err(conflict("interrupted VM launch; operator reconciliation required"));
+        }
         if let Some(profile)=req.runtime_profile {
             return Err(conflict(format!("{} requires a fresh workload; existing data is preserved",profile.spec().name)));
         }

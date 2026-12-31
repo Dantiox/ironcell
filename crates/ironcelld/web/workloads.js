@@ -199,7 +199,7 @@
     }
 
     const stateLabels = Object.freeze({ running: "Работает", stopped: "Остановлено", starting: "Запускается",
-        degraded: "Сбой", configured: "Настроено", exited: "Завершено", created: "Создано",
+        degraded: "Сбой", recovery_required: "Требуется согласование", configured: "Настроено", exited: "Завершено", created: "Создано",
         shared: "Общая", isolated: "Изолированная", stack: "Стек", active: "Активно", inactive: "Неактивно",
         create: "Создать", match: "Совпадает", conflict: "Конфликт", unknown: "Неизвестно" });
     function stateLabel(value) { return Object.hasOwn(stateLabels, value) ? stateLabels[value] : "Неизвестно"; }
@@ -423,7 +423,7 @@
             }),
             button("Остановить", () => mutate(cellPath(name) + "/stop", "POST", undefined,
                 result => reportedState(name, "stopped", result, "МикроВМ " + name + " остановлена.")), {
-                disabled: !p.mutable, action: "stop", confirm: "Остановить " + name + " и отменить автоматический повторный запуск? Работающие нагрузки тоже будут остановлены.",
+                disabled: !p.mutable || cell.state === "recovery_required", action: "stop", confirm: "Остановить " + name + " и отменить автоматический повторный запуск? Работающие нагрузки тоже будут остановлены.",
                 title: "Требуются права оператора",
             }),
             button("Удалить", () => mutate(cellPath(name), "DELETE", undefined,
@@ -1194,7 +1194,7 @@
                             }),
                             button("Удалить снимок", () => mutate(snapshotPath(cell.name, snapshot.snapshot_id), "DELETE", undefined,
                                 "Снимок " + snapshot.snapshot_id + " удалено."), {
-                                danger: true, disabled: !p.mutable,
+                                danger: true, disabled: !p.mutable || registered?.state === "recovery_required",
                                 action: "delete-snapshot",
                                 confirm: "Безвозвратно удалить автономный снимок " + snapshot.snapshot_id + " микроВМ " + cell.name +
                                     "? Сохранённая копия диска будет удалена и больше не подлежит восстановлению. Активный диск микроВМ, нагрузки и отдельная копия предыдущего диска не удаляются.",

@@ -1,0 +1,76 @@
+# Interrupted VM launch: a fail-closed recovery fence
+
+Held IC-01 safety change. No automatic clear, live host change, token rotation,
+vsock activation or remote attestation.
+
+The daemon persists a cell reservation in `starting` before it spawns a
+Cloud Hypervisor child. The captured process identity is currently published
+to durable state only after the readiness attempt. A process could have
+started if the daemon died in that interval. Lack of a persisted PID is
+therefore not proof of absence. Previous recovery could rewrite this
+ambiguous reservation to `stopped` through `recover_process_identity`
+returning false when PID is absent. A later stop/delete also treated absent
+socket and TAP paths as sufficient for a no-PID record.
+
+On daemon recovery, a persisted `starting` record with no PID becomes the
+typed `recovery_required` state, including in maintenance mode. The fence is
+durably written before serving requests or automatic recovery; older state
+readers reject the unknown enum rather than reinterpret it as stopped.
+The stable state schema number and other cell serialization remain unchanged.
+The fence survives subsequent restarts, does not remove any disk, credential,
+owner pin or pending workload, and removes cell autostart intent. Existing
+registered workloads in that cell report unknown rather than stopped; their
+records are retained. The usual startup path withdraws registered publication
+rules before resuming healthy cells. An unsuccessful withdrawal remains a
+node-wide fail-closed persistence/network error as before.
+
+Start/boot, stop/delete, workload stop/delete/restart, guest mutation, port
+publication and snapshot create/restore/delete targeting the reserved cell
+are rejected. Read-only inventory and cached diagnostics remain available;
+the cell does not qualify as a stopped cell for OS staging/rollback. Capacity
+remains reserved. Unrelated ordinary stopped/live cells follow existing
+paths. Ordinary completed preflight failures that return degraded (no
+interrupted launch observed) retain their previous behavior. A recorded
+verified live process still follows existing process-identity recovery.
+
+## Operator boundary
+
+There is **no supported online clear** for this legacy ambiguity. Do not edit
+state, guess a PID, unlink a socket, delete a TAP/disk, or blindly reboot or
+kill a process to bypass it. A maintenance operator can inspect the status,
+retain backup copies of existing published backups and preserve data; the
+fenced cell is unavailable until a reviewed reconciliation mechanism exists.
+This does not retroactively recognize ambiguous records an older daemon has
+already mislabeled stopped, and a forced downgrade before the first durable
+fence write remains outside the managed update boundary.
+
+A complete follow-up needs a durable pre-spawn launch ledger (generation,
+host boot ID, fixed cell and asset identity) and a launch barrier: a bounded,
+trusted launcher whose child cannot exec/open guest backing until the owned
+PID/start-time identity is persisted, and aborts safely on EOF/daemon death.
+Persist before TAP/device side effects as well, then pin exact resource
+identities; distinguish returned preflight failure, verified live child,
+conclusive exit and uncertain launch. On recovery verify full identities and
+resource absence without broad process scanning assumptions. A sampled
+/proc disk-handle inventory alone cannot exclude a VMM before it opens the
+disk. Unknown PID or no persisted original boot ID cannot be invented from
+today's boot ID. Only a separate explicitly authorized admin reconciliation
+with bounded exact evidence and durable transition may clear the marker;
+no blind signal, resource deletion, force cleanup or arbitrary PID/path input.
+A later per-boot bearer rotation also requires rereading the token in
+`recovery::reapply` after a fresh boot; it currently captures the old token
+before boot and may use it for an explicit saved-workload resume. Existing
+live recovery must retain its token.
+
+## Evidence required before release
+
+The local real-router regression constructs a persisted pre-spawn record,
+repeats normal/frozen recovery, verifies old enum decoder rejection,
+checks target mutation denials and absence of guest connections, confirms
+read-only inspection and unrelated stopped-cell deletion still work. It
+does not simulate a real interrupted VMM. A separate disposable hosted KVM
+crash fixture must interrupt the daemon specifically between reservation
+and identity publication, prove a potential orphan is never touched or
+published, exercise repeated maintenance recovery and a healthy sibling,
+and safely reap only the fixture-owned VMM externally. No test on a live
+host or unrelated production VM.

@@ -217,6 +217,9 @@ struct TestNetwork{
     delay_add:AtomicBool,
 }
 async fn publish(state:&AppState,rule:&PortForwardRule)->anyhow::Result<()>{
+    anyhow::ensure!(!state.store.read().await.cells.get(&rule.cell_name)
+        .is_some_and(|cell|cell.state==CellState::RecoveryRequired),
+        "interrupted VM launch; operator reconciliation required");
     #[cfg(test)]
     if let Ok(net)=TEST_NETWORK.try_with(Clone::clone){
         let disk=read_state(&state.cfg.state_dir.join("state.json"))?;

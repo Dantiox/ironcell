@@ -62,6 +62,8 @@ pub async fn start_microvm(
     guest_token: &str,
     allow_disk_initialization: bool,
 ) -> Result<()> {
+    anyhow::ensure!(cell.state != CellState::RecoveryRequired,
+        "interrupted VM launch; operator reconciliation required");
     let remap=!cell.guest_variant.is_standard();
     let disk_path=cell_disk_path(cfg,&cell.name);
     if remap {
@@ -294,6 +296,9 @@ fn open_owned_process(pid: u32, expected: &ProcessIdentity) -> Result<Option<Own
 }
 
 pub fn recover_process_identity(cfg: &Config, cell: &CellInfo) -> Result<bool> {
+    anyhow::ensure!(cell.state != CellState::RecoveryRequired
+        && !(cell.state==CellState::Starting && cell.pid.is_none()),
+        "interrupted VM launch; operator reconciliation required");
     let Some(pid) = cell.pid else { return Ok(false); };
     let Some(expected) = cell.process_identity.as_ref() else {
         if !Path::new(&format!("/proc/{pid}")).exists() &&
@@ -357,6 +362,9 @@ async fn wait_exited(fd: &OwnedFd, timeout: Duration) -> Result<bool> {
 /// Stop only the VMM whose boot ID/start time was captured at launch. Never
 /// remove runtime resources or claim success until the verified process exits.
 pub async fn stop_microvm(cfg: &Config, cell: &mut CellInfo) -> Result<()> {
+    anyhow::ensure!(cell.state != CellState::RecoveryRequired
+        && !(cell.state==CellState::Starting && cell.pid.is_none()),
+        "interrupted VM launch; operator reconciliation required");
     let sock = cell_socket_path(cfg, &cell.name);
     anyhow::ensure!(Path::new(&cell.socket_path) == sock, "unexpected VMM socket path");
     if let Some(pid) = cell.pid {

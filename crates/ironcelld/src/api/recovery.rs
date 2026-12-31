@@ -11,6 +11,17 @@ impl PersistedState {
         // a legacy stopped container, which may have been stopped by the user.
         let mut verified_active = BTreeSet::new();
         for cell in self.cells.values_mut() {
+            if cell.state == CellState::RecoveryRequired
+                || (cell.state == CellState::Starting && cell.pid.is_none())
+            {
+                // Starting was durably reserved before spawning. No durable PID
+                // is not proof that the child never launched. Keep the fence
+                // across every daemon restart, including maintenance recovery.
+                cell.state = CellState::RecoveryRequired;
+                cell.last_error = Some("interrupted VM launch; operator reconciliation required (no supported online clear)".into());
+                self.desired_cells.remove(&cell.name);
+                continue;
+            }
             if cell.state == CellState::Running && cell.guest_variant.is_standard() {
                 self.desired_cells.insert(cell.name.clone());
             }
@@ -31,6 +42,10 @@ impl PersistedState {
             }
         }
         for item in self.containers.values_mut() {
+            if self.cells.get(&item.cell_name).is_some_and(|cell|cell.state==CellState::RecoveryRequired) {
+                item.state="unknown".into();
+                continue;
+            }
             if checked_start::fenced(item){
                 self.desired_containers.remove(&item.name);
                 item.state="unknown".into();
@@ -141,7 +156,7 @@ pub async fn restore_on_startup(state: &AppState) -> Result<(), String> {
             }
             if let Some(record) = store.cells.get_mut(&name) {
                 record.last_error = Some(message.clone());
-                if record.pid.is_none() {
+                if record.pid.is_none() && record.state != CellState::RecoveryRequired {
                     record.state = CellState::Degraded;
                 }
             }
@@ -182,7 +197,7 @@ async fn defer_workload_recovery(state: &AppState) -> Result<(), String> {
     // existing verified VMMs. Never publish workload ports or call guest
     // start/boot while maintenance is enabled.
     let active = state.store.read().await.cells.values()
-        .filter(|cell| cell.pid.is_some())
+        .filter(|cell| cell.pid.is_some() && cell.state!=CellState::RecoveryRequired)
         .cloned().collect::<Vec<_>>();
     let mut failures = 0usize;
     for cell in active {
@@ -212,6 +227,9 @@ pub(super) async fn restore_workloads(
     cell: &CellInfo,
     token: &str,
 ) -> Result<(), String> {
+    if cell.state == CellState::RecoveryRequired {
+        return Err("interrupted VM launch; operator reconciliation required".into());
+    }
     let names = state.store.read().await.workloads(&cell.name);
     let mut failures = Vec::new();
     for name in names {
@@ -333,6 +351,9 @@ async fn resume(state: &AppState, cell: &CellInfo, name: &str, token: &str) -> R
 }
 
 pub(super) async fn resume_verified_bundle(state:&AppState,cell:&CellInfo,name:&str,client:&ApiClient,bundle_valid:bool)->Result<(),String>{
+    if cell.state == CellState::RecoveryRequired {
+        return Err("interrupted VM launch; operator reconciliation required".into());
+    }
     let path = format!("/guest/v1/containers/{name}/start");
     let mut started = if !bundle_valid{Err("remap guest bundle missing or changed; refusing start".into())}else{tokio::time::timeout(
         Duration::from_secs(30),

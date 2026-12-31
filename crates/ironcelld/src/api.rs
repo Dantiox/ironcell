@@ -416,7 +416,7 @@ fn validate_remap_reservations(state:&PersistedState)->anyhow::Result<()> {
         let records:Vec<_>=state.containers.values().filter(|item|item.cell_name==cell.name).collect();
         let pending:Vec<_>=state.pending_deployments.iter().filter(|(_,item)|item.cell_name==cell.name).collect();
         if state.schema_version<REMAP_PROFILE_STATE_SCHEMA_VERSION {
-            anyhow::ensure!(matches!(cell.state,CellState::Stopped|CellState::Degraded)
+            anyhow::ensure!(matches!(cell.state,CellState::Stopped|CellState::Degraded|CellState::RecoveryRequired)
                 && cell.pid.is_none() && cell.process_identity.is_none()
                 && cell.container_count==0 && cell.reserved_memory_mib==0
                 && cell.pending_deployments.is_empty() && !state.desired_cells.contains(&cell.name)
@@ -891,6 +891,9 @@ async fn boot_existing(state: &AppState, name: &str) -> Result<CellInfo, (Status
         let mut store = state.store.write().await;
         let existing = store.cells.get(name)
             .ok_or_else(|| (StatusCode::NOT_FOUND, "cell not found".into()))?;
+        if existing.state == CellState::RecoveryRequired {
+            return Err((StatusCode::CONFLICT, "interrupted VM launch; operator reconciliation required".into()));
+        }
         if !existing.guest_variant.is_standard() && (!schema_allows_active_remap(store.schema_version)
             || (!store.containers.values().any(|item|item.cell_name==name)
                 && !store.pending_deployments.values().any(|item|item.cell_name==name))) {
@@ -1025,6 +1028,9 @@ async fn stop_cell(
         };
         c
     };
+    if cell.state == CellState::RecoveryRequired {
+        return json_err(StatusCode::CONFLICT,"interrupted VM launch; operator reconciliation required",&meta.request_id);
+    }
     if let Err(e) = quiesce(&state, &cell).await {
         if cell.guest_variant.is_standard(){return json_err(StatusCode::SERVICE_UNAVAILABLE, &format!("guest sync failed: {e}"), &meta.request_id);}
     }
@@ -1494,6 +1500,9 @@ tokio::task_local!{
     static TEST_WORKLOAD_PORT_CALLS: std::sync::Arc<(std::sync::atomic::AtomicUsize,std::sync::atomic::AtomicUsize)>;
 }
 async fn publish_workload_port(state:&AppState,rule:&PortForwardRule)->anyhow::Result<()>{
+    anyhow::ensure!(!state.store.read().await.cells.get(&rule.cell_name)
+        .is_some_and(|cell|cell.state==CellState::RecoveryRequired),
+        "interrupted VM launch; operator reconciliation required");
     #[cfg(test)]
     if TEST_WORKLOAD_PORT_CALLS.try_with(|calls|calls.0.fetch_add(1,Ordering::SeqCst)).is_ok(){
         let durable=read_state(&state.cfg.state_dir.join("state.json"))?;
@@ -1527,6 +1536,9 @@ async fn stop_container(
         let tok = store.guest_tokens.get(&c.cell_name).cloned().unwrap_or_default();
         (c, cell, tok)
     };
+    if cell.as_ref().is_some_and(|cell|cell.state==CellState::RecoveryRequired) {
+        return json_err(StatusCode::CONFLICT,"interrupted VM launch; operator reconciliation required",&meta.request_id);
+    }
     let checked_quarantined=checked_start::fenced(&info);
     let offline = state.maintenance.read().await.enabled() &&
         cell.as_ref().is_some_and(|cell| cell.state == CellState::Stopped && cell.pid.is_none());
@@ -1626,6 +1638,9 @@ async fn delete_container(
         let Some(c) = store.containers.get(&name).cloned() else {
             return json_err(StatusCode::NOT_FOUND, "container not found", &meta.request_id);
         };
+        if store.cells.get(&c.cell_name).is_some_and(|cell|cell.state==CellState::RecoveryRequired) {
+            return json_err(StatusCode::CONFLICT,"interrupted VM launch; operator reconciliation required",&meta.request_id);
+        }
         let ip = store.cells.get(&c.cell_name).and_then(|cell| cell.ip_address.clone());
         let tok = store.guest_tokens.get(&c.cell_name).cloned().unwrap_or_default();
         let rules: Vec<PortForwardRule> = store
@@ -1687,7 +1702,8 @@ async fn container_logs(
         let Some(c) = store.containers.get(&name).cloned() else {
             return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "container not found"}))).into_response();
         };
-        let ip = store.cells.get(&c.cell_name).and_then(|cell| cell.ip_address.clone());
+        let ip = store.cells.get(&c.cell_name).filter(|cell|cell.state!=CellState::RecoveryRequired)
+            .and_then(|cell| cell.ip_address.clone());
         let tok = store.guest_tokens.get(&c.cell_name).cloned().unwrap_or_default();
         (c, ip, tok)
     };
@@ -3734,6 +3750,115 @@ mod persistence_tests {
         assert_eq!(entries.len(), MAX_RATE_SOURCES);
         assert!(rate_limit_allows(&mut entries, "new", now + RATE_WINDOW, 1));
         assert_eq!(entries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn interrupted_launch_fence_survives_reload_and_denies_target_mutations() {
+        let _fixture_epoch = CHECKED_PLAN_FIXTURE.lock().await;
+        let dir = TestDir::new();
+        let mut state = fixture_state(&dir);
+        Arc::make_mut(&mut state.cfg).runtime.run_dir=dir.0.join("run");
+        let req:DeployContainerRequest=serde_json::from_str(
+            r#"{"name":"web-fenced","image":"alpine","placement":"isolated","user":"101:101","ports":[{"host_port":18888,"container_port":8080,"protocol":"tcp"}]}"#).unwrap();
+        let decision=ironcell_core::placement::decide_placement(&req,&[],&state.cfg.placement);
+        let name=decision.cell_name.clone();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Arc::make_mut(&mut state.cfg).runtime.guest_agent_port=listener.local_addr().unwrap().port();
+        {
+            let mut store=state.store.write().await;
+            let cell=CellInfo{guest_variant:Default::default(),guest_bundle_pin:None,remap_owner:None,
+                name:name.clone(),kind:decision.cell_kind,state:CellState::Starting,
+                vcpus:2,memory_mib:1024,reserved_memory_mib:128,disk_gib:8,
+                ip_address:Some("127.0.0.1".into()),socket_path:crate::vmm::cell_socket_path(&state.cfg,&name).display().to_string(),
+                pid:None,process_identity:None,container_count:1,pending_deployments:vec![],volume_owner:None,
+                created_at:Utc::now(),last_error:None};
+            let mut healthy=cell.clone();
+            healthy.name="non-fenced".into();healthy.state=CellState::Stopped;
+            healthy.container_count=0;healthy.reserved_memory_mib=0;
+            healthy.socket_path=crate::vmm::cell_socket_path(&state.cfg,&healthy.name).display().to_string();
+            healthy.ip_address=Some("10.77.0.20".into());
+            store.cells.insert(healthy.name.clone(),healthy);
+            store.guest_tokens.insert("non-fenced".into(),"other-token".into());
+            store.cells.insert(name.clone(),cell);
+            store.guest_tokens.insert(name.clone(),"private-token".into());
+            store.containers.insert(req.name.clone(),ContainerInfo{colocation_verified:false,runtime_profile:None,
+                name:req.name.clone(),image:req.image.clone(),cell_name:name.clone(),state:"running".into(),
+                ports:req.ports.clone(),volumes:vec![],stack:None,memory_mib:128,vcpus:Some(1),placement:decision,
+                created_at:Utc::now(),last_error:None});
+            store.port_forwards.push(PortForwardRule{host_port:18888,container_port:8080,protocol:"tcp".into(),
+                cell_name:name.clone(),target_ip:"127.0.0.1".into(),container_name:req.name.clone(),active:true});
+            store.desired_cells.insert(name.clone());
+            store.desired_containers.insert(req.name.clone());
+            store.spec_hashes.insert(req.name.clone(),recovery::spec_hash(&req).unwrap());
+            store.prepare_recovery(&state.cfg,false);
+            assert_eq!(store.cells[&name].state,CellState::RecoveryRequired);
+            assert_eq!(store.containers[&req.name].state,"unknown");
+            assert!(!store.desired_cells.contains(&name));
+            assert!(!store.port_forwards[0].active);
+            assert!(store.desired_containers.contains(&req.name));
+            assert_eq!(store.cells["non-fenced"].state,CellState::Stopped);
+        }
+        state.save_state().await.unwrap();
+        let saved=AppState::load_state(&state.cfg).unwrap();
+        assert!(!saved.port_forwards[0].active);
+        let mut direct=saved.cells[&name].clone();
+        assert!(start_microvm(&state.cfg,&mut direct,"not-used",false).await.unwrap_err().to_string().contains("operator reconciliation"));
+        assert!(stop_microvm(&state.cfg,&mut direct).await.is_err());
+        assert_eq!(direct.state,CellState::RecoveryRequired);
+        let raw=serde_json::to_value(&saved).unwrap();
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all="snake_case")]
+        enum LegacyCellState {Stopped,Starting,Running,Degraded}
+        assert!(serde_json::from_value::<LegacyCellState>(raw["cells"][&name]["state"].clone()).is_err());
+        assert_eq!(raw["cells"][&name]["state"],"recovery_required");
+        let mut again=saved;
+        again.prepare_recovery(&state.cfg,true);
+        again.prepare_recovery(&state.cfg,false);
+        assert_eq!(again.cells[&name].state,CellState::RecoveryRequired);
+        assert!(!again.desired_cells.contains(&name));
+        let disk_before=std::fs::read(state.cfg.state_dir.join("state.json")).unwrap();
+        let app=build_router(state.clone(),false);
+        for (verb,path) in [
+            ("POST",format!("/v1/cells/{name}/start")),
+            ("POST",format!("/v1/cells/{name}/stop")),
+            ("DELETE",format!("/v1/cells/{name}")),
+            ("POST",format!("/v1/cells/{name}/snapshots/retained")),
+            ("POST",format!("/v1/cells/{name}/snapshots/retained/restore")),
+            ("DELETE",format!("/v1/cells/{name}/snapshots/retained")),
+            ("POST",format!("/v1/containers/{}/start",req.name)),
+            ("POST",format!("/v1/containers/{}/stop",req.name)),
+            ("DELETE",format!("/v1/containers/{}",req.name)),
+        ] {
+            let response=call(app.clone(),verb,&path,Some("fixture"),"{}").await;
+            assert_eq!(response.status(),StatusCode::CONFLICT,"{verb} {path}");
+        }
+        let reapply=call(app.clone(),"POST","/v1/containers",Some("fixture"),&serde_json::to_string(&req).unwrap()).await;
+        assert_eq!(reapply.status(),StatusCode::CONFLICT);
+        let manifest=serde_json::json!({"containers":[req.clone()]});
+        let response=call(app.clone(),"POST","/v1/containers/plan",Some("fixture"),&manifest.to_string()).await;
+        assert_eq!(response.status(),StatusCode::OK);
+        let plan:ironcell_core::stack_plan::StackPlan=serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(),8192).await.unwrap()).unwrap();
+        assert_eq!(plan.entries[0].action,ironcell_core::stack_plan::PlanAction::Conflict);
+        let apply=serde_json::json!({"containers":[req.clone()],"plan_digest":plan.plan_digest.unwrap()});
+        assert_eq!(call(app.clone(),"POST","/v1/containers/apply",Some("fixture"),&apply.to_string()).await.status(),StatusCode::CONFLICT);
+        assert_eq!(call(app.clone(),"GET","/v1/cells",Some("fixture"),"").await.status(),StatusCode::OK);
+        assert_eq!(call(app.clone(),"GET",&format!("/v1/containers/{}/logs",req.name),Some("fixture"),"").await.status(),StatusCode::OK);
+        let rule=PortForwardRule{host_port:18888,container_port:8080,protocol:"tcp".into(),
+            cell_name:name.clone(),target_ip:"127.0.0.1".into(),container_name:req.name.clone(),active:false};
+        assert!(publish_workload_port(&state,&rule).await.is_err());
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(100),listener.accept()).await.is_err());
+        assert_eq!(std::fs::read(state.cfg.state_dir.join("state.json")).unwrap(),disk_before);
+        assert!(!state.cfg.runtime.run_dir.exists());
+        // Maintenance does not turn the uncertain cell into a safe offline target.
+        assert_eq!(call(app.clone(),"POST","/v1/maintenance",Some("fixture"),r#"{"enabled":true}"#).await.status(),StatusCode::OK);
+        for (verb,path) in [("POST",format!("/v1/cells/{name}/stop")),
+            ("DELETE",format!("/v1/cells/{name}")),("DELETE",format!("/v1/containers/{}",req.name)),
+            ("POST",format!("/v1/containers/{}/stop",req.name))] {
+            assert_eq!(call(app.clone(),verb,&path,Some("fixture"),"{}").await.status(),StatusCode::CONFLICT);
+        }
+        assert_eq!(call(app,"DELETE","/v1/cells/non-fenced",Some("fixture"),"").await.status(),StatusCode::OK);
+        assert!(state.store.read().await.cells.contains_key(&name));
     }
 
     #[tokio::test]

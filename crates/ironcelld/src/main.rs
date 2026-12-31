@@ -114,6 +114,12 @@ async fn main() -> Result<()> {
         persistence_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
 
+    // Persist the typed interrupted-launch fence before listening or recovery.
+    // Old readers reject its unknown enum; failed persistence must not serve
+    // an apparently stopped reservation.
+    if state.store.read().await.cells.values().any(|cell|cell.state==ironcell_core::CellState::RecoveryRequired) {
+        state.save_state().await.map_err(|(_,message)|anyhow::anyhow!(message))?;
+    }
     // Allow read-only status while restoring, but serialize all mutations.
     let recovery_guard = state.mutation_lock.clone().lock_owned().await;
     let recovery_state = state.clone();

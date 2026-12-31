@@ -53,3 +53,48 @@ host direct path, denied routed LAN/WAN host and direct guest ingress,
 no managed DNAT/published_reply rule, stop/restart/recovery/delete,
 legacy unrelated public mapping intact and zero cross-cell/host
 control-plane bypass. No live host/KVM testing was done here.
+
+## Dedicated hosted KVM candidate
+
+The exclusive manual `guest_only_candidate=true` mode (all other flags
+false) requires successful ordinary KVM and independently verified timing
+first. It runs only in the disposable hosted runner's fixture network,
+after the ordinary daemon has stopped. No local host execution, new
+proxy, app-level access control or default-publication change is intended.
+
+The fixture uses the same fixed immutable unprivileged NGINX image for
+two separate isolated guests. The guest-only mapping is VM port 23031
+to container 8080, not a node publication. The trusted local host must
+get real NGINX HTTP directly from the private guest. Before any public
+workload is deployed, the isolated peer with an RFC1918 source address
+and explicit route through the node must fail to reach the node tuple or
+the guest address. Counter-only rules before managed DNAT and before/
+after the managed forward filter match the actual peer interface,
+source IP, destination IP, TCP destination port and initial SYN. An
+observed SYN before and no new matching SYN after the filter confirms
+that direct routed ingress reached the node and was not forwarded.
+HTTP error responses are not counted as transport denial.
+
+An unrelated public workload then reserves the same node tuple, must
+actually serve HTTP through the isolated peer, and remain healthy when
+the direct private path is denied again. Structured nft JSON and the
+public API/durable owner inventory must agree: no private DNAT intent,
+no private publication/reply rule, exactly two ordinary public
+prerouting/admission rules targeting the independently observed public
+cell IP. Both host-private and peer-public HTTP are positive controls
+around each routed private denial.
+
+The dedicated temporary daemon listens on the protected Unix socket
+only. A daemon restart and a private cell stop, snapshot/restore and
+start must keep the private scope and reestablish the same guest
+listener; the unrelated public mapping survives private-cell operations.
+Deleting the private workload retains its owner ledger, while attempting
+public promotion using a different unused node port returns the
+specific owner-fence error without state change. A fresh reviewed
+private deployment reuses the cell and remains guest-only. Final
+confirmed cell deletion removes its owner marker and disk/socket, both
+workloads and all managed publications are gone, and schema v9 remains
+sticky. The fixture removes only its own passive table and peer alias/
+routes, uses bounded requests, and prints only fixed stage labels.
+Failure cleanup is best effort before the disposable runner is discarded;
+no live-host or universal external ingress claim follows from this gate.

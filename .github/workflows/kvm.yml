@@ -147,6 +147,7 @@ jobs:
           python3 -B scripts/test-production-remap-candidate.py
           python3 -B scripts/test-cyberchef-readonly-candidate.py
           python3 -B scripts/test-container-start-candidate.py
+          python3 -B scripts/test-readonly-observer-receipt.py
           cargo build --locked --workspace
           cargo test --locked --workspace
           # GitHub's Ubuntu runners can restrict unprivileged user namespaces.
@@ -315,7 +316,7 @@ jobs:
             sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
               GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" IRONCELL_KVM_READONLY_ACCEPTANCE=nginx-readonly \
               timeout 900 bash scripts/kvm-readonly-candidate.sh
-          ) 2>/dev/null | grep -Ex 'Readonly profile dedicated KVM acceptance completed \(no write probe\)|Readonly profile KVM acceptance failed at (preflight|checked fresh typed deployment|initial HTTP response|authenticated kernel mount observation|live kernel boot identity evidence|real cell restart and repeated observation|readonly cleanup and sticky schema|schema five named volume coexistence)'; then
+          ) 2>/dev/null | grep -Ex 'Readonly profile dedicated KVM acceptance completed \(no write probe\)|Readonly fixture observer rejected at (inspect_first|process_stat_before|process_uid|process_mountinfo|mount_contract|tmpfs_contract|generated_file_identity|masked_device_identity|process_stability|inspect_second|identity_stability|timeout)|Readonly profile KVM acceptance failed at (preflight|checked fresh typed deployment|initial HTTP response|(initial|restart) (unauthenticated observer denial|authenticated observer transport|authenticated observer HTTP status|authenticated observer response contract)|live kernel boot identity evidence|real cell restart and repeated observation|readonly cleanup and sticky schema|schema five named volume coexistence)'; then
             echo "Dedicated readonly profile fixture failed (raw diagnostics withheld)" >&2
             exit 1
           fi
@@ -599,6 +600,7 @@ jobs:
           python3 -B scripts/guest-kernel/test-verify-config.py
           python3 -B scripts/test-hardened-kernel.py
           python3 -B scripts/test-kernel-kvm-matrix.py
+          python3 -B scripts/test-readonly-observer-receipt.py
       - name: Build exact verified hardened guest kernel once
         timeout-minutes: 165
         run: |
@@ -666,6 +668,7 @@ jobs:
           rustup toolchain install 1.99.1 --profile minimal
           rustup override set 1.99.1
           python3 -B scripts/test-kernel-kvm-trial.py
+          python3 -B scripts/test-readonly-observer-receipt.py
       - name: Build checked stock services, VMM and rootfs
         run: |
           set -euo pipefail
@@ -801,7 +804,7 @@ jobs:
               GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" RUNNER_TEMP="$RUNNER_TEMP" \
               IRONCELL_KVM_KERNEL_TRIAL="$KERNEL_TRIAL" IRONCELL_KVM_READONLY_ACCEPTANCE=nginx-readonly \
               timeout 900 bash scripts/kvm-readonly-candidate.sh 2>/dev/null |
-              grep -Ex 'Readonly profile dedicated KVM acceptance completed \(no write probe\)|Readonly profile KVM acceptance failed at (preflight|checked fresh typed deployment|initial HTTP response|authenticated kernel mount observation|live kernel boot identity evidence|real cell restart and repeated observation|readonly cleanup and sticky schema|schema five named volume coexistence)'; then
+              grep -Ex 'Readonly profile dedicated KVM acceptance completed \(no write probe\)|Readonly fixture observer rejected at (inspect_first|process_stat_before|process_uid|process_mountinfo|mount_contract|tmpfs_contract|generated_file_identity|masked_device_identity|process_stability|inspect_second|identity_stability|timeout)|Readonly profile KVM acceptance failed at (preflight|checked fresh typed deployment|initial HTTP response|(initial|restart) (unauthenticated observer denial|authenticated observer transport|authenticated observer HTTP status|authenticated observer response contract)|live kernel boot identity evidence|real cell restart and repeated observation|readonly cleanup and sticky schema|schema five named volume coexistence)'; then
               echo "Dedicated kernel readonly trial failed (raw diagnostics withheld)" >&2; exit 1
             fi
           else
@@ -1031,6 +1034,7 @@ jobs:
           rustup toolchain install 1.99.1 --profile minimal
           rustup override set 1.99.1
           python3 -B scripts/test-kernel-kvm-trial.py
+          python3 -B scripts/test-readonly-observer-receipt.py
           python3 -B scripts/test-fixed-readonly-recheck.py
       - name: Build checked stock services, VMM and rootfs
         run: |
@@ -1141,7 +1145,7 @@ jobs:
             GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" RUNNER_TEMP="$RUNNER_TEMP" \
             IRONCELL_KVM_KERNEL_TRIAL="$KERNEL_TRIAL" IRONCELL_KVM_READONLY_ACCEPTANCE=nginx-readonly \
             timeout 900 bash scripts/kvm-readonly-candidate.sh 2>/dev/null |
-            grep -Ex 'Readonly profile dedicated KVM acceptance completed \(no write probe\)|Readonly profile KVM acceptance failed at (preflight|checked fresh typed deployment|initial HTTP response|authenticated kernel mount observation|live kernel boot identity evidence|real cell restart and repeated observation|readonly cleanup and sticky schema|schema five named volume coexistence)'; then
+            grep -Ex 'Readonly profile dedicated KVM acceptance completed \(no write probe\)|Readonly fixture observer rejected at (inspect_first|process_stat_before|process_uid|process_mountinfo|mount_contract|tmpfs_contract|generated_file_identity|masked_device_identity|process_stability|inspect_second|identity_stability|timeout)|Readonly profile KVM acceptance failed at (preflight|checked fresh typed deployment|initial HTTP response|(initial|restart) (unauthenticated observer denial|authenticated observer transport|authenticated observer HTTP status|authenticated observer response contract)|live kernel boot identity evidence|real cell restart and repeated observation|readonly cleanup and sticky schema|schema five named volume coexistence)'; then
             echo "Dedicated kernel readonly trial failed (raw diagnostics withheld)" >&2; exit 1
           fi
           IRONCELL_KVM_KERNEL_TRIAL="$KERNEL_TRIAL" python3 -B scripts/kvm-kernel-live-evidence.py verify \

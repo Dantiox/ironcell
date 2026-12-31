@@ -15,9 +15,11 @@ grep -qx 'host_update_enabled = false' /etc/ironcell/config.toml
 test -S /run/ironcell/api.sock || test ! -e /run/ironcell/api.sock
 stage=preflight
 daemon=""
+receipt_tmp=""
 cleanup() {
   local result=$?
   if [[ -n "$daemon" ]]; then kill "$daemon" 2>/dev/null || true; wait "$daemon" 2>/dev/null || true; fi
+  if [[ -n "$receipt_tmp" ]]; then rm -f -- "$receipt_tmp"; fi
   if [[ "$result" != 0 ]]; then
     printf 'Readonly profile KVM acceptance failed at %s\n' "$stage"
   fi
@@ -98,23 +100,35 @@ assert_registry() {
 assert_registry
 incarnation=$(ctl cell list | jq -er '.[0] | select(.name=="iso-readonly-demo" and .state=="running") | .created_at')
 guest_observe() {
-  local ip
+  local phase=$1 ip status
+  [[ "$phase" = initial || "$phase" = restart ]]
+  stage="$phase unauthenticated observer denial"
   ip=$(ctl cell list | jq -er '.[0] | select(.name=="iso-readonly-demo" and .state=="running") | .ip_address')
   [[ "$ip" =~ ^10\.77\.0\.[0-9]{1,3}$ ]]
   # The unauthenticated fixed route must deny before inspecting Podman.
   test "$(curl -q --noproxy '*' --max-time 5 -sS -o /dev/null -w '%{http_code}' \
     "http://$ip:9444/guest/v1/kvm/readonly-observe")" = 401
-  (
-    set +x
-    local token
-    token=$(jq -er '.guest_tokens["iso-readonly-demo"]' "$state_file")
-    [[ "$token" =~ ^ic_[0-9a-f]{64}$ ]] || exit 1
-    printf 'Authorization: Bearer %s\n' "$token"
-  ) | curl -q --noproxy '*' --header @- --max-time 15 --max-filesize 4096 -fsS \
-      "http://$ip:9444/guest/v1/kvm/readonly-observe" |
-    jq -e '. == {verified:true,root_readonly:true,tmpfs_rw_nosuid_nodev_noexec:true,
-      tmpfs_bytes:16777216,tmpfs_mode:"1777",no_unapproved_writable_mounts:true,
-      uid101:true,write_probe_performed:false}' >/dev/null
+  stage="$phase authenticated observer transport"
+  # Keep the bearer, raw body and status private. A failed transfer remains
+  # fatal; HTTP status is decoded separately so exact fixed 503 categories
+  # can be reported without passing through arbitrary guest-controlled text.
+  receipt_tmp=$(mktemp /tmp/ironcell-readonly-receipt.XXXXXX)
+  status=$(
+    (
+      set +x
+      local token
+      token=$(jq -er '.guest_tokens["iso-readonly-demo"]' "$state_file")
+      [[ "$token" =~ ^ic_[0-9a-f]{64}$ ]] || exit 1
+      printf 'Authorization: Bearer %s\n' "$token"
+    ) | curl -q --noproxy '*' --header @- --max-time 15 --max-filesize 4096 -sS \
+      -o "$receipt_tmp" -w '%{http_code}' "http://$ip:9444/guest/v1/kvm/readonly-observe"
+  )
+  stage="$phase authenticated observer HTTP status"
+  [[ "$status" =~ ^[0-9]{3}$ ]]
+  if [[ "$status" = 200 ]]; then stage="$phase authenticated observer response contract"; fi
+  python3 -B scripts/verify-readonly-observer-receipt.py "$status" <"$receipt_tmp"
+  rm -f -- "$receipt_tmp"
+  receipt_tmp=""
 }
 http_probe() {
   ip netns exec client curl -q --noproxy '*' --retry 5 --retry-connrefused --max-time 10 \
@@ -122,8 +136,7 @@ http_probe() {
 }
 stage='initial HTTP response'
 http_probe
-stage='authenticated kernel mount observation'
-guest_observe
+guest_observe initial
 if [[ -n "${IRONCELL_KVM_KERNEL_TRIAL:-}" ]]; then
   stage='live kernel boot identity evidence'
   python3 -B scripts/kvm-kernel-live-evidence.py record --mode "$IRONCELL_KVM_KERNEL_TRIAL" --stage readonly
@@ -135,7 +148,7 @@ if ip netns exec client curl -q --noproxy '*' --connect-timeout 2 --max-time 3 \
 ctl cell start iso-readonly-demo | jq -e --arg incarnation "$incarnation" '.state=="running" and .created_at==$incarnation' >/dev/null
 assert_registry
 http_probe
-guest_observe
+guest_observe restart
 stage='readonly cleanup and sticky schema'
 ctl container delete readonly-demo >/dev/null
 ctl cell delete iso-readonly-demo >/dev/null

@@ -125,12 +125,12 @@ class MatrixEvidence(unittest.TestCase):
                   for line in workflow.splitlines()
                   if "Readonly profile KVM acceptance failed at (" in line]
         self.assertEqual(len(patterns),3)
-        cases={"http":"initial HTTP response","observer":"authenticated kernel mount observation",
+        cases={"http":"initial HTTP response","observer":"initial authenticated observer response contract",
                "evidence":"live kernel boot identity evidence"}
         for fail,stage in cases.items():
-            body=("set -euo pipefail\ndaemon=''\n" + cleanup +
+            body=("set -euo pipefail\ndaemon=''\nreceipt_tmp=''\n" + cleanup +
                   'http_probe() { [[ "$FAIL" != http ]]; }\n' +
-                  'guest_observe() { [[ "$FAIL" != observer ]]; }\n' +
+                  'guest_observe() { stage="initial authenticated observer response contract"; [[ "$FAIL" != observer ]]; }\n' +
                   'python3() { [[ "$FAIL" != evidence ]]; }\n' +
                   "IRONCELL_KVM_KERNEL_TRIAL=stock\nFAIL="+fail+"\n"+fixture)
             proc=subprocess.run(["bash","-c",body],capture_output=True,text=True,check=False)

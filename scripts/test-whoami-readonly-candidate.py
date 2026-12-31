@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
 """Static/disposable shell guard checks: never run real KVM or a guest build."""
+import copy
 import itertools
+import json
+import re
 import os
 from pathlib import Path
 import subprocess
@@ -62,6 +65,38 @@ class CandidateContract(unittest.TestCase):
                                 capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout.strip(), "Whoami readonly KVM acceptance failed at preflight")
+
+    def test_exact_published_registry_receipts_are_consistent(self):
+        text = (ROOT / "scripts/kvm-whoami-readonly-candidate.sh").read_text()
+        # Execute only pure jq predicates from the actual fixture, against
+        # tiny synthetic registry data. No daemon, VMM or filesystem state.
+        filters = re.findall(r"jq -e '(\.schema_version==6 and \(\.cells\|length==[13]\).*?)' \"\$state_file\"", text, re.S)
+        self.assertEqual(len(filters), 2)
+        def run(predicate, value):
+            return subprocess.run(["jq", "-e", predicate], input=json.dumps(value), text=True,
+                                  capture_output=True, timeout=5).returncode
+        def forward(name, host_port, ip):
+            return dict(host_port=host_port,container_port=8080,protocol="tcp",
+                        cell_name="iso-"+name,target_ip=ip,container_name=name,active=True)
+        state = dict(schema_version=6, cells={"iso-whoami-ro":{"ip_address":"10.77.0.10"}},
+                     containers={"whoami-ro":{"runtime_profile":"whoami_readonly_v1"}},
+                     pending_deployments={},port_forwards=[forward("whoami-ro",23007,"10.77.0.10")])
+        self.assertEqual(run(filters[0],state),0)
+        mixed=copy.deepcopy(state)
+        mixed["cells"].update({"iso-whoami-mixed-nginx":{"ip_address":"10.77.0.11"},
+                               "iso-whoami-schema-volume":{"volume_owner":"whoami-schema-volume"}})
+        mixed["containers"].update({"whoami-mixed-nginx":{"runtime_profile":"nginx_readonly_v1"},
+                                    "whoami-schema-volume":{"runtime_profile":None}})
+        mixed["port_forwards"].append(forward("whoami-mixed-nginx",23008,"10.77.0.11"))
+        self.assertEqual(run(filters[1],mixed),0)
+        for predicate, original in zip(filters,[state,mixed]):
+            for changes in ({"container_name":"other"},{"cell_name":"other"},{"target_ip":"10.77.0.99"},
+                            {"host_port":1234},{"container_port":80},{"protocol":"udp"},{"active":False}):
+                wrong=copy.deepcopy(original);wrong["port_forwards"][0].update(changes)
+                self.assertNotEqual(run(predicate,wrong),0,changes)
+            for rules in ([],original["port_forwards"]+[forward("extra",23009,"10.77.0.12")]):
+                wrong=copy.deepcopy(original);wrong["port_forwards"]=rules
+                self.assertNotEqual(run(predicate,wrong),0)
 
     def test_workflow_independent_and_redacted(self):
         text = (ROOT / ".github/workflows/kvm.yml").read_text()

@@ -157,7 +157,7 @@ class ProviderCandidate(unittest.TestCase):
             "always() && !(github.event_name == 'workflow_dispatch' && "
             "(inputs.stateful_candidate || inputs.public_catalog_candidate || "
             "inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || "
-            "inputs.remap_candidate))"), 2)
+            "inputs.remap_candidate || inputs.whoami_readonly_candidate))"), 2)
         # The independent readonly fixture must also suppress raw diagnostics
         # and cannot select a second candidate or replace ordinary guest evidence.
         self.assertIn('test -z "$IRONCELL_KVM_READONLY_ACCEPTANCE" || { '
@@ -179,6 +179,16 @@ class ProviderCandidate(unittest.TestCase):
                         workflow.index("Build separate opt-in root remap guest"))
         self.assertLess(workflow.index("Build separate opt-in root remap guest"),
                         workflow.index("Run dedicated root-remap workload experiment"))
+        self.assertIn('test -z "$IRONCELL_KVM_WHOAMI_READONLY_ACCEPTANCE" || { '
+                      'test -z "$IRONCELL_KVM_REMAP_ACCEPTANCE" && '
+                      'test -z "$IRONCELL_KVM_READONLY_ACCEPTANCE" && '
+                      'test -z "$IRONCELL_KVM_PROVIDER_ACCEPTANCE" && '
+                      'test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE" && '
+                      'test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE"; }', workflow)
+        self.assertLess(workflow.index("Upload complete KVM timing evidence"),
+                        workflow.index("Build separate opt-in Whoami readonly guest instrumentation"))
+        self.assertLess(workflow.index("Build separate opt-in Whoami readonly guest instrumentation"),
+                        workflow.index("Run dedicated Whoami readonly candidate with kernel observation"))
 
 
 if __name__=="__main__":

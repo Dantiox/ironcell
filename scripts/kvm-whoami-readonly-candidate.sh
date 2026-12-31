@@ -97,9 +97,12 @@ assert_registry() {
     and ((.[0].volumes // [])|length==0)' >/dev/null
   jq -e '.schema_version==6 and (.cells|length==1) and (.containers|length==1)
     and .containers["whoami-ro"].runtime_profile=="whoami_readonly_v1"
-    and (.pending_deployments|length==0) and (.port_forwards|length==0)' "$state_file" >/dev/null
-  ctl ports | jq -e 'length==1 and .[0].container_name=="whoami-ro" and .[0].active
-    and .[0].host_port==23007 and .[0].container_port==8080' >/dev/null
+    and (.pending_deployments|length==0)
+    and (.cells["iso-whoami-ro"].ip_address | type=="string")
+    and .port_forwards==[{host_port:23007,container_port:8080,protocol:"tcp",
+      cell_name:"iso-whoami-ro",target_ip:.cells["iso-whoami-ro"].ip_address,
+      container_name:"whoami-ro",active:true}]' "$state_file" >/dev/null
+  test "$(ctl ports | jq -Sce .)" = "$(jq -Sce '.port_forwards' "$state_file")"
 }
 assert_registry
 incarnation=$(ctl cell list | jq -er '.[] | select(.name=="iso-whoami-ro" and .state=="running") | .created_at')
@@ -162,7 +165,17 @@ api_get /v1/containers/whoami-schema-volume/volumes |
 jq -e '.schema_version==6 and (.cells|length==3) and (.containers|length==3)
   and .containers["whoami-ro"].runtime_profile=="whoami_readonly_v1"
   and .containers["whoami-mixed-nginx"].runtime_profile=="nginx_readonly_v1"
-  and .cells["iso-whoami-schema-volume"].volume_owner=="whoami-schema-volume"'  "$state_file" >/dev/null
+  and .cells["iso-whoami-schema-volume"].volume_owner=="whoami-schema-volume"
+  and (.pending_deployments|length==0)
+  and (.cells["iso-whoami-ro"].ip_address | type=="string")
+  and (.cells["iso-whoami-mixed-nginx"].ip_address | type=="string")
+  and (.port_forwards | sort_by(.host_port))==[
+    {host_port:23007,container_port:8080,protocol:"tcp",cell_name:"iso-whoami-ro",
+      target_ip:.cells["iso-whoami-ro"].ip_address,container_name:"whoami-ro",active:true},
+    {host_port:23008,container_port:8080,protocol:"tcp",cell_name:"iso-whoami-mixed-nginx",
+      target_ip:.cells["iso-whoami-mixed-nginx"].ip_address,container_name:"whoami-mixed-nginx",active:true}
+  ]' "$state_file" >/dev/null
+test "$(ctl ports | jq -Sce 'sort_by(.host_port)')" = "$(jq -Sce '.port_forwards | sort_by(.host_port)' "$state_file")"
 http_probe
 guest_observe
 stage='readonly cleanup and sticky schema'
@@ -174,7 +187,7 @@ ctl container delete whoami-schema-volume >/dev/null
 ctl cell delete iso-whoami-schema-volume >/dev/null
 ctl status | jq -e '.cells_total==0 and .containers_total==0 and .port_forwards_total==0' >/dev/null
 jq -e '.schema_version==6 and (.cells|length==0) and (.containers|length==0)
-  and (.pending_deployments|length==0)' "$state_file" >/dev/null
+  and (.pending_deployments|length==0) and (.port_forwards|length==0)' "$state_file" >/dev/null
 test ! -e /var/lib/ironcell/vms/iso-whoami-schema-volume
 test ! -e /var/lib/ironcell/vms/iso-whoami-ro
 test ! -e /var/lib/ironcell/vms/iso-whoami-mixed-nginx

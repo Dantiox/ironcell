@@ -80,6 +80,7 @@ pub(super) fn required_role(method: &Method, matched_path: &str) -> Option<Role>
         ) => Some(Viewer),
         (&Method::GET, "/v1/catalog/public/search" | "/v1/catalog/public/resolve" | "/v1/catalog/quay/resolve" | "/v1/catalog/quay/search" | "/v1/catalog/ghcr/resolve") => Some(Viewer),
         (&Method::POST, "/v1/catalog/public/inspect" | "/v1/catalog/quay/inspect" | "/v1/catalog/ghcr/inspect") => Some(Viewer),
+        (&Method::GET, "/v1/containers/{name}/security") => Some(Viewer),
         (&Method::GET | &Method::HEAD, "/v1/containers/{name}/logs" | "/v1/containers/{name}/volumes") => Some(Operator),
         (
             &Method::POST,

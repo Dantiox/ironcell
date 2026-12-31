@@ -51,6 +51,7 @@ mod recovery;
 mod checked_start;
 mod workload_admission;
 mod volume_observation;
+mod security_observation;
 mod stack_plan;
 mod public_hub;
 mod public_quay;
@@ -704,6 +705,7 @@ pub fn build_router(state: AppState, is_unix: bool) -> Router {
         .route("/v1/containers/{name}", delete(delete_container))
         .route("/v1/containers/{name}/logs", get(container_logs))
         .route("/v1/containers/{name}/volumes", get(volume_observation::observe))
+        .route("/v1/containers/{name}/security", get(security_observation::observe))
         .route("/v1/ports", get(list_ports))
         .route("/v1/audit", get(get_audit))
         .route("/v1/audit/page", get(get_audit_page))
@@ -738,6 +740,7 @@ pub fn build_router(state: AppState, is_unix: bool) -> Router {
         ))
         .layer(middleware::from_fn(public_hub::no_store))
         .layer(middleware::from_fn(stack_plan::memos_no_store))
+        .layer(middleware::from_fn(security_observation::no_store))
         .layer(middleware::from_fn(public_quay::no_store))
         .with_state(state)
 }
@@ -3784,6 +3787,136 @@ mod persistence_tests {
         assert_eq!(call(app.clone(), "GET", &format!("/v1/audit/page?before={missing}"), Some(&admin), "").await.status(), StatusCode::GONE);
         std::fs::set_permissions(&state.cfg.audit_log_path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(call(app, "GET", "/v1/audit/page", Some(&admin), "").await.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn security_observation_viewer_exact_actual_rpc_and_fail_closed_registry() {
+        use axum::routing::get;
+        use std::sync::atomic::AtomicUsize;
+        let dir=TestDir::new();
+        let mut state=fixture_state(&dir);
+        // Loopback only, no guest/VMM spawned. Registration deliberately
+        // uses the test process's exact read-only pidfd identity as an
+        // injected fixture for the host's normal liveness check.
+        let listener=tokio::net::TcpListener::bind("127.0.0.10:0").await.unwrap();
+        let guest_port=listener.local_addr().unwrap().port();
+        let cfg=Arc::make_mut(&mut state.cfg);
+        cfg.network.subnet_prefix="127.0.0".into();
+        cfg.network.bridge_cidr="127.0.0.1/24".into();
+        cfg.runtime.guest_agent_port=guest_port;
+        cfg.runtime.run_dir=dir.0.join("fixture-run");
+        let guest_token=format!("ic_{}","a".repeat(64));
+        let auth_value=format!("Bearer {guest_token}");
+        let wire=serde_json::json!({"version":1,"configured_numeric_identity":"not_numeric",
+            "guest_uid_nonzero":false,"guest_gid_nonzero":true,"root_supplementary_group":true,
+            "all_capability_sets_zero":false,"no_new_privileges":true,"seccomp_filter":true,"pids_limit_512":false});
+        let seen=Arc::new(AtomicUsize::new(0));
+        let count=seen.clone();
+        let persistence=state.persistence_failed.clone();
+        let reply_wire=wire.clone();
+        let guest=Router::new().route("/guest/v1/health",get(||async {
+            Json(serde_json::json!({"status":"ok","agent":"ironcell-guestd","init_security_observation":1}))
+        })).route("/guest/v1/containers/owner/security/observe",get(move |headers:axum::http::HeaderMap| {
+            let count=count.clone();let expected=auth_value.clone();let wire=reply_wire.clone();
+            let persistence=persistence.clone();
+            async move {
+                assert_eq!(headers["authorization"],expected);
+                if count.fetch_add(1,Ordering::SeqCst)==1 { persistence.store(true,Ordering::Release); }
+                Json(wire)
+            }
+        }));
+        let task=tokio::spawn(async move { axum::serve(listener,guest).await.unwrap(); });
+        let request:DeployContainerRequest=serde_json::from_value(serde_json::json!({"name":"owner","image":"alpine","placement":"isolated","user":"1000:1000"})).unwrap();
+        let decision=ironcell_core::placement::decide_placement(&request,&[],&state.cfg.placement);
+        let cell_name=decision.cell_name.clone();
+        let pid=std::process::id();
+        let stat=std::fs::read_to_string("/proc/self/stat").unwrap();
+        let start_ticks=stat.rsplit_once(')').unwrap().1.split_whitespace().nth(19).unwrap().parse().unwrap();
+        let boot_id=std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap().trim().to_owned();
+        {
+            let mut store=state.store.write().await;
+            store.cells.insert(cell_name.clone(),CellInfo {
+                guest_variant:Default::default(),guest_bundle_pin:None,remap_owner:None,
+                name:cell_name.clone(),kind:decision.cell_kind,state:CellState::Running,
+                vcpus:2,memory_mib:1024,reserved_memory_mib:128,disk_gib:8,
+                ip_address:Some("127.0.0.10".into()),
+                socket_path:crate::vmm::cell_socket_path(&state.cfg,&cell_name).to_string_lossy().into(),
+                pid:Some(pid),process_identity:Some(ironcell_core::ProcessIdentity{boot_id,start_ticks}),container_count:1,
+                pending_deployments:vec![],volume_owner:None,created_at:Utc::now(),last_error:None,
+            });
+            store.guest_tokens.insert(cell_name.clone(),guest_token.clone());
+            store.containers.insert("owner".into(),ContainerInfo{
+                publication_scope:None,colocation_verified:false,runtime_profile:None,
+                name:"owner".into(),image:"private-image".into(),cell_name:cell_name.clone(),state:"running".into(),
+                ports:vec![],volumes:vec![],stack:None,memory_mib:128,vcpus:Some(1),placement:decision,
+                created_at:Utc::now(),last_error:None,
+            });
+        }
+        let app=build_router(state.clone(),false);
+        let (_,viewer)=issue_scoped(app.clone(),"fixture","viewer",3600).await;
+        let path="/v1/containers/owner/security";
+        let denied=call(app.clone(),"GET",path,None,"").await;
+        assert_eq!(denied.status(),StatusCode::UNAUTHORIZED);
+        assert_eq!(denied.headers()[header::CACHE_CONTROL],"no-store");
+        let missing=call(app.clone(),"GET","/v1/containers/missing/security",Some(&viewer),"").await;
+        assert_eq!(missing.status(),StatusCode::NOT_FOUND);
+        assert_eq!(seen.load(Ordering::SeqCst),0);
+        async fn read(app:Router,token:&str)->serde_json::Value{
+            let response=call(app,"GET","/v1/containers/owner/security",Some(token),"").await;
+            assert_eq!(response.status(),StatusCode::OK);
+            assert_eq!(response.headers()[header::CACHE_CONTROL],"no-store");
+            let bytes=axum::body::to_bytes(response.into_body(),4096).await.unwrap();
+            let text=std::str::from_utf8(&bytes).unwrap();
+            for private in ["127.0.0","fixture-run","private-image","ic_aaaa","start_ticks","\"pid\":"] {
+                assert!(!text.contains(private));
+            }
+            serde_json::from_slice(&bytes).unwrap()
+        }
+        let before=serde_json::to_vec(&*state.store.read().await).unwrap();
+        assert_eq!(read(app.clone(),&viewer).await,serde_json::json!({"name":"owner","status":"observed",
+            "reason":"init_process_observed","observation":wire}));
+        assert_eq!(seen.load(Ordering::SeqCst),1);
+        assert_eq!(serde_json::to_vec(&*state.store.read().await).unwrap(),before);
+        // Persistence changed during a successful private RPC; discard the
+        // typed receipt on the final health recheck.
+        assert_eq!(read(app.clone(),&viewer).await,serde_json::json!({"name":"owner","status":"unknown",
+            "reason":"persistence_unhealthy","observation":null}));
+        assert_eq!(seen.load(Ordering::SeqCst),2);
+        state.persistence_failed.store(false,Ordering::Release);
+        let guard=state.mutation_lock.lock().await;
+        assert_eq!(read(app.clone(),&viewer).await["reason"],"node_busy");
+        drop(guard);
+        state.persistence_failed.store(true,Ordering::Release);
+        assert_eq!(read(app.clone(),&viewer).await["reason"],"persistence_unhealthy");
+        state.persistence_failed.store(false,Ordering::Release);
+        state.store.write().await.cells.get_mut(&cell_name).unwrap().state=CellState::Stopped;
+        assert_eq!(read(app.clone(),&viewer).await["reason"],"workload_not_running");
+        state.store.write().await.cells.get_mut(&cell_name).unwrap().state=CellState::Running;
+        state.store.write().await.cells.get_mut(&cell_name).unwrap().remap_owner=Some("owner".into());
+        assert_eq!(read(app.clone(),&viewer).await["reason"],"unsupported_guest_variant");
+        state.store.write().await.cells.get_mut(&cell_name).unwrap().remap_owner=None;
+        state.store.write().await.cells.get_mut(&cell_name).unwrap().pending_deployments=vec!["other".into()];
+        assert_eq!(read(app.clone(),&viewer).await["reason"],"pending_deployment");
+        state.store.write().await.cells.get_mut(&cell_name).unwrap().pending_deployments.clear();
+        state.store.write().await.cells.get_mut(&cell_name).unwrap().process_identity=None;
+        assert_eq!(read(app.clone(),&viewer).await["reason"],"vmm_unverified");
+        assert_eq!(seen.load(Ordering::SeqCst),2);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn security_observation_uses_existing_rate_limit_and_no_store() {
+        let dir=TestDir::new();
+        let mut state=fixture_state(&dir);
+        Arc::make_mut(&mut state.cfg).api.rate_limit_per_min=1;
+        let app=build_router(state,false);
+        let path="/v1/containers/unknown/security";
+        let first=call(app.clone(),"GET",path,None,"").await;
+        assert_eq!(first.status(),StatusCode::UNAUTHORIZED);
+        assert_eq!(first.headers()[header::CACHE_CONTROL],"no-store");
+        let next=call(app,"GET",path,Some("fixture"),"").await;
+        assert_eq!(next.status(),StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(next.headers()[header::CACHE_CONTROL],"no-store");
     }
 
     #[tokio::test]

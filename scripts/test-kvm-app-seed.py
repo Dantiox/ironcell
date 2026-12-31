@@ -85,10 +85,14 @@ class SeedDisk(unittest.TestCase):
         self.assertLess(wrapper.index(b"mount -o remount,ro /"),wrapper.index(disk.HALT_SERIAL))
         for bad in (INIT.replace(b"65536",b"131072"),INIT+b"x",wrapper,INIT.replace(b"set -euo pipefail",b"set +e")):
             with self.assertRaises(ValueError):disk.transform_init(bad)
-    def image(self,root,usrmerged=False,link_target="usr/sbin"):
+    def image(self,root,usrmerged=False,link_target="usr/sbin",second_link=None):
         tree=root/"tree";tree.mkdir()
         if usrmerged:
-            (tree/link_target).mkdir(parents=True)
+            if second_link is None:
+                (tree/link_target).mkdir(parents=True)
+            else:
+                (tree/"usr"/second_link).mkdir(parents=True)
+                (tree/link_target).symlink_to(second_link)
             (tree/"sbin").symlink_to(link_target)
         else:
             (tree/"sbin").mkdir()
@@ -132,15 +136,19 @@ class SeedDisk(unittest.TestCase):
             self.assertEqual(result1["label"],init["label"]);self.assertEqual(result2["label"],agent["label"])
             disk.fsck(clone)
             self.assertEqual(hashlib.sha256(stock.read_bytes()).hexdigest(),original)
-    def test_real_usrmerge_full_prepare_restore(self):
+    def assert_full_prepare_restore(self,second_link):
         # Actual mkfs/debugfs/fsck, no mount/VM/network. The fake ELF and
         # prepopulated two-image inventory only exercise the offline stage.
+        canonical="/usr/bin/init" if second_link else "/usr/sbin/init"
         with tempfile.TemporaryDirectory() as work:
-            root=Path(work);stock=self.image(root,usrmerged=True)
+            root=Path(work);stock=self.image(root,usrmerged=True,second_link=second_link)
             original=disk.digest(stock)
-            self.assertEqual(disk.mutation_path(stock,disk.INIT),"/usr/sbin/init")
+            self.assertEqual(disk.mutation_path(stock,disk.INIT),canonical)
             self.assertEqual(disk.inode_kind(stock,disk.INIT)[:2],
-                             disk.inode_kind(stock,"/usr/sbin/init")[:2])
+                             disk.inode_kind(stock,canonical)[:2])
+            if second_link:
+                self.assertEqual(disk.inode_kind(stock,"/usr/sbin/init")[:2],
+                                 disk.inode_kind(stock,canonical)[:2])
             fixture=root/"prefetch";header=bytearray(64)
             header[:6]=b"\x7fELF\x02\x01";header[18:20]=b"\x3e\x00"
             fixture.write_bytes(bytes(header)+b"\n".join(disk.FIXTURE_MARKERS))
@@ -149,20 +157,31 @@ class SeedDisk(unittest.TestCase):
             with mock.patch.object(disk.direct,"DISK_BYTES",32<<20):
                 clone,init,agent,sec,fixture_sha=disk.prepare(stock,fixture,scratch,original)
                 self.assertEqual(clone.stat().st_size,32<<20)
-                self.assertEqual(disk.mutation_path(clone,disk.INIT),"/usr/sbin/init")
+                self.assertEqual(disk.mutation_path(clone,disk.INIT),canonical)
                 injected=scratch/"injected"
                 self.assertEqual((injected/"init").read_bytes(),disk.transform_init(INIT))
                 self.assertEqual((injected/"guestd").read_bytes(),fixture.read_bytes())
                 files=disk.restore(stock,clone,scratch,init,agent,sec,fixture_sha,original)
                 self.assertEqual(files[disk.INIT],init["sha"])
                 self.assertEqual(files[disk.AGENT],agent["sha"])
-                self.assertEqual(disk.mutation_path(clone,disk.INIT),"/usr/sbin/init")
+                self.assertEqual(disk.mutation_path(clone,disk.INIT),canonical)
                 final=scratch/"restored"
                 self.assertEqual((final/"init").read_bytes(),INIT)
                 self.assertEqual((final/"guestd").read_bytes(),AGENT)
                 self.assertEqual(disk.file_info(clone,disk.INIT,disk.LIMITS[disk.INIT])[:4],(0o755,0,0,0))
                 self.assertEqual(disk.file_info(clone,disk.AGENT,disk.LIMITS[disk.AGENT])[:4],(0o755,0,0,0))
                 disk.fsck(clone)
+            self.assertEqual(disk.digest(stock),original)
+    def test_real_usrmerge_full_prepare_restore(self):
+        self.assert_full_prepare_restore(None)
+    def test_real_fedora_unified_bin_sbin_full_prepare_restore(self):
+        self.assert_full_prepare_restore("bin")
+    def test_unexpected_second_alias_rejected_without_write(self):
+        with tempfile.TemporaryDirectory() as work:
+            stock=self.image(Path(work),usrmerged=True,second_link="other")
+            original=disk.digest(stock)
+            with self.assertRaisesRegex(ValueError,"seed-mutation-link"):
+                disk.mutation_path(stock,disk.INIT)
             self.assertEqual(disk.digest(stock),original)
     def test_unexpected_usrmerge_alias_rejected_without_write(self):
         with tempfile.TemporaryDirectory() as work:

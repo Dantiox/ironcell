@@ -138,6 +138,11 @@ def inode_kind(image,path):
     require(len(rows)==1,"seed-mutation-type")
     return int(rows[0][0]),rows[0][1],raw
 
+def require_fixed_link(kind,raw,target):
+    require(kind==b"symlink" and
+            re.findall(rb'(?m)^Fast link dest: "([^"\r\n]+)"$',raw)==[target] and
+            re.findall(rb"(?m)^Links:\s+(\d+)\b",raw)==[b"1"],"seed-mutation-link")
+
 def mutation_path(image,path):
     # debugfs stat follows intermediate symlinks, but its rm/write use
     # a different parent lookup. On Fedora's usrmerge layout, rm /sbin/init
@@ -151,12 +156,17 @@ def mutation_path(image,path):
         if kind==b"directory":
             target=INIT
         else:
-            require(kind==b"symlink" and
-                    re.findall(rb'(?m)^Fast link dest: "([^"\r\n]+)"$',raw)==[b"usr/sbin"] and
-                    re.findall(rb"(?m)^Links:\s+(\d+)\b",raw)==[b"1"],"seed-mutation-link")
-            for parent in ("/usr","/usr/sbin"):
-                require(inode_kind(image,parent)[1]==b"directory","seed-mutation-parent")
-            target="/usr/sbin/init"
+            require_fixed_link(kind,raw,b"usr/sbin")
+            require(inode_kind(image,"/usr")[1]==b"directory","seed-mutation-parent")
+            _,second_kind,second_raw=inode_kind(image,"/usr/sbin")
+            if second_kind==b"directory":
+                target="/usr/sbin/init"
+            else:
+                # Fedora's Unify_bin_and_sbin transition added precisely
+                # this second relative short link, not arbitrary resolution.
+                require_fixed_link(second_kind,second_raw,b"bin")
+                require(inode_kind(image,"/usr/bin")[1]==b"directory","seed-mutation-parent")
+                target="/usr/bin/init"
     else:
         for parent in ("/usr","/usr/local","/usr/local/bin"):
             require(inode_kind(image,parent)[1]==b"directory","seed-mutation-parent")
@@ -164,6 +174,9 @@ def mutation_path(image,path):
     alias=inode_kind(image,path)
     canonical=inode_kind(image,target)
     require(alias[1]==canonical[1]==b"regular" and alias[0]==canonical[0],"seed-mutation-alias")
+    if target=="/usr/bin/init":
+        middle=inode_kind(image,"/usr/sbin/init")
+        require(middle[:2]==canonical[:2],"seed-mutation-alias")
     return target
 
 def replace_file(image,path,source,meta,verify_dir,name):
@@ -175,6 +188,7 @@ def replace_file(image,path,source,meta,verify_dir,name):
     # require the old directory entry gone before writing; no fallback.
     absent(image,target)
     if target!=path:absent(image,path)
+    if target=="/usr/bin/init":absent(image,"/usr/sbin/init")
     debug(image,f"write {safe(source)} {target}",write=True)
     require(mutation_path(image,path)==target,"seed-mutation-alias")
     for command in (f"sif {target} mode 0100755",f"sif {target} uid 0",f"sif {target} gid 0"):
@@ -229,8 +243,11 @@ def prepare(stock,fixture,work,expected_root,progress=lambda _:None):
     wrapper=work/"seed-init";wrapper.write_bytes(transform_init(original_init["file"].read_bytes()))
     wrapper.chmod(0o755)
     verify=work/"injected";verify.mkdir(mode=0o700)
+    progress("outer-disk-inject-init")
     replace_file(disk,INIT,wrapper,original_init,verify,"init")
+    progress("outer-disk-inject-agent")
     replace_file(disk,AGENT,fixture,original_agent,verify,"guestd")
+    progress("outer-disk-inject")
     fsck(disk)
     require(digest(stock)==expected_root,"seed-stock-mutated")
     return disk,original_init,original_agent,sec_sha,fixture_sha

@@ -39,7 +39,7 @@ PROFILE="paired_app_prefetch_v1"
 STAGES=frozenset((
     "host-preflight","outer-stock","outer-fixture","outer-disk","outer-proxy",
     "outer-disk-init","outer-disk-agent","outer-disk-auth","outer-disk-seccomp",
-    "outer-disk-clone","outer-disk-inject",
+    "outer-disk-clone","outer-disk-inject","outer-disk-inject-init","outer-disk-inject-agent",
     "outer-inner","outer-egress","outer-restore","outer-handoff","outer-cleanup",
     "stock-guest-evidence","stock-vmm-pins","stock-compiler-provenance",
     "inner-preflight","inner-stock","inner-net-guard","inner-vmm-pin",

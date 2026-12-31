@@ -101,16 +101,22 @@ fixed mapped guestd as its owned child.
 
 For the known Fedora usrmerge layout, /sbin must be the exact
 single-link symlink to usr/sbin (or a real directory in the explicit
-non-usrmerged fixture). Both /sbin/init and /usr/sbin/init must resolve
-to the same regular inode before and after each replacement. The
-canonical path is used for debugfs mutations because its read-only
-lookup follows the intermediate symlink but rm/write parent lookup
-does not; rm through the alias can even leave a zero-link inode while
-returning success. All canonical parents must be directories, the old
-entry must actually disappear before writing, and unexpected symlinks
-are rejected rather than followed. The original metadata/link-count/
-bytes checks and detached fsck remain mandatory. A real synthetic
-unmounted usrmerged ext4 tests full prepare and restoration offline.
+non-usrmerged fixture). Fedora's [Unify bin and sbin change](https://fedoraproject.org/wiki/Changes/Unify_bin_and_sbin)
+introduced precisely one additional relative link, /usr/sbin to bin.
+The checker allows only a real /usr/sbin directory or that literal
+single-link symlink with a real /usr/bin directory. Every applicable
+name (/sbin/init, /usr/sbin/init, /usr/bin/init) must resolve to the
+same regular inode before and after each replacement. The canonical
+path is used for debugfs mutations because its read-only lookup
+follows intermediate symlinks but rm/write parent lookup does not;
+rm through an alias can even leave a zero-link inode while returning
+success. All canonical parents must be directories, the old entry
+must actually disappear through each alias before writing, and any
+unexpected symlink is rejected rather than followed; no generic
+recursive resolution or fallback. The original metadata/link-count/
+bytes checks and detached fsck remain mandatory. Real synthetic
+unmounted ext4 tests both exact layouts through full prepare and
+restoration offline, and separately rejects other first/second links.
 
 The authenticated fixed prefetch receipt must prove exact two image
 identities, empty containers/external containers/volumes/mounted

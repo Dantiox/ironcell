@@ -690,8 +690,19 @@ curl -fsS --max-time 10 -H "Authorization: Bearer $unclaimed_token" \
   "http://$unclaimed_ip:9444/guest/v1/containers" | jq -e 'length == 0'
 unset unclaimed_token
 unclaimed_no_forward
-ctl container delete volume-unclaimed |
-  jq -e '.status == "deleted" and .name == "volume-unclaimed" and .pending == true'
+# The CLI's delete action prints a human confirmation even with --json.
+# Inspect the actual authenticated DELETE receipt for this exact pending
+# recovery instead, without weakening the durable registry checks below.
+unclaimed_delete_status=$(
+  printf 'Authorization: Bearer %s\n' "$(cat /etc/ironcell/auth/bootstrap-token)" |
+    curl -q --noproxy '*' --header @- --unix-socket /run/ironcell/api.sock \
+      --max-time 60 --max-filesize 4096 --silent --show-error \
+      --request DELETE -o /tmp/ironcell-unclaimed-delete-receipt.json -w '%{http_code}' \
+      http://localhost/v1/containers/volume-unclaimed
+)
+test "$unclaimed_delete_status" = 200
+jq -e '. == {"status":"deleted","name":"volume-unclaimed","pending":true}' \
+  /tmp/ironcell-unclaimed-delete-receipt.json >/dev/null
 jq -e '(.pending_deployments | length == 0) and (.containers | length == 0)
   and (.port_forwards | length == 0)' "$unclaimed_state" >/dev/null
 unclaimed_no_forward

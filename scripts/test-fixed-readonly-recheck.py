@@ -22,6 +22,21 @@ class Recheck(unittest.TestCase):
         self.assertEqual(result.returncode,1)
         self.assertEqual(result.stderr,b"Fixed readonly recheck staging failed (details withheld)\n")
 
+    def test_artifact_token_removed_before_any_child_process(self):
+        with patch.dict(os.environ,{"GITHUB_ACTIONS":"true","RUNNER_ENVIRONMENT":"github-hosted",
+                                    "GITHUB_EVENT_NAME":"workflow_dispatch","IRONCELL_KVM_READONLY_RECHECK":"v1",
+                                    "KERNEL_TRIAL":"hardened","GITHUB_SHA":"a"*40,"GITHUB_TOKEN":"test-only"},clear=True):
+            def check_source(_):
+                self.assertNotIn("GITHUB_TOKEN",os.environ)
+                child=subprocess.run([sys.executable,"-c",
+                    "import os; assert 'GITHUB_TOKEN' not in os.environ"],capture_output=True,timeout=5)
+                self.assertEqual(child.returncode,0)
+                raise ValueError("stop before any downloads")
+            with patch.object(recheck.reuse,"current_source",side_effect=check_source) as called:
+                self.assertEqual(recheck.main(),1)
+                called.assert_called_once_with("a"*40)
+                self.assertNotIn("GITHUB_TOKEN",os.environ)
+
     def test_workflow_uses_fixed_readonly_control_without_rebuild(self):
         workflow=(ROOT/".github/workflows/kvm.yml").read_text()
         block=workflow.split("  kernel-fixed-readonly-recheck:\n",1)[1].split("  # Closed reuse",1)[0]

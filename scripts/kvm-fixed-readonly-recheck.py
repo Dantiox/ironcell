@@ -86,10 +86,14 @@ def main():
             or os.environ.get("IRONCELL_KVM_READONLY_RECHECK")!="v1"
             or os.environ.get("KERNEL_TRIAL")!="hardened"):
             raise ValueError("requires fixed hosted readonly recheck")
+        # Artifact authorization is only for the in-process download. Do
+        # not inherit it into Git, historical verifiers or guest checks.
+        token=os.environ.pop("GITHUB_TOKEN","")
+        if not token:
+            raise ValueError("invalid recheck authorization")
         reuse.validate_pins()
         commit=os.environ["GITHUB_SHA"];reuse.current_source(commit)
-        token=os.environ["GITHUB_TOKEN"]
-        if not token or Path.cwd().resolve()!=ROOT or Path(os.environ["GITHUB_WORKSPACE"]).resolve()!=ROOT:
+        if Path.cwd().resolve()!=ROOT or Path(os.environ["GITHUB_WORKSPACE"]).resolve()!=ROOT:
             raise ValueError("invalid recheck authorization or source")
         detached=Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)/"ironcell-kernel-trial"
         if not detached.is_dir() or detached.is_symlink() or detached.resolve()!=detached:

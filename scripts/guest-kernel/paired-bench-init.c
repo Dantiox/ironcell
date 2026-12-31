@@ -29,12 +29,25 @@
 #define HTTP_COUNT 128U
 #define HTTP_BYTES 4096U
 
+enum failure_phase {
+    PH_STARTUP, PH_CPU, PH_MEMORY, PH_DISK_WRITE, PH_DISK_READ,
+    PH_HTTP_SETUP, PH_HTTP_TRANSFER, PH_RESULT
+};
+static enum failure_phase current_phase = PH_STARTUP;
 static void fail(void) {
-    // No contents, paths, credentials, or errno-derived dynamic text.
-    static const char marker[] = "IRONCELL_BENCH_FAILED v1\n";
-    ssize_t emitted = write(STDOUT_FILENO, marker, sizeof(marker) - 1);
-    // Fortified libc marks write() warn_unused_result. There is no second
-    // output path on failure; consume the result without weakening warnings.
+    // Only fixed stage names: no contents, paths, credentials or errno text.
+    static const char *const markers[] = {
+        "IRONCELL_BENCH_FAILED v1 startup\n",
+        "IRONCELL_BENCH_FAILED v1 cpu\n",
+        "IRONCELL_BENCH_FAILED v1 memory\n",
+        "IRONCELL_BENCH_FAILED v1 disk-write\n",
+        "IRONCELL_BENCH_FAILED v1 disk-read\n",
+        "IRONCELL_BENCH_FAILED v1 http-setup\n",
+        "IRONCELL_BENCH_FAILED v1 http-transfer\n",
+        "IRONCELL_BENCH_FAILED v1 result\n"
+    };
+    const char *marker = markers[current_phase];
+    ssize_t emitted = write(STDOUT_FILENO, marker, strlen(marker));
     (void)emitted;
     for (;;) pause();
 }
@@ -91,6 +104,7 @@ static int full_read(int fd,void *ptr,size_t n) {
     return 1;
 }
 static void disk_work(uint64_t *write_ns,uint64_t *read_ns) {
+    current_phase=PH_DISK_WRITE;
     unsigned char *buf=malloc(BLOCK_BYTES), *out=malloc(BLOCK_BYTES);
     check(buf && out);
     // Fixed synthetic deterministic content, no actual workload data.
@@ -101,6 +115,7 @@ static void disk_work(uint64_t *write_ns,uint64_t *read_ns) {
     for(unsigned i=0;i<DISK_BYTES/BLOCK_BYTES;i++) check(full_write(fd,buf,BLOCK_BYTES));
     check(fdatasync(fd)==0);
     *write_ns=elapsed(a);
+    current_phase=PH_DISK_READ;
     // Advisory only; host/VMM cache conditions remain uncontrolled.
     check(posix_fadvise(fd,0,DISK_BYTES,POSIX_FADV_DONTNEED)==0);
     check(lseek(fd,0,SEEK_SET)==0);
@@ -122,6 +137,7 @@ static int timed_socket(void) {
     return fd;
 }
 static uint64_t http_work(void) {
+    current_phase=PH_HTTP_SETUP;
     static const char request[]="GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
     static const char header[]="HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n";
     unsigned char body[HTTP_BYTES];
@@ -138,6 +154,7 @@ static uint64_t http_work(void) {
     socklen_t len=sizeof(addr);
     check(getsockname(listener,(struct sockaddr *)&addr,&len)==0 && listen(listener,8)==0);
     check(signal(SIGPIPE,SIG_IGN)!=SIG_ERR);
+    current_phase=PH_HTTP_TRANSFER;
     pid_t child=fork();
     check(child>=0);
     if(child==0) {
@@ -175,13 +192,16 @@ int main(int argc,char **argv) {
     struct utsname identity;
     check(uname(&identity)==0);
     check(printf("IRONCELL_BENCH_READY v1 %s\n",identity.release)>0 && fflush(stdout)==0);
+    current_phase=PH_CPU;
     uint64_t start=now_ns();
     uint64_t cpu=cpu_work(CPU_ITERS);
     __asm__ __volatile__("" : "+r"(cpu) :: "memory");
     uint64_t cpu_ns=elapsed(start), memory_sum=0;
+    current_phase=PH_MEMORY;
     uint64_t memory_ns=memory_work(&memory_sum), disk_write_ns=0,disk_read_ns=0;
     disk_work(&disk_write_ns,&disk_read_ns);
     uint64_t http_ns=http_work();
+    current_phase=PH_RESULT;
     check(printf("IRONCELL_BENCH_RESULT v1 %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64
                  " %016" PRIx64 " %" PRIu64 "\n",
                  cpu_ns,memory_ns,disk_write_ns,disk_read_ns,http_ns,cpu,memory_sum)>0 && fflush(stdout)==0);

@@ -49,7 +49,12 @@ to the same first two available host logical CPUs. No virtual NIC, external
 network, host sysctl/governor/cache flush, installed service or production
 workload is used. Each VM uses its own temporary disk, serial log and API
 socket, and only the directly owned VMM child is stopped via its own
-socket and reaped. No global process lookup, TAP, bridge, rules, or
+socket using CH v55.0's exact VMM shutdown operation and reaped. The
+ordinary VM-only shutdown keeps the VMM event loop alive; the fixture
+uses shutdown-vmm (vmm.shutdown) and still requires a successful owned
+child exit. See the [pinned CLI implementation](https://raw.githubusercontent.com/cloud-hypervisor/cloud-hypervisor/v55.0/cloud-hypervisor/src/bin/ch-remote.rs)
+and [VMM API event dispatch](https://raw.githubusercontent.com/cloud-hypervisor/cloud-hypervisor/v55.0/vmm/src/api/mod.rs).
+No global process lookup, TAP, bridge, rules, or
 `/var/lib/ironcell` state is used. The next boot is permitted only after
 the previous child exited cleanly and its private files/directory were
 removed. A failed trial/teardown aborts; no replacement samples or fallback
@@ -59,7 +64,10 @@ Run one warm-up per kernel, excluded from comparison. Then run six paired
 repetitions with alternating order (stock→hardened, hardened→stock);
 one-second fixed rest between launches. No simultaneous VMs. The guest
 emits bounded, fixed-schema serial markers only; raw logs and benchmark
-disk contents are not exported. It cannot run as an ordinary host process
+disk contents are not exported. A failed trial emits only a fixed
+phase/cause category with validated mode/block (and a bounded guest
+subphase for CPU, memory, disk, HTTP or startup); raw serial and
+exceptions remain private. It cannot run as an ordinary host process
 (non-PID1 invocation fails except the tiny checksum selftest). The workflow
 independently validates all 12 measured samples, both warmups, exact source,
 run/attempt, VMM and kernel hashes, guest source and computed statistics,

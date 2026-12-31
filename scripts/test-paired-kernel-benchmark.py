@@ -55,6 +55,23 @@ class PairedBenchmark(unittest.TestCase):
                     b"IRONCELL_BENCH_READY v1 7.3.99"):
             with self.assertRaises(ValueError):paired.parse_serial(bad,"stock")
 
+    def test_fixed_phase_and_guest_subphase_do_not_expose_raw_input(self):
+        for phase in paired.GUEST_FAILURE_PHASES:
+            with self.assertRaises(paired.PhaseFailure) as failure:
+                with paired.diagnostic_phase("trial-serial"):
+                    paired.parse_serial(f"IRONCELL_BENCH_FAILED v1 {phase}".encode(),"stock")
+            self.assertEqual(failure.exception.attach("broad",2).diagnostic(),
+                             f"phase=trial-serial cause=guest-{phase} mode=broad block=2")
+        with self.assertRaises(paired.PhaseFailure) as failure:
+            with paired.diagnostic_phase("stock-compiler-provenance"):
+                raise ValueError("private/token/arbitrary raw diagnostic")
+        self.assertEqual(failure.exception.diagnostic(),"phase=stock-compiler-provenance cause=contract-rejected")
+        self.assertNotIn("private",failure.exception.diagnostic())
+        with self.assertRaises(paired.PhaseFailure) as failure:
+            with paired.diagnostic_phase("trial-serial"):
+                paired.parse_serial(b"IRONCELL_BENCH_FAILED v1 private/token","stock")
+        self.assertEqual(failure.exception.diagnostic(),"phase=trial-serial cause=guest-failure-marker-invalid")
+
     def test_elf_header_no_interpreter(self):
         with tempfile.TemporaryDirectory() as work:
             path=Path(work)/"fixture"
@@ -135,19 +152,25 @@ class PairedBenchmark(unittest.TestCase):
                     code=("import socket,pathlib,sys; p=pathlib.Path(sys.argv[1]); "
                           "s=socket.socket(socket.AF_UNIX);s.bind(str(p/'api.sock'));s.listen(1);"
                           f"(p/'serial.log').write_bytes(b'IRONCELL_BENCH_READY v1 7.2.8+\\n'+{result!r});"
-                          "c,_=s.accept();c.recv(16);c.close();s.close()")
+                          "exec(\"while True:\\n c,_=s.accept(); command=c.recv(16); c.close()\\n if command==b'vmm-exit': break\");s.close()")
                     child=real_popen([sys.executable,"-c",code,str(trial)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
                     children.append(child);return child
                 def fake_checked(args,**kw):
                     if args[0]=="cp":shutil.copyfile(args[-2],args[-1])
                     else:
-                        self.assertEqual(args[-1],"shutdown")
+                        self.assertIn(args[-1],("shutdown","shutdown-vmm"))
                         with socket.socket(socket.AF_UNIX) as connection:
-                            connection.connect(args[-2]);connection.sendall(b"stop")
+                            connection.connect(args[-2])
+                            connection.sendall(b"vmm-exit" if args[-1]=="shutdown-vmm" else b"vm-only")
+                        if args[-1]=="shutdown":
+                            # VM-only shutdown leaves the owned VMM alive.
+                            self.assertIsNone(children[-1].poll())
+                            self.fail("VM-only shutdown cannot satisfy strict VMM exit")
                 with patch.object(paired,"ROOT",root),patch.object(paired.subprocess,"Popen",side_effect=fake_popen),patch.object(paired,"checked",side_effect=fake_checked):
                     if malformed:
-                        with self.assertRaises(ValueError):
+                        with self.assertRaises(paired.PhaseFailure) as failure:
                             paired.run_trial(root,base,paired.digest(base,1024),"stock",ident,[0,1])
+                        self.assertEqual(failure.exception.diagnostic(),"phase=trial-serial cause=result-marker-invalid")
                     else:
                         result=paired.run_trial(root,base,paired.digest(base,1024),"stock",ident,[0,1])
                         self.assertEqual(result["cpu_ns"],1)

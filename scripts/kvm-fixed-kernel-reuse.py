@@ -276,36 +276,41 @@ def run(ci,expected,output):
     work=Path(tempfile.mkdtemp(prefix="ironcell-fixed-kernel-triple-",dir="/tmp"))
     preserved=False
     try:
-        kernels=work/"kernels";kernels.mkdir()
-        images=local_archives(kernels)
+        with paired.diagnostic_phase("archive-verification"):
+            kernels=work/"kernels";kernels.mkdir()
+            images=local_archives(kernels)
         image,identity,init_sha=paired.prepare(ROOT/"dist/guest/rootfs.ext4",work)
-        def trial(mode):
-            if mode=="stock":
-                result=paired.run_trial(work,image,identity,"stock",expected["stock_kernel"],affinity)
-            else:
-                pin=PINNED[mode]
-                result=paired._run_verified_trial(work,image,identity,"hardened",
-                    {"sha256":pin["kernel_sha256"],"bytes":pin["kernel_bytes"]},
-                    affinity,images[mode],pin["kernel_release"])
+        def trial(mode,block):
+            try:
+                if mode=="stock":
+                    result=paired.run_trial(work,image,identity,"stock",expected["stock_kernel"],affinity)
+                else:
+                    pin=PINNED[mode]
+                    result=paired._run_verified_trial(work,image,identity,"hardened",
+                        {"sha256":pin["kernel_sha256"],"bytes":pin["kernel_bytes"]},
+                        affinity,images[mode],pin["kernel_release"])
+            except paired.PhaseFailure as error:raise error.attach(mode,block)
             time.sleep(1)
             return result
-        warmups={mode:trial(mode) for mode in WARMUP}
+        warmups={mode:trial(mode,0) for mode in WARMUP}
         blocks=[]
         for i,order in enumerate(ORDERS):
             block={"block":i+1,"order":list(order)}
-            for mode in order:block[mode]=trial(mode)
+            for mode in order:block[mode]=trial(mode,i+1)
             blocks.append(block)
-        require(paired.digest(image,8<<30)==identity,"instrumented base changed")
+        with paired.diagnostic_phase("instrument-hash"):require(paired.digest(image,8<<30)==identity,"instrumented base changed")
     except paired.UnreapedVMM:
         preserved=True;raise
     finally:
         if not preserved:shutil.rmtree(work)
     paired.require_running()
-    report={"schema":1,"kind":"ironcell_fixed_historical_kernel_triple","complete":True,"ci":ci,
-            "inputs":expected,"historical_artifacts":PINNED,"host_environment":bench.host_environment(),
-            "instrumented_rootfs":{"sha256":identity[0],"bytes":identity[1]},"init_binary_sha256":init_sha,
-            "conditions":CONDITIONS,"warmups":warmups,"blocks":blocks,"metrics":summarize(blocks)}
-    validate_report(report,ci,expected);bench.write_report(output,report)
+    with paired.diagnostic_phase("report-verify"):
+        report={"schema":1,"kind":"ironcell_fixed_historical_kernel_triple","complete":True,"ci":ci,
+                "inputs":expected,"historical_artifacts":PINNED,"host_environment":bench.host_environment(),
+                "instrumented_rootfs":{"sha256":identity[0],"bytes":identity[1]},"init_binary_sha256":init_sha,
+                "conditions":CONDITIONS,"warmups":warmups,"blocks":blocks,"metrics":summarize(blocks)}
+        validate_report(report,ci,expected)
+    with paired.diagnostic_phase("report-write"):bench.write_report(output,report)
     print("Completed six balanced stock/broad/min direct-boot blocks; no installed or workload SLO claim")
 
 def main():
@@ -324,17 +329,25 @@ def main():
             if args.command=="run":
                 require(hosted(),"requires hosted manual fixed reuse")
                 signal.signal(signal.SIGTERM,paired.cancel);signal.signal(signal.SIGINT,paired.cancel)
-            current_source(args.source_commit)
-            ci=bench.expected_ci(args.source_commit,args.run_id,args.run_attempt)
+            with paired.diagnostic_phase("root-source"):
+                current_source(args.source_commit)
+                ci=bench.expected_ci(args.source_commit,args.run_id,args.run_attempt)
             expected=paired.stock_inputs(args.source_commit)
             if args.command=="run":run(ci,expected,args.report)
             else:
-                with tempfile.TemporaryDirectory(prefix="ironcell-fixed-reuse-verify-") as work:
-                    local_archives(Path(work))
-                validate_report(bench.load_report(args.report),ci,expected)
+                with paired.diagnostic_phase("archive-verification"):
+                    with tempfile.TemporaryDirectory(prefix="ironcell-fixed-reuse-verify-") as work:
+                        local_archives(Path(work))
+                with paired.diagnostic_phase("report-verify"):validate_report(bench.load_report(args.report),ci,expected)
                 print("Verified exact fixed historical ZIPs, source-specific config and triple report")
     except paired.CompileFailed as error:
-        print(f"fixed historical benchmark: static fixture compile failed ({error.category})",file=sys.stderr)
+        print(f"fixed historical benchmark: phase=instrument-compile cause={error.category}",file=sys.stderr)
+        return 1
+    except paired.PhaseFailure as error:
+        print("fixed historical kernel reuse:",error.diagnostic(),file=sys.stderr)
+        return 1
+    except paired.UnreapedVMM:
+        print("fixed historical kernel reuse: phase=trial-teardown cause=owned-child-unreaped",file=sys.stderr)
         return 1
     except (OSError,ValueError,TypeError,KeyError,UnicodeError,RuntimeError,subprocess.SubprocessError,zipfile.BadZipFile):
         print("fixed historical kernel reuse: exact artifact, source, trial or report verification failed",file=sys.stderr)

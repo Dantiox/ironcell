@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Closed artifact reuse and balanced report fixtures; no real KVM."""
 import hashlib
+import contextlib
 import importlib.util
 import io
 import itertools
@@ -176,6 +177,14 @@ class FixedReuse(unittest.TestCase):
         report["historical_artifacts"]=reuse.PINNED
         report["metrics"]["min_vs_broad"]["metrics"]["cpu_ns"]["median_effect_percent"]=0
         with self.assertRaises(ValueError):reuse.validate_report(report,ci,expected)
+
+    def test_run_outer_phase_emits_fixed_category_only(self):
+        argv=["kvm-fixed-kernel-reuse.py","run","--source-commit","a"*40,"--run-id","42",
+              "--run-attempt","1","--report","/tmp/private-not-created.json"]
+        output=io.StringIO()
+        with patch.object(reuse.sys,"argv",argv),patch.object(reuse,"hosted",return_value=True),              patch.object(reuse.signal,"signal"),patch.object(reuse,"current_source",side_effect=ValueError("root Git source commit mismatch")),              contextlib.redirect_stderr(output):
+            self.assertEqual(reuse.main(),1)
+        self.assertEqual(output.getvalue(),"fixed historical kernel reuse: phase=root-source cause=source-commit-mismatch\n")
 
     def test_offline_guard_and_no_arbitrary_selector_or_build(self):
         env={**os.environ,"GITHUB_ACTIONS":"false"}

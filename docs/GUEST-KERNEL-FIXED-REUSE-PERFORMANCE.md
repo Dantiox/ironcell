@@ -54,6 +54,13 @@ each, excluded from comparison. Then use all six permutations of
 stock/broad/min, each once, for six balanced blocks (18 measured + 3
 warm-up VMs). Each kernel occupies every order position twice. No
 concurrent VMs, external guest networking, raw logs or workload data.
+The first fixed reuse run failed before a complete report. Source review
+confirmed that the original fixture used CH's VM-only shutdown, which
+cannot satisfy strict VMM-child exit. The corrected fixture uses the
+exact private-socket shutdown-vmm operation, retains strict child
+exit/reap/cleanup, and reports only fixed diagnostic phases if another
+failure occurs. The original generic failure output cannot prove which
+phase actually failed.
 
 The report contains separate six-block comparisons broad versus stock,
 min versus stock and min versus broad. For each it labels the reference

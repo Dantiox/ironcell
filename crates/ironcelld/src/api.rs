@@ -66,11 +66,15 @@ const REMAP_STATE_SCHEMA_VERSION: u32 = 4;
 const COLOCATION_STATE_SCHEMA_VERSION:u32=5;
 const WHOAMI_PROFILE_STATE_SCHEMA_VERSION:u32=6;
 const REMAP_PROFILE_STATE_SCHEMA_VERSION:u32=7;
+const CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION:u32=8;
+fn schema_allows_active_remap(version:u32)->bool{
+    matches!(version,REMAP_PROFILE_STATE_SCHEMA_VERSION|CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION)
+}
 /// Exact supported schemas with the durable named-volume downgrade fence.
 /// Do not infer support from a numerically higher unknown version.
 fn schema_allows_named_volumes(version: u32) -> bool {
     matches!(version, VOLUME_STATE_SCHEMA_VERSION | RUNTIME_PROFILE_STATE_SCHEMA_VERSION
-        | REMAP_STATE_SCHEMA_VERSION | COLOCATION_STATE_SCHEMA_VERSION | WHOAMI_PROFILE_STATE_SCHEMA_VERSION | REMAP_PROFILE_STATE_SCHEMA_VERSION)
+        | REMAP_STATE_SCHEMA_VERSION | COLOCATION_STATE_SCHEMA_VERSION | WHOAMI_PROFILE_STATE_SCHEMA_VERSION | REMAP_PROFILE_STATE_SCHEMA_VERSION | CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION)
 }
 
 
@@ -289,7 +293,7 @@ fn read_state(path: &std::path::Path) -> anyhow::Result<PersistedState> {
         "persisted IronCell state changed while reading; operator recovery required");
     let state: PersistedState = serde_json::from_slice(&bytes)
         .context("invalid persisted IronCell state; refusing to initialize empty state")?;
-    anyhow::ensure!(matches!(state.schema_version, STATE_SCHEMA_VERSION | VOLUME_STATE_SCHEMA_VERSION | RUNTIME_PROFILE_STATE_SCHEMA_VERSION | REMAP_STATE_SCHEMA_VERSION | COLOCATION_STATE_SCHEMA_VERSION | WHOAMI_PROFILE_STATE_SCHEMA_VERSION | REMAP_PROFILE_STATE_SCHEMA_VERSION),
+    anyhow::ensure!(matches!(state.schema_version, STATE_SCHEMA_VERSION | VOLUME_STATE_SCHEMA_VERSION | RUNTIME_PROFILE_STATE_SCHEMA_VERSION | REMAP_STATE_SCHEMA_VERSION | COLOCATION_STATE_SCHEMA_VERSION | WHOAMI_PROFILE_STATE_SCHEMA_VERSION | REMAP_PROFILE_STATE_SCHEMA_VERSION | CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION),
         "unsupported persisted state schema {}", state.schema_version);
     validate_runtime_profiles(&state)?;
     validate_remap_reservations(&state)?;
@@ -349,9 +353,10 @@ fn read_state(path: &std::path::Path) -> anyhow::Result<PersistedState> {
 
 fn profile_schema_allowed(version:u32,profile:ironcell_core::RuntimeProfile)->bool {
     match profile {
-        ironcell_core::RuntimeProfile::NginxReadonlyV1=>matches!(version,RUNTIME_PROFILE_STATE_SCHEMA_VERSION|REMAP_STATE_SCHEMA_VERSION|COLOCATION_STATE_SCHEMA_VERSION|WHOAMI_PROFILE_STATE_SCHEMA_VERSION|REMAP_PROFILE_STATE_SCHEMA_VERSION),
-        ironcell_core::RuntimeProfile::WhoamiReadonlyV1=>matches!(version,WHOAMI_PROFILE_STATE_SCHEMA_VERSION|REMAP_PROFILE_STATE_SCHEMA_VERSION),
-        ironcell_core::RuntimeProfile::HttpEchoRemapV1=>version==REMAP_PROFILE_STATE_SCHEMA_VERSION,
+        ironcell_core::RuntimeProfile::NginxReadonlyV1=>matches!(version,RUNTIME_PROFILE_STATE_SCHEMA_VERSION|REMAP_STATE_SCHEMA_VERSION|COLOCATION_STATE_SCHEMA_VERSION|WHOAMI_PROFILE_STATE_SCHEMA_VERSION|REMAP_PROFILE_STATE_SCHEMA_VERSION|CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION),
+        ironcell_core::RuntimeProfile::WhoamiReadonlyV1=>matches!(version,WHOAMI_PROFILE_STATE_SCHEMA_VERSION|REMAP_PROFILE_STATE_SCHEMA_VERSION|CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION),
+        ironcell_core::RuntimeProfile::HttpEchoRemapV1=>schema_allows_active_remap(version),
+        ironcell_core::RuntimeProfile::CyberchefReadonlyV1=>version==CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION,
     }
 }
 fn validate_runtime_profiles(state:&PersistedState)->anyhow::Result<()> {
@@ -383,7 +388,8 @@ fn validate_runtime_profiles(state:&PersistedState)->anyhow::Result<()> {
             && !pending.named_volumes && state.cells.get(&pending.cell_name).is_some_and(|cell|
                 cell.kind==ironcell_core::CellKind::Isolated && cell.volume_owner.is_none()
                 && if profile==ironcell_core::RuntimeProfile::HttpEchoRemapV1 {!cell.guest_variant.is_standard() && cell.remap_owner.as_ref()==Some(name)} else {cell.guest_variant.is_standard()})
-            && pending.port_intents.len()<=1 && pending.port_intents.iter().all(|p|p.protocol=="tcp"&&p.container_port==spec.container_port && (profile!=ironcell_core::RuntimeProfile::HttpEchoRemapV1||p.host_port>=1024))
+            && pending.port_intents.len()<=1 && pending.port_intents.iter().all(|p|p.protocol=="tcp"&&p.container_port==spec.container_port && (profile!=ironcell_core::RuntimeProfile::HttpEchoRemapV1||p.host_port>=1024)
+                && (profile!=ironcell_core::RuntimeProfile::CyberchefReadonlyV1||p.host_port!=0))
             && !state.containers.values().any(|record|record.cell_name==pending.cell_name)
             && state.pending_deployments.values().filter(|other|other.cell_name==pending.cell_name).count()==1,
             "invalid pending runtime profile or downgrade fence; operator reconciliation required");
@@ -401,7 +407,7 @@ fn validate_remap_reservations(state:&PersistedState)->anyhow::Result<()> {
         }
         let owner=cell.remap_owner.as_ref().filter(|owner|validate_container_name(owner).is_ok())
             .ok_or_else(||anyhow::anyhow!("invalid remap owner"))?;
-        anyhow::ensure!(matches!(state.schema_version,REMAP_STATE_SCHEMA_VERSION|COLOCATION_STATE_SCHEMA_VERSION|WHOAMI_PROFILE_STATE_SCHEMA_VERSION|REMAP_PROFILE_STATE_SCHEMA_VERSION)
+        anyhow::ensure!(matches!(state.schema_version,REMAP_STATE_SCHEMA_VERSION|COLOCATION_STATE_SCHEMA_VERSION|WHOAMI_PROFILE_STATE_SCHEMA_VERSION|REMAP_PROFILE_STATE_SCHEMA_VERSION|CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION)
             && cell.kind==ironcell_core::CellKind::Isolated
             && cell.guest_bundle_pin.as_ref().is_some_and(ironcell_core::GuestBundlePin::valid)
             && cell.volume_owner.is_none(),"invalid remap reservation");
@@ -431,7 +437,7 @@ fn validate_remap_reservations(state:&PersistedState)->anyhow::Result<()> {
             "invalid active remap ownership or workload identity");
     }
     for (name,hash) in &state.remap_container_ids {
-        anyhow::ensure!(state.schema_version==REMAP_PROFILE_STATE_SCHEMA_VERSION && hash.len()==64
+        anyhow::ensure!(schema_allows_active_remap(state.schema_version) && hash.len()==64
             && hash.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))
             && (state.containers.get(name).is_some_and(|item|item.runtime_profile==Some(HttpEchoRemapV1))
                 ||state.pending_deployments.get(name).is_some_and(|item|item.runtime_profile==Some(HttpEchoRemapV1))),
@@ -442,7 +448,7 @@ fn validate_remap_reservations(state:&PersistedState)->anyhow::Result<()> {
 
 fn validate_colocation_markers(state:&PersistedState)->anyhow::Result<()>{
     for item in state.containers.values().filter(|item|item.colocation_verified){
-        anyhow::ensure!(matches!(state.schema_version,COLOCATION_STATE_SCHEMA_VERSION|WHOAMI_PROFILE_STATE_SCHEMA_VERSION|REMAP_PROFILE_STATE_SCHEMA_VERSION)
+        anyhow::ensure!(matches!(state.schema_version,COLOCATION_STATE_SCHEMA_VERSION|WHOAMI_PROFILE_STATE_SCHEMA_VERSION|REMAP_PROFILE_STATE_SCHEMA_VERSION|CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION)
             && item.runtime_profile.is_none() && item.volumes.is_empty()
             && state.cells.get(&item.cell_name).is_some_and(|cell|cell.guest_variant.is_standard()
                 && matches!(cell.kind,ironcell_core::CellKind::Shared|ironcell_core::CellKind::Stack)),
@@ -881,7 +887,7 @@ async fn boot_existing(state: &AppState, name: &str) -> Result<CellInfo, (Status
         let mut store = state.store.write().await;
         let existing = store.cells.get(name)
             .ok_or_else(|| (StatusCode::NOT_FOUND, "cell not found".into()))?;
-        if !existing.guest_variant.is_standard() && (store.schema_version!=REMAP_PROFILE_STATE_SCHEMA_VERSION
+        if !existing.guest_variant.is_standard() && (!schema_allows_active_remap(store.schema_version)
             || (!store.containers.values().any(|item|item.cell_name==name)
                 && !store.pending_deployments.values().any(|item|item.cell_name==name))) {
             return Err((StatusCode::CONFLICT,"unadmitted remap reservation; delete the reserved cell".into()));
@@ -1803,7 +1809,7 @@ async fn ensure_cell_exists_and_start(
         let tok = generate_token().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let (guest_variant,remap_owner,guest_bundle_pin)=match remap {
             Some((owner,pin))=>{
-                store.schema_version=REMAP_PROFILE_STATE_SCHEMA_VERSION;
+                store.schema_version=store.schema_version.max(REMAP_PROFILE_STATE_SCHEMA_VERSION);
                 (ironcell_core::GuestVariant::WorkloadRootRemapV1,Some(owner),Some(pin))
             },
             None=>(Default::default(),None,None),
@@ -2151,6 +2157,9 @@ mod persistence_tests {
         state.schema_version=REMAP_PROFILE_STATE_SCHEMA_VERSION;
         assert!(validate_remap_reservations(&state).is_err());
         state.remap_container_ids.insert(req.name.clone(),"a".repeat(64));
+        assert!(validate_remap_reservations(&state).is_ok());
+        assert!(validate_runtime_profiles(&state).is_ok());
+        state.schema_version=CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION;
         assert!(validate_remap_reservations(&state).is_ok());
         assert!(validate_runtime_profiles(&state).is_ok());
         let serialized=serde_json::to_value(&state.containers["echo"]).unwrap();
@@ -3017,6 +3026,54 @@ mod persistence_tests {
     }
 
     #[tokio::test]
+    async fn cyberchef_readonly_plan_exact_pin_and_fresh_only_before_any_effect(){
+        let _fixture_epoch=CHECKED_PLAN_FIXTURE.lock().await;
+        let dir=TestDir::new();
+        let mut state=fixture_state(&dir);
+        Arc::make_mut(&mut state.cfg).runtime.run_dir=dir.0.join("run");
+        let body=serde_json::json!({"name":"cyberchef-demo","image":ironcell_core::CYBERCHEF_READONLY_IMAGE,
+            "runtime_profile":"cyberchef_readonly_v1","identity_policy":"non_root_numeric","user":"101:101",
+            "placement":"isolated","vcpus":1,"memory_mib":128,
+            "ports":[{"host_port":23011,"container_port":8080,"protocol":"tcp"}]});
+        let input=serde_json::json!({"containers":[body.clone()]});
+        let app=build_router(state.clone(),false);
+        let before=serde_json::to_vec(&*state.store.read().await).unwrap();
+        async fn plan(app:Router,input:&serde_json::Value)->serde_json::Value{
+            let response=call(app,"POST","/v1/containers/plan",Some("fixture"),&input.to_string()).await;
+            assert_eq!(response.status(),StatusCode::OK);
+            serde_json::from_slice(&axum::body::to_bytes(response.into_body(),8192).await.unwrap()).unwrap()
+        }
+        let ready=plan(app.clone(),&input).await;
+        assert_eq!(ready["entries"][0]["action"],"create");
+        assert_eq!(ready["entries"][0]["proposed_cell"],"iso-cyberchef-demo");
+        assert_eq!(ready["entries"][0]["creates_cell"],true);
+        for (field,value) in [("image",serde_json::json!(ironcell_core::NGINX_READONLY_IMAGE)),
+            ("command",serde_json::json!(["nginx"])),("runtime_profile",serde_json::json!("nginx_readonly_v1")),
+            ("user",serde_json::json!("0:0")),("identity_policy",serde_json::json!(null))]{
+            let mut altered=input.clone();altered["containers"][0][field]=value.clone();
+            let response=call(app.clone(),"POST","/v1/containers/plan",Some("fixture"),&altered.to_string()).await;
+            if response.status()==StatusCode::OK {
+                let denied:serde_json::Value=serde_json::from_slice(&axum::body::to_bytes(response.into_body(),8192).await.unwrap()).unwrap();
+                assert_eq!(denied["entries"][0]["action"],"conflict");
+            }else{assert_eq!(response.status(),StatusCode::BAD_REQUEST);}
+            altered["plan_digest"]=ready["plan_digest"].clone();
+            assert!(matches!(call(app.clone(),"POST","/v1/containers/apply",Some("fixture"),&altered.to_string()).await.status(),StatusCode::CONFLICT|StatusCode::BAD_REQUEST));
+            let mut direct=body.clone();direct[field]=value;
+            assert_eq!(call(app.clone(),"POST","/v1/containers",Some("fixture"),&direct.to_string()).await.status(),StatusCode::BAD_REQUEST);
+        }
+        let retained=state.cfg.state_dir.join("vms/iso-cyberchef-demo");
+        std::fs::create_dir_all(&retained).unwrap();
+        std::fs::write(retained.join("rootfs.ext4"),b"retained").unwrap();
+        let denied=plan(app.clone(),&input).await;
+        assert_eq!(denied["entries"][0]["action"],"conflict");
+        let apply=serde_json::json!({"containers":[body],"plan_digest":ready["plan_digest"]});
+        assert_eq!(call(app,"POST","/v1/containers/apply",Some("fixture"),&apply.to_string()).await.status(),StatusCode::CONFLICT);
+        assert_eq!(std::fs::read(retained.join("rootfs.ext4")).unwrap(),b"retained");
+        assert_eq!(serde_json::to_vec(&*state.store.read().await).unwrap(),before);
+        assert!(!state.cfg.runtime.run_dir.exists());
+    }
+
+    #[tokio::test]
     async fn nginx_readonly_profile_plan_refuses_retained_storage_before_any_effect() {
         let _fixture_epoch = CHECKED_PLAN_FIXTURE.lock().await;
         let dir = TestDir::new();
@@ -3432,13 +3489,13 @@ mod persistence_tests {
         assert_eq!(observed, serde_json::json!({"name":"owner","declared_claims":["claim"],"status":"unknown","reason":"workload_not_running"}));
         assert_eq!(before, serde_json::to_vec(&*state.store.read().await).unwrap());
         for version in [VOLUME_STATE_SCHEMA_VERSION, RUNTIME_PROFILE_STATE_SCHEMA_VERSION,
-            REMAP_STATE_SCHEMA_VERSION, COLOCATION_STATE_SCHEMA_VERSION, WHOAMI_PROFILE_STATE_SCHEMA_VERSION, REMAP_PROFILE_STATE_SCHEMA_VERSION] {
+            REMAP_STATE_SCHEMA_VERSION, COLOCATION_STATE_SCHEMA_VERSION, WHOAMI_PROFILE_STATE_SCHEMA_VERSION, REMAP_PROFILE_STATE_SCHEMA_VERSION, CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION] {
             state.store.write().await.schema_version = version;
             let before = serde_json::to_vec(&*state.store.read().await).unwrap();
             assert_eq!(read(app.clone()).await, observed);
             assert_eq!(before, serde_json::to_vec(&*state.store.read().await).unwrap());
         }
-        for version in [0, STATE_SCHEMA_VERSION, REMAP_PROFILE_STATE_SCHEMA_VERSION + 1, u32::MAX] {
+        for version in [0, STATE_SCHEMA_VERSION, CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION + 1, u32::MAX] {
             state.store.write().await.schema_version = version;
             assert_eq!(read(app.clone()).await["reason"], "invalid_registry");
         }

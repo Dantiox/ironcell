@@ -506,15 +506,17 @@ async fn stopped_identity(
     // Keep existing NGINX and ordinary snapshot identities byte-for-byte.
     // The new profile's snapshots explicitly bind its closed descriptor,
     // so even equal cell/workload incarnations cannot cross profile domains.
-    let whoami=store.containers.values().find(|item|item.cell_name==name
-        && item.runtime_profile==Some(ironcell_core::RuntimeProfile::WhoamiReadonlyV1));
-    if whoami.is_some() {
+    let bound_profile=store.containers.values().find_map(|item|{
+        if item.cell_name!=name{return None;}
+        item.runtime_profile.filter(|profile|matches!(profile,ironcell_core::RuntimeProfile::WhoamiReadonlyV1|ironcell_core::RuntimeProfile::CyberchefReadonlyV1)).map(|profile|(item,profile))
+    });
+    if bound_profile.is_some() {
         super::validate_runtime_profiles(&store).map_err(|_|(StatusCode::CONFLICT,"runtime profile snapshot identity uncertain".into()))?;
     }
-    let config_bytes = match (&cell.volume_owner,whoami) {
+    let config_bytes = match (&cell.volume_owner,bound_profile) {
         (Some(owner),None) => serde_json::to_vec(&(legacy_allocation, "named-volume-owner-v1", owner)),
-        (None,Some(item)) => {
-            let spec=ironcell_core::RuntimeProfile::WhoamiReadonlyV1.spec();
+        (None,Some((item,profile))) => {
+            let spec=profile.spec();
             serde_json::to_vec(&(legacy_allocation,"runtime-profile-snapshot-v1",&item.name,spec.name,spec.image,spec.config_digest))
         },
         (None,None) => serde_json::to_vec(&legacy_allocation),
@@ -1440,6 +1442,24 @@ mod tests {
         }
         let whoami=stopped_identity(&state,"alpha").await.unwrap();
         create_snapshot(&f.cfg,&whoami,"whoami").unwrap();
+        state.store.write().await.schema_version=8;
+        let retained_whoami=stopped_identity(&state,"alpha").await.unwrap();
+        assert_eq!(whoami.config_sha256,retained_whoami.config_sha256);
+        {
+            let mut store=state.store.write().await;
+            let item=store.containers.get_mut("whoami-test").unwrap();
+            item.runtime_profile=Some(RuntimeProfile::CyberchefReadonlyV1);
+            item.image=ironcell_core::CYBERCHEF_READONLY_IMAGE.into();
+        }
+        let cyberchef=stopped_identity(&state,"alpha").await.unwrap();
+        assert_ne!(cyberchef.config_sha256,whoami.config_sha256);
+        create_snapshot(&f.cfg,&cyberchef,"cyberchef").unwrap();
+        let mut uncertain=false;
+        assert!(restore_snapshot(&f.cfg,&cyberchef,"whoami",&mut uncertain).is_err());
+        assert!(!uncertain);
+        state.store.write().await.schema_version=7;
+        assert!(stopped_identity(&state,"alpha").await.is_err());
+        state.store.write().await.schema_version=8;
         {
             let mut store=state.store.write().await;
             let item=store.containers.get_mut("whoami-test").unwrap();

@@ -500,6 +500,52 @@ image = "docker.io/library/alpine:latest""#).unwrap()
     }
 
     #[test]
+    fn cyberchef_readonly_profile_exact_descriptor_and_negative_overrides(){
+        let cfg=PlacementConfig::default();
+        let base=serde_json::json!({"name":"chef","image":crate::CYBERCHEF_READONLY_IMAGE,
+            "runtime_profile":"cyberchef_readonly_v1","identity_policy":"non_root_numeric","user":"101:101",
+            "placement":"isolated","vcpus":1,"memory_mib":128,
+            "ports":[{"host_port":23011,"container_port":8080,"protocol":"tcp"}]});
+        let mut guest=base.clone();guest.as_object_mut().unwrap().remove("placement");
+        let deploy:DeployContainerRequest=serde_json::from_value(base.clone()).unwrap();
+        let run:GuestRunRequest=serde_json::from_value(guest.clone()).unwrap();
+        assert!(validate_deploy_request(&deploy,&cfg,9443,9444).is_ok());
+        assert!(validate_new_workload_identity(&deploy).is_ok());
+        assert!(validate_guest_request(&run,9444).is_ok());
+        assert!(validate_new_guest_identity(&run).is_ok());
+        for (field,val) in [
+            ("image",serde_json::json!(crate::WHOAMI_READONLY_IMAGE)),
+            ("runtime_profile",serde_json::json!("nginx_readonly_v1")),
+            ("identity_policy",serde_json::json!("image_user_acknowledged")),
+            ("user",serde_json::json!(null)),
+            ("user",serde_json::json!("101:0")),
+            ("command",serde_json::json!(["nginx"])),
+            ("env",serde_json::json!({"x":"y"})),
+            ("cap_add",serde_json::json!(["NET_BIND_SERVICE"])),
+            ("volumes",serde_json::json!(["data:/tmp"])),
+            ("privileged",serde_json::json!(true)),
+            ("memory_mib",serde_json::json!(256)),
+            ("vcpus",serde_json::json!(2)),
+            ("ports",serde_json::json!([{"host_port":23011,"container_port":80}])),
+            ("ports",serde_json::json!([{"host_port":23011,"container_port":8080,"protocol":"udp"}])),
+            ("ports",serde_json::json!([{"host_port":23011,"container_port":8080},{"host_port":23012,"container_port":8080}])),
+        ] {
+            let mut bad=base.clone();bad[field]=val.clone();
+            assert!(validate_deploy_request(&serde_json::from_value(bad).unwrap(),&cfg,9443,9444).is_err(),"{field}");
+            let mut bad=guest.clone();bad[field]=val;
+            assert!(validate_guest_request(&serde_json::from_value(bad).unwrap(),9444).is_err(),"{field}");
+        }
+        for (field,val) in [("placement",serde_json::json!("auto")),("stack",serde_json::json!("stack")),("host_network",serde_json::json!(true)),("devices",serde_json::json!(["device"]))]{
+            let mut bad=base.clone();bad[field]=val;
+            assert!(validate_deploy_request(&serde_json::from_value(bad).unwrap(),&cfg,9443,9444).is_err(),"{field}");
+        }
+        let spec=crate::RuntimeProfile::CyberchefReadonlyV1.spec();
+        assert_eq!(spec.config_digest,crate::CYBERCHEF_READONLY_CONFIG_DIGEST);
+        assert!(spec.command.is_empty());
+        assert_eq!(serde_json::to_value(crate::RuntimeProfile::CyberchefReadonlyV1).unwrap(),"cyberchef_readonly_v1");
+    }
+
+    #[test]
     fn rejects_unsupported_workload_fields_before_mutation() {
         let cfg = PlacementConfig::default();
         for field in ["privileged", "host_network", "devices", "volumes"] {

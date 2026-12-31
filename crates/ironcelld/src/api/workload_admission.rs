@@ -288,7 +288,7 @@ pub(super) async fn reserve(
         }
         let projected = if request.runtime_profile==Some(ironcell_core::RuntimeProfile::HttpEchoRemapV1) {
             if current_cell.guest_variant.is_standard() || current_cell.remap_owner.as_deref()!=Some(name)
-                || store.schema_version!=super::REMAP_PROFILE_STATE_SCHEMA_VERSION || current_cell.guest_bundle_pin.is_none()
+                || !super::schema_allows_active_remap(store.schema_version) || current_cell.guest_bundle_pin.is_none()
                 || store.pending_deployments.values().any(|item|item.cell_name==cell.name) {
                 return Err((StatusCode::CONFLICT,"remap reservation does not match exact owner and variant".into()));
             }
@@ -338,6 +338,7 @@ pub(super) async fn reserve(
                 ironcell_core::RuntimeProfile::NginxReadonlyV1=>super::RUNTIME_PROFILE_STATE_SCHEMA_VERSION,
                 ironcell_core::RuntimeProfile::WhoamiReadonlyV1=>super::WHOAMI_PROFILE_STATE_SCHEMA_VERSION,
                 ironcell_core::RuntimeProfile::HttpEchoRemapV1=>super::REMAP_PROFILE_STATE_SCHEMA_VERSION,
+                ironcell_core::RuntimeProfile::CyberchefReadonlyV1=>super::CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION,
             };
             store.schema_version=store.schema_version.max(floor);
         }
@@ -569,6 +570,8 @@ mod tests {
         managed_image_volume_policy:Arc<AtomicU8>,
         nginx_readonly_profile: Arc<AtomicU8>,
         whoami_readonly_profile:Arc<AtomicU8>,
+        cyberchef_readonly_profile:Arc<AtomicU8>,
+        remap_profile:Arc<AtomicU8>,
         explicit_identity_version: Arc<AtomicU8>,
         observe_profile_fence: Arc<Mutex<Option<PathBuf>>>,
         observe_colocation_fence:Arc<Mutex<Option<PathBuf>>>,
@@ -608,6 +611,14 @@ mod tests {
         let whoami=mock.whoami_readonly_profile.load(Ordering::SeqCst);
         if whoami==u8::MAX{report["whoami_readonly_profile"]=serde_json::json!("1");}
         else if whoami!=0{report["whoami_readonly_profile"]=serde_json::json!(whoami);}
+        let cyberchef=mock.cyberchef_readonly_profile.load(Ordering::SeqCst);
+        if cyberchef==u8::MAX{report["cyberchef_readonly_profile"]=serde_json::json!("1");}
+        else if cyberchef!=0{report["cyberchef_readonly_profile"]=serde_json::json!(cyberchef);}
+        let remap=mock.remap_profile.load(Ordering::SeqCst);
+        if remap!=0{
+            report["guest_variant"]=serde_json::json!("workload_root_remap_v1");
+            report["http_echo_remap_profile"]=serde_json::json!(remap);
+        }
         Json(report)
     }
     async fn guest_list(State(mock): State<MockGuest>) -> Json<Vec<GuestContainerSummary>> {
@@ -639,7 +650,12 @@ mod tests {
         if let Some(profile)=req.runtime_profile {
             if let Some(path) = mock.observe_profile_fence.lock().await.as_ref() {
                 let durable: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-                assert_eq!(durable["schema_version"],if profile==ironcell_core::RuntimeProfile::WhoamiReadonlyV1{6}else{3});
+                assert_eq!(durable["schema_version"],match profile{
+                    ironcell_core::RuntimeProfile::NginxReadonlyV1=>3,
+                    ironcell_core::RuntimeProfile::WhoamiReadonlyV1=>6,
+                    ironcell_core::RuntimeProfile::HttpEchoRemapV1=>7,
+                    ironcell_core::RuntimeProfile::CyberchefReadonlyV1=>8,
+                });
                 assert_eq!(durable["pending_deployments"][&req.name]["runtime_profile"], profile.spec().name);
             }
         }
@@ -1032,6 +1048,111 @@ mod tests {
         nginx.identity_policy=None;nginx.user=None;nginx.command.clear();
         reserve(&state,&cell,&client,&nginx,&[]).await.unwrap();
         assert_eq!(AppState::load_state(&state.cfg).unwrap().schema_version,6);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn cyberchef_profile_exact_health_fence_and_legacy_schema_coexistence(){
+        let dir=TestDir::new();
+        let (state,mock,task)=fixture(&dir).await;
+        {
+            let mut store=state.store.write().await;
+            store.cells.get_mut("test-cell").unwrap().kind=CellKind::Isolated;
+            store.schema_version=7;
+        }
+        let cell=state.store.read().await.cells["test-cell"].clone();
+        let client=ApiClient::new(&format!("http://127.0.0.1:{}",state.cfg.runtime.guest_agent_port),
+            Some("fixture-guest-token".into()),None,None).unwrap();
+        let req:DeployContainerRequest=serde_json::from_value(serde_json::json!({
+            "name":"cyberchef-test","image":ironcell_core::CYBERCHEF_READONLY_IMAGE,
+            "runtime_profile":"cyberchef_readonly_v1","identity_policy":"non_root_numeric","user":"101:101",
+            "placement":"isolated","vcpus":1,"memory_mib":128
+        })).unwrap();
+        // Neither NGINX nor Whoami health is proof of CyberChef support.
+        mock.nginx_readonly_profile.store(1,Ordering::SeqCst);
+        mock.whoami_readonly_profile.store(1,Ordering::SeqCst);
+        for bad in [0,2,u8::MAX]{
+            mock.cyberchef_readonly_profile.store(bad,Ordering::SeqCst);
+            assert_eq!(reserve(&state,&cell,&client,&req,&[]).await.unwrap_err().0,StatusCode::SERVICE_UNAVAILABLE);
+            assert!(state.store.read().await.pending_deployments.is_empty());
+            assert_eq!(state.store.read().await.schema_version,7);
+            assert_eq!(mock.runs.load(Ordering::SeqCst),0);
+            assert!(inventory(&client,false,None).await.is_ok());
+        }
+        mock.cyberchef_readonly_profile.store(1,Ordering::SeqCst);
+        *mock.observe_profile_fence.lock().await=Some(state.cfg.state_dir.join("state.json"));
+        reserve(&state,&cell,&client,&req,&[]).await.unwrap();
+        let guest:GuestRunRequest=serde_json::from_value(serde_json::json!({
+            "name":req.name,"image":req.image,"runtime_profile":"cyberchef_readonly_v1",
+            "identity_policy":"non_root_numeric","user":"101:101"
+        })).unwrap();
+        assert_eq!(create_guest_workload(&client,&guest).await.unwrap().status,"running");
+        let durable=AppState::load_state(&state.cfg).unwrap();
+        assert_eq!(durable.schema_version,8);
+        assert_eq!(durable.pending_deployments["cyberchef-test"].runtime_profile,Some(ironcell_core::RuntimeProfile::CyberchefReadonlyV1));
+        let path=dir.0.join("registered.json");
+        let mut registered:PersistedState=serde_json::from_value(serde_json::to_value(&durable).unwrap()).unwrap();
+        registered.pending_deployments.clear();
+        let mut decision=ironcell_core::decide_placement(&req,&[],&state.cfg.placement);
+        decision.cell_name=cell.name.clone();
+        registered.containers.insert(req.name.clone(),ironcell_core::ContainerInfo{
+            colocation_verified:false,runtime_profile:req.runtime_profile,name:req.name.clone(),image:req.image.clone(),
+            cell_name:cell.name.clone(),state:"running".into(),ports:vec![],volumes:vec![],stack:None,memory_mib:128,
+            vcpus:Some(1),placement:decision,created_at:Utc::now(),last_error:None
+        });
+        super::super::write_state(&path,&registered).unwrap();
+        assert_eq!(super::super::read_state(&path).unwrap().schema_version,8);
+        for version in 1..=7{
+            registered.schema_version=version;
+            assert!(super::super::write_state(&path,&registered).is_err());
+            super::super::write_private_file(&path,&serde_json::to_vec(&registered).unwrap()).unwrap();
+            assert!(super::super::read_state(&path).is_err());
+        }
+        registered.schema_version=8;
+        registered.containers.get_mut("cyberchef-test").unwrap().image=ironcell_core::NGINX_READONLY_IMAGE.into();
+        assert!(super::super::write_state(&path,&registered).is_err());
+        super::super::write_private_file(&path,&serde_json::to_vec(&registered).unwrap()).unwrap();
+        assert!(super::super::read_state(&path).is_err());
+        // Retiring the actual pending profile does not remove the fence.
+        mock.cyberchef_readonly_profile.store(0,Ordering::SeqCst);
+        cleanup_pending_checked(&state,"cyberchef-test").await.unwrap();
+        assert_eq!(AppState::load_state(&state.cfg).unwrap().schema_version,8);
+        let mut nginx=req.clone();nginx.name="nginx-next".into();
+        nginx.image=ironcell_core::NGINX_READONLY_IMAGE.into();
+        nginx.runtime_profile=Some(ironcell_core::RuntimeProfile::NginxReadonlyV1);
+        nginx.identity_policy=None;nginx.user=None;nginx.command.clear();
+        reserve(&state,&cell,&client,&nginx,&[]).await.unwrap();
+        assert_eq!(AppState::load_state(&state.cfg).unwrap().schema_version,8);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn remap_reservation_after_cyberchef_keeps_schema8(){
+        let dir=TestDir::new();
+        let (state,mock,task)=fixture(&dir).await;
+        let req:DeployContainerRequest=serde_json::from_value(serde_json::json!({
+            "name":"remap-next","image":ironcell_core::HTTP_ECHO_REMAP_IMAGE,"runtime_profile":"http_echo_remap_v1",
+            "identity_policy":"remapped_root_acknowledged","user":"0:0","placement":"isolated","vcpus":1,"memory_mib":128
+        })).unwrap();
+        let cell={
+            let mut store=state.store.write().await;
+            let mut cell=store.cells.remove("test-cell").unwrap();
+            cell.kind=CellKind::Isolated;cell.name=ironcell_core::placement::isolated_cell_name(&req.name);
+            cell.guest_variant=ironcell_core::GuestVariant::WorkloadRootRemapV1;
+            cell.remap_owner=Some(req.name.clone());
+            cell.guest_bundle_pin=Some(ironcell_core::GuestBundlePin{manifest_sha256:"a".repeat(64),kernel_sha256:"b".repeat(64),rootfs_sha256:"c".repeat(64)});
+            store.cells.insert(cell.name.clone(),cell.clone());
+            store.schema_version=8;
+            cell
+        };
+        let client=ApiClient::new(&format!("http://127.0.0.1:{}",state.cfg.runtime.guest_agent_port),
+            Some("fixture-guest-token".into()),None,None).unwrap();
+        mock.remap_profile.store(1,Ordering::SeqCst);
+        reserve(&state,&cell,&client,&req,&[]).await.unwrap();
+        let durable=AppState::load_state(&state.cfg).unwrap();
+        assert_eq!(durable.schema_version,8);
+        assert_eq!(durable.pending_deployments["remap-next"].runtime_profile,Some(ironcell_core::RuntimeProfile::HttpEchoRemapV1));
+        assert_eq!(durable.cells[&cell.name].remap_owner.as_deref(),Some("remap-next"));
         task.abort();
     }
 

@@ -203,6 +203,9 @@ with tempfile.TemporaryDirectory() as tmp:
             assert request("POST", "/v1/containers/apply", viewer, body=checked)[0] == 403
             assert request("POST", "/v1/containers/apply", token, body=checked)[0] == 409
             assert request("POST", "/v1/containers/apply", operator, body=changed)[0] == 409
+            changed_identity = {**checked, "containers": [{
+                **preview["containers"][0], "identity_policy": "non_root_numeric"}]}
+            assert request("POST", "/v1/containers/apply", operator, body=changed_identity)[0] == 409
         assert "no deployment sent" in cli(local, "stack", stack, success=False)
         assert not json.loads(cli(local, "cell", "list"))
         assert not json.loads(cli(local, "container", "list"))
@@ -321,6 +324,22 @@ with tempfile.TemporaryDirectory() as tmp:
         # temporary directory and deliberately absent. Checked apply should
         # reserve only the first failed cell, then skip the remaining entries.
         example = root / "config/stack.example.toml"
+        offline_example = json.loads(cli(local, "stack", example, "--check"))
+        assert offline_example["valid"] and not offline_example["live_inventory_checked"]
+        assert all(item["identity_ready_for_new_admission"] and item["identity_policy_note"] is None
+                   for item in offline_example["containers"])
+        legacy_stack = work / "identity-legacy.toml"
+        legacy_stack.write_text("[[containers]]\nname='legacy'\nimage='alpine'\n")
+        offline_legacy = json.loads(cli(local, "stack", legacy_stack, "--check"))
+        assert offline_legacy["valid"] and not offline_legacy["containers"][0]["identity_ready_for_new_admission"]
+        assert "live --plan" in offline_legacy["containers"][0]["identity_policy_note"]
+        invalid_identity = work / "identity-invalid.toml"
+        invalid_identity.write_text("[[containers]]\nname='invalid'\nimage='alpine'\nidentity_policy='invalid-enum'\n")
+        assert "invalid field types" in cli(local, "stack", invalid_identity, "--check", success=False)
+        code, _, _ = unix_request("POST", "/v1/containers/plan", secret=token, body={"containers": [
+            {"name": "invalid", "image": "alpine", "identity_policy": "invalid-enum"}]})
+        assert code == 400
+        assert not json.loads(cli(local, "cell", "list"))
         example_plan = json.loads(cli(local, "stack", example, "--plan"))
         assert all(entry["action"] == "create" for entry in example_plan["entries"])
         assert len(example_plan["entries"]) == 4

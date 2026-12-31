@@ -35,6 +35,10 @@ mod security;
 compile_error!("the disposable KVM readonly observer cannot be built in a release profile");
 #[cfg(feature = "kvm-readonly-observer")]
 mod kvm_readonly_observer;
+#[cfg(all(feature = "kvm-remap-observer", not(debug_assertions)))]
+compile_error!("the disposable KVM remap observer cannot be built in a release profile");
+#[cfg(feature = "kvm-remap-observer")]
+mod kvm_remap_observer;
 mod volumes;
 
 #[derive(Parser, Debug)]
@@ -76,6 +80,8 @@ async fn main() -> Result<()> {
         )
         .init();
 
+    #[cfg(feature = "kvm-remap-observer")]
+    kvm_remap_observer::outer_ready()?;
     let args = Args::parse();
     let token_hash = load_token_hash(&args.token_hash_file, &args.cmdline_file);
     if token_hash.is_none() {
@@ -116,6 +122,8 @@ fn guest_router(state: AppState) -> Router {
     let app = app.route(
         "/guest/v1/kvm/readonly-observe", get(kvm_readonly_observer::observe),
     );
+    #[cfg(feature = "kvm-remap-observer")]
+    let app = app.route("/guest/v1/kvm/remap-observe", get(kvm_remap_observer::observe));
     app.layer(RequestBodyLimitLayer::new(512 * 1024)).with_state(state)
 }
 
@@ -346,6 +354,8 @@ fn podman_run_command(
         }
     }
 
+    #[cfg(feature = "kvm-remap-observer")]
+    if kvm_remap_observer::allowed(req) { cmd.args(kvm_remap_observer::ARGS); }
     cmd.arg("--cap-drop=ALL");
     // Fixed policy, not caller-configurable. Only podman run creates a new
     // container; stop/start/recovery of existing containers never recreate.
@@ -403,6 +413,12 @@ async fn run_container(
     }
     if req.runtime_profile.is_some() && !guest_inventory().await?.is_empty() {
         return Err(err_resp(StatusCode::CONFLICT, "nginx_readonly_v1 requires an empty fresh isolated guest".into()));
+    }
+    #[cfg(feature = "kvm-remap-observer")]
+    {
+        if !kvm_remap_observer::allowed(&req) || kvm_remap_observer::outer_ready().is_err() || !guest_inventory().await?.is_empty() {
+            return Err(err_resp(StatusCode::CONFLICT, "remap fixture requires exact fresh isolated request and map".into()));
+        }
     }
     let mounts = volumes::prepare(&req.name, &claims).await
         .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "managed named volume preparation failed; local volume state requires reconciliation".into()))?;

@@ -164,6 +164,17 @@ exec unshare --user --map-users=0:0:65536 --map-groups=0:0:65536 --mount --propa
   --listen "0.0.0.0:$AGENT_PORT" \
   --token-hash-file /run/ironcell-guest/token.sha256
 EOF
+# Only the separately instrumented disposable CI fixture widens the guest map.
+if [[ -n "${IRONCELL_KVM_REMAP_BUILD:-}" ]]; then
+  test "$IRONCELL_KVM_REMAP_BUILD" = fixture-v1
+  test "${GITHUB_ACTIONS:-}" = true
+  test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+  test "${GITHUB_EVENT_NAME:-}" = workflow_dispatch
+  test "$OUT_DIR" = dist/guest-remap-fixture
+  grep -aq '/guest/v1/kvm/remap-observe' "$GUESTD_BIN"
+  sed -i 's/--map-users=0:0:65536 --map-groups=0:0:65536/--map-users=0:0:131072 --map-groups=0:0:131072/' "$TMPDIR/rootfs/sbin/init"
+  grep -q -- '--map-users=0:0:131072 --map-groups=0:0:131072' "$TMPDIR/rootfs/sbin/init"
+fi
 chmod 0755 "$TMPDIR/rootfs/sbin/init"
 
 echo "==> Creating ext4 image (${ROOTFS_SIZE_MB} MiB)"

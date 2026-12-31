@@ -72,7 +72,15 @@ rejects duplicate/malformed records, any loadable module, missing enabled
 dependency and mismatched exact strings. A disabled symbol omitted by
 Kconfig because its parent dependency is off is considered off. This is
 appropriate for OFF switches only; silently dropped ON switches always fail. The verifier reports all resolved
-policy mismatches together, rather than only the first one.
+policy mismatches together, rather than only the first one. Fedora 7.3.11's resolved config also
+exposed selectors that would force two forbidden features back on:
+`kernel/liveupdate/Kconfig` KEXEC_HANDOVER selects KEXEC_FILE and its
+debugfs interface selects DEBUG_FS; PAGE_OWNER, SUNRPC_DEBUG,
+BLK_DEV_IO_TRACE, GPIO_VIRTUSER, and VCAP_KUNIT_TEST select DEBUG_FS.
+VCAP_KUNIT_TEST is hidden/default-on under KUNIT_ALL_TESTS. Disable these
+specific unused guest liveupdate/debug/test selectors; do not remove their
+parent storage/network runtime facilities merely to force a desired bit.
+
 The verification checks Fedora's default LSM order still contains the four
 compiled security hooks; it does not set a new LSM order. The build must
 also compare the embedded configuration extracted from the resulting kernel

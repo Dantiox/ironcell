@@ -176,10 +176,26 @@ CONFIG_SYSTEM_TRUSTED_KEYS=""
 # CONFIG_KVM is not set
 # CONFIG_KEXEC is not set
 # CONFIG_KEXEC_FILE is not set
+# Fedora enables guest-unneeded kexec handover/liveupdate, which selects
+# KEXEC_FILE and (via its debug interface) DEBUG_FS even when requested n.
+# CONFIG_KEXEC_HANDOVER is not set
+# CONFIG_KEXEC_HANDOVER_DEBUGFS is not set
+# CONFIG_LIVEUPDATE is not set
 # CONFIG_HIBERNATION is not set
 # CONFIG_SUSPEND is not set
 # CONFIG_DEVMEM is not set
 # CONFIG_DEBUG_FS is not set
+# Exact active Fedora 7.3.11 selectors of DEBUG_FS: disable these unused
+# debug/tracing/physical virtual-user test features, not their parent
+# subsystems or storage/network interfaces.
+# CONFIG_PAGE_OWNER is not set
+# CONFIG_SUNRPC_DEBUG is not set
+# CONFIG_BLK_DEV_IO_TRACE is not set
+# CONFIG_GPIO_VIRTUSER is not set
+# VCAP_KUNIT_TEST is hidden/default y under Fedora KUNIT_ALL_TESTS.
+# Disable only the all-tests auto-selection so its explicit n is effective.
+# CONFIG_KUNIT_ALL_TESTS is not set
+# CONFIG_VCAP_KUNIT_TEST is not set
 # CONFIG_KGDB is not set
 # CONFIG_USB_SUPPORT is not set
 # CONFIG_HID is not set

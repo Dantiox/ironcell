@@ -55,7 +55,10 @@ class Contract(unittest.TestCase):
             self.assert_invalid(fixture(omit=(symbol,)), symbol)
             self.assert_invalid(fixture({symbol: "m"}), symbol)
         for symbol in ("CONFIG_MODULES","CONFIG_NETFILTER","CONFIG_IPV6","CONFIG_DEVMEM",
-                       "CONFIG_KVM","CONFIG_DEBUG_FS","CONFIG_USB_SUPPORT"):
+                       "CONFIG_KVM","CONFIG_DEBUG_FS","CONFIG_USB_SUPPORT","CONFIG_KEXEC_FILE",
+                       "CONFIG_KEXEC_HANDOVER","CONFIG_PAGE_OWNER","CONFIG_SUNRPC_DEBUG",
+                       "CONFIG_BLK_DEV_IO_TRACE","CONFIG_GPIO_VIRTUSER","CONFIG_VCAP_KUNIT_TEST",
+                       "CONFIG_KUNIT_ALL_TESTS"):
             self.assertEqual(POLICY[symbol], "n")
             self.assert_invalid(fixture({symbol: "y"}), symbol)
 

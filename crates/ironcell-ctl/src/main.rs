@@ -215,6 +215,8 @@ enum ContainerCmd {
         #[arg(long)]
         privileged: bool,
     },
+    /// Start an existing supported typed container in its running cell (no redeploy).
+    Start { name: String },
     Stop { name: String },
     Delete { name: String },
     Logs { name: String },
@@ -681,6 +683,20 @@ async fn main() -> Result<()> {
                 if let Some(error) = res.last_error {
                     anyhow::bail!("{error}");
                 }
+            }
+            ContainerCmd::Start { name } => {
+                ironcell_core::validate::validate_container_name(&name)?;
+                let result = client.start_container(&name).await.map_err(|error| {
+                    let status=error.downcast_ref::<ironcell_client::ApiHttpError>().map(|e|e.status);
+                    anyhow::anyhow!(match status {
+                        Some(401 | 403) => "container start not authorized",
+                        Some(400 | 404 | 405) => "container start rejected or unsupported; no deploy fallback",
+                        Some(409) => "container start conflict or unsupported existing object; refresh inventory before another explicit action",
+                        Some(429) => "container start rate limited; inspect inventory before another explicit action",
+                        _ => "container start result unconfirmed; inspect inventory and ports before another explicit action; no automatic retry",
+                    })
+                })?;
+                println!("{}", serde_json::to_string_pretty(&result)?);
             }
             ContainerCmd::Stop { name } => {
                 let res = client.stop_container(&name).await?;

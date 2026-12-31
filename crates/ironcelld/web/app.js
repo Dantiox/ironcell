@@ -662,6 +662,9 @@
 
   window.IC = Object.freeze({
     api, el, view, notify, confirm: confirmAction, refresh, format, captureScope,
+    // Presentation hint only: server authorizes every request.
+    currentRole: () => signedIn && sessionIdentity &&
+      (!sessionIdentity.expires_at || Date.parse(sessionIdentity.expires_at) > Date.now()) ? sessionIdentity.role : null,
     tokenPresent: () => signedIn && Boolean(token),
     setToken: value => {
       if (!signedIn || !validBearer(value)) throw new ApiError(0, "Недопустимый новый токен доступа.");

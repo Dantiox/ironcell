@@ -31,11 +31,11 @@ const cell = (name, owner) => ({
     name, kind: "isolated", state: "running", volume_owner: owner, ip_address: "10.1.1.2",
     vcpus: 2, reserved_memory_mib: 0, memory_mib: 1024, disk_gib: 8, container_count: 0,
 });
-function fixture() {
+function fixture(options = {}) {
     const calls = [], views = new Map(), confirmations = [], notices = [], modalText = [];
     let generation = 0, observation = null;
-    const cells = [cell("plain-cell", undefined), cell("iso-owner", "owner"), cell("broken-cell", "UNSAFE_OWNER")];
-    const records = [
+    const cells = options.cells || [cell("plain-cell", undefined), cell("iso-owner", "owner"), cell("broken-cell", "UNSAFE_OWNER")];
+    const records = options.records || [
         { name: "owner", image: "alpine", cell_name: "iso-owner", state: "running", vcpus: 1, memory_mib: 128,
             ports: [], volumes: ["data:/var/lib/postgresql/data"] },
         { name: "other", image: "alpine", cell_name: "plain-cell", state: "stopped", vcpus: 1, memory_mib: 128,
@@ -46,14 +46,19 @@ function fixture() {
         view: (id, _t, _d, render) => views.set(id, render),
         confirm: async text => { modalText.push(text); return confirmations.shift() ?? true; },
         notify: (message, kind) => notices.push({message,kind}),
-        refresh: async () => {},
+        refresh: async () => { options.refreshCount = (options.refreshCount || 0) + 1; },
+        currentRole: () => options.role ?? null,
         captureScope: () => { const captured = generation; return () => captured === generation; },
         api: async (path, opts = {}) => {
             calls.push({path, opts});
-            if (path === "/v1/maintenance") return {enabled:false,persistence_healthy:true};
+            if (path === "/v1/maintenance") return options.policy || {enabled:false,persistence_healthy:true};
             if (path === "/v1/cells") return cells;
             if (path === "/v1/containers" && opts.method !== "POST") return records;
             if (path === "/v1/containers" && opts.method === "POST") return {name:opts.body.name,state:"running",volumes:opts.body.volumes};
+            if (path.endsWith("/start") && path.startsWith("/v1/containers/")) {
+                if (options.startError) throw options.startError;
+                return options.startResult;
+            }
             if (path === "/v1/containers/owner/volumes") {
                 if (typeof observation === "function") return observation();
                 if (observation instanceof Error) throw observation;
@@ -239,4 +244,72 @@ test("observation also rejects a detached row despite current shell scope", asyn
     await pending;
     assert.equal(status.attrs["data-volume-observation"],"loading");
     assert.ok(!visible(status).includes("на момент проверки"));
+});
+
+test("explicit typed start is role- and state-gated, confirms exact empty POST, never deploys or retries", async () => {
+    const workload = {name:"typed-fixture",image:"ghcr.io/traefik/whoami@sha256:4f90b33ddca9c4d4f06527070d6e503b16d71016edea036842be2a84e60c91cb",
+        runtime_profile:"whoami_readonly_v1",cell_name:"iso-typed-fixture",state:"stopped",vcpus:1,memory_mib:128,
+        ports:[{host_port:8085,container_port:8080,protocol:"tcp"}]};
+    const target = {...cell("iso-typed-fixture",null),pid:123,process_identity:{boot_id:"fixture",start_ticks:1},container_count:1};
+    const options = {role:"operator",cells:[target],records:[workload],startResult:{...workload,state:"running"}};
+    const getStart = host => nodes(host).find(node => node.dataset.action==="start");
+    let f=fixture(options), host=await f.render("containers"), start=getStart(host);
+    assert.ok(start && !start.disabled);
+    assert.ok(visible(host).includes("старые записи могут быть отклонены"));
+    f.confirmations.push(false);
+    await start.trigger("click");
+    assert.equal(f.calls.filter(c=>c.opts.method==="POST").length,0);
+    assert.ok(f.modalText[0].includes("контейнер не пересоздаётся") && f.modalText[0].includes("соседние нагрузки не запускаются"));
+    await start.trigger("click");
+    assert.deepEqual(f.calls.filter(c=>c.opts.method==="POST"),[{path:"/v1/containers/typed-fixture/start",opts:{method:"POST",body:undefined,responseLimit:65536}}]);
+    assert.ok(f.notices.some(n=>n.kind==="success" && n.message.includes("Узел подтвердил запуск")));
+    for (const patch of [
+        {role:"viewer"},{role:null},{policy:{enabled:true,persistence_healthy:true}},
+        {policy:{enabled:false,persistence_healthy:false}},
+        {cells:[{...target,state:"stopped"}]},{cells:[{...target,pid:null}]},{cells:[{...target,process_identity:null}]},
+        {cells:[{...target,process_identity:{}}]},
+        {cells:[{...target,ip_address:null}]},{cells:[{...target,pending_deployments:["pending"]}]},
+        {cells:[{...target,container_count:2}]},{cells:[{...target,volume_owner:"typed-fixture"}]},
+        {records:[{...workload,state:"unknown"}]},{records:[{...workload,runtime_profile:null}]},
+        {records:[{...workload,image:"ghcr.io/traefik/whoami:v1.11"}]},
+        {records:[{...workload,volumes:["data:/data"]}]},
+    ]) {
+        const denied=fixture({...options,...patch});const deniedHost=await denied.render("containers");
+        const disabled=getStart(deniedHost);assert.ok(disabled.disabled);
+        await disabled.trigger("click");assert.equal(denied.calls.filter(c=>c.opts.method==="POST").length,0);
+    }
+    for (const status of [403,409,502,504]) {
+        const o={...options,startError:Object.assign(new Error("PRIVATE_RESPONSE_BODY"),{status})};
+        f=fixture(o);host=await f.render("containers");await getStart(host).trigger("click");
+        assert.equal(f.calls.filter(c=>c.opts.method==="POST").length,1);
+        assert.ok(f.notices.some(n=>n.kind==="error"));assert.ok(!f.notices.some(n=>n.message.includes("PRIVATE_RESPONSE_BODY")));
+        assert.ok(!f.notices.some(n=>n.kind==="success"));
+    }
+    f=fixture({...options,startResult:{...workload,state:"running",runtime_profile:null}});
+    host=await f.render("containers");await getStart(host).trigger("click");
+    assert.equal(f.calls.filter(c=>c.opts.method==="POST").length,1);
+    assert.ok(!f.notices.some(n=>n.kind==="success"));
+});
+
+test("only exact closed readonly and remap descriptors are candidates for individual start", async () => {
+    const descriptors=[
+        ["nginx_readonly_v1","docker.io/nginx/nginx-unprivileged@sha256:eacb615ec4fa54e6b5d0781606f43b015fcee40016a309be63f22b41464d0ec8",8080],
+        ["cyberchef_readonly_v1","ghcr.io/gchq/cyberchef@sha256:5b13e8c8bd766da40d9905987a6dc84059975535aa1f313bc82fe668ce3b9947",8080],
+        ["http_echo_remap_v1","docker.io/hashicorp/http-echo@sha256:2c213d6c05a0f68adfe9c7fe1a78a314e5c4fee783e2ee8592d49f10d0c4513f",5678],
+    ];
+    for (const [profile,image,port] of descriptors) {
+        const record={name:"typed-fixture",image,runtime_profile:profile,cell_name:"iso-typed-fixture",state:"stopped",vcpus:1,memory_mib:128,ports:[{host_port:8085,container_port:port,protocol:"tcp"}]};
+        const target={...cell(record.cell_name,null),pid:123,process_identity:{boot_id:"fixture",start_ticks:1},container_count:1};
+        if(profile==="http_echo_remap_v1"){
+            target.guest_variant="workload_root_remap_v1";target.remap_owner=record.name;
+            target.guest_bundle_pin={manifest_sha256:"a".repeat(64),kernel_sha256:"b".repeat(64),rootfs_sha256:"c".repeat(64)};
+        }
+        const testCase={role:"admin",records:[record],cells:[target]};
+        const host=await fixture(testCase).render("containers");
+        assert.ok(!nodes(host).find(n=>n.dataset.action==="start").disabled);
+        if(profile==="http_echo_remap_v1") {
+            const invalid=await fixture({...testCase,cells:[{...target,guest_bundle_pin:{}}]}).render("containers");
+            assert.ok(nodes(invalid).find(n=>n.dataset.action==="start").disabled);
+        }
+    }
 });

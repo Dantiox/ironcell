@@ -775,6 +775,8 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     localized("#stack-plan-status", "localized stack plan denial")
     assert cdp.evaluate("document.querySelector('[data-action=preview-stack-plan]').disabled")
     assert cdp.evaluate("document.querySelector('#stack-plan-result').textContent === ''")
+    from web_start_browser_smoke import exercise_individual_start
+    exercise_individual_start(cdp,navigate,click,mark,writes_since,wait_http,viewer=True)
     exercise_store(viewer=True)
     exercise_readonly_store(viewer=True)
     exercise_readonly_store(viewer=True, whoami=True)
@@ -822,6 +824,7 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     assert cdp.evaluate("IC.api('/v1/maintenance').then(m=>m.enabled===false)")
     from web_volume_browser_smoke import exercise_named_volume_panel
     exercise_named_volume_panel(cdp, navigate, click, mark, writes_since, wait_http)
+    exercise_individual_start(cdp,navigate,click,mark,writes_since,wait_http,viewer=False)
     exercise_store(viewer=False)
     exercise_readonly_store(viewer=False)
     exercise_readonly_store(viewer=False, whoami=True)

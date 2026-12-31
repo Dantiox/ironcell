@@ -305,13 +305,13 @@
     }
 
     let mutationInFlight = false;
-    async function mutate(path, method, body, success) {
+    async function mutate(path, method, body, success, responseLimit) {
         if (mutationInFlight) throw new Error("Уже выполняется другая операция.");
         const host = document.querySelector("#view-content .view-render");
         const mounted = () => !host || host.isConnected;
         mutationInFlight = true;
         try {
-            const result = await api(path, { method, body });
+            const result = await api(path, { method, body, ...(responseLimit ? { responseLimit } : {}) });
             const message = typeof success === "function" ? success(result) : success;
             if (mounted()) {
                 IC.notify(message, "success");
@@ -923,6 +923,57 @@
         return card("Предпросмотр стека", "Сравнение предлагаемого пакета с реестром и логическими лимитами размещения без применения.", form);
     }
 
+    const individualStartProfiles = Object.freeze({
+        nginx_readonly_v1: Object.freeze({image:"docker.io/nginx/nginx-unprivileged@sha256:eacb615ec4fa54e6b5d0781606f43b015fcee40016a309be63f22b41464d0ec8",port:8080}),
+        whoami_readonly_v1: Object.freeze({image:"ghcr.io/traefik/whoami@sha256:4f90b33ddca9c4d4f06527070d6e503b16d71016edea036842be2a84e60c91cb",port:8080}),
+        cyberchef_readonly_v1: Object.freeze({image:"ghcr.io/gchq/cyberchef@sha256:5b13e8c8bd766da40d9905987a6dc84059975535aa1f313bc82fe668ce3b9947",port:8080}),
+        http_echo_remap_v1: Object.freeze({image:"docker.io/hashicorp/http-echo@sha256:2c213d6c05a0f68adfe9c7fe1a78a314e5c4fee783e2ee8592d49f10d0c4513f",port:5678}),
+    });
+    function startProfile(workload) {
+        const profile = workload?.runtime_profile;
+        if (!Object.hasOwn(individualStartProfiles, profile)) return null;
+        const spec = individualStartProfiles[profile];
+        return workload.image === spec.image && workload.vcpus === 1 && workload.memory_mib === 128 &&
+            workload.stack == null && (workload.colocation_verified === undefined || workload.colocation_verified === false) && declaredVolumes(workload)?.length === 0 &&
+            Array.isArray(workload.ports) && workload.ports.length <= 1 && workload.ports.every(port =>
+                Number.isInteger(port.host_port) && port.host_port > 0 && port.host_port <= 65535 &&
+                port.container_port === spec.port && port.protocol === "tcp") ? spec : null;
+    }
+    function individualStartAllowed(workload, cell, p) {
+        const role = IC.currentRole?.();
+        const remap = workload.runtime_profile === "http_echo_remap_v1";
+        return ["operator","admin"].includes(role) && p.admission && Boolean(startProfile(workload)) &&
+            workload.state === "stopped" && validSlug(workload.name) &&
+            cell?.name === workload.cell_name && cell.kind === "isolated" &&
+            cell.state === "running" && typeof cell.ip_address === "string" && cell.ip_address.length > 0 &&
+            Number.isSafeInteger(cell.pid) && cell.pid > 0 &&
+            typeof cell.process_identity?.boot_id === "string" && cell.process_identity.boot_id.length > 0 &&
+            Number.isSafeInteger(cell.process_identity.start_ticks) && cell.process_identity.start_ticks > 0 &&
+            cell.container_count === 1 && (cell.pending_deployments === undefined ||
+                (Array.isArray(cell.pending_deployments) && cell.pending_deployments.length === 0)) &&
+            volumeOwner(cell) === null && (remap ?
+                cell.guest_variant === "workload_root_remap_v1" && cell.remap_owner === workload.name &&
+                ["manifest_sha256","kernel_sha256","rootfs_sha256"].every(key =>
+                    typeof cell.guest_bundle_pin?.[key] === "string" && /^[0-9a-f]{64}$/.test(cell.guest_bundle_pin[key])) :
+                (cell.guest_variant == null || cell.guest_variant === "standard") && cell.remap_owner == null && cell.guest_bundle_pin == null);
+    }
+    function startReceipt(workload, result) {
+        if (!startProfile(result) || result.name !== workload.name || result.cell_name !== workload.cell_name ||
+            result.runtime_profile !== workload.runtime_profile || result.state !== "running" || result.last_error ||
+            JSON.stringify(result.ports) !== JSON.stringify(workload.ports)) {
+            throw new Error("Узел не подтвердил запуск ранее зарегистрированного профиля.");
+        }
+        return "Узел подтвердил запуск существующего контейнера " + workload.name + ". Доступность приложения по сети отдельно не проверена.";
+    }
+    function startError(error) {
+        if (error?.name === "AbortError") return error;
+        const message = error?.status === 403 || error?.status === 401 ? "Недостаточно прав для запуска контейнера." :
+            [400,404,405,409].includes(error?.status) ? "Запуск отклонён или не поддерживается для этой записи. Старые контейнеры могут не иметь подтверждаемого профиля. Проверьте обновлённый реестр." :
+            error?.status === 429 ? "Слишком много запросов. Проверьте реестр перед новой явной операцией." :
+            "Результат запуска не подтверждён: возможны частичные изменения. Проверьте реестр и порты; автоматического повтора или развёртывания нет.";
+        return new Error(message);
+    }
+
     function containerActions(workload, logPanel, cell, p) {
         const name = workload.name;
         const reachable = cell?.state === "running" && Boolean(cell.ip_address);
@@ -943,6 +994,27 @@
                 logPanel.hidden = false;
                 logPanel.scrollIntoView({ block: "nearest" });
             }, { title: "Требуются права оператора", action: "logs" }),
+            button("Запустить", async () => {
+                if (!individualStartAllowed(workload,cell,p)) return;
+                const current = IC.captureScope();
+                try {
+                    await mutate(containerPath(name) + "/start", "POST", undefined,
+                        result => startReceipt(workload,result),64 * 1024);
+                } catch (error) {
+                    const fixed = startError(error);
+                    if (error?.status === 409) {
+                        if (!current()) return;
+                        IC.notify(fixed.message,"error");
+                        try { await IC.refresh(); } catch (_) { /* no retry */ }
+                        return;
+                    }
+                    throw fixed;
+                }
+            }, {
+                disabled: !individualStartAllowed(workload,cell,p), action: "start",
+                confirm: "Запустить существующий контейнер " + name + "? Узел проверит сохранённый профиль; старые записи могут не поддерживать отдельный запуск. Образ не загружается, контейнер не пересоздаётся, микроВМ и соседние нагрузки не запускаются. Только ранее зарегистрированные порты могут быть опубликованы после подтверждения. Автоматического повтора нет.",
+                title: "Требуются права оператора, остановленный типизированный контейнер и работающая микроВМ; окончательная проверка выполняется узлом",
+            }),
             button("Остановить", () => mutate(containerPath(name) + "/stop", "POST", undefined,
                 result => reportedState(name, "stopped", result, "Контейнер " + name + " остановлена.")), {
                 disabled: !p.mutable || !(reachable || offlineHold), action: "stop",
@@ -978,7 +1050,7 @@
         ]);
         container.append(
             admissionPanel(p),
-            card("Реестр контейнеров", "Состояние нагрузки и заявленные тома из реестра. Метаданные можно проверить явно для каждой нагрузки с заявками; автоматической проверки нет. Содержимое томов не проверяется. Проверка метаданных, журнал и остановка требуют прав оператора; удаление требует прав администратора и доступного гостя.",
+            card("Реестр контейнеров", "Состояние нагрузки и заявленные тома из реестра. Метаданные можно проверить явно для каждой нагрузки с заявками; автоматической проверки нет. Содержимое томов не проверяется. Запуск существующего контейнера доступен только для поддерживаемых типизированных профилей в уже работающей микроВМ; старые записи могут быть отклонены узлом. Проверка метаданных, журнал, запуск и остановка требуют прав оператора; удаление требует прав администратора и доступного гостя.",
                 table(["Имя", "Образ", "МикроВМ", "Состояние", "Зарезервированные vCPU", "Память", "Пробросы портов", "Заявленные тома", "Стек", "Причина размещения", "Действия"],
                     rows, "Нагрузки пока не развёрнуты.")),
             pendingPanel(cells, p),

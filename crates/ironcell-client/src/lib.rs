@@ -158,6 +158,28 @@ impl ApiClient {
         self.request("POST", "/v1/containers/batch", Some(req)).await
     }
 
+    /// Start an existing supported typed workload; never reapply or deploy.
+    pub async fn start_container(&self, name: &str) -> Result<ContainerInfo> {
+        ironcell_core::validate::validate_container_name(name)?;
+        let result: ContainerInfo = tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            self.request_with_response_limit::<(), ContainerInfo>(
+                "POST", &format!("/v1/containers/{name}/start"), None, 64 * 1024
+            ),
+        ).await.context("container start result unknown")??;
+        let profile=result.runtime_profile.context("container start receipt lacks supported profile")?.spec();
+        anyhow::ensure!(result.name==name && result.state=="running" && result.last_error.is_none()
+            && result.image==profile.image && result.memory_mib==profile.memory_mib
+            && result.vcpus==Some(profile.vcpus) && result.volumes.is_empty() && result.stack.is_none()
+            && !result.colocation_verified && result.placement.cell_kind==ironcell_core::CellKind::Isolated
+            && result.cell_name==result.placement.cell_name
+            && ironcell_core::validate::validate_cell_name(&result.cell_name).is_ok()
+            && result.ports.len()<=1 && result.ports.iter().all(|port|
+                port.protocol=="tcp" && port.container_port==profile.container_port && port.host_port!=0),
+            "container start receipt is not a verified running typed workload");
+        Ok(result)
+    }
+
     pub async fn stop_container(&self, name: &str) -> Result<ContainerInfo> {
         self.request(
             "POST",

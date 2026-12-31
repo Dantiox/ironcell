@@ -459,3 +459,28 @@ remain blocked until trusted compatibility evidence exists. A pre-existing
 staged boot is not automatically cancelled. Verify compatibility before reboot.
 The UI requires a checked create-only preview, separate explicit confirmation,
 and current matching plan digest. No pull or workload is created by review.
+
+### Explicit start of an existing typed container (held integration)
+
+The container inventory offers **Запустить** only as a candidate control
+for an operator or administrator, on a stopped registered closed-profile
+container (NGINX Read-only, Whoami Read-only, CyberChef Read-only, or the
+exact remap profile) in an already running isolated cell with a
+registered process identity, no pending deployments, and no named-volume
+ownership. Frozen/unhealthy/unknown admission state, unknown role, active
+or unverified container/cell metadata disable it. The daemon remains
+authoritative for guest capability, identity and port evidence; older
+typed objects without the new production label may be rejected. This
+does not activate a new store template or imply universal profile support.
+
+After explicit confirmation the panel sends only
+`POST /v1/containers/{name}/start` with no body. CLI equivalent is
+`ironcellctl container start NAME`. A successful typed receipt confirms
+the existing workload is running, not application HTTP availability.
+No image is pulled, no container/cell is recreated, no sibling starts,
+and only previously registered ports can be published after proof.
+A stopped cell must be started separately. Unknown results require
+inspection of inventory and ports; the CLI/UI never retries automatically,
+substitutes deploy, or silently restores missing proof. Existing stop,
+generic exact reapply, cell lifecycle, and historical volume recovery are
+unchanged.

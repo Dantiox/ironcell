@@ -14,7 +14,8 @@ CATEGORIES=frozenset(("inspect_first","process_stat_before","process_uid","proce
                       "process_stability","inspect_second","identity_stability","timeout",
                       "mountinfo_malformed","mount_target_ambiguous","mount_access_ambiguous","mount_root_writable",
                       "mount_tmpfs_flags","mount_proc_sys","mount_cgroup","mount_unexpected_writable","mount_unexpected_writable_kernel",
-                      "mount_root_missing","mount_tmp_missing","mount_proc_sys_missing","mount_cgroup_missing"))
+                      "mount_root_missing","mount_tmp_missing","mount_proc_sys_missing","mount_cgroup_missing",
+                      "mount_standard_device_contract"))
 
 def unique(pairs):
     out={}

@@ -91,6 +91,8 @@ curl() {
             ("401","401",False,b"SECRET","authenticated observer HTTP status",None),
             ("401","503",False,raw({"error":"readonly fixture observation not verified","category":"mount_contract"}),"authenticated observer HTTP status","mount_contract"),
             ("401","503",False,raw({"error":"readonly fixture observation not verified","category":"mount_unexpected_writable_kernel"}),"authenticated observer HTTP status","mount_unexpected_writable_kernel"),
+            ("401","503",False,raw({"error":"readonly fixture observation not verified","category":"mount_standard_device_contract"}),"authenticated observer HTTP status","mount_standard_device_contract"),
+            ("401","503",False,raw({"error":"readonly fixture observation not verified","category":"mount_standard_device_contract /dev/private"}),"authenticated observer HTTP status",None),
             ("401","503",False,raw({"error":"readonly fixture observation not verified","category":"mount_unexpected_writable /private"}),"authenticated observer HTTP status",None),
             ("401","503",False,raw({"error":"readonly fixture observation not verified","category":"SECRET"}),"authenticated observer HTTP status",None),
             ("401","200",False,raw({**r.SUCCESS,"verified":1}),"authenticated observer response contract",None),

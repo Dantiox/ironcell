@@ -43,10 +43,11 @@ class Contract(unittest.TestCase):
                "remap_candidate","whoami_readonly_candidate","production_remap_candidate","cyberchef_readonly_candidate",
                "container_start_candidate")
         kernel=("guest_kernel_candidate","guest_kernel_performance")
+        compile_only=("guest_kernel_compile_check",)
         inputs=workflow.split("    inputs:",1)[1].split("permissions:",1)[0]
-        self.assertEqual(set(re.findall(r"^      ([a-z_]+):$",inputs,re.M)),set(names+kernel))
-        self.assertEqual(len(re.findall(r"^        type: boolean$",inputs,re.M)),11)
-        self.assertEqual(len(re.findall(r"^        default: false$",inputs,re.M)),11)
+        self.assertEqual(set(re.findall(r"^      ([a-z_]+):$",inputs,re.M)),set(names+kernel+compile_only))
+        self.assertEqual(len(re.findall(r"^        type: boolean$",inputs,re.M)),12)
+        self.assertEqual(len(re.findall(r"^        default: false$",inputs,re.M)),12)
         # Execute only the workflow's small shell guard, not a workflow/job.
         gate=workflow.split("      - name: Require independent candidate dispatch",1)[1].split("      - name: Check hardware virtualization",1)[0]
         guard=textwrap.dedent(gate.split("        run: |",1)[1]).strip()
@@ -63,22 +64,25 @@ class Contract(unittest.TestCase):
         self.assertEqual(len(pairs),36)
         for pair in pairs:self.assertNotEqual(run_flags(pair),0,pair)
         # Each kernel job's actual OTHER_CANDIDATE expression is a strict OR
-        # of all nine app flags, not of either kernel flag. This permits both
-        # kernel lanes to share a build while rejecting any app overlap.
+        # of all nine app flags plus the separate compile-only flag. This
+        # permits both boot/performance lanes to share a build while
+        # rejecting app or standalone compile-only overlap.
         expected={
             "kernel-build":"${{ github.event_name == 'workflow_dispatch' && (inputs.guest_kernel_candidate || inputs.guest_kernel_performance) }}",
             "kernel-comparison":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_candidate }}",
             "kernel-paired-performance":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_performance }}",
+            "kernel-compile-check":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_compile_check }}",
         }
-        self.assertIn("integration:\n    if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.guest_kernel_candidate || inputs.guest_kernel_performance)) }}",workflow)
+        self.assertIn("integration:\n    if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_compile_check)) }}",workflow)
         for job,selector in expected.items():
             block=workflow.split(f"  {job}:\n",1)[1]
             first=block.split("        run: |",1)[0]
             self.assertIn(f"    if: {selector}",first)
             expression=re.search(r"OTHER_CANDIDATE: \$\{\{ \(([^)]+)\) && 'selected' \|\| '' \}\}",first).group(1)
             actual=expression.split(" || ")
-            self.assertEqual(len(actual),9)
-            self.assertEqual(set(actual),{"inputs."+name for name in names})
+            excluded=names+(kernel if job=="kernel-compile-check" else compile_only)
+            self.assertEqual(len(actual),len(excluded))
+            self.assertEqual(set(actual),{"inputs."+name for name in excluded})
             before_checkout=block.split("      - uses:",1)[0]
             self.assertIn('test -z "$OTHER_CANDIDATE"',before_checkout)
             guard=textwrap.dedent(before_checkout.split("        run: |",1)[1]).strip()
@@ -89,17 +93,18 @@ class Contract(unittest.TestCase):
                      '[[ "$KERNEL_FIXTURE" = readonly || "$KERNEL_FIXTURE" = remap ]]'}
             self.assertTrue(all(line.strip() in allowed for line in guard.splitlines() if line.strip()))
             def kernel_guard(selected):
-                # The exact expression above is an OR of the nine known
-                # inputs. Feed its truth value to the real pre-checkout shell.
+                # Feed the actual OR expression truth value to the real
+                # pre-checkout shell, including compile-only conflicts.
                 other="selected" if any("inputs."+value in actual for value in selected) else ""
                 supplied=dict(env,GITHUB_ACTIONS="true",RUNNER_ENVIRONMENT="github-hosted",
                               GITHUB_EVENT_NAME="workflow_dispatch",OTHER_CANDIDATE=other,
                               KERNEL_TRIAL="stock",KERNEL_FIXTURE="readonly")
                 return subprocess.run(["bash","-ec",guard],env=supplied,capture_output=True,timeout=5).returncode
-            for lane in (kernel[:1],kernel[1:],kernel):
+            lanes=(compile_only,) if job=="kernel-compile-check" else (kernel[:1],kernel[1:],kernel)
+            for lane in lanes:
                 self.assertFalse(any("inputs."+flag in actual for flag in lane),lane)
                 self.assertEqual(kernel_guard(lane),0,(job,lane))
-                for flag in names:
+                for flag in excluded:
                     self.assertNotEqual(kernel_guard((*lane,flag)),0,(job,lane,flag))
     def test_registry_predicate(self):
         script=SCRIPT.read_text()

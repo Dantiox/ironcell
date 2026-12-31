@@ -43,6 +43,48 @@ impl KumaCatalogRequest {
     }
 }
 
+/// Advanced private first-install preset. An acknowledgement attests that
+/// the administrator already has separately authorized access to the trusted
+/// host; neither the catalog nor this request establishes a setup transport.
+pub const MEMOS_IMAGE: &str = "docker.io/neosmemo/memos@sha256:5466b9cc0b652b7f93bba3a3e5f4d77fd8552420c6e98ea07508a04d4bcef86a";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemosCatalogRequest {
+    pub name: String,
+    pub trusted_host_access_acknowledged: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemosCatalogApply {
+    pub name: String,
+    pub trusted_host_access_acknowledged: bool,
+    pub plan_digest: String,
+}
+
+impl MemosCatalogRequest {
+    pub fn workload(&self) -> Result<DeployContainerRequest, ValidationError> {
+        validate_container_name(&self.name)?;
+        if !self.trusted_host_access_acknowledged {
+            return Err(ValidationError::InvalidWorkload("Memos requires existing authorized trusted-host access acknowledgement"));
+        }
+        Ok(DeployContainerRequest {
+            publication_scope: Some(crate::PublicationScope::GuestOnly),
+            identity_policy: Some(crate::IdentityPolicy::NonRootNumeric),
+            runtime_profile: None,
+            name: self.name.clone(), image: MEMOS_IMAGE.into(), placement: PlacementMode::Isolated,
+            memory_mib: Some(512), vcpus: Some(1), user: Some("10001:10001".into()),
+            sensitive: true, volumes: vec!["data:/var/opt/memos".into()],
+            ports: vec![PortMapping { host_port: 5230, container_port: 5230, protocol: "tcp".into() }],
+            command: ["--data=/var/opt/memos", "--driver=sqlite", "--port=5230",
+                "--trusted-proxies=none", "--config-apply=off"].map(String::from).to_vec(),
+            env: Default::default(), stack: None, privileged: false, cap_add: vec![],
+            host_network: false, devices: vec![],
+        })
+    }
+}
+
 /// A public registry receipt is evidence of reported metadata, not trusted
 /// image authenticity. The opaque ticket is verified by the node, never
 /// interpreted by a client or included in a workload request.
@@ -189,6 +231,33 @@ mod tests {
         let mut changed = request;
         changed.manifest_digest = "sha256:short".into();
         assert!(changed.workload().is_err());
+    }
+
+    #[test]
+    fn memos_catalog_exact_private_nonroot_payload_and_required_acknowledgement() {
+        let request: MemosCatalogRequest = serde_json::from_str(r#"{"name":"memos-test","trusted_host_access_acknowledged":true}"#).unwrap();
+        let body = request.workload().unwrap();
+        assert_eq!(serde_json::to_value(&body).unwrap(), serde_json::json!({
+            "name":"memos-test","image":MEMOS_IMAGE,"publication_scope":"guest_only",
+            "identity_policy":"non_root_numeric","placement":"isolated","sensitive":true,
+            "user":"10001:10001","memory_mib":512,"vcpus":1,
+            "volumes":["data:/var/opt/memos"],
+            "ports":[{"host_port":5230,"container_port":5230,"protocol":"tcp"}],
+            "command":["--data=/var/opt/memos","--driver=sqlite","--port=5230","--trusted-proxies=none","--config-apply=off"],
+            "env":{},"stack":null,"privileged":false,"cap_add":[],"host_network":false,"devices":[]
+        }));
+        assert!(crate::validate::validate_deploy_request(&body, &crate::config::PlacementConfig::default(),9443,9444).is_ok());
+        assert!(crate::validate::validate_new_workload_identity(&body).is_ok());
+        assert!((MemosCatalogRequest { name: request.name.clone(), trusted_host_access_acknowledged:false }).workload().is_err());
+        for body in [
+            r#"{"name":"memos-test"}"#,
+            r#"{"name":"memos-test","trusted_host_access_acknowledged":"true"}"#,
+            r#"{"name":"memos-test","trusted_host_access_acknowledged":true,"host_port":1234}"#,
+            r#"{"name":"memos-test","trusted_host_access_acknowledged":true,"publication_scope":null}"#,
+            r#"{"name":"memos-test","trusted_host_access_acknowledged":true,"trusted_host_access_acknowledged":false}"#,
+        ] {
+            assert!(serde_json::from_str::<MemosCatalogRequest>(body).is_err());
+        }
     }
 
     #[test]

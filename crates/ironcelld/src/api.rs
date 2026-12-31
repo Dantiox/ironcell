@@ -683,6 +683,8 @@ pub fn build_router(state: AppState, is_unix: bool) -> Router {
         .route("/v1/containers/apply", post(stack_plan::apply))
         .route("/v1/catalog/uptime-kuma/plan", post(stack_plan::catalog_preview))
         .route("/v1/catalog/uptime-kuma/apply", post(stack_plan::catalog_apply))
+        .route("/v1/catalog/memos/plan", post(stack_plan::memos_preview))
+        .route("/v1/catalog/memos/apply", post(stack_plan::memos_apply))
         .route("/v1/catalog/public/search", get(public_hub::search))
         .route("/v1/catalog/public/resolve", get(public_hub::resolve))
         .route("/v1/catalog/quay/resolve", get(public_quay::resolve))
@@ -735,6 +737,7 @@ pub fn build_router(state: AppState, is_unix: bool) -> Router {
             request_metrics::observe,
         ))
         .layer(middleware::from_fn(public_hub::no_store))
+        .layer(middleware::from_fn(stack_plan::memos_no_store))
         .layer(middleware::from_fn(public_quay::no_store))
         .with_state(state)
 }
@@ -826,7 +829,7 @@ async fn auth_and_ratelimit(
     // sensitive, so it is never put into the URL. It does not enter the
     // mutation lock or maintenance gate.
     let preview = *req.method() == axum::http::Method::POST &&
-        req.extensions().get::<MatchedPath>().is_some_and(|p| matches!(p.as_str(), "/v1/containers/plan" | "/v1/catalog/uptime-kuma/plan" | "/v1/catalog/public/plan" | "/v1/catalog/public/inspect" | "/v1/catalog/quay/plan" | "/v1/catalog/ghcr/plan" | "/v1/catalog/quay/inspect" | "/v1/catalog/ghcr/inspect"));
+        req.extensions().get::<MatchedPath>().is_some_and(|p| matches!(p.as_str(), "/v1/containers/plan" | "/v1/catalog/uptime-kuma/plan" | "/v1/catalog/memos/plan" | "/v1/catalog/public/plan" | "/v1/catalog/public/inspect" | "/v1/catalog/quay/plan" | "/v1/catalog/ghcr/plan" | "/v1/catalog/quay/inspect" | "/v1/catalog/ghcr/inspect"));
     let mutation = !preview && !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD);
     let required = req.extensions().get::<MatchedPath>()
         .and_then(|path| required_role(req.method(), path.as_str()));
@@ -3154,6 +3157,164 @@ mod persistence_tests {
         let forged = serde_json::json!({"name":"uptime-kuma","host_port":null,"plan_digest":manual.plan_digest}).to_string();
         assert_eq!(call(app, "POST", apply_path, Some("fixture"), &forged).await.status(), StatusCode::CONFLICT);
         assert_eq!(std::fs::read(orphan.join("rootfs.ext4")).unwrap(), b"retained");
+    }
+
+    #[tokio::test]
+    async fn memos_catalog_admin_ack_domain_fresh_and_orphan_guards() {
+        let _fixture_epoch = CHECKED_PLAN_FIXTURE.lock().await;
+        use ironcell_core::{catalog::MemosCatalogRequest, stack_plan::{PlanAction, StackPlan}};
+        let dir = TestDir::new();
+        let mut state = fixture_state(&dir);
+        Arc::make_mut(&mut state.cfg).runtime.run_dir = dir.0.join("fixture-run");
+        let app = build_router(state.clone(), false);
+        let (_, viewer) = issue_scoped(app.clone(), "fixture", "viewer", 3600).await;
+        let (_, operator) = issue_scoped(app.clone(), "fixture", "operator", 3600).await;
+        let (_, other_admin) = issue_scoped(app.clone(), "fixture", "admin", 3600).await;
+        let preview_path = "/v1/catalog/memos/plan";
+        let apply_path = "/v1/catalog/memos/apply";
+        let body = serde_json::json!({"name":"memos-test","trusted_host_access_acknowledged":true});
+        async fn plan(app: Router, path: &str, body: &serde_json::Value) -> StackPlan {
+            let response = call(app, "POST", path, Some("fixture"), &body.to_string()).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            serde_json::from_slice(&axum::body::to_bytes(response.into_body(),65536).await.unwrap()).unwrap()
+        }
+        let initial = serde_json::to_vec(&*state.store.read().await).unwrap();
+        for path in [preview_path,apply_path] {
+            for (token,status) in [(None,StatusCode::UNAUTHORIZED),(Some(viewer.as_str()),StatusCode::FORBIDDEN),(Some(operator.as_str()),StatusCode::FORBIDDEN)] {
+                let response=call(app.clone(),"POST",path,token,&body.to_string()).await;
+                assert_eq!(response.status(),status);
+                assert_eq!(response.headers()[header::CACHE_CONTROL],"no-store");
+            }
+        }
+        for bad in [
+            r#"{"name":"memos-test"}"#, r#"{"name":"memos-test","trusted_host_access_acknowledged":false}"#,
+            r#"{"name":"memos-test","trusted_host_access_acknowledged":"true"}"#,
+            r#"{"name":"memos-test","trusted_host_access_acknowledged":true,"trusted_host_access_acknowledged":false}"#,
+            r#"{"name":"memos-test","trusted_host_access_acknowledged":true,"host_port":5230}"#,
+        ] {
+            let response=call(app.clone(),"POST",preview_path,Some("fixture"),bad).await;
+            assert_eq!(response.status(),StatusCode::BAD_REQUEST);
+            assert_eq!(response.headers()[header::CACHE_CONTROL],"no-store");
+        }
+        let fresh=plan(app.clone(),preview_path,&body).await;
+        assert_eq!(fresh.entries[0].action,PlanAction::Create);
+        assert_eq!(fresh.entries[0].creates_cell,Some(true));
+        assert_eq!(fresh.entries[0].proposed_cell.as_deref(),Some("iso-memos-test"));
+        let digest=fresh.plan_digest.unwrap();
+        let mut apply=body.clone();
+        apply["plan_digest"]=serde_json::json!(digest);
+        for bad in [
+            serde_json::json!({"name":"memos-test","plan_digest":digest}),
+            serde_json::json!({"name":"memos-test","trusted_host_access_acknowledged":false,"plan_digest":digest}),
+            serde_json::json!({"name":"memos-test","trusted_host_access_acknowledged":true,"plan_digest":digest,"publication_scope":null}),
+        ] {
+            assert_eq!(call(app.clone(),"POST",apply_path,Some("fixture"),&bad.to_string()).await.status(),StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(call(app.clone(),"POST",apply_path,Some(&other_admin),&apply.to_string()).await.status(),StatusCode::CONFLICT);
+        let mut changed=apply.clone(); changed["name"]=serde_json::json!("another-name");
+        assert_eq!(call(app.clone(),"POST",apply_path,Some("fixture"),&changed.to_string()).await.status(),StatusCode::CONFLICT);
+        let workload=MemosCatalogRequest{name:"memos-test".into(),trusted_host_access_acknowledged:true}.workload().unwrap();
+        let generic=serde_json::json!({"containers":[workload.clone()]});
+        let generic_digest=plan(app.clone(),"/v1/containers/plan",&generic).await.plan_digest.unwrap();
+        assert_ne!(generic_digest,digest);
+        let mut foreign=apply.clone(); foreign["plan_digest"]=serde_json::json!(generic_digest);
+        assert_eq!(call(app.clone(),"POST",apply_path,Some("fixture"),&foreign.to_string()).await.status(),StatusCode::CONFLICT);
+        let foreign=serde_json::json!({"containers":[workload],"plan_digest":digest});
+        assert_eq!(call(app.clone(),"POST","/v1/containers/apply",Some("fixture"),&foreign.to_string()).await.status(),StatusCode::CONFLICT);
+        let orphan=state.cfg.state_dir.join("vms/iso-memos-test");
+        std::fs::create_dir_all(&orphan).unwrap();
+        std::fs::write(orphan.join("rootfs.ext4"),b"retained").unwrap();
+        assert_eq!(call(app.clone(),"POST",apply_path,Some("fixture"),&apply.to_string()).await.status(),StatusCode::CONFLICT);
+        let blocked=plan(app.clone(),preview_path,&body).await;
+        assert_eq!(blocked.entries[0].action,PlanAction::Conflict);
+        assert!(blocked.plan_digest.is_none());
+        assert_eq!(serde_json::to_vec(&*state.store.read().await).unwrap(),initial);
+        assert!(!state.cfg.runtime.run_dir.exists());
+        // A registered retained owner has an explicit manual recovery path;
+        // the catalog must not reuse it, even with exact descriptor and actor.
+        {
+            let mut store=state.store.write().await;
+            store.schema_version=9;
+            store.guest_only_owners.insert("iso-memos-test".into(),"memos-test".into());
+            store.cells.insert("iso-memos-test".into(),CellInfo {
+                guest_variant:Default::default(),guest_bundle_pin:None,remap_owner:None,
+                name:"iso-memos-test".into(),kind:ironcell_core::CellKind::Isolated,state:CellState::Stopped,
+                vcpus:1,memory_mib:512,reserved_memory_mib:0,disk_gib:8,
+                ip_address:Some("10.77.0.10".into()),socket_path:"unused".into(),pid:None,process_identity:None,
+                container_count:0,pending_deployments:vec![],volume_owner:Some("memos-test".into()),created_at:Utc::now(),last_error:None,
+            });
+        }
+        let retained_before=serde_json::to_vec(&*state.store.read().await).unwrap();
+        let manual=plan(app.clone(),"/v1/containers/plan",&generic).await;
+        assert_eq!(manual.entries[0].action,PlanAction::Create);
+        assert_eq!(manual.entries[0].creates_cell,Some(false));
+        let retained=plan(app.clone(),preview_path,&body).await;
+        assert_eq!(retained.entries[0].action,PlanAction::Conflict);
+        assert!(retained.plan_digest.is_none());
+        let mut forged=apply;forged["plan_digest"]=serde_json::json!(manual.plan_digest.unwrap());
+        assert_eq!(call(app,"POST",apply_path,Some("fixture"),&forged.to_string()).await.status(),StatusCode::CONFLICT);
+        assert_eq!(serde_json::to_vec(&*state.store.read().await).unwrap(),retained_before);
+        assert_eq!(std::fs::read(orphan.join("rootfs.ext4")).unwrap(),b"retained");
+    }
+
+    #[tokio::test]
+    async fn memos_catalog_maintenance_and_consumed_failed_apply_no_publication() {
+        let _fixture_epoch=CHECKED_PLAN_FIXTURE.lock().await;
+        use ironcell_core::stack_plan::{ApplyAction,CheckedStackApply,StackPlan};
+        let dir=TestDir::new();
+        let mut state=fixture_state(&dir);
+        let cfg=Arc::make_mut(&mut state.cfg);
+        // Missing exact guest assets fail before any disk clone, VM or TAP
+        // operation; do not touch the live host or a real guest.
+        cfg.runtime.guest_kernel=dir.0.join("missing-kernel");
+        cfg.runtime.guest_rootfs=dir.0.join("missing-rootfs");
+        cfg.runtime.run_dir=dir.0.join("fixture-run");
+        let app=build_router(state.clone(),false);
+        let body=serde_json::json!({"name":"private-memos","trusted_host_access_acknowledged":true});
+        async fn plan(app:Router,body:&serde_json::Value)->StackPlan{
+            let reply=call(app,"POST","/v1/catalog/memos/plan",Some("fixture"),&body.to_string()).await;
+            assert_eq!(reply.status(),StatusCode::OK);
+            serde_json::from_slice(&axum::body::to_bytes(reply.into_body(),65536).await.unwrap()).unwrap()
+        }
+        let mut apply=body.clone();
+        let initial=serde_json::to_vec(&*state.store.read().await).unwrap();
+        apply["plan_digest"]=serde_json::json!(plan(app.clone(),&body).await.plan_digest.unwrap());
+        assert_eq!(call(app.clone(),"POST","/v1/maintenance",Some("fixture"),r#"{"enabled":true}"#).await.status(),StatusCode::OK);
+        let frozen=plan(app.clone(),&body).await;
+        assert!(frozen.maintenance_enabled && frozen.plan_digest.is_none());
+        assert_eq!(call(app.clone(),"POST","/v1/catalog/memos/apply",Some("fixture"),&apply.to_string()).await.status(),StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(serde_json::to_vec(&*state.store.read().await).unwrap(),initial);
+        assert_eq!(call(app.clone(),"POST","/v1/maintenance",Some("fixture"),r#"{"enabled":false}"#).await.status(),StatusCode::OK);
+        let mut accepted=None;
+        // A shared test-only epoch can be advanced by other router fixtures;
+        // refresh only a conflict before any entry is attempted. Production
+        // still never automatically retries an apply.
+        for _ in 0..4 {
+            apply["plan_digest"]=serde_json::json!(plan(app.clone(),&body).await.plan_digest.unwrap());
+            let response=call(app.clone(),"POST","/v1/catalog/memos/apply",Some("fixture"),&apply.to_string()).await;
+            if response.status()==StatusCode::CONFLICT {
+                assert!(state.store.read().await.cells.is_empty());
+                continue;
+            }
+            assert_eq!(response.status(),StatusCode::OK);
+            let report:CheckedStackApply=serde_json::from_slice(&axum::body::to_bytes(response.into_body(),65536).await.unwrap()).unwrap();
+            assert!(!report.complete && !report.live_guest_checked);
+            assert_eq!(report.entries.len(),1);
+            assert_eq!(report.entries[0].action,ApplyAction::Failed);
+            accepted=Some(apply.clone());break;
+        }
+        let accepted=accepted.expect("an exact reviewed plan reached the offline missing-asset admission gate");
+        let retained={
+            let store=state.store.read().await;
+            assert!(store.cells.contains_key("iso-private-memos"));
+            assert!(store.containers.is_empty() && store.pending_deployments.is_empty() && store.port_forwards.is_empty());
+            serde_json::to_vec(&*store).unwrap()
+        };
+        assert!(!state.cfg.runtime.run_dir.exists());
+        assert_eq!(call(app.clone(),"POST","/v1/catalog/memos/apply",Some("fixture"),&accepted.to_string()).await.status(),StatusCode::CONFLICT);
+        assert!(plan(app,&body).await.plan_digest.is_none());
+        assert_eq!(serde_json::to_vec(&*state.store.read().await).unwrap(),retained);
     }
 
     #[tokio::test]

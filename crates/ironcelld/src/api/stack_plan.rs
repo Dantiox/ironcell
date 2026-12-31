@@ -16,7 +16,7 @@ use ironcell_core::{
     AuditEvent, AuditOutcome, BatchDeployRequest, CellInfo, CellState, Config, ContainerInfo,
     DeployContainerRequest, PortForwardRule,
     capacity::CellAllocation,
-    catalog::{KumaCatalogApply, KumaCatalogRequest, PublicCatalogApply, PublicCatalogRequest},
+    catalog::{KumaCatalogApply, KumaCatalogRequest, MemosCatalogApply, MemosCatalogRequest, PublicCatalogApply, PublicCatalogRequest},
     placement::decide_placement_with_context,
     stack_plan::{
         ApplyAction, ApplyEntry, CheckedStackApply, CheckedStackApplyRequest, PlanAction,
@@ -97,6 +97,7 @@ impl Write for BoundedMac {
 enum PlanPurpose<'a> {
     Stack,
     Kuma,
+    Memos,
     Public(&'a PublicCatalogRequest),
     Provider(PublicRegistry, &'a PublicCatalogRequest),
 }
@@ -126,6 +127,7 @@ fn fingerprint(
             match purpose {
                 PlanPurpose::Stack => "ironcell.checked-stack.v1",
                 PlanPurpose::Kuma => "ironcell.catalog.uptime-kuma.v1",
+                PlanPurpose::Memos => "ironcell.catalog.memos.private.v1",
                 PlanPurpose::Public(_) => "ironcell.catalog.public.v1",
                 PlanPurpose::Provider(PublicRegistry::Quay,_) => "ironcell.catalog.quay.v1",
                 PlanPurpose::Provider(PublicRegistry::Ghcr,_) => "ironcell.catalog.ghcr.v1",
@@ -431,6 +433,30 @@ pub(super) async fn catalog_preview(State(state): State<AppState>, req: Request)
     catalog_plan_response(&state, plan, &body.name)
 }
 
+pub(super) async fn memos_no_store(req: Request, next: axum::middleware::Next) -> Response {
+    let own = matches!(req.uri().path(), "/v1/catalog/memos/plan" | "/v1/catalog/memos/apply");
+    let mut response = next.run(req).await;
+    if own {
+        response.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+    }
+    response
+}
+
+pub(super) async fn memos_preview(State(state): State<AppState>, req: Request) -> Response {
+    let meta = meta_of(req.extensions());
+    let Some(body) = read_catalog_body(&state, req).await
+        .and_then(|b| parse_strict::<MemosCatalogRequest>(&b)) else {
+        return json_err(StatusCode::BAD_REQUEST, "invalid private Memos catalog request; values omitted", &meta.request_id);
+    };
+    let Ok(workload) = body.workload() else {
+        return json_err(StatusCode::BAD_REQUEST, "invalid catalog name or missing trusted-host access acknowledgement", &meta.request_id);
+    };
+    let Some(plan) = current_plan(&state, &meta.actor, &[workload], PlanPurpose::Memos).await else {
+        return json_err(StatusCode::SERVICE_UNAVAILABLE, "registered inventory exceeds bounded catalog preview", &meta.request_id);
+    };
+    catalog_plan_response(&state, plan, &body.name)
+}
+
 fn public_ticket_valid(actor: &str, body: &PublicCatalogRequest) -> bool {
     super::public_hub::verify_install_ticket(actor, &body.repository, &body.tag, &body.manifest_digest, &body.resolution_ticket)
 }
@@ -653,6 +679,22 @@ pub(super) async fn catalog_apply(State(state): State<AppState>, req: Request) -
     apply_checked_request(&state, &meta, CheckedStackApplyRequest {
         plan_digest: body.plan_digest, containers: vec![workload],
     }, PlanPurpose::Kuma).await
+}
+
+pub(super) async fn memos_apply(State(state): State<AppState>, req: Request) -> Response {
+    let meta = meta_of(req.extensions());
+    let Some(body) = read_catalog_body(&state, req).await
+        .and_then(|b| parse_strict::<MemosCatalogApply>(&b)) else {
+        return json_err(StatusCode::BAD_REQUEST, "invalid private Memos catalog apply; values omitted", &meta.request_id);
+    };
+    let Ok(workload) = (MemosCatalogRequest {
+        name: body.name, trusted_host_access_acknowledged: body.trusted_host_access_acknowledged,
+    }).workload() else {
+        return json_err(StatusCode::BAD_REQUEST, "invalid catalog name or missing trusted-host access acknowledgement", &meta.request_id);
+    };
+    apply_checked_request(&state, &meta, CheckedStackApplyRequest {
+        plan_digest: body.plan_digest, containers: vec![workload],
+    }, PlanPurpose::Memos).await
 }
 
 pub(super) async fn public_apply(State(state):State<AppState>,req:Request)->Response{public_apply_for(None,state,req).await}

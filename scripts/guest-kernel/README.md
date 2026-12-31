@@ -71,13 +71,15 @@ the binary or actual runtime state. No in-tree certificate is added or
 replaced; Fedora's additional trusted-key string remains empty. No claim is
 made about module signing, host Secure Boot or guest policy trust.
 
-The candidate enables the existing Linux mitigations, allocator zeroing on
-allocation, slab freelist randomization/hardening, hardened usercopy, stack
+The candidate enables the existing Linux mitigations, allocator zeroing on allocation
+and free, slab freelist randomization/hardening, hardened usercopy, stack
 and memory randomization, strict kernel W^X, restricted dmesg and default
 unprivileged BPF restriction. Kernel BPF syscall/cgroup integration remains
-available; classic seccomp filters are not disabled. We do not force
-init-on-free, sanitizers or extra debug instrumentation because their
-performance/compatibility costs have not been evaluated. The candidate must
+available; classic seccomp filters are not disabled. Secureblue-style register clearing and notifier checks are also enabled.
+The page-table checker is compiled but not forced active; no page-table
+runtime-hardening claim is warranted without explicit opt-in and testing.
+No sanitizers are enabled. Memory zero-on-free and these other defaults can
+carry a cost, so the candidate must
 be measured; source trimming does not guarantee faster boot or lower RAM.
 No required guest driver needs the kernel Rust toolchain, so Rust kernel
 support is off for this first candidate. Fedora already disables GCC plugins;

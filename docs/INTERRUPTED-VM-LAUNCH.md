@@ -78,3 +78,41 @@ and identity publication, prove a potential orphan is never touched or
 published, exercise repeated maintenance recovery and a healthy sibling,
 and safely reap only the fixture-owned VMM externally. No test on a live
 host or unrelated production VM.
+
+### Dedicated hosted acceptance design
+
+Select only `interrupted_launch_candidate=true` on a disposable GitHub runner.
+The ordinary standard-guest KVM workload and timing report must pass first.
+The test refuses existing registered workloads, attached bridge ports, VMM files
+or an active daemon listener. Its temporary configuration disables TCP API
+listening; publication is only through the existing isolated peer. Both
+workloads use one fixed immutable unprivileged NGINX image. It deploys and
+checks the target and a sibling, stops and snapshots the target, then arms
+a fixture-only launch wrapper for the next exact target socket and disk.
+
+Every wrapper connection is checked by Unix peer PID/UID, the fixture-owned
+daemon's direct-child relationship, exact invocation and process start identity.
+The harness acquires pidfds before release or signaling. It freezes only its
+own daemon, waits for all its threads to stop and verifies the durable
+`starting` record with null PID/process identity. The private socket barrier
+then releases the same wrapper process to exec the verified real Cloud
+Hypervisor binary. The harness independently confirms the VMM executable,
+peer PID, `vmm.ping`, `vm.info` Running, actual guest health, and the open
+owned disk before killing only its daemon pidfd. The [v55.0 upstream API
+schema](https://github.com/cloud-hypervisor/cloud-hypervisor/blob/v55.0/vmm/src/api/openapi/cloud-hypervisor.yaml)
+defines these read-only observations. No production binary or release
+instrumentation is modified.
+
+After normal and frozen daemon restarts the fixture checks sticky recovery
+state, the same VMM PID/identity and open disk, target registration and denied
+mutations, no target DNAT, retained disk/socket/TAP inode/address, unchanged
+snapshot bytes and unchanged state during denied operations. It does not hash
+the actively written guest disk or claim all guest writes stopped. The healthy
+sibling must retain its live VMM and recover HTTP in normal mode. The captured
+processes are terminated only through their retained pidfds; the fixture is
+a child subreaper, bounds waits, handles termination and does no process-name
+scan, broad/group signal, state edit or online fence removal. Fenced data is
+left for disposable runner destruction, even on failure. Only fixed stage
+labels are printed, no raw candidate log, bearer, VM config or file data.
+A process forcibly killed beyond the bounded cleanup deadline can leave
+fixture-owned processes until runner destruction; never run it on a live host.

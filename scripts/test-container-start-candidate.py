@@ -15,18 +15,18 @@ SCRIPT=ROOT/"scripts/kvm-container-start-candidate.sh"
 FLAGS={"STATEFUL":"uptime-kuma","PUBLIC":"http-echo","PROVIDER":"nginx-dual",
        "READONLY":"nginx-readonly","REMAP":"fixture-v1","WHOAMI_READONLY":"whoami-readonly",
        "PRODUCTION_REMAP":"production-v1","CYBERCHEF_READONLY":"cyberchef-readonly",
-       "CONTAINER_START":"typed-start-v1","EGRESS":"internet-only-v1"}
+       "CONTAINER_START":"typed-start-v1","EGRESS":"internet-only-v1","INTERRUPTED_LAUNCH":"fixture-v1"}
 class Contract(unittest.TestCase):
     def test_preflight_is_fail_closed(self):
         result=subprocess.run(["bash",str(SCRIPT)],env={"PATH":os.environ["PATH"]},capture_output=True,text=True)
         self.assertNotEqual(result.returncode,0)
         self.assertEqual(result.stdout.strip(),"Typed container start KVM acceptance failed at preflight")
-    def test_all_45_pairs_and_hosted_gate(self):
+    def test_all_55_pairs_and_hosted_gate(self):
         script=(ROOT/"scripts/kvm-test.sh").read_text()
         guards=script[script.index("stateful_candidate="):script.index("# Timing is optional")]
         env={"PATH":os.environ["PATH"],"RUNNER_ENVIRONMENT":"github-hosted","GITHUB_EVENT_NAME":"workflow_dispatch"}
         pairs=list(itertools.combinations(FLAGS,2))
-        self.assertEqual(len(pairs),45)
+        self.assertEqual(len(pairs),55)
         for a,b in pairs:
             supplied=dict(env,**{f"IRONCELL_KVM_{key}_ACCEPTANCE":FLAGS[key] for key in (a,b)})
             self.assertNotEqual(subprocess.run(["bash","-ec",guards],env=supplied,capture_output=True).returncode,0,(a,b))
@@ -41,7 +41,7 @@ class Contract(unittest.TestCase):
         workflow=(ROOT/".github/workflows/kvm.yml").read_text()
         names=("stateful_candidate","public_catalog_candidate","provider_catalog_candidate","readonly_nginx_candidate",
                "remap_candidate","whoami_readonly_candidate","production_remap_candidate","cyberchef_readonly_candidate",
-               "container_start_candidate","egress_internet_only_candidate")
+               "container_start_candidate","egress_internet_only_candidate","interrupted_launch_candidate")
         kernel=("guest_kernel_candidate","guest_kernel_performance")
         compile_only=("guest_kernel_compile_check",)
         reuse_only=("guest_kernel_pinned_reuse",)
@@ -53,8 +53,8 @@ class Contract(unittest.TestCase):
         allocator_only=("guest_kernel_stock_init_free_diagnostic",)
         inputs=workflow.split("    inputs:",1)[1].split("permissions:",1)[0]
         self.assertEqual(set(re.findall(r"^      ([a-z][a-z0-9_]*):$",inputs,re.M)),set(names+kernel+compile_only+reuse_only+recheck_only+min_only+secureblue_only+cpu128_only+direct_only+allocator_only))
-        self.assertEqual(len(re.findall(r"^        type: boolean$",inputs,re.M)),20)
-        self.assertEqual(len(re.findall(r"^        default: false$",inputs,re.M)),20)
+        self.assertEqual(len(re.findall(r"^        type: boolean$",inputs,re.M)),21)
+        self.assertEqual(len(re.findall(r"^        default: false$",inputs,re.M)),21)
         # Execute only the workflow's small shell guard, not a workflow/job.
         gate=workflow.split("      - name: Require independent candidate dispatch",1)[1].split("      - name: Check hardware virtualization",1)[0]
         guard=textwrap.dedent(gate.split("        run: |",1)[1]).strip()
@@ -68,10 +68,10 @@ class Contract(unittest.TestCase):
         self.assertEqual(run_flags([]),0)
         for flag in FLAGS:self.assertEqual(run_flags([flag]),0,flag)
         pairs=list(itertools.combinations(FLAGS,2))
-        self.assertEqual(len(pairs),45)
+        self.assertEqual(len(pairs),55)
         for pair in pairs:self.assertNotEqual(run_flags(pair),0,pair)
         # Each kernel job's actual OTHER_CANDIDATE expression is a strict OR
-        # of all ten app flags plus the other exclusive kernel modes. This
+        # of all eleven app flags plus the other exclusive kernel modes. This
         # permits both boot/performance lanes to share a build while
         # rejecting app or standalone compile-only overlap.
         expected={

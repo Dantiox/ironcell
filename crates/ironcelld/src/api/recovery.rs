@@ -11,7 +11,7 @@ impl PersistedState {
         // a legacy stopped container, which may have been stopped by the user.
         let mut verified_active = BTreeSet::new();
         for cell in self.cells.values_mut() {
-            if cell.state == CellState::Running && (cell.guest_variant.is_standard() || self.containers.values().any(|item|item.cell_name==cell.name)) {
+            if cell.state == CellState::Running && cell.guest_variant.is_standard() {
                 self.desired_cells.insert(cell.name.clone());
             }
             if !cell.guest_variant.is_standard() && !self.containers.values().any(|item|item.cell_name==cell.name){self.desired_cells.remove(&cell.name);}
@@ -31,12 +31,14 @@ impl PersistedState {
             }
         }
         for item in self.containers.values_mut() {
-            if item.state == "running" {
+            if item.state == "running" && item.runtime_profile!=Some(ironcell_core::RuntimeProfile::HttpEchoRemapV1) {
                 self.desired_containers.insert(item.name.clone());
             }
             // A surviving verified VM may still have running containers,
             // but guest recovery/inspection is deliberately deferred.
-            item.state = if maintenance && verified_active.contains(&item.cell_name) {
+            let remap_quarantined=item.runtime_profile==Some(ironcell_core::RuntimeProfile::HttpEchoRemapV1)
+                && item.state=="unknown" && !self.desired_containers.contains(&item.name);
+            item.state = if remap_quarantined || (maintenance && verified_active.contains(&item.cell_name)) {
                 "unknown".into()
             } else {
                 "stopped".into()
@@ -44,6 +46,19 @@ impl PersistedState {
         }
         for rule in &mut self.port_forwards {
             rule.active = false;
+        }
+    }
+
+    /// An uncertain remap proof/boot is not a deferred automatic retry.
+    /// Keep the private identity and dedicated disk for explicit reconciliation.
+    pub(super) fn quarantine_remap(&mut self,cell:&str,message:&str){
+        self.desired_cells.remove(cell);
+        for item in self.containers.values_mut().filter(|item|item.cell_name==cell
+            && item.runtime_profile==Some(ironcell_core::RuntimeProfile::HttpEchoRemapV1)){
+            if self.desired_containers.remove(&item.name){
+                item.state="unknown".into();
+                item.last_error=Some(message.into());
+            }
         }
     }
 
@@ -115,7 +130,11 @@ pub async fn restore_on_startup(state: &AppState) -> Result<(), String> {
         if let Err(message) = &result {
             failures += 1;
             warn!(cell = %name, error = %message, "automatic recovery failed");
-            if let Some(record) = state.store.write().await.cells.get_mut(&name) {
+            let mut store=state.store.write().await;
+            if store.cells.get(&name).is_some_and(|cell|!cell.guest_variant.is_standard()){
+                store.quarantine_remap(&name,"remap recovery uncertain; explicit reconciliation required");
+            }
+            if let Some(record) = store.cells.get_mut(&name) {
                 record.last_error = Some(message.clone());
                 if record.pid.is_none() {
                     record.state = CellState::Degraded;
@@ -360,7 +379,7 @@ async fn resume(state: &AppState, cell: &CellInfo, name: &str, token: &str) -> R
     let mut store = state.store.write().await;
     if running {
         store.desired_containers.insert(name.into());
-    } else if !cell.guest_variant.is_standard(){store.desired_containers.remove(name);}
+    } else if !cell.guest_variant.is_standard(){store.desired_containers.remove(name);store.desired_cells.remove(&cell.name);}
     if let Some(item) = store.containers.get_mut(name) {
         item.state = if running { "running" } else if !cell.guest_variant.is_standard(){"unknown"} else { "stopped" }.into();
         item.last_error.clone_from(&error);

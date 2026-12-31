@@ -924,7 +924,13 @@ async fn boot_existing(state: &AppState, name: &str) -> Result<CellInfo, (Status
             cell.last_error = Some(message);
         }
     }
-    state.store.write().await.cells.insert(name.to_owned(), cell.clone());
+    {
+        let mut store=state.store.write().await;
+        if !cell.guest_variant.is_standard() && (cell.state!=CellState::Running || cell.last_error.is_some()){
+            store.quarantine_remap(name,"remap boot or recovery uncertain; explicit reconciliation required");
+        }
+        store.cells.insert(name.to_owned(),cell.clone());
+    }
     state.save_state().await?;
     Ok(cell)
 }
@@ -1999,6 +2005,17 @@ mod persistence_tests {
         assert!(validate_remap_reservations(&state).is_err());
         assert!(validate_runtime_profiles(&state).is_err());
         state.cells.get_mut(&name).unwrap().remap_owner=Some("echo".into());
+        state.desired_cells.insert(name.clone());
+        state.desired_containers.insert("echo".into());
+        state.quarantine_remap(&name,"fixture uncertain proof");
+        assert!(!state.desired_cells.contains(&name));
+        assert!(!state.desired_containers.contains("echo"));
+        assert_eq!(state.containers["echo"].state,"unknown");
+        state.cells.get_mut(&name).unwrap().state=CellState::Running;
+        state.prepare_recovery(&Config::default(),false);
+        assert!(!state.desired_cells.contains(&name));
+        assert!(!state.desired_containers.contains("echo"));
+        assert_eq!(state.containers["echo"].state,"unknown");
         state.forget_container("echo");
         assert!(state.remap_container_ids.is_empty());
         state.cells.get_mut(&name).unwrap().container_count=0;

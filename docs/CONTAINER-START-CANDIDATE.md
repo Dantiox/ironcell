@@ -1,7 +1,9 @@
 # Held explicit typed container start acceptance
 
 Manual hosted KVM workflow input: container_start_candidate. Mutually exclusive
-with all eight other candidates. The normal KVM suite and independently verified
+with all eight other application/profile candidates and both kernel workflow
+inputs (guest_kernel_candidate, guest_kernel_performance). The normal KVM
+suite and independently verified
 timing artifact must finish first. A distinct standard optimized guest and remap
 optimized production guest are built and their source, image, init, binary and
 observer exclusions are checked by the existing production bundle verifier.

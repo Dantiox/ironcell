@@ -26,7 +26,10 @@ mechanisms and their limitations are documented by
 
 Manually dispatch the existing `IronCell KVM integration` workflow with
 `guest_kernel_candidate=true` and **all nine application/profile candidate inputs
-false**. The ordinary integration job is skipped. A separate hosted job builds and verifies the candidate **once**, then a distinct matrix of four
+false**. The ordinary integration job is skipped. The paired performance
+input may also be intentionally selected; both kernel lanes share one
+verified hardened-kernel build. A separate hosted job builds and verifies
+the candidate **once**, then a distinct matrix of four
 fresh GitHub-hosted Ubuntu amd64 KVM jobs is selected:
 
 | Kernel | Dedicated gate after normal acceptance |

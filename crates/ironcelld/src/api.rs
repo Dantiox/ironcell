@@ -359,6 +359,37 @@ fn read_state(path: &std::path::Path) -> anyhow::Result<PersistedState> {
     Ok(state)
 }
 
+fn canonical_guest_ip(cell:&CellInfo)->Option<std::net::Ipv4Addr>{
+    let raw=cell.ip_address.as_deref()?;
+    let parsed=raw.parse::<std::net::Ipv4Addr>().ok()?;
+    (parsed.to_string()==raw).then_some(parsed)
+}
+
+fn rule_targets_guest_ip(rule:&PortForwardRule,ip:std::net::Ipv4Addr)->bool{
+    // Match the exact numeric IPv4 destination, not caller labels. The
+    // nft admission path independently rejects unparseable addresses.
+    rule.target_ip.parse::<std::net::Ipv4Addr>().is_ok_and(|target|target==ip)
+}
+
+fn rule_conflicts_guest_only(store:&PersistedState,rule:&PortForwardRule)->bool{
+    store.guest_only_owners.iter().any(|(key,owner)|{
+        key==&rule.cell_name || owner==&rule.container_name
+            || store.cells.get(key).and_then(canonical_guest_ip)
+                .is_none_or(|ip|rule_targets_guest_ip(rule,ip))
+    })
+}
+
+fn check_guest_only_new_ip(store:&PersistedState,scope:Option<ironcell_core::PublicationScope>,ip:&str)->Result<(),(StatusCode,String)>{
+    if scope.is_some(){
+        let parsed=ip.parse::<std::net::Ipv4Addr>().map_err(|_|(StatusCode::CONFLICT,"guest-only allocation has invalid IPv4".into()))?;
+        if store.port_forwards.iter().chain(store.pending_deployments.values().flat_map(|p|&p.port_intents))
+            .any(|rule|rule_targets_guest_ip(rule,parsed)){
+            return Err((StatusCode::CONFLICT,"guest-only publication requires exclusive cell without any host DNAT intent".into()));
+        }
+    }
+    Ok(())
+}
+
 fn check_guest_only_selection(store:&PersistedState,name:&str,scope:Option<ironcell_core::PublicationScope>,selected:Option<&str>)->Result<(),(StatusCode,String)>{
     let canonical=scope.map(|_|ironcell_core::placement::isolated_cell_name(name));
     let conflict=||(StatusCode::CONFLICT,"guest-only cell retained by its canonical owner; public promotion or alternate cell is unsupported".into());
@@ -366,21 +397,29 @@ fn check_guest_only_selection(store:&PersistedState,name:&str,scope:Option<ironc
     // cell. Refuse a noncanonical retained record before any VM allocation.
     if store.guest_only_owners.iter().any(|(key,owner)|owner==name &&
         (canonical.as_deref()!=Some(key.as_str()) || selected.is_some_and(|s|s!=key)
-            || store.cells.get(key).is_none_or(|cell|cell.name!=*key))){
+            || store.cells.get(key).is_none_or(|cell|cell.name!=*key || canonical_guest_ip(cell).is_none()))){
         return Err(conflict());
     }
     // A legacy orphaned DNAT intent can exist without a selected cell.
     // Refuse the exact workload or canonical target before VM creation.
-    if canonical.as_deref().is_some_and(|key|store.port_forwards.iter()
-        .chain(store.pending_deployments.values().flat_map(|p|&p.port_intents))
-        .any(|rule|rule.container_name==name || rule.cell_name==key)){
+    let rules=||store.port_forwards.iter().chain(store.pending_deployments.values().flat_map(|p|&p.port_intents));
+    if (!store.guest_only_owners.is_empty() && rules().any(|rule|rule_conflicts_guest_only(store,rule)))
+        || canonical.as_deref().is_some_and(|key|{
+            let cell=store.cells.get(key);
+            let ip=cell.and_then(canonical_guest_ip);
+            cell.is_some() && ip.is_none() || rules().any(|rule|rule.container_name==name || rule.cell_name==key
+                || ip.is_some_and(|ip|rule_targets_guest_ip(rule,ip)))
+        }){
         return Err((StatusCode::CONFLICT,"guest-only publication requires exclusive cell without any host DNAT intent".into()));
     }
     if let Some(selected)=selected{
         if canonical.as_deref().is_some_and(|key|key!=selected)
             || store.guest_only_owners.get(selected).is_some_and(|owner|owner!=name || scope.is_none())
             || ((scope.is_some() || store.guest_only_owners.contains_key(selected))
-                && store.cells.get(selected).is_some_and(|cell|cell.name!=selected)){
+                && store.cells.get(selected).is_some_and(|cell|cell.name!=selected))
+            || store.cells.get(selected).and_then(canonical_guest_ip).is_some_and(|ip|
+                store.guest_only_owners.keys().any(|key|key!=selected &&
+                    store.cells.get(key).and_then(canonical_guest_ip)==Some(ip))){
             return Err(conflict());
         }
     }
@@ -402,16 +441,17 @@ fn validate_guest_only(state:&PersistedState)->anyhow::Result<()>{
     let mut owners=BTreeSet::new();
     for (cell_name,owner) in &state.guest_only_owners{
         let cell=state.cells.get(cell_name).ok_or_else(||anyhow::anyhow!("guest-only cell missing"))?;
+        let ip=canonical_guest_ip(cell).ok_or_else(||anyhow::anyhow!("invalid guest-only owner IP"))?;
         anyhow::ensure!(owners.insert(owner) && validate_container_name(owner).is_ok()
             && cell_name==&ironcell_core::placement::isolated_cell_name(owner) && &cell.name==cell_name
             && cell.kind==ironcell_core::CellKind::Isolated
             && cell.guest_variant.is_standard() && cell.volume_owner.as_ref().is_none_or(|v|v==owner)
             && state.containers.get(owner).is_none_or(|i|&i.cell_name==cell_name)
             && state.pending_deployments.get(owner).is_none_or(|p|&p.cell_name==cell_name)
-            && !state.port_forwards.iter().any(|r|&r.cell_name==cell_name || &r.container_name==owner)
+            && !state.port_forwards.iter().any(|r|&r.cell_name==cell_name || &r.container_name==owner || rule_targets_guest_ip(r,ip))
             && state.containers.values().filter(|i|&i.cell_name==cell_name).all(|i|&i.name==owner && i.publication_scope.is_some())
             && state.pending_deployments.iter().filter(|(_,p)|&p.cell_name==cell_name).all(|(n,p)|n==owner && p.publication_scope.is_some())
-            && !state.pending_deployments.values().flat_map(|p|&p.port_intents).any(|r|&r.cell_name==cell_name || &r.container_name==owner),
+            && !state.pending_deployments.values().flat_map(|p|&p.port_intents).any(|r|&r.cell_name==cell_name || &r.container_name==owner || rule_targets_guest_ip(r,ip)),
             "invalid guest-only owner or publication intent");
     }
     for i in state.containers.values().filter(|i|i.publication_scope.is_some()){
@@ -1382,6 +1422,14 @@ async fn deploy_checked(
             }
             workload_admission::check_existing(&store, cell, body.memory_mib.unwrap_or(128), body.vcpus.unwrap_or(1), state.cfg.placement.shared_max_containers)?;
         } else {
+            if body.publication_scope.is_some(){
+                // Same pure allocator and inventory as ensure_cell_exists_and_start;
+                // the global mutation lock prevents a different allocation
+                // between this check and the durable cell reservation.
+                let used_ips=store.cells.values().filter_map(|cell|cell.ip_address.clone()).collect();
+                let ip=allocate_guest_ip(&state.cfg.network,&used_ips).map_err(|e|(StatusCode::CONFLICT,e.to_string()))?;
+                check_guest_only_new_ip(&store,body.publication_scope,&ip)?;
+            }
             ironcell_core::workload_capacity::WorkloadUsage::admit_new(
                 decision.cell_kind, decision.memory_mib, decision.vcpus,
                 body.memory_mib.unwrap_or(128), body.vcpus.unwrap_or(1), state.cfg.placement.shared_max_containers,
@@ -1580,8 +1628,7 @@ tokio::task_local!{
 }
 async fn ensure_not_guest_only_port(state:&AppState,rule:&PortForwardRule)->anyhow::Result<()>{
     let store=state.store.read().await;
-    anyhow::ensure!(!store.guest_only_owners.contains_key(&rule.cell_name)
-        && !store.guest_only_owners.values().any(|owner|owner==&rule.container_name)
+    anyhow::ensure!(!rule_conflicts_guest_only(&store,rule)
         && !store.containers.get(&rule.container_name).is_some_and(|c|c.publication_scope.is_some())
         && !store.pending_deployments.get(&rule.container_name).is_some_and(|p|p.publication_scope.is_some()),
         "guest-only publication refuses host DNAT");

@@ -1740,6 +1740,33 @@ mod tests {
         }
         super::super::write_state(&path,&*state.store.read().await).unwrap();
         assert_eq!(super::super::read_state(&path).unwrap().guest_only_owners[&canonical],owner);
+        // A forged unrelated owner/cell label still targets the canonical IP.
+        // This is refused both while pinned and before first private pin.
+        {
+            let mut store=state.store.write().await;
+            let target_ip=store.cells[&canonical].ip_address.clone().unwrap();
+            store.port_forwards.push(PortForwardRule{host_port:19091,container_port:80,protocol:"tcp".into(),
+                cell_name:"mislabeled-cell".into(),target_ip,container_name:"mislabeled-owner".into(),active:false});
+        }
+        assert_no_effect(&state,&mock,app.clone(),&req,&canonical).await;
+        // A preexisting private-target DNAT contradiction is also a blocker
+        // for unrelated new public admission, before it can create a VM.
+        let public=serde_json::json!({"name":"fresh-public","image":"alpine","placement":"isolated","user":"101:101",
+            "ports":[{"host_port":19092,"container_port":80}]});
+        assert_no_effect(&state,&mock,app.clone(),&public,"iso-fresh-public").await;
+        {
+            state.store.write().await.guest_only_owners.clear();
+        }
+        assert_no_effect(&state,&mock,app.clone(),&req,&canonical).await;
+        // Pending intent targeting the preexisting canonical IP is also refused.
+        {
+            let mut store=state.store.write().await;
+            let rule=store.port_forwards.pop().unwrap();
+            store.pending_deployments.insert("mislabeled-owner".into(),PendingDeployment{publication_scope:None,
+                cell_name:"mislabeled-cell".into(),vmm_identity:None,port_intents:vec![rule],named_volumes:false,runtime_profile:None});
+        }
+        assert_no_effect(&state,&mock,app.clone(),&req,&canonical).await;
+        state.store.write().await.pending_deployments.clear();
         // Legacy orphan public rule for the same requested owner, with no
         // selected canonical cell or ledger, is separately refused early.
         {
@@ -1757,6 +1784,16 @@ mod tests {
             let rule=store.port_forwards.pop().unwrap();
             store.pending_deployments.insert("foreign".into(),PendingDeployment{publication_scope:None,
                 cell_name:wrong.into(),vmm_identity:None,port_intents:vec![rule],named_volumes:false,runtime_profile:None});
+        }
+        assert_no_effect(&state,&mock,app.clone(),&req,&canonical).await;
+        // A differently labeled orphan can target the *next* allocation
+        // before any canonical cell exists. Refuse before creating it.
+        {
+            let mut store=state.store.write().await;
+            store.pending_deployments.clear();
+            let ip=super::super::allocate_guest_ip(&state.cfg.network,&std::collections::BTreeSet::new()).unwrap();
+            store.port_forwards.push(PortForwardRule{host_port:19091,container_port:80,protocol:"tcp".into(),
+                cell_name:"mislabeled-cell".into(),target_ip:ip,container_name:"mislabeled-owner".into(),active:false});
         }
         assert_no_effect(&state,&mock,app,&req,&canonical).await;
         task.abort();
@@ -1859,6 +1896,25 @@ mod tests {
         let forged=PortForwardRule{host_port:18080,container_port:8080,protocol:"tcp".into(),cell_name:"iso-private-app".into(),
             target_ip:"127.0.0.1".into(),container_name:"private-app".into(),active:false};
         assert!(super::super::publish_workload_port(&state,&forged).await.unwrap_err().to_string().contains("guest-only"));
+        let private_ip=durable.cells["iso-private-app"].ip_address.clone().unwrap();
+        let mislabeled=PortForwardRule{host_port:19091,container_port:80,protocol:"tcp".into(),
+            cell_name:"iso-unrelated".into(),target_ip:private_ip,container_name:"unrelated".into(),active:false};
+        // Both actual nft boundaries fail closed on numeric IP even though
+        // labels identify the unrelated legitimate public workload.
+        assert!(super::super::publish_workload_port(&state,&mislabeled).await.unwrap_err().to_string().contains("guest-only"));
+        assert!(super::super::checked_start::test_publish(&state,&mislabeled).await.unwrap_err().to_string().contains("guest-only"));
+        assert!(super::super::ensure_not_guest_only_port(&state,&durable.port_forwards[0]).await.is_ok());
+        let target_bad=dir.0.join("target-ip.json");
+        for pending in [false,true]{
+            let mut bad_state:PersistedState=serde_json::from_value(serde_json::to_value(&durable).unwrap()).unwrap();
+            if pending{
+                bad_state.pending_deployments.insert("mislabeled".into(),PendingDeployment{publication_scope:None,
+                    cell_name:"iso-unrelated".into(),vmm_identity:None,port_intents:vec![mislabeled.clone()],named_volumes:false,runtime_profile:None});
+            }else{bad_state.port_forwards.push(mislabeled.clone());}
+            assert!(super::super::write_state(&target_bad,&bad_state).unwrap_err().to_string().contains("guest-only"));
+            super::super::write_private_file(&target_bad,&serde_json::to_vec(&bad_state).unwrap()).unwrap();
+            assert!(super::super::read_state(&target_bad).unwrap_err().to_string().contains("guest-only"));
+        }
         let mut malformed=serde_json::to_value(&durable).unwrap();malformed["schema_version"]=serde_json::json!(8);
         let bad=dir.0.join("downgrade.json");std::fs::write(&bad,serde_json::to_vec(&malformed).unwrap()).unwrap();
         use std::os::unix::fs::PermissionsExt;

@@ -234,6 +234,10 @@ async fn publish(state:&AppState,rule:&PortForwardRule)->anyhow::Result<()>{
     }
     apply_port_forward(&state.cfg.network,rule).await
 }
+#[cfg(test)]
+pub(super) async fn test_publish(state:&AppState,rule:&PortForwardRule)->anyhow::Result<()>{
+    publish(state,rule).await
+}
 pub(super) async fn withdraw(state:&AppState,rule:&PortForwardRule)->anyhow::Result<()>{
     #[cfg(test)]
     if let Ok(net)=TEST_NETWORK.try_with(Clone::clone){

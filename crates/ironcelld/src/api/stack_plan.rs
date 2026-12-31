@@ -1008,6 +1008,7 @@ fn classify_checked(
             .collect();
         let ip = super::allocate_guest_ip(&cfg.network, &used_ips)
             .map_err(|_| conflict("no guest IP available under configured network"))?;
+        super::check_guest_only_new_ip(store,req.publication_scope,&ip).map_err(|(_,reason)|conflict(reason))?;
         store.cells.insert(
             decision.cell_name.clone(),
             CellInfo {

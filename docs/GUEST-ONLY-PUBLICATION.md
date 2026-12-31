@@ -23,6 +23,9 @@ The owner ledger key must equal the exact canonical isolated placement
 helper (including long-name hashing and repeated-hyphen handling), and
 match the embedded cell name. Noncanonical retained records or stale
 legacy public intents by that owner/target fail before allocation.
+The exact parsed IPv4 target is checked separately from cell/workload
+labels, including pending rules and both actual nft publication
+boundaries. Retained guest-only cells require a known canonical IPv4.
 The durable schema v9 and exact cell-owner ledger are committed before
 the guest POST with a scope-bound pending reservation; an interrupted
 or failed deployment retains that owner. It remains through container

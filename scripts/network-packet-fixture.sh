@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-only
-# Invoked only by real_network_namespace_policy. No external traffic or host
+# Invoked only by the two real_network_namespace policy tests. No external traffic or host
 # resources: all interfaces and test processes are local to the test namespaces.
 set -euo pipefail
 [[ -n "${IRONCELL_OUTER_NETNS:-}" && "$(readlink /proc/self/ns/net)" != "$IRONCELL_OUTER_NETNS" && "$(id -u)" == 0 ]]
 pids=()
+policy=${IRONCELL_TEST_EGRESS_POLICY:-unrestricted}
+[[ "$policy" = unrestricted || "$policy" = internet_only ]]
+fixture_dir="$(cd "$(dirname "$0")" && pwd)"
 work="$(mktemp -d)"
 cleanup() {
-  for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+  # Only running jobs owned by this shell; never signal a reaped PID.
+  for pid in $(jobs -pr); do kill "$pid" 2>/dev/null || true; done
   wait 2>/dev/null || true
   rm -rf "$work"
 }
@@ -15,11 +19,13 @@ trap cleanup EXIT
 printf 'ironcell-packet-fixture\n' > "$work/index.html"
 ip link set lo up
 new_namespace() {
-  unshare -n sleep 60 &
+  unshare -n sleep 180 &
   last_pid=$!
   pids+=("$last_pid")
   for i in {1..100}; do
-    if [[ "$(readlink "/proc/$last_pid/ns/net" 2>/dev/null || true)" != "$(readlink /proc/self/ns/net)" ]]; then return; fi
+    local child_ns
+    child_ns="$(readlink "/proc/$last_pid/ns/net" 2>/dev/null || true)"
+    if [[ -n "$child_ns" && "$child_ns" != "$(readlink /proc/self/ns/net)" ]] && kill -0 "$last_pid"; then return; fi
     sleep .02
   done
   return 1
@@ -46,13 +52,34 @@ nsenter -t "$external" -n ip link set lo up
 nsenter -t "$external" -n ip addr add 192.0.2.2/24 dev icclient
 nsenter -t "$external" -n ip link set icclient up
 nsenter -t "$external" -n ip route add 10.77.0.0/24 via 192.0.2.1
+# Every destination is an interface alias in a second disposable namespace;
+# no default route or uplink exists. Even the synthetic public address is
+# never sent to an external network.
+public=11.0.0.2
+private=192.168.10.2
+blocked=(10.1.2.3 172.16.0.2 "$private" 100.64.0.2 169.254.1.2 169.254.169.254
+         192.0.0.2 192.0.2.2 192.88.99.2 198.18.0.2 198.51.100.3 203.0.113.2)
+if [[ "$policy" = internet_only ]]; then
+  [[ -z "$(ip route show default)" && -z "$(nsenter -t "$external" -n ip route show default)" ]]
+  for address in "$public" 11.0.0.3 192.168.10.3 "${blocked[@]}"; do
+    [[ "$address" != 192.0.2.2 ]] || continue
+    nsenter -t "$external" -n ip addr add "$address/32" dev icclient
+    ip route add "$address/32" dev icext
+  done
+fi
 serve() {
   nsenter -t "$1" -n python3 -m http.server "$2" --bind "$3" --directory "$work" >"$work/server-$2.log" 2>&1 &
   pids+=("$!")
 }
 serve "$guest1" 18080 10.77.0.10
+guest_http_pid=$!
 serve "$guest2" 18082 10.77.0.11
-serve "$external" 18081 192.0.2.2
+if [[ "$policy" = internet_only ]]; then
+  serve "$external" 18081 0.0.0.0
+  serve "$external" 443 0.0.0.0
+else
+  serve "$external" 18081 192.0.2.2
+fi
 python3 -m http.server 18083 --bind 10.77.0.1 --directory "$work" >"$work/host-server.log" 2>&1 &
 pids+=("$!")
 curl_args=(--noproxy '*' -fsS --connect-timeout 1 --max-time 2)
@@ -65,8 +92,17 @@ curl "${curl_args[@]}" http://10.77.0.11:18082/ | grep -q '^ironcell-packet-fixt
 curl "${curl_args[@]}" http://10.77.0.1:18083/ | grep -q '^ironcell-packet-fixture$'
 nsenter -t "$external" -n curl "${curl_args[@]}" http://192.0.2.1:18080/ | grep -q '^ironcell-packet-fixture$'
 echo "PASS published DNAT from external namespace"
-nsenter -t "$guest1" -n curl "${curl_args[@]}" http://192.0.2.2:18081/ | grep -q '^ironcell-packet-fixture$'
-echo "PASS guest egress"
+if [[ "$policy" = internet_only ]]; then
+  # Prove the private source's published DNAT reply still works, while
+  # guest-originated connections to the same private destination do not.
+  nsenter -t "$external" -n curl "${curl_args[@]}" --interface "$private" http://192.0.2.1:18080/ | grep -q '^ironcell-packet-fixture$'
+  nsenter -t "$guest1" -n curl "${curl_args[@]}" "http://$public:18081/" | grep -q '^ironcell-packet-fixture$'
+  nsenter -t "$guest1" -n curl "${curl_args[@]}" "http://$public:443/" | grep -q '^ironcell-packet-fixture$'
+  echo "PASS synthetic public TCP and private-client published DNAT reply"
+else
+  nsenter -t "$guest1" -n curl "${curl_args[@]}" http://192.0.2.2:18081/ | grep -q '^ironcell-packet-fixture$'
+  echo "PASS guest egress"
+fi
 deny() {
   if nsenter -t "$1" -n curl "${curl_args[@]}" "$2" >/dev/null 2>&1; then
     echo "FAIL unexpectedly reachable: $2" >&2; return 1
@@ -80,6 +116,28 @@ deny "$external" http://10.77.0.10:18080/
 echo "PASS direct ingress without DNAT denied"
 deny "$external" http://10.77.0.11:18082/
 echo "PASS unpublished guest ingress denied"
+if [[ "$policy" = internet_only ]]; then
+  for address in "${blocked[@]}"; do
+    # Host direct access is a positive control for route/listener reachability.
+    curl "${curl_args[@]}" "http://$address:18081/" | grep -q '^ironcell-packet-fixture$'
+    deny "$guest1" "http://$address:18081/"
+  done
+  echo "PASS private/CGNAT/link-local/metadata/special destination denial"
+  # Destination policy must inspect both conntrack original and post-DNAT
+  # address: unrelated NAT to/from a public address cannot bypass either.
+  nft -f - <<'NFT'
+add chain inet unrelated_test egress_dnat { type nat hook prerouting priority dstnat - 5; policy accept; }
+add rule inet unrelated_test egress_dnat iifname "icbrtest" ip daddr 192.168.10.3 tcp dport 18081 counter dnat ip to 11.0.0.2:18081 comment "fixture-original-private"
+add rule inet unrelated_test egress_dnat iifname "icbrtest" ip daddr 11.0.0.3 tcp dport 18081 counter dnat ip to 192.168.10.2:18081 comment "fixture-translated-private"
+NFT
+  for address in 192.168.10.3 11.0.0.3; do
+    curl "${curl_args[@]}" "http://$address:18081/" | grep -q '^ironcell-packet-fixture$'
+    deny "$guest1" "http://$address:18081/"
+  done
+  nft list chain inet unrelated_test egress_dnat | grep -Eq 'counter packets [1-9][0-9]* bytes [0-9]+ dnat.*comment "fixture-original-private"'
+  nft list chain inet unrelated_test egress_dnat | grep -Eq 'counter packets [1-9][0-9]* bytes [0-9]+ dnat.*comment "fixture-translated-private"'
+  echo "PASS original and translated private destination denied after real DNAT"
+fi
 
 # A plain socket test can fail on the return path for spoofed sources even
 # when the outbound packet escaped. Observe actual datagrams externally and
@@ -88,16 +146,28 @@ echo "PASS unpublished guest ingress denied"
 drop_packets() {
   nft list chain bridge ic_test prerouting | sed -n 's/.*counter packets \([0-9][0-9]*\) bytes .* drop/\1/p'
 }
+# Unbound third physical port with a syntactically valid known identity:
+# the bridge anti-spoof policy must deny it independent of address values.
+new_namespace; unknown_guest="$last_pid"
+ip link add icunknown type veth peer name icg3
+ip link set icunknown master icbrtest
+bridge link set dev icunknown isolated on
+ip link set icunknown up
+ip link set icg3 netns "$unknown_guest"
+nsenter -t "$unknown_guest" -n ip link set icg3 up
 before="$(drop_packets)"
 [[ "$before" =~ ^[0-9]+$ ]]
 gateway_mac="$(ip -j link show icbrtest | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["address"])')"
-nsenter -t "$external" -n python3 - "$work/udp.log" "$work/udp.ready" <<'PY' &
+udp_destination=192.0.2.2
+udp_port=18084
+if [[ "$policy" = internet_only ]]; then udp_destination="$public"; udp_port=53; fi
+nsenter -t "$external" -n python3 - "$work/udp.log" "$work/udp.ready" "$udp_destination" "$udp_port" <<'PY' &
 import pathlib, socket, sys, time
 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-    sock.bind(("192.0.2.2", 18084))
+    sock.bind((sys.argv[3], int(sys.argv[4])))
     sock.settimeout(0.2)
     pathlib.Path(sys.argv[2]).touch()
-    deadline = time.monotonic() + 2.0
+    deadline = time.monotonic() + 4.0
     with open(sys.argv[1], "wb") as out:
         while time.monotonic() < deadline:
             try:
@@ -110,7 +180,7 @@ udp_pid="$!"
 pids+=("$udp_pid")
 for i in {1..20}; do [[ -f "$work/udp.ready" ]] && break; sleep .05; done
 [[ -f "$work/udp.ready" ]]
-nsenter -t "$guest1" -n python3 - "$gateway_mac" <<'PY'
+nsenter -t "$guest1" -n python3 - "$gateway_mac" "$udp_destination" "$udp_port" <<'PY'
 import socket, struct, sys
 def mac(value):
     return bytes.fromhex(value.replace(":", ""))
@@ -124,13 +194,14 @@ def checksum(data):
 gateway = mac(sys.argv[1])
 own = mac("02:49:43:01:00:01")
 other = mac("02:49:43:01:00:02")
-dest = addr("192.0.2.2")
+dest = addr(sys.argv[2])
+port = int(sys.argv[3])
 with socket.socket(socket.AF_PACKET, socket.SOCK_RAW) as raw:
     raw.bind(("icg1", 0))
     def udp(source_mac, source_ip, text):
         source = addr(source_ip)
         payload = text.encode("ascii")
-        packet = struct.pack("!HHHH", 38084, 18084, 8+len(payload), 0) + payload
+        packet = struct.pack("!HHHH", 38084, port, 8+len(payload), 0) + payload
         header = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20+len(packet), 42, 0, 64, 17, 0, source, dest)
         header = header[:10] + struct.pack("!H", checksum(header)) + header[12:]
         raw.send(gateway + source_mac + b"\x08\x00" + header + packet)
@@ -140,12 +211,32 @@ with socket.socket(socket.AF_PACKET, socket.SOCK_RAW) as raw:
     # Attempt to poison the host's ARP neighbor for the other guest.
     arp = struct.pack("!HHBBH", 1, 0x0800, 6, 4, 2) + own + addr("10.77.0.11") + gateway + addr("10.77.0.1")
     raw.send(gateway + own + b"\x08\x06" + arp)
+    # Valid IPv6 base header from the known port; IPv6 remains unsupported.
+    ipv6 = struct.pack("!IHBB16s16s", 6 << 28, 0, 59, 64,
+        socket.inet_pton(socket.AF_INET6, "2001:db8:1::10"),
+        socket.inet_pton(socket.AF_INET6, "2001:db8:2::2"))
+    raw.send(gateway + own + b"\x86\xdd" + ipv6)
+PY
+nsenter -t "$unknown_guest" -n python3 - "$gateway_mac" "$udp_destination" "$udp_port" <<'PY'
+import socket, struct, sys
+gateway=bytes.fromhex(sys.argv[1].replace(":",""))
+source=socket.inet_aton("10.77.0.10")
+destination=socket.inet_aton(sys.argv[2])
+payload=b"unknown-ingress"
+udp=struct.pack("!HHHH", 38085, int(sys.argv[3]), 8+len(payload), 0)+payload
+header=struct.pack("!BBHHHBBH4s4s",0x45,0,20+len(udp),43,0,64,17,0,source,destination)
+value=sum(struct.unpack("!10H",header))
+while value>>16: value=(value&65535)+(value>>16)
+header=header[:10]+struct.pack("!H",~value&65535)+header[12:]
+with socket.socket(socket.AF_PACKET,socket.SOCK_RAW) as raw:
+    raw.bind(("icg3",0))
+    raw.send(gateway+bytes.fromhex("024943010001")+b"\x08\x00"+header+udp)
 PY
 wait "$udp_pid"
 [[ "$(cat "$work/udp.log")" == approved ]]
 after="$(drop_packets)"
-[[ "$after" =~ ^[0-9]+$ && "$after" -ge "$((before + 3))" ]]
-echo "PASS physical-port IPv4/MAC spoof and ARP sender spoof blocked"
+[[ "$after" =~ ^[0-9]+$ && "$after" -ge "$((before + 5))" ]]
+echo "PASS physical-port IPv4/MAC spoof, ARP sender spoof, unknown port and IPv6 blocked"
 
 # Prove unrelated DNAT policies cannot enter IronCell's published chain via
 # a different interface merely by using the same port/address.
@@ -163,3 +254,82 @@ add rule inet unrelated_test prerouting iifname "icbad" tcp dport 18080 dnat ip 
 NFT
 deny "$wrong_ingress" http://198.51.100.1:18080/
 echo "PASS unrelated DNAT from unauthorized interface denied"
+
+
+# Additional restrictive tests must run only with the explicit Rust-owned
+# publication synchronization directory and real production withdrawal.
+if [[ "$policy" = internet_only ]]; then
+  signal_dir=${IRONCELL_TEST_PUBLICATION_SIGNAL_DIR:?missing restrictive publication signal directory}
+  [[ -d "$signal_dir" && ! -L "$signal_dir" && ! -e "$signal_dir/ready" && ! -e "$signal_dir/removed" ]]
+  wait_marker() {
+    local path=$1
+    for _ in {1..300}; do
+      [[ ! -L "$path" ]] || return 1
+      [[ ! -f "$path" ]] || return 0
+      sleep .05
+    done
+    return 1
+  }
+  session() {
+    local namespace=$1 mode=$2
+    shift 2
+    nsenter -t "$namespace" -n python3 -B "$fixture_dir/network-packet-session.py" "$mode" "$work" "$@" &
+    last_session=$!
+    pids+=("$last_session")
+  }
+  # Establish one real original-direction private TCP flow under an explicit
+  # temporary, tightly scoped TEST-ONLY rule. Remove it before transmitting
+  # the second byte on the same socket. This proves an already established
+  # conntrack flow cannot bypass the actual restrictive egress chain.
+  nft -f - <<'NFT'
+insert rule inet ic_test forward iifname "icbrtest" oifname "icext" ip saddr 10.77.0.10 ip daddr 192.168.10.2 tcp dport 18085 ct direction original accept comment "fixture-private-preexisting"
+NFT
+  session "$external" original-server; original_server_pid="$last_session"
+  wait_marker "$work/original-listen"
+  session "$guest1" original-client; original_client_pid="$last_session"
+  wait_marker "$work/original-ready"
+  handle="$(nft -j -a list chain inet ic_test forward | python3 -c '
+import json,sys
+matches=[item["rule"]["handle"] for item in json.load(sys.stdin)["nftables"]
+         if "rule" in item and item["rule"].get("comment")=="fixture-private-preexisting"]
+assert len(matches)==1 and type(matches[0]) is int and matches[0]>0
+print(matches[0])')"
+  [[ "$handle" =~ ^[1-9][0-9]*$ ]]
+  nft delete rule inet ic_test forward handle "$handle"
+  if grep -Fq 'fixture-private-preexisting' <<<"$(nft list chain inet ic_test forward)"; then exit 1; fi
+  touch "$work/original-removed"
+  wait "$original_server_pid"
+  wait "$original_client_pid"
+  [[ -f "$work/original-attempted" && -f "$work/original-drop" ]]
+  echo "PASS existing private original-direction TCP flow blocked after test bypass withdrawal"
+
+  # Reuse the actual publication installed by Rust. The private client
+  # receives one byte before the production remove_port_forward call. The
+  # guest then attempts an unsolicited second byte on the still-open socket,
+  # proving stale conntrack DNAT reply cannot escape after withdrawal.
+  kill "$guest_http_pid"
+  wait "$guest_http_pid" 2>/dev/null || true
+  session "$guest1" publication-server "$signal_dir"; publication_server_pid="$last_session"
+  wait_marker "$work/publication-listen"
+  session "$external" publication-client "$signal_dir"; publication_client_pid="$last_session"
+  wait "$publication_client_pid"
+  [[ -f "$signal_dir/ready" && -f "$signal_dir/removed" && -f "$work/publication-attempted" && -f "$work/publication-drop" ]]
+  # Direct host connection proves the guest listener still exists. Do not
+  # confuse an HTTP failure with TCP denial on the raw session test server.
+  python3 -c 'import socket; socket.create_connection(("10.77.0.10",18080),timeout=2).close()'
+  nsenter -t "$external" -n python3 - <<'PY'
+import socket
+with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as conn:
+    conn.settimeout(2)
+    conn.bind(("192.168.10.2",0))
+    try:
+        conn.connect(("192.0.2.1",18080))
+    except (TimeoutError,ConnectionRefusedError):
+        pass
+    else:
+        raise RuntimeError("withdrawn publication accepted a new TCP connection")
+PY
+  touch "$work/publication-new-probed"
+  wait "$publication_server_pid"
+  echo "PASS established private DNAT reply denied after actual publication withdrawal"
+fi

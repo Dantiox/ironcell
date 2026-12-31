@@ -7,6 +7,8 @@ set -euo pipefail
 OUT_DIR="${1:-dist/guest}"
 GUESTD_BIN="${2:-dist/bin/ironcell-guestd}"
 ROOTFS_SIZE_MB="${ROOTFS_SIZE_MB:-768}"
+PRODUCTION_VARIANT="${3:-standard}"
+case "$PRODUCTION_VARIANT" in standard|workload_root_remap_v1) ;; *) echo "ERROR: unsupported guest variant" >&2; exit 1;; esac
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 GUEST_BASE_REPO="quay.io/fedora/fedora-minimal"
 GUEST_BASE_TAG="45"
@@ -23,6 +25,20 @@ KERNEL_SHA256="e9ddc7a90e57e9b193b8b00c9ab2d4df979f161277db9a912104f2e4c6330cdf"
 if [[ ! -f "$GUESTD_BIN" ]]; then
   echo "ERROR: guest agent binary not found at $GUESTD_BIN" >&2
   exit 1
+fi
+
+# The production remap bundle is a distinct release-only artifact. Never
+# widen the ordinary guest or reuse either debug observer binary.
+if [[ "$PRODUCTION_VARIANT" = workload_root_remap_v1 ]]; then
+  test "$OUT_DIR" = dist/guest-remap-v1
+  test "$SOURCE_REVISION" != unknown
+  test -z "${IRONCELL_KVM_REMAP_BUILD:-}"
+  grep -aq 'workload_root_remap_v1' "$GUESTD_BIN"
+  if grep -aqE '/guest/v1/kvm/(remap|readonly)-observe' "$GUESTD_BIN"; then
+    echo "ERROR: observer binary forbidden in production remap guest" >&2; exit 1
+  fi
+elif grep -aq 'workload_root_remap_v1' "$GUESTD_BIN"; then
+  echo "ERROR: remap release binary requires the distinct production bundle" >&2; exit 1
 fi
 
 # Reject invalid remap invocations before creating assets or pulling anything.
@@ -180,7 +196,7 @@ exec unshare --user --map-users=0:0:65536 --map-groups=0:0:65536 --mount --propa
   --token-hash-file /run/ironcell-guest/token.sha256
 EOF
 # The preflight above permits the wider mapping only for the separate fixture.
-if [[ -n "${IRONCELL_KVM_REMAP_BUILD:-}" ]]; then
+if [[ -n "${IRONCELL_KVM_REMAP_BUILD:-}" || "$PRODUCTION_VARIANT" = workload_root_remap_v1 ]]; then
   sed -i 's/--map-users=0:0:65536 --map-groups=0:0:65536/--map-users=0:0:131072 --map-groups=0:0:131072/' "$TMPDIR/rootfs/sbin/init"
   grep -q -- '--map-users=0:0:131072 --map-groups=0:0:131072' "$TMPDIR/rootfs/sbin/init"
 fi
@@ -193,8 +209,10 @@ mkfs.ext4 -F -L ironcell-guest -d "$TMPDIR/rootfs" "${OUT_DIR}/rootfs.ext4"
 # Verify filesystem consistency and retain build evidence with the artifacts.
 e2fsck -fn "${OUT_DIR}/rootfs.ext4"
 GUESTD_SHA256="$(sha256sum "$TMPDIR/rootfs/usr/local/bin/ironcell-guestd" | cut -d' ' -f1)"
+SCHEMA=1
+if [[ "$PRODUCTION_VARIANT" = workload_root_remap_v1 ]]; then SCHEMA=2; fi
 cat > "$OUT_DIR/GUEST-BUILD.txt" <<EOF
-schema=1
+schema=$SCHEMA
 source_commit=$SOURCE_REVISION
 guest_base=$GUEST_BASE
 guest_base_original_tag=$GUEST_BASE_REPO:$GUEST_BASE_TAG
@@ -204,7 +222,18 @@ kernel_sha256=$KERNEL_SHA256
 guestd_sha256=$GUESTD_SHA256
 rootfs_size_mib=$ROOTFS_SIZE_MB
 EOF
+if [[ "$PRODUCTION_VARIANT" = workload_root_remap_v1 ]]; then
+  cat >> "$OUT_DIR/GUEST-BUILD.txt" <<EOF
+guest_variant=workload_root_remap_v1
+outer_uid_count=131072
+outer_gid_count=131072
+init_sha256=$(sha256sum "$TMPDIR/rootfs/sbin/init" | cut -d' ' -f1)
+EOF
+fi
 python3 "$SCRIPT_DIR/verify-guest-assets.py" "$OUT_DIR" --write
+if [[ "$PRODUCTION_VARIANT" = workload_root_remap_v1 ]]; then
+  python3 "$SCRIPT_DIR/verify-guest-assets.py" "$OUT_DIR" --production-variant workload_root_remap_v1 --expected-source "$SOURCE_REVISION"
+fi
 
 echo "==> Guest artifacts ready:"
 ls -lh "${OUT_DIR}/vmlinux" "${OUT_DIR}/rootfs.ext4" \

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import tempfile
 
 ARTIFACTS = ("vmlinux", "rootfs.ext4", "GUEST-BUILD.txt", "GUEST-RPMS.txt")
@@ -72,16 +73,88 @@ def verify(directory: Path) -> None:
     print("Verified guest kernel, rootfs and build evidence SHA-256 checksums")
 
 
+ORDINARY_FIELDS = {"schema", "source_commit", "guest_base", "guest_base_original_tag",
+                   "guest_arch", "kernel_release", "kernel_sha256", "guestd_sha256", "rootfs_size_mib"}
+REMAP_FIELDS = {"guest_variant", "outer_uid_count", "outer_gid_count", "init_sha256"}
+KERNEL = "e9ddc7a90e57e9b193b8b00c9ab2d4df979f161277db9a912104f2e4c6330cdf"
+MARKER = b"workload_root_remap_v1"
+OBSERVERS = (b"/guest/v1/kvm/remap-observe", b"/guest/v1/kvm/readonly-observe")
+
+
+def production_evidence(directory: Path, variant: str, expected_source: str | None) -> None:
+    with (directory / "GUEST-BUILD.txt").open("rb") as stream:
+        raw = stream.read(16385)
+    if not raw or len(raw) > 16384 or not raw.endswith(b"\n"):
+        raise ValueError("invalid guest build evidence size/framing")
+    fields = {}
+    for line in raw.decode("ascii").splitlines():
+        key, sep, value = line.partition("=")
+        if not sep or not value or key in fields:
+            raise ValueError("malformed or duplicate guest build field")
+        fields[key] = value
+    remap = variant == "workload_root_remap_v1"
+    if fields.keys() != ORDINARY_FIELDS | (REMAP_FIELDS if remap else set()):
+        raise ValueError("unexpected guest build evidence fields")
+    if fields["schema"] != ("2" if remap else "1"):
+        raise ValueError("guest build evidence variant/schema mismatch")
+    if not re.fullmatch(r"[0-9a-f]{40}", fields["source_commit"]) or (
+        expected_source is not None and fields["source_commit"] != expected_source
+    ):
+        raise ValueError("guest source commit mismatch")
+    if (fields["guest_arch"] != "amd64" or fields["guest_base_original_tag"] != "quay.io/fedora/fedora-minimal:45"
+        or not re.fullmatch(r"quay.io/fedora/fedora-minimal@sha256:[0-9a-f]{64}", fields["guest_base"])
+        or fields["kernel_release"] != "ch-release-v7.2.8-20261223"
+        or fields["kernel_sha256"] != KERNEL or digest(directory / "vmlinux") != KERNEL
+        or not re.fullmatch(r"[0-9a-f]{64}", fields["guestd_sha256"])
+        or not re.fullmatch(r"[1-9][0-9]{0,4}", fields["rootfs_size_mib"])
+        or int(fields["rootfs_size_mib"]) * 1048576 != (directory / "rootfs.ext4").stat().st_size):
+        raise ValueError("guest build identity mismatch")
+    if remap and (fields["guest_variant"] != variant or fields["outer_uid_count"] != "131072"
+                  or fields["outer_gid_count"] != "131072" or not re.fullmatch(r"[0-9a-f]{64}", fields["init_sha256"])):
+        raise ValueError("guest remap build identity mismatch")
+    # Read-only ext4 extraction, never mount or execute either artifact.
+    with tempfile.TemporaryDirectory(prefix="ironcell-guest-evidence-") as work:
+        paths = {"/sbin/init": Path(work) / "init", "/usr/local/bin/ironcell-guestd": Path(work) / "guestd"}
+        for source, target in paths.items():
+            # debugfs without -w is read-only. Private temp path is fixed here.
+            result = subprocess.run(["debugfs", "-R", f"dump {source} {target}", str(directory / "rootfs.ext4")],
+                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=False)
+            if result.returncode != 0:
+                raise ValueError("failed read-only ext4 evidence extraction")
+            require_regular(target)
+        with paths["/sbin/init"].open("rb") as stream:
+            init = stream.read(65537)
+        if len(init) > 65536:
+            raise ValueError("guest init unexpectedly large")
+        count = b"131072" if remap else b"65536"
+        expected = b"exec unshare --user --map-users=0:0:" + count + b" --map-groups=0:0:" + count + b" --mount --propagation private /usr/local/bin/ironcell-guestd "
+        if len([line for line in init.splitlines() if b"--map-users=" in line or b"--map-groups=" in line]) != 1 or not any(line.startswith(expected) for line in init.splitlines()):
+            raise ValueError("guest init map policy mismatch")
+        if remap and digest(paths["/sbin/init"]) != fields["init_sha256"]:
+            raise ValueError("guest init digest mismatch")
+        agent = paths["/usr/local/bin/ironcell-guestd"]
+        if agent.stat().st_size > 128 * 1048576 or digest(agent) != fields["guestd_sha256"]:
+            raise ValueError("guest agent digest mismatch")
+        binary = agent.read_bytes()
+        if (MARKER in binary) != remap or any(marker in binary for marker in OBSERVERS):
+            raise ValueError("guest binary variant marker/observer mismatch")
+    print(f"Verified production guest variant {variant}: exact evidence and ext4 init/agent")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--write", action="store_true", help="create the manifest")
+    parser.add_argument("--production-variant", choices=("standard", "workload_root_remap_v1"))
+    parser.add_argument("--expected-source")
     args = parser.parse_args()
     try:
         if args.write:
             write_manifest(args.directory)
         verify(args.directory)
-    except (OSError, ValueError) as error:
+        if args.production_variant:
+            production_evidence(args.directory, args.production_variant, args.expected_source)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         parser.exit(1, f"guest assets: {error}\n")
 
 

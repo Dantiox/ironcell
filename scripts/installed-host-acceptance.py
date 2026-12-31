@@ -28,6 +28,7 @@ import tomllib
 SOCKET = "/run/ironcell/api.sock"
 STATE_DIR = "/var/lib/ironcell"
 ASSETS = "/usr/share/ironcell/guest"
+REMAP_ASSETS = "/usr/share/ironcell/guest-remap-v1"
 CONFIG = "/etc/ironcell/config.toml"
 TEST_IFACE = "icaccept"
 PEER_IFACE = "icpeer"
@@ -306,18 +307,25 @@ def guest_binary_gate(host, image):
 
 def guest_evidence(host, expected_source):
     verifier = Path(__file__).with_name("verify-guest-assets.py")
-    host.command([sys.executable, verifier, ASSETS])
-    packages = host.read(ASSETS + "/GUEST-RPMS.txt").decode("utf-8").splitlines()
-    require(bool(packages), "Guest RPM package evidence is empty.")
-    qemu_absent([line.split("\t", 1)[0] for line in packages])
-    records = host.read(ASSETS + "/GUEST-BUILD.txt", 65536).decode("utf-8").splitlines()
-    sources = [line.split("=", 1)[1] for line in records if line.startswith("source_commit=")]
-    require(len(sources) == 1 and SOURCE_COMMIT.fullmatch(sources[0]),
-            "Guest build evidence did not include a valid source commit.")
-    if expected_source:
-        require(sources[0] == expected_source, "Guest source commit does not match the independently expected revision.")
-    guest_binary_gate(host, ASSETS + "/rootfs.ext4")
-    return sources[0]
+    observed = []
+    for assets, variant in ((ASSETS, "standard"), (REMAP_ASSETS, "workload_root_remap_v1")):
+        command = [sys.executable, verifier, assets, "--production-variant", variant]
+        if expected_source:
+            command += ["--expected-source", expected_source]
+        host.command(command, timeout=180)
+        packages = host.read(assets + "/GUEST-RPMS.txt").decode("utf-8").splitlines()
+        require(bool(packages), "Guest RPM package evidence is empty.")
+        qemu_absent([line.split("\t", 1)[0] for line in packages])
+        records = host.read(assets + "/GUEST-BUILD.txt", 65536).decode("utf-8").splitlines()
+        sources = [line.split("=", 1)[1] for line in records if line.startswith("source_commit=")]
+        require(len(sources) == 1 and SOURCE_COMMIT.fullmatch(sources[0]),
+                "Guest build evidence did not include a valid source commit.")
+        if expected_source:
+            require(sources[0] == expected_source, "Guest source commit does not match the independently expected revision.")
+        guest_binary_gate(host, assets + "/rootfs.ext4")
+        observed.append(sources[0])
+    require(observed[0] == observed[1], "Production guest bundles have different source commits.")
+    return observed[0]
 
 
 def verify_auth(host):

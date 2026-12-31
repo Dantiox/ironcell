@@ -58,6 +58,8 @@ class FakeHost:
             "/sys/fs/selinux/enforce": self.enforcing,
             acceptance.ASSETS + "/GUEST-RPMS.txt": b"podman\t0:1.0-1.x86_64\n",
             acceptance.ASSETS + "/GUEST-BUILD.txt": f"source_commit={COMMIT}\n".encode(),
+            acceptance.REMAP_ASSETS + "/GUEST-RPMS.txt": b"podman\t0:1.0-1.x86_64\n",
+            acceptance.REMAP_ASSETS + "/GUEST-BUILD.txt": f"source_commit={COMMIT}\n".encode(),
         }
         return files[path]
 
@@ -179,6 +181,22 @@ class AcceptanceTests(unittest.TestCase):
         self.assertFalse(any(cmd[:3] in (["ip", "netns", "add"], ["ip", "link", "add"])
                              for cmd in host.commands))
         self.assertNotIn(True, host.kvm_calls)
+
+    def test_both_production_guest_bundles_required_and_source_matches(self):
+        host = FakeHost()
+        self.assertEqual(acceptance.guest_evidence(host, COMMIT), COMMIT)
+        checks = [cmd for cmd in host.commands if len(cmd) > 1 and cmd[1].endswith("verify-guest-assets.py")]
+        self.assertEqual([cmd[2:5] for cmd in checks], [
+            [acceptance.ASSETS, "--production-variant", "standard"],
+            [acceptance.REMAP_ASSETS, "--production-variant", "workload_root_remap_v1"],
+        ])
+        class DifferentRevision(FakeHost):
+            def read(self, path, limit=1024 * 1024):
+                if path == acceptance.REMAP_ASSETS + "/GUEST-BUILD.txt":
+                    return b"source_commit=" + b"b"*40 + b"\n"
+                return super().read(path, limit)
+        with self.assertRaises(acceptance.AcceptanceError):
+            acceptance.guest_evidence(DifferentRevision(), None)
 
     def test_read_only_preflight_scope(self):
         host = FakeHost()

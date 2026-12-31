@@ -3,6 +3,9 @@
 """Exercise the same guest-assets CLI that CI and the OCI build use."""
 from pathlib import Path
 import subprocess
+import shutil
+import importlib.util
+from unittest.mock import patch
 import sys
 import tempfile
 import unittest
@@ -66,6 +69,75 @@ class GuestAssetsTest(unittest.TestCase):
     def test_missing_manifest(self):
         self.manifest.unlink()
         self.check_cli(ok=False)
+
+
+class ProductionGuestEvidenceTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.directory = Path(self.temp.name)
+        spec = importlib.util.spec_from_file_location("guest_verifier", SCRIPT)
+        self.verifier = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.verifier)
+        (self.directory / "vmlinux").write_bytes(b"synthetic kernel")
+        self.kernel = self.verifier.digest(self.directory / "vmlinux")
+        self.source = "a" * 40
+
+    def bundle(self, remap=True, wrong_map=False, observer=False, wrong_agent=False):
+        root = self.directory / "fixture-root"
+        for name in ("sbin", "usr/local/bin"):
+            (root / name).mkdir(parents=True, exist_ok=True)
+        count = "131072" if remap and not wrong_map else "65536"
+        init = root / "sbin/init"
+        init.write_text("#!/bin/sh\n" + f"exec unshare --user --map-users=0:0:{count} --map-groups=0:0:{count} --mount --propagation private /usr/local/bin/ironcell-guestd --listen fixture\n")
+        agent = root / "usr/local/bin/ironcell-guestd"
+        agent.write_bytes(b"synthetic" + (self.verifier.MARKER if remap else b"") +
+                          (self.verifier.OBSERVERS[0] if observer else b""))
+        disk = self.directory / "rootfs.ext4"
+        disk.unlink(missing_ok=True)
+        subprocess.run(["mkfs.ext4", "-q", "-F", "-d", str(root), str(disk), "8192"], check=True, capture_output=True)
+        fields = dict(schema="2" if remap else "1", source_commit=self.source,
+                      guest_base="quay.io/fedora/fedora-minimal@sha256:" + "b"*64,
+                      guest_base_original_tag="quay.io/fedora/fedora-minimal:45", guest_arch="amd64",
+                      kernel_release="ch-release-v7.2.8-20261223", kernel_sha256=self.kernel,
+                      guestd_sha256=("0"*64 if wrong_agent else self.verifier.digest(agent)), rootfs_size_mib="8")
+        if remap:
+            fields.update(guest_variant="workload_root_remap_v1", outer_uid_count="131072",
+                          outer_gid_count="131072", init_sha256=self.verifier.digest(init))
+        (self.directory / "GUEST-BUILD.txt").write_text("".join(f"{k}={v}\n" for k,v in fields.items()))
+        (self.directory / "GUEST-RPMS.txt").write_text("podman\t0:1.0-1.x86_64\n")
+        self.verifier.write_manifest(self.directory)
+        self.verifier.verify(self.directory)
+
+    def verify(self, variant, source=None):
+        # The production kernel pin remains unchanged; only synthetic tests
+        # substitute fixture bytes. The actual ext4 extraction is real.
+        with patch.object(self.verifier, "KERNEL", self.kernel):
+            self.verifier.production_evidence(self.directory, variant, source or self.source)
+
+    @unittest.skipUnless(shutil.which("mkfs.ext4") and shutil.which("debugfs"), "requires e2fsprogs")
+    def test_exact_production_variants_and_cross_variant_refusal(self):
+        for remap, variant, other in [(True, "workload_root_remap_v1", "standard"), (False, "standard", "workload_root_remap_v1")]:
+            self.bundle(remap=remap)
+            self.verify(variant)
+            with self.assertRaises(ValueError):
+                self.verify(other)
+            with self.assertRaisesRegex(ValueError, "source commit"):
+                self.verify(variant, "c"*40)
+
+    @unittest.skipUnless(shutil.which("mkfs.ext4") and shutil.which("debugfs"), "requires e2fsprogs")
+    def test_actual_ext4_wrong_mapping_observer_agent_and_duplicate_evidence(self):
+        for kwargs, error in [({"wrong_map": True}, "map policy"), ({"observer": True}, "observer"),
+                              ({"wrong_agent": True}, "agent digest")]:
+            self.bundle(**kwargs)
+            with self.assertRaisesRegex(ValueError, error):
+                self.verify("workload_root_remap_v1")
+        self.bundle()
+        with (self.directory / "GUEST-BUILD.txt").open("a") as out:
+            out.write("outer_uid_count=131072\n")
+        self.verifier.write_manifest(self.directory)
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            self.verify("workload_root_remap_v1")
 
 
 if __name__ == "__main__":

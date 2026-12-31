@@ -88,8 +88,11 @@ RUN chmod 0755 /usr/bin/ironcelld /usr/bin/ironcellctl /usr/bin/ironcell-tui /us
 COPY dist/guest/vmlinux /usr/share/ironcell/guest/vmlinux
 COPY dist/guest/rootfs.ext4 /usr/share/ironcell/guest/rootfs.ext4
 COPY dist/guest/SHA256SUMS.txt dist/guest/GUEST-BUILD.txt dist/guest/GUEST-RPMS.txt /usr/share/ironcell/guest/
+COPY dist/guest-remap-v1/vmlinux dist/guest-remap-v1/rootfs.ext4 /usr/share/ironcell/guest-remap-v1/
+COPY dist/guest-remap-v1/SHA256SUMS.txt dist/guest-remap-v1/GUEST-BUILD.txt dist/guest-remap-v1/GUEST-RPMS.txt /usr/share/ironcell/guest-remap-v1/
 COPY scripts/verify-guest-assets.py /tmp/verify-guest-assets.py
-RUN python3 /tmp/verify-guest-assets.py /usr/share/ironcell/guest \
+RUN python3 /tmp/verify-guest-assets.py /usr/share/ironcell/guest --production-variant standard \
+    && python3 /tmp/verify-guest-assets.py /usr/share/ironcell/guest-remap-v1 --production-variant workload_root_remap_v1 \
     && rm -f /tmp/verify-guest-assets.py
 
 # Add one signed repository without replacing secureblue's default policy.

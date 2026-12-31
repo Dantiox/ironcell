@@ -515,15 +515,23 @@ mod tests{
         });
         let starts_remap=starts.clone();
         let path_remap=path.clone();
+        let mode_remap=mode.clone();
         let remap_start=post(move |headers:HeaderMap|{
-            let starts=starts_remap.clone();let path=path_remap.clone();
+            let starts=starts_remap.clone();let path=path_remap.clone();let mode=mode_remap.clone();
             async move{
                 assert_eq!(headers.get("authorization").unwrap(),"Bearer guest-fixture");
                 starts.fetch_add(1,Ordering::SeqCst);
                 let disk=read_state(&path).unwrap();
                 assert_eq!(disk.containers["target"].last_error.as_deref(),Some(UNCERTAIN));
                 assert!(!disk.desired_containers.contains("target"));
-                Json(serde_json::json!({"name":"target","image":spec.image,"status":"running"}))
+                let receipt=match mode.load(Ordering::SeqCst){
+                    // Actual old production remap start shape lacked image.
+                    7=>serde_json::json!({"name":"target","status":"running"}),
+                    8=>serde_json::json!({"name":"target","image":"wrong","status":"running"}),
+                    _=>serde_json::to_value(ironcell_core::GuestContainerSummary{
+                        name:"target".into(),image:spec.image.into(),status:"running".into()}).unwrap(),
+                };
+                Json(receipt)
             }
         });
         let mode_proof=mode.clone();
@@ -627,7 +635,7 @@ mod tests{
     }
     #[tokio::test]
     async fn remap_checked_start_mismatch_no_publication_and_exact_success(){
-        for mode in [4,5,0]{
+        for mode in [4,5,7,8,0]{
             let f=fixture(RuntimeProfile::HttpEchoRemapV1).await;
             f.mode.store(mode,Ordering::SeqCst);
             let result=start_route(&f).await;
@@ -639,6 +647,14 @@ mod tests{
             assert_eq!(disk.desired_cells.contains("iso-target"),mode==0);
             assert_eq!(disk.port_forwards[0].active,mode==0);
             assert_eq!(f.net.adds.load(Ordering::SeqCst),usize::from(mode==0));
+            assert_eq!(f.starts.load(Ordering::SeqCst),1);
+            if mode!=0{
+                assert!(f.net.removes.load(Ordering::SeqCst)>=2);
+                // No retry from an incomplete receipt, even with valid proof.
+                assert_eq!(start_route(&f).await.status(),StatusCode::CONFLICT);
+                assert_eq!(f.starts.load(Ordering::SeqCst),1);
+                assert_eq!(f.net.adds.load(Ordering::SeqCst),0);
+            }
         }
     }
     #[tokio::test]

@@ -219,7 +219,13 @@ pub(super) async fn run(headers:HeaderMap,State(state):State<AppState>,request:s
     checked_evidence(&i).await?;
     Ok((StatusCode::CREATED,Json(summary(&i))))
 }
-pub(super) async fn start(headers:HeaderMap,State(state):State<AppState>,ExtractPath(name):ExtractPath<String>)->std::result::Result<Json<serde_json::Value>,Response>{
+// Use the same typed wire receipt as run/inventory. The host's checked
+// start consumes all three fields before independently asking for proof.
+fn running_start_receipt(i:&Identity)->std::result::Result<Json<GuestContainerSummary>,Response>{
+    if !i.running{return Err(unavailable());}
+    Ok(Json(summary(i)))
+}
+pub(super) async fn start(headers:HeaderMap,State(state):State<AppState>,ExtractPath(name):ExtractPath<String>)->std::result::Result<Json<GuestContainerSummary>,Response>{
     authorized_outer(&headers,&state)?;
     let _guard=state.mutation_lock.try_lock().map_err(|_|busy())?;
     if !ready(&state){return Err(unavailable());}
@@ -229,7 +235,7 @@ pub(super) async fn start(headers:HeaderMap,State(state):State<AppState>,Extract
     let after=exact_owner(&name).await?;
     if before.id!=after.id{return Err(unavailable());}
     checked_evidence(&after).await?;
-    Ok(Json(serde_json::json!({"status":"running","name":name})))
+    running_start_receipt(&after)
 }
 async fn stop_exact(before:&Identity)->std::result::Result<(),Response>{
     if before.running {podman(&["stop","-t","10",&before.id],15,8192).await.map_err(|_|unavailable())?;}
@@ -320,6 +326,29 @@ mod tests{
         }
         let mut stopped=base;stopped["pid"]=serde_json::json!(0);stopped["running"]=serde_json::json!(false);stopped["status"]=serde_json::json!("exited");
         assert!(static_identity(&serde_json::from_value(stopped).unwrap(),"demo").is_ok());
+    }
+    #[tokio::test]
+    async fn remap_start_receipt_is_the_exact_running_summary_wire(){
+        use axum::response::IntoResponse;
+        let spec=PROFILE.spec();
+        let mut i:Identity=serde_json::from_value(serde_json::json!({"id":"a".repeat(64),"name":"demo",
+            "digest":spec.image.rsplit_once('@').unwrap().1,"image_id":spec.config_digest,"pid":42,
+            "running":true,"status":"running","user":"0:0","label":LABEL,"mount_count":0})).unwrap();
+        assert!(static_identity(&i,"demo").is_ok());
+        // This is the production handler's final response seam, after the
+        // real evidence check. The host's shared type must parse its body.
+        let response=running_start_receipt(&i).unwrap().into_response();
+        assert_eq!(response.status(),StatusCode::OK);
+        let bytes=axum::body::to_bytes(response.into_body(),4096).await.unwrap();
+        let receipt:GuestContainerSummary=serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(receipt.name,"demo");
+        assert_eq!(receipt.image,spec.image);
+        assert_eq!(receipt.status,"running");
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),serde_json::json!({
+            "name":"demo","image":spec.image,"status":"running"}));
+        i.running=false;i.pid=0;i.status="exited".into();
+        assert!(static_identity(&i,"demo").is_ok());
+        assert_eq!(running_start_receipt(&i).unwrap_err().status(),StatusCode::SERVICE_UNAVAILABLE);
     }
     #[test] fn health_never_advertises_profile_when_security_missing(){
         let h=health_body(false);

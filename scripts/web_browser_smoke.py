@@ -911,8 +911,12 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
                  "document.querySelector('#credential-ttl').value='300'")
     click("#credential-issue")
     accept()
-    cdp.wait("document.querySelector('#issued-token')?.textContent.length > 32",
-             "one-time credential reveal")
+    try:
+        cdp.wait("document.querySelector('#issued-token')?.textContent.length > 32",
+                 "one-time credential reveal")
+    except AssertionError as error:
+        # Status-only diagnostics; never include credential content.
+        raise AssertionError(f"{error}; request count: {cdp.evaluate('window.__smokeHttp.length')}; trailing statuses: {cdp.evaluate('window.__smokeHttp.slice(-8).map(r=>r.status)')}") from error
     assert cdp.evaluate("localStorage.length === 0 && sessionStorage.length === 0 && document.cookie === ''")
     click("#credential-dismiss")
     cdp.wait("!document.querySelector('#issued-token')", "one-time credential cleared")

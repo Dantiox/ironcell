@@ -504,10 +504,12 @@ with tempfile.TemporaryDirectory() as tmp:
     # and dedicated rate-limit regression tests retain their existing limits.
     if os.environ.get("IRONCELL_WEB_BROWSER"):
         assert tomllib.loads(web_config)["api"]["rate_limit_per_min"] == 180
-        # Both readonly profile paths add real plan/cancel/stale requests;
-        # the previous disposable 300/min budget exhausted at audit (429).
-        web_config = web_config.replace("rate_limit_per_min = 180", "rate_limit_per_min = 360", 1)
-        assert tomllib.loads(web_config)["api"]["rate_limit_per_min"] == 360
+        # Combined readonly cards plus explicit typed-start tests hit the
+        # disposable 360/min budget at browser credential issue (355 recorded
+        # browser requests and final HTTP 429; earlier setup consumes the rest).
+        # Only this disposable listener gets 400/min; production remains 180.
+        web_config = web_config.replace("rate_limit_per_min = 180", "rate_limit_per_min = 400", 1)
+        assert tomllib.loads(web_config)["api"]["rate_limit_per_min"] == 400
     path.write_text(web_config)
     daemon = subprocess.Popen([bins / "ironcelld", "--config", path], env=os.environ.copy())
     try:

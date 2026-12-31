@@ -111,7 +111,18 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
         assert.deepEqual(f.calls[1].opts.body.containers[0].ports,[{host_port:hostPort,container_port:port,protocol:"tcp"}]);
     }
 
+    // Removing USER acknowledgement invalidates the reviewed digest;
+    // checking it again requires a fresh preview, not automatic apply.
     let f=await fixture(); f.select("nginx");f.acknowledgeImage(); await f.review();
+    const identity=f.byId("store-image-user-ack");
+    identity.checked=false;identity.handlers.change();
+    assert.ok(f.byAction("review-template").disabled && f.byAction("deploy-template").disabled);
+    await f.deploy();assert.equal(f.calls.length,1);
+    f.acknowledgeImage();assert.ok(f.byAction("deploy-template").disabled);
+    await f.review();assert.equal(f.calls.length,2);
+    assert.equal(f.state(),"ready");
+
+    f=await fixture(); f.select("nginx");f.acknowledgeImage(); await f.review();
     f.confirms.push(false); await f.deploy();
     assert.equal(f.calls.length,1); assert.equal(f.state(),"ready");
     await f.deploy();

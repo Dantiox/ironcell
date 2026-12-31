@@ -2483,7 +2483,9 @@ mod persistence_tests {
         let body=serde_json::json!({"name":"readonly-demo","image":ironcell_core::NGINX_READONLY_IMAGE,
             "runtime_profile":"nginx_readonly_v1","placement":"isolated","vcpus":1,"memory_mib":128});
         let input=serde_json::json!({"containers":[body.clone()]});
-        let app=build_router(state.clone(),true);
+        let app=build_router(state.clone(),false);
+        let (_, viewer) = issue_scoped(app.clone(), "fixture", "viewer", 3600).await;
+        assert_eq!(call(app.clone(), "POST", "/v1/containers/plan", Some(&viewer), &input.to_string()).await.status(), StatusCode::FORBIDDEN);
         async fn plan(app:Router,input:&serde_json::Value)->serde_json::Value {
             let response=call(app,"POST","/v1/containers/plan",Some("fixture"),&input.to_string()).await;
             assert_eq!(response.status(),StatusCode::OK);
@@ -2492,6 +2494,35 @@ mod persistence_tests {
         let initial=serde_json::to_vec(&*state.store.read().await).unwrap();
         let ready=plan(app.clone(),&input).await;
         assert_eq!(ready["entries"][0]["action"],"create");
+        assert_eq!(ready["entries"][0]["creates_cell"], true);
+        let mut reviewed = input.clone();
+        reviewed["plan_digest"] = ready["plan_digest"].clone();
+        assert_eq!(call(app.clone(), "POST", "/v1/containers/apply", Some(&viewer), &reviewed.to_string()).await.status(), StatusCode::FORBIDDEN);
+        reviewed["containers"][0]["ports"] = serde_json::json!([{"host_port":23005,"container_port":8080,"protocol":"tcp"}]);
+        assert_eq!(call(app.clone(), "POST", "/v1/containers/apply", Some("fixture"), &reviewed.to_string()).await.status(), StatusCode::CONFLICT);
+        for (field, value) in [
+            ("image", serde_json::json!("docker.io/nginx/nginx-unprivileged:stable-alpine")),
+            ("memory_mib", serde_json::json!(256)),
+            ("command", serde_json::json!(["sh"])),
+            ("env", serde_json::json!({"X":"fixture"})),
+            ("volumes", serde_json::json!(["data:/tmp"])),
+            ("user", serde_json::json!("0")),
+            ("cap_add", serde_json::json!(["NET_BIND_SERVICE"])),
+        ] {
+            let mut altered = input.clone();
+            altered["containers"][0][field] = value;
+            let response = call(app.clone(), "POST", "/v1/containers/plan", Some("fixture"), &altered.to_string()).await;
+            if response.status() == StatusCode::OK {
+                let rejected: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(),8192).await.unwrap()).unwrap();
+                assert_ne!(rejected["entries"][0]["action"], "create", "{field}");
+                if rejected["plan_digest"].is_string() {
+                    altered["plan_digest"] = rejected["plan_digest"].clone();
+                    assert_eq!(call(app.clone(), "POST", "/v1/containers/apply", Some("fixture"), &altered.to_string()).await.status(), StatusCode::CONFLICT, "{field}");
+                }
+            } else {
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{field}");
+            }
+        }
         let mut legacy=input.clone();
         legacy["containers"][0].as_object_mut().unwrap().remove("runtime_profile");
         assert_ne!(ready["plan_digest"],plan(app.clone(),&legacy).await["plan_digest"]);

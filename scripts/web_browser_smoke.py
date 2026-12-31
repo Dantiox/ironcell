@@ -229,12 +229,37 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     def observe_fetches():
         cdp.evaluate("""(() => {
             window.__smokeHttp = [];
+            window.__smokeReadonlyChecks = [];
+            window.__smokeReadonlyExpected = null;
             const original = window.fetch.bind(window);
             window.fetch = async (input, options) => {
                 const route = new URL(typeof input === 'string' ? input : input.url, location.href);
                 const entry = {method: (options?.method || input.method || 'GET').toUpperCase(),
                                path: route.pathname, status: null};
                 window.__smokeHttp.push(entry);
+                // Only a boolean for one synthetic explicit fixture; never
+                // retain arbitrary request bodies, digests, tokens or secrets.
+                if (window.__smokeReadonlyExpected &&
+                    ['/v1/containers/plan','/v1/containers/apply'].includes(route.pathname)) {
+                    let matched = false;
+                    try {
+                        const body = JSON.parse(options.body);
+                        const want = window.__smokeReadonlyExpected;
+                        const expectedKeys = ['name','image','placement','vcpus','memory_mib','ports','cap_add','runtime_profile'].sort();
+                        const item = body.containers?.[0];
+                        matched = body.containers?.length === 1 &&
+                            JSON.stringify(Object.keys(item).sort()) === JSON.stringify(expectedKeys) &&
+                            item.name === want.name &&
+                            item.image === 'docker.io/nginx/nginx-unprivileged@sha256:eacb615ec4fa54e6b5d0781606f43b015fcee40016a309be63f22b41464d0ec8' &&
+                            item.runtime_profile === 'nginx_readonly_v1' && item.placement === 'isolated' &&
+                            item.vcpus === 1 && item.memory_mib === 128 &&
+                            JSON.stringify(item.ports) === JSON.stringify(want.ports) &&
+                            Array.isArray(item.cap_add) && item.cap_add.length === 0 &&
+                            (route.pathname.endsWith('/plan') ? Object.keys(body).length === 1 :
+                                Object.keys(body).length === 2 && /^[0-9a-f]{64}$/.test(body.plan_digest));
+                    } catch (_) {}
+                    window.__smokeReadonlyChecks.push(matched);
+                }
                 const response = await original(input, options);
                 entry.status = response.status;
                 return response;
@@ -347,6 +372,78 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
             cdp.wait("document.documentElement.scrollWidth <= window.innerWidth + 2",
                      "mobile store fits viewport")
             cdp.call("Emulation.clearDeviceMetricsOverride")
+
+    def exercise_readonly_store(viewer):
+        baseline = store_inventory()
+        start = mark()
+        navigate("store", "#store-catalog")
+        click("[data-action='select-template'][data-template='nginx-readonly']")
+        cdp.wait(exists("#store-readonly-schema"), "pinned readonly catalog selected")
+        assert cdp.evaluate("document.querySelector('#store-vcpus').disabled && "
+                            "document.querySelector('#store-memory').disabled && "
+                            "document.querySelector('#store-vcpus').value==='1' && "
+                            "document.querySelector('#store-memory').value==='128' && "
+                            "!document.querySelector('#store-publish').checked")
+        assert cdp.evaluate("document.querySelector('#store-readonly-policy').innerText.includes('16 МиБ') && "
+                            "document.querySelector('#store-readonly-schema').innerText.includes('схему v3') && "
+                            "document.querySelector('#store-readonly-schema').innerText.includes('не перезагружайтесь')")
+        assert writes_since(start) == [] and store_inventory() == baseline
+        cdp.evaluate("""(() => {
+            const field = document.querySelector('#store-instance-name');
+            field.value = 'web-readonly-preview';
+            field.dispatchEvent(new Event('input',{bubbles:true}));
+            window.__smokeReadonlyChecks = [];
+            window.__smokeReadonlyExpected = {name:'web-readonly-preview',ports:[]};
+        })()""")
+        try:
+            start = mark()
+            click("[data-action=review-template]")
+            wait_http(start, "POST", "/v1/containers/plan", 403 if viewer else 200)
+            cdp.wait(exists('#store-deploy-form[data-state="' + ("denied" if viewer else "ready") + '"]'), "readonly plan settled")
+            assert cdp.evaluate("window.__smokeReadonlyChecks") == [True]
+            assert writes_since(start) == [{"method":"POST","path":"/v1/containers/plan","status":403 if viewer else 200}]
+            assert store_inventory() == baseline
+            if viewer:
+                assert cdp.evaluate("document.querySelector('[data-action=deploy-template]').disabled")
+                return
+            assert cdp.evaluate("document.querySelector('#store-review').innerText.includes('nginx_readonly_v1') && "
+                                "document.querySelector('#store-review').innerText.includes('схему v3') && "
+                                "document.querySelector('#store-review').innerText.includes('Нет (не опубликован)')")
+            start = mark()
+            click("[data-action=deploy-template]")
+            cdp.wait("document.querySelector('#confirm-dialog')?.open === true", "readonly explicit confirmation")
+            assert cdp.evaluate("document.querySelector('#confirm-dialog').innerText.includes('схему v3')")
+            click("#confirm-cancel")
+            cdp.wait(exists('#store-deploy-form[data-state="ready"]'), "readonly cancel")
+            assert writes_since(start) == [] and store_inventory() == baseline
+            click("#store-publish")
+            cdp.wait(exists('#store-deploy-form[data-state="idle"]'), "readonly changed publication invalidates plan")
+            assert cdp.evaluate("document.querySelector('[data-action=deploy-template]').disabled")
+            cdp.evaluate("window.__smokeReadonlyExpected = {name:'web-readonly-preview',ports:[{host_port:8080,container_port:8080,protocol:'tcp'}]}")
+            start = mark()
+            click("[data-action=review-template]")
+            wait_http(start, "POST", "/v1/containers/plan", 200)
+            cdp.wait(exists('#store-deploy-form[data-state="ready"]'), "readonly published review")
+            assert cdp.evaluate("window.__smokeReadonlyChecks") == [True, True]
+            # Change only a pre-existing disposable fixture cell, not a workload.
+            original_state = baseline["cells"][0][1]
+            if original_state == "stopped":
+                assert cdp.evaluate("IC.api('/v1/cells/stack-frontend/start',{method:'POST'}).then(()=>false,e=>e.status===503)")
+            else:
+                assert original_state == "degraded"
+                assert cdp.evaluate("IC.api('/v1/cells/stack-frontend/stop',{method:'POST'}).then(c=>c.state==='stopped')")
+            changed = store_inventory()
+            assert changed != baseline
+            start = mark()
+            click("[data-action=deploy-template]")
+            accept()
+            wait_http(start, "POST", "/v1/containers/apply", 409)
+            cdp.wait(exists('#store-deploy-form[data-state="stale"]'), "readonly stale plan rejected")
+            assert cdp.evaluate("window.__smokeReadonlyChecks") == [True, True, True]
+            assert writes_since(start) == [{"method":"POST","path":"/v1/containers/apply","status":409}]
+            assert store_inventory() == changed
+        finally:
+            cdp.evaluate("window.__smokeReadonlyExpected = null; window.__smokeReadonlyChecks = []")
 
     def exercise_kuma_store(viewer):
         baseline = store_inventory()
@@ -599,6 +696,7 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     assert cdp.evaluate("document.querySelector('[data-action=preview-stack-plan]').disabled")
     assert cdp.evaluate("document.querySelector('#stack-plan-result').textContent === ''")
     exercise_store(viewer=True)
+    exercise_readonly_store(viewer=True)
     exercise_kuma_store(viewer=True)
     exercise_stacks(viewer=True)
     exercise_host_update(viewer=True)
@@ -644,6 +742,7 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     from web_volume_browser_smoke import exercise_named_volume_panel
     exercise_named_volume_panel(cdp, navigate, click, mark, writes_since, wait_http)
     exercise_store(viewer=False)
+    exercise_readonly_store(viewer=False)
     exercise_kuma_store(viewer=False)
     from web_public_oci_browser_smoke import exercise_public_oci
     exercise_public_oci(cdp, navigate, click, mark, writes_since, wait_http)

@@ -390,3 +390,25 @@ text and control-contrast regression checks (not a complete accessibility
 audit). Browser and helper tests do not establish that an independently
 signed release has been published, or that a real installed host can boot
 A, stage and boot B, and then roll back to A with compatible state.
+
+### NGINX Read-only
+
+The distinct local catalogue card **NGINX Read-only** requests the fixed
+`nginx_readonly_v1` profile and exact pinned NGINX unprivileged image
+`docker.io/nginx/nginx-unprivileged@sha256:eacb615ec4fa54e6b5d0781606f43b015fcee40016a309be63f22b41464d0ec8`.
+The original NGINX mutable-tag template is unchanged. The reviewed profile
+requires a new isolated cell, 1 vCPU and 128 MiB, no overrides or persistent
+volumes, and an optional single TCP 8080 publication (off by default).
+The form exposes only an instance name and optional host port. Checked
+preview/apply, explicit confirmation, existing authorization and stale-plan
+rejection remain mandatory.
+
+The disposable KVM acceptance (a24ce6c, run 52936771521) observed HTTP,
+read-only root and bounded 16 MiB /tmp tmpfs, UID 101, no unapproved writable
+mounts, and repeated observation after a cell restart. It did not perform a
+write probe or certify publisher provenance or every installation. Absence of
+persistent volumes does not imply the VM disk itself is read-only. This profile
+is not applicable to other images. First persisted use creates the sticky
+schema-v3 fence, even after deleting the cell, blocking managed stage/rollback
+until trusted OS/state compatibility is established. An existing staged boot
+is not automatically cancelled. Verify its compatibility before rebooting.

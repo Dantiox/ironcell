@@ -83,7 +83,7 @@ class ProductionGuestEvidenceTest(unittest.TestCase):
         self.kernel = self.verifier.digest(self.directory / "vmlinux")
         self.source = "a" * 40
 
-    def bundle(self, remap=True, wrong_map=False, observer=False, wrong_agent=False):
+    def bundle(self, remap=True, wrong_map=False, observer=False, wrong_agent=False, observer_index=0):
         root = self.directory / "fixture-root"
         for name in ("sbin", "usr/local/bin"):
             (root / name).mkdir(parents=True, exist_ok=True)
@@ -92,7 +92,7 @@ class ProductionGuestEvidenceTest(unittest.TestCase):
         init.write_text("#!/bin/sh\n" + f"exec unshare --user --map-users=0:0:{count} --map-groups=0:0:{count} --mount --propagation private /usr/local/bin/ironcell-guestd --listen fixture\n")
         agent = root / "usr/local/bin/ironcell-guestd"
         agent.write_bytes(b"synthetic" + (self.verifier.MARKER if remap else b"") +
-                          (self.verifier.OBSERVERS[0] if observer else b""))
+                          (self.verifier.OBSERVERS[observer_index] if observer else b""))
         disk = self.directory / "rootfs.ext4"
         disk.unlink(missing_ok=True)
         subprocess.run(["mkfs.ext4", "-q", "-F", "-d", str(root), str(disk), "8192"], check=True, capture_output=True)
@@ -132,6 +132,11 @@ class ProductionGuestEvidenceTest(unittest.TestCase):
             self.bundle(**kwargs)
             with self.assertRaisesRegex(ValueError, error):
                 self.verify("workload_root_remap_v1")
+        for index in range(len(self.verifier.OBSERVERS)):
+            for remap, variant in ((True, "workload_root_remap_v1"), (False, "standard")):
+                self.bundle(remap=remap, observer=True, observer_index=index)
+                with self.assertRaisesRegex(ValueError, "observer"):
+                    self.verify(variant)
         self.bundle()
         with (self.directory / "GUEST-BUILD.txt").open("a") as out:
             out.write("outer_uid_count=131072\n")

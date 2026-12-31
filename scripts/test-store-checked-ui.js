@@ -45,7 +45,7 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
             registered_cell:await expected(body.name),registered_state:"running",pending_cell:null,failure_status:null,
         }]};
     }
-    async function fixture(planReply = plan, applyReply = success, publicReply = null) {
+    async function fixture(planReply = plan, applyReply = success, publicReply = null, role = "admin") {
         const calls = [], confirms = [], views = new Map(), confirmationText = [], clipboardWrites = [];
         let scope = 0;
         const IC = {
@@ -53,12 +53,15 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
             view:(id,_title,_desc,render)=>views.set(id,render),
             confirm:async message=>{confirmationText.push(message);return confirms.length ? confirms.shift() : true;},
             captureScope:()=>{const captured=scope;return ()=>captured===scope;},
+            currentRole:()=>role,
             api:async(path,opts)=>{
                 calls.push({path,opts});
                 if(path === "/v1/containers/plan") return planReply(opts.body.containers[0]);
                 if(path === "/v1/containers/apply") return applyReply(opts.body.containers[0]);
                 if(path === "/v1/catalog/uptime-kuma/plan") return planReply(opts.body);
                 if(path === "/v1/catalog/uptime-kuma/apply") return applyReply(opts.body);
+                if(path === "/v1/catalog/memos/plan") return planReply(opts.body);
+                if(path === "/v1/catalog/memos/apply") return applyReply(opts.body);
                 if((path.startsWith("/v1/catalog/public/") || path.startsWith("/v1/catalog/quay/") || path.startsWith("/v1/catalog/ghcr/")) && publicReply) return publicReply(path,opts);
                 throw Error("unexpected request");
             },
@@ -77,7 +80,7 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
         function change(id,value) { const field=byId(id); field.value=String(value); field.handlers.input(); }
         async function review() { await byId("store-deploy-form").handlers.submit({preventDefault(){}}); }
         async function deploy() { await byAction("deploy-template").handlers.click(); }
-        return {host,calls,confirms,confirmationText,clipboardWrites,byId,byAction,select,acknowledgeImage,change,review,deploy,invalidateScope:()=>scope++,state:()=>byId("store-deploy-form").dataset.state};
+        return {host,calls,confirms,confirmationText,clipboardWrites,byId,byAction,select,acknowledgeImage,change,review,deploy,invalidateScope:()=>scope++,setRole:value=>{role=value;},state:()=>byId("store-deploy-form").dataset.state};
     }
 
     // Preserve all six fixed template inputs, including unpublished defaults
@@ -301,6 +304,83 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
     f.invalidateScope();await release();await pending;
     assert.equal(f.state(),"checking");assert.ok(f.byAction("deploy-template").disabled);
     assert.deepEqual(f.calls.map(c=>c.path),[kumaPlan]);
+
+    // Advanced private Memos: explicit administrative role and separate
+    // trusted host-admin acknowledgement, no public mapping or fallback.
+    const memosPlan="/v1/catalog/memos/plan", memosApply="/v1/catalog/memos/apply";
+    const memosReview=f=>f.byId("memos-deploy-form").handlers.submit({preventDefault(){}});
+    const memosDeploy=f=>f.byId("memos-apply-button").handlers.click();
+    const memosState=f=>f.byId("memos-deploy-form").dataset.state;
+    const memosAck=(f,value=true)=>{const a=f.byId("memos-trusted-host-ack");a.checked=value;a.handlers.change();};
+    for (const role of ["viewer","operator",null]) {
+        f=await fixture(plan,success,null,role);f.select("memos-private");
+        assert.equal(memosState(f),"denied");
+        assert.ok(f.byId("memos-review-button").disabled && f.byId("memos-apply-button").disabled);
+        assert.ok(f.byId("memos-trusted-host-ack").disabled);
+        memosAck(f);await memosReview(f);await memosDeploy(f);
+        assert.equal(f.calls.length,0);
+    }
+    f=await fixture();f.select("memos-private");
+    assert.equal(f.calls.length,0);assert.equal(f.byId("memos-trusted-host-ack").checked,false);
+    assert.ok(f.byId("memos-review-button").disabled && f.byId("memos-apply-button").disabled);
+    assert.equal(f.byId("store-publish"),undefined);
+    assert.ok(visible(f.byId("memos-access-warning")).includes("Роль администратора IronCell сама по себе"));
+    assert.ok(visible(f.byId("memos-private-scope")).includes("без публичного порта"));
+    assert.ok(visible(f.byId("memos-schema-warning")).includes("схему v9"));
+    assert.ok(visible(f.byId("memos-retention")).includes("Удаление microVM уничтожает данные"));
+    await memosReview(f);await memosDeploy(f);assert.equal(f.calls.length,0);
+    memosAck(f);await memosReview(f);assert.equal(memosState(f),"ready");
+    assert.deepEqual(f.calls[0].opts.body,{name:"memos",trusted_host_access_acknowledged:true});
+    assert.equal(f.calls[0].path,memosPlan);
+    assert.ok(visible(f.byId("memos-review")).includes("10001:10001"));
+    assert.ok(visible(f.byId("memos-review")).includes("data:/var/opt/memos"));
+    assert.ok(visible(f.byId("memos-review")).includes("guest_only; нет DNAT"));
+    assert.ok(visible(f.byId("memos-review")).includes("--trusted-proxies=none --config-apply=off"));
+    assert.ok(visible(f.byId("memos-review")).includes("sha256:5466b9cc0b652b7f93bba3a3e5f4d77fd8552420c6e98ea07508a04d4bcef86a"));
+    assert.ok(!nodes(f.byId("memos-deploy-form")).some(n=>n.tag==="a"||n.tag==="iframe"));
+    f.confirms.push(false);await memosDeploy(f);assert.equal(memosState(f),"ready");
+    assert.equal(f.calls.length,1);assert.ok(f.confirmationText.at(-1).length+64<=1500);
+    assert.ok(f.confirmationText.at(-1).includes("не даёт такого доступа"));
+    await memosDeploy(f);assert.equal(memosState(f),"complete");
+    assert.deepEqual(f.calls.map(c=>c.path),[memosPlan,memosApply]);
+    assert.deepEqual(f.calls[1].opts.body,{name:"memos",trusted_host_access_acknowledged:true,plan_digest:D});
+    assert.ok(visible(f.byId("memos-status")).includes("настройка администратора не проверены"));
+    await memosDeploy(f);assert.equal(f.calls.length,2);
+
+    f=await fixture();f.select("memos-private");memosAck(f);await memosReview(f);
+    f.byId("memos-trusted-host-ack").checked=false;await memosDeploy(f);
+    assert.equal(f.calls.length,1);assert.ok(f.byId("memos-apply-button").disabled);
+    memosAck(f);await memosReview(f);f.change("memos-instance-name","memos-new");
+    await memosDeploy(f);assert.equal(f.calls.length,2);assert.equal(memosState(f),"idle");
+    await memosReview(f);f.setRole("operator");await memosDeploy(f);
+    assert.equal(f.calls.length,3);assert.equal(memosState(f),"denied");
+
+    for(const alter of [
+        p=>{p.entries[0].action="match"},p=>{p.entries[0].creates_cell=false},
+        p=>{p.entries[0].pending_cell="pending-cell"},p=>{p.plan_digest=null},
+        p=>{p.entries[0].proposed_cell="wrong-owner"},p=>{p.maintenance_enabled=true},
+        p=>{p.persistence_healthy=false}
+    ]) {
+        f=await fixture(async body=>{const p=await plan(body);alter(p);return p;});
+        f.select("memos-private");memosAck(f);await memosReview(f);assert.equal(memosState(f),"blocked");
+        await memosDeploy(f);assert.deepEqual(f.calls.map(c=>c.path),[memosPlan]);
+    }
+    f=await fixture(async()=>{throw Object.assign(Error("PRIVATE_RAW"),{status:403})});
+    f.select("memos-private");memosAck(f);await memosReview(f);assert.equal(memosState(f),"denied");
+    assert.ok(!visible(f.host).includes("PRIVATE_RAW"));await memosDeploy(f);assert.equal(f.calls.length,1);
+    f=await fixture(plan,async()=>{throw Object.assign(Error("PRIVATE_RAW"),{status:409})});
+    f.select("memos-private");memosAck(f);await memosReview(f);await memosDeploy(f);
+    assert.equal(memosState(f),"stale");await memosDeploy(f);assert.equal(f.calls.length,2);
+    assert.ok(!visible(f.host).includes("PRIVATE_RAW"));
+    f=await fixture(plan,async()=>{throw Object.assign(Error("PRIVATE_RAW"),{status:504})});
+    f.select("memos-private");memosAck(f);await memosReview(f);await memosDeploy(f);
+    assert.equal(memosState(f),"uncertain");await memosDeploy(f);assert.equal(f.calls.length,2);
+    let releaseMemos;
+    f=await fixture(body=>new Promise(resolve=>{releaseMemos=async()=>resolve(await plan(body));}));
+    f.select("memos-private");memosAck(f);const memosPending=memosReview(f);
+    await Promise.resolve();await Promise.resolve();f.invalidateScope();await releaseMemos();await memosPending;
+    assert.equal(memosState(f),"checking");assert.ok(f.byId("memos-apply-button").disabled);
+    assert.equal(f.calls.length,1);
 
     // Public discovery is a separate, bounded, explicitly read-only flow.
     const searchPath="/v1/catalog/public/search", resolvePath="/v1/catalog/public/resolve";

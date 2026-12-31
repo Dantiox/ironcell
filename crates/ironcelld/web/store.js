@@ -105,6 +105,12 @@
             note: "Проверен отдельный сценарий KVM этого образа, включая настройку и сохранение данных. Это не гарантия безопасности или готовности конкретного узла. Только разрешённые лабораторные цели: не направляйте монитор на службы управления IronCell.",
             user: "1000:1000", sensitive: true, volumes: ["data:/app/data"],
         },
+        {
+            id: "memos-private", name: "Memos (приватный)", category: "Заметки · расширенный режим · администратор", mark: "ME",
+            image: "docker.io/neosmemo/memos@sha256:5466b9cc0b652b7f93bba3a3e5f4d77fd8552420c6e98ea07508a04d4bcef86a",
+            port: 5230, cpu: 1, memory: 512, caps: [], advancedPrivate: true,
+            description: "Закреплённый Memos 26.11.3 linux/amd64, личные заметки и вложения на локальном томе. Только для администратора IronCell с отдельным заранее разрешённым доступом администратора к узлу.",
+        },
     ].map(template => Object.freeze({ ...template, caps: Object.freeze(template.caps),
         ...(template.stateful ? { volumes: Object.freeze(template.volumes) } : {}) }));
 
@@ -539,6 +545,168 @@
             }
         });
         validate();
+        return form;
+    }
+
+    // Advanced private catalog is deliberately separate from ordinary and
+    // Uptime Kuma forms: no editable port, image, identity, caps or volumes.
+    // These descriptions are fixed presentation; the server constructs the
+    // only accepted request from a name and explicit access acknowledgment.
+    const memosPath = "/v1/catalog/memos";
+    const memosAccess = "Для первичной настройки требуется уже разрешённый доверенный доступ администратора к самому узлу. Роль администратора IronCell сама по себе не даёт такого доступа. IronCell не создаёт SSH-подключение, туннель, публичный порт или учётную запись приложения.";
+    const memosSetup = "Первого администратора создаёт человек в самом приложении через отдельный доверенный путь; самостоятельно отключите дальнейшую саморегистрацию и проверьте отказ второй анонимной регистрации. IronCell не получает пароли, не подтверждает завершение настройки и не отзывает отдельный SSH-доступ. В инструкции docs/PRIVATE-SETUP-TRUSTED-ADMIN.md описана условная ручная процедура для администратора узла; она не гарантирует доступность SSH.";
+    const memosRetention = "Один локальный том data:/var/opt/memos закреплён за владельцем в изолированной microVM. Удаление microVM уничтожает данные. Магазин создаёт только новый экземпляр; восстановление удержанного владельца выполняется отдельно, вручную. Храните независимую резервную копию.";
+    const memosSchema = readonlySchemaNotice(9);
+    const memosArgs = "--data=/var/opt/memos --driver=sqlite --port=5230 --trusted-proxies=none --config-apply=off";
+
+    function memosSummary(template, body) {
+        return el("dl", {className:"store-template-meta"},
+            el("div", {}, el("dt", {}, "Имя"), el("dd", {}, body.name)),
+            el("div", {}, el("dt", {}, "Образ"), el("dd", {}, el("code", {}, template.image))),
+            el("div", {}, el("dt", {}, "Размещение"), el("dd", {}, "Новая изолированная microVM; чувствительная нагрузка")),
+            el("div", {}, el("dt", {}, "Ресурсы"), el("dd", {}, "1 vCPU · 512 МиБ")),
+            el("div", {}, el("dt", {}, "Пользователь"), el("dd", {}, "Запрошен UID:GID 10001:10001; не утверждение о rootless или фактическом процессе")),
+            el("div", {}, el("dt", {}, "Гостевой слушатель"), el("dd", {}, "TCP 5230:5230 · guest_only; нет DNAT на узле")),
+            el("div", {}, el("dt", {}, "Доп. capabilities"), el("dd", {}, "Нет")),
+            el("div", {}, el("dt", {}, "Данные"), el("dd", {}, "data:/var/opt/memos; без подключений к хосту")),
+            el("div", {}, el("dt", {}, "Фиксированные аргументы"), el("dd", {}, el("code", {}, memosArgs))),
+            el("div", {}, el("dt", {}, "Доступ"), el("dd", {}, "Отдельный доверенный доступ администратора узла подтверждён вами, не проверен IronCell")));
+    }
+
+    function memosForm(template, setCatalogBusy, isLive) {
+        const name = el("input", {id:"memos-instance-name",type:"text",required:true,maxlength:"48",
+            autocomplete:"off",spellcheck:"false",pattern:"[a-z0-9](?:[a-z0-9]|-){0,47}"});
+        name.value = "memos";
+        const ack = el("input", {id:"memos-trusted-host-ack",type:"checkbox",required:true});
+        ack.checked = false;
+        const review = el("button", {id:"memos-review-button",className:"btn primary",type:"submit",disabled:true}, "Проверить приватный план");
+        const apply = el("button", {id:"memos-apply-button",className:"btn",type:"button",disabled:true}, "Развернуть приватный экземпляр");
+        const status = el("p", {id:"memos-status",role:"status","aria-live":"polite",className:"muted"});
+        const output = el("div", {id:"memos-review",className:"store-review stack","aria-live":"polite"});
+        const form = el("form", {id:"memos-deploy-form",className:"stack",autocomplete:"off","data-state":"idle"},
+            el("p", {id:"memos-access-warning",className:"error"}, memosAccess),
+            el("p", {id:"memos-private-scope",className:"muted"}, "Приватный гостевой TCP 5230:5230, без публичного порта, без возможности переключить публикацию. Подпись издателя и совместимость вашего узла не подтверждены."),
+            el("p", {id:"memos-setup-warning",className:"muted"}, memosSetup),
+            el("p", {id:"memos-retention",className:"muted"}, memosRetention),
+            el("p", {id:"memos-schema-warning",className:"error"}, memosSchema),
+            field("Имя экземпляра", name, "1–48 строчных латинских букв, цифр или дефисов."),
+            field("У меня уже есть разрешённый доверенный доступ администратора к узлу", ack,
+                "Обязательное явное подтверждение для приватной установки. Оно не предоставляет доступ и не подтверждает безопасность сети."),
+            el("div", {className:"toolbar"}, review, apply), status, output);
+
+        const scopeCurrent = IC.captureScope();
+        const live = () => form.isConnected && isLive() && scopeCurrent();
+        const admin = () => IC.currentRole() === "admin";
+        let generation = 0, busy = false, denied = false, candidate = null;
+        function state(value, message) { form.dataset.state = value; status.textContent = message; }
+        function readInputs() {
+            if (!admin() || denied || !slug(name.value) || !ack.checked) return null;
+            return {name:name.value,trusted_host_access_acknowledged:true};
+        }
+        function sync() {
+            const authorized = admin() && !denied;
+            name.disabled = busy || !authorized;
+            ack.disabled = busy || !authorized;
+            review.disabled = busy || !readInputs();
+            apply.disabled = busy || !candidate || !readInputs();
+            if (!authorized && !busy) state("denied", "Требуются права администратора IronCell и отдельный доверенный доступ администратора к узлу.");
+        }
+        function changed() {
+            generation++;
+            candidate = null;
+            output.replaceChildren();
+            state("idle", "Для приватной установки подтвердите доверенный доступ к узлу и получите новый план.");
+            sync();
+        }
+        function setBusy(value) {
+            busy = value; setCatalogBusy(value); sync();
+            if (value) form.setAttribute("aria-busy","true"); else form.removeAttribute("aria-busy");
+        }
+        for(const control of [name,ack]) {
+            control.addEventListener("input",changed);
+            control.addEventListener("change",changed);
+        }
+        function equal(body) { return JSON.stringify(readInputs()) === JSON.stringify(body); }
+        function reviewError(error) {
+            if (error?.status === 403) { denied = true; return "Требуются права администратора IronCell."; }
+            if (error?.status === 401) return "Необходима повторная авторизация.";
+            if ([404,405,501].includes(error?.status)) return "Эта версия IronCell не поддерживает приватный шаблон Memos.";
+            if (error?.status === 429) return "Слишком много запросов. Повторите позже вручную.";
+            return "Проверка приватного плана отклонена или недоступна. Проверьте состояние узла.";
+        }
+
+        form.addEventListener("submit", async event => {
+            event.preventDefault();
+            if (busy || !live() || review.disabled) return;
+            const body=readInputs();
+            if (!body) return;
+            const captured=++generation;
+            candidate=null;
+            setBusy(true);
+            state("checking","Проверяем зарегистрированное состояние; ничего не резервируем и не запускаем.");
+            output.replaceChildren(memosSummary(template,body));
+            try {
+                const expected=await expectedCell(body.name);
+                if (!live() || captured!==generation || !equal(body)) return;
+                const result=await api(memosPath+"/plan",{method:"POST",body,responseLimit:256*1024});
+                if (!live() || captured!==generation || !equal(body)) return;
+                const plan=readPlan(result,body,expected);
+                if (!plan) { state("failed","Формат ответа приватного плана не подтверждён."); return; }
+                output.append(el("p",{},badge(actionLabels[plan.entry.action])),
+                    el("p",{className:"muted"},planReason(plan.entry)),
+                    el("p",{},"Предполагаемая ячейка: "+(plan.entry.proposed_cell||"неизвестно")),
+                    el("p",{className:"muted"},"Проверка зарегистрированных данных, не подключения к приложению. Резервирования нет."));
+                if (plan.allowed) {
+                    candidate={body,digest:plan.digest,cell:expected,generation:captured};
+                    state("ready","План допускает новую приватную ячейку. Отдельно подтвердите применение.");
+                } else state("blocked","План не допускает новую приватную ячейку. Существующие экземпляры и удержанные данные не изменяются.");
+            } catch(error) {
+                if (!live() || captured!==generation || error?.name==="AbortError") return;
+                const message=reviewError(error);
+                state(denied?"denied":"failed",message);
+            } finally { if (live()) setBusy(false); }
+        });
+        apply.addEventListener("click", async () => {
+            if (!live() || busy || apply.disabled || !candidate) return;
+            const selected=candidate, body=selected.body;
+            if (selected.generation!==generation || !equal(body)) { changed(); return; }
+            let attempted=false;
+            setBusy(true);
+            state("confirming","Ожидаем явного подтверждения.");
+            try {
+                const accepted=await IC.confirm("Развернуть новый приватный Memos как "+body.name+"?\n"+template.image+
+                    "\n1 vCPU, 512 МиБ; UID:GID 10001:10001; гостевой TCP 5230, без DNAT.\n"+memosAccess+"\n"+memosRetention+
+                    "\n"+memosSchema+"\nПервого администратора и отключение саморегистрации настраиваете отдельно, в приложении. Применяется только точный проверенный план.");
+                if (!live()) return;
+                if (!accepted) { state("ready","Развёртывание отменено. Ничего не отправлено."); return; }
+                if (!candidate || selected.generation!==generation || !equal(body)) { changed(); return; }
+                candidate=null; attempted=true;
+                state("deploying","Применяем точный приватный план. Публичный порт не создаётся.");
+                const result=await api(memosPath+"/apply",{method:"POST",body:{...body,plan_digest:selected.digest},responseLimit:256*1024});
+                if (!live() || selected.generation!==generation) return;
+                const receipt=checkedReceipt(result,body,selected.cell);
+                if (!receipt) throw new Error("invalid checked deployment receipt");
+                if (!receipt.complete) {
+                    state("partial","Создание не подтверждено полностью. Проверьте инвентарь и незавершённые операции; автоматического повтора или отката нет.");
+                    output.replaceChildren(memosSummary(template,body),
+                        ...(receipt.pending?[el("p",{className:"error"},"Незавершённая операция в ячейке: "+receipt.pending)]:[]));
+                    return;
+                }
+                state("complete","Узел подтвердил создание нового запущенного приватного контейнера. Доступность приложения и настройка администратора не проверены.");
+                output.replaceChildren(memosSummary(template,body),el("p",{},"Ячейка: "+receipt.cell),
+                    el("p",{className:"error"},memosAccess),el("p",{className:"muted"},memosSetup));
+            } catch(error) {
+                if (!live() || selected.generation!==generation || error?.name==="AbortError") return;
+                candidate=null;
+                if (!attempted) state("failed","Применение не отправлено. Получите новый план.");
+                else if (error?.status===409) state("stale","План устарел или неприменим. Ни одна запись не выполнялась. Получите новый план.");
+                else if ([400,401,403,404,405,413,422,429].includes(error?.status)) {
+                    const message=reviewError(error);
+                    state(denied?"denied":"failed",message+" Применение отклонено; обхода нет.");
+                } else state("uncertain","Результат не подтверждён; изменения могли произойти. Проверьте инвентарь, не повторяйте автоматически.");
+            } finally { if (live()) setBusy(false); }
+        });
+        changed();
         return form;
     }
 
@@ -1540,7 +1708,8 @@
                 panel.replaceChildren(el("h2", {}, "Настройка: " + template.name),
                     el("p", { className: "muted" }, template.description),
                     el("code", {}, template.image),
-                    templateForm(template, setBusy, () => selected === token));
+                    template.advancedPrivate ? memosForm(template, setBusy, () => selected === token) :
+                        templateForm(template, setBusy, () => selected === token));
             });
             list.append(el("article", { className: "card stack store-card", "data-template": template.id },
                 el("div", { className: "toolbar" },
@@ -1556,8 +1725,8 @@
             el("h2", {}, "Локальный каталог шаблонов"),
             el("p", {}, "Шаблоны со стандартными образами и параметрами из документации проектов. IronCell не проверяет их подписи, происхождение и уязвимости; теги могут измениться. Совместимость с конкретной версией гостя не гарантируется: эти образы не проверены на вашем узле."),
             el("p", { id: "store-persistence-notice", className: "muted" },
-                "Постоянные тома не поддерживаются в шести обычных шаблонах и в отдельных NGINX Read-only и Traefik whoami Read-only. Uptime Kuma использует один фиксированный именованный том гостя; его удаление вместе с microVM уничтожает данные. Произвольные подключения к хосту, устройства и сокеты не поддерживаются. Для важных данных храните отдельную резервную копию. Каталог ничего не загружает и не запускает при просмотре. Создание требует точного проверенного плана, без переиспользования существующих ячеек."),
-            el("p", { className: "muted" }, "Все приложения запрашивают изолированную microVM. У обычных шаблонов пользователь определяется OCI-образом и может иметь UID 0 внутри контейнера; только явно указанные capabilities запрашиваются дополнительно. Для проверки и запуска нужны права оператора или администратора. Без публикации порт не открывается на узле.")),
+                "Постоянные тома не поддерживаются в шести обычных шаблонах и в отдельных профилях Read-only. Uptime Kuma и приватный Memos используют по одному фиксированному именованному тому гостя; удаление microVM уничтожает данные. Произвольные подключения к хосту, устройства и сокеты не поддерживаются. Для важных данных храните отдельную резервную копию. Каталог ничего не загружает и не запускает при просмотре. Создание требует точного проверенного плана, без переиспользования существующих ячеек."),
+            el("p", { className: "muted" }, "Все приложения запрашивают изолированную microVM. У обычных шаблонов пользователь определяется OCI-образом и может иметь UID 0 внутри контейнера; только явно указанные capabilities запрашиваются дополнительно. Для обычных шаблонов нужны права оператора или администратора. Приватный Memos требует администратора IronCell и отдельно разрешённого доступа администратора узла. Без публикации порт не открывается на узле.")),
             list, panel);
     });
 })();

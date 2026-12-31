@@ -290,6 +290,8 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
             window.__smokeHttp = [];
             window.__smokeReadonlyChecks = [];
             window.__smokeReadonlyExpected = null;
+            window.__smokeMemosExpected = null;
+            window.__smokeMemosChecks = [];
             const original = window.fetch.bind(window);
             window.fetch = async (input, options) => {
                 const route = new URL(typeof input === 'string' ? input : input.url, location.href);
@@ -326,6 +328,19 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
                                 Object.keys(body).length === 2 && /^[0-9a-f]{64}$/.test(body.plan_digest));
                     } catch (_) {}
                     window.__smokeReadonlyChecks.push(matched);
+                }
+                if (window.__smokeMemosExpected &&
+                    ['/v1/catalog/memos/plan','/v1/catalog/memos/apply'].includes(route.pathname)) {
+                    let matched = false;
+                    try {
+                        const body = JSON.parse(options.body);
+                        const apply = route.pathname.endsWith('/apply');
+                        matched = body.name === window.__smokeMemosExpected &&
+                            body.trusted_host_access_acknowledged === true &&
+                            Object.keys(body).length === (apply ? 3 : 2) &&
+                            (!apply || /^[0-9a-f]{64}$/.test(body.plan_digest));
+                    } catch (_) {}
+                    window.__smokeMemosChecks.push(matched);
                 }
                 const response = await original(input, options);
                 entry.status = response.status;
@@ -595,6 +610,81 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
                             "document.querySelector('[data-action=deploy-template]').disabled")
         assert writes_since(start) == [] and store_inventory() == baseline
 
+    def exercise_private_memos_store(viewer):
+        baseline = store_inventory()
+        start = mark()
+        navigate("store", "#store-catalog")
+        click("[data-action='select-template'][data-template='memos-private']")
+        cdp.wait(exists("#memos-deploy-form"), "advanced Memos selected")
+        assert cdp.evaluate("!document.querySelector('#memos-trusted-host-ack').checked && "
+                            "document.querySelector('#memos-review-button').disabled && "
+                            "document.querySelector('#memos-apply-button').disabled && "
+                            "!document.querySelector('#store-publish') && "
+                            "!document.querySelector('#memos-deploy-form a, #memos-deploy-form iframe')")
+        assert cdp.evaluate("document.querySelector('#memos-access-warning').innerText.includes('сама по себе не даёт') && "
+                            "document.querySelector('#memos-private-scope').innerText.includes('без публичного порта') && "
+                            "document.querySelector('#memos-schema-warning').innerText.includes('схему v9')")
+        assert writes_since(start) == [] and store_inventory() == baseline
+        if viewer:
+            assert cdp.evaluate("document.querySelector('#memos-deploy-form').dataset.state==='denied' && "
+                                "document.querySelector('#memos-trusted-host-ack').disabled")
+            return
+        cdp.evaluate("(() => {"
+                     "const field=document.querySelector('#memos-instance-name');"
+                     "field.value='web-memos-private-preview';"
+                     "field.dispatchEvent(new Event('input',{bubbles:true}));"
+                     "window.__smokeMemosExpected='web-memos-private-preview';"
+                     "window.__smokeMemosChecks=[]; })()")
+        try:
+            click("#memos-trusted-host-ack")
+            start = mark()
+            click("#memos-review-button")
+            wait_http(start, "POST", "/v1/catalog/memos/plan", 200)
+            cdp.wait(exists('#memos-deploy-form[data-state="ready"]'), "private Memos checked plan")
+            assert writes_since(start) == [{"method":"POST","path":"/v1/catalog/memos/plan","status":200}]
+            assert cdp.evaluate("window.__smokeMemosChecks") == [True]
+            assert store_inventory() == baseline
+            assert cdp.evaluate("document.querySelector('#memos-review').innerText.includes('10001:10001') && "
+                                "document.querySelector('#memos-review').innerText.includes('data:/var/opt/memos') && "
+                                "document.querySelector('#memos-review').innerText.includes('guest_only; нет DNAT')")
+            start = mark()
+            click("#memos-apply-button")
+            cdp.wait("document.querySelector('#confirm-dialog')?.open === true", "Memos explicit confirmation")
+            assert cdp.evaluate("document.querySelector('#confirm-message').innerText.includes('сама по себе не даёт') && "
+                                "document.querySelector('#confirm-message').innerText.includes('схему v9')")
+            click("#confirm-cancel")
+            cdp.wait(exists('#memos-deploy-form[data-state="ready"]'), "Memos cancellation")
+            assert writes_since(start) == [] and store_inventory() == baseline
+            click("#memos-trusted-host-ack")
+            assert cdp.evaluate("document.querySelector('#memos-review-button').disabled && "
+                                "document.querySelector('#memos-apply-button').disabled")
+            click("#memos-trusted-host-ack")
+            start = mark()
+            click("#memos-review-button")
+            wait_http(start, "POST", "/v1/catalog/memos/plan", 200)
+            cdp.wait(exists('#memos-deploy-form[data-state="ready"]'), "Memos re-reviewed private plan")
+            assert cdp.evaluate("window.__smokeMemosChecks") == [True,True]
+            # Change only a pre-existing disposable cell to invalidate the
+            # plan. No workload is actually installed by browser smoke.
+            original_state = baseline["cells"][0][1]
+            if original_state == "stopped":
+                assert cdp.evaluate("IC.api('/v1/cells/stack-frontend/start',{method:'POST'}).then(()=>false,e=>e.status===503)")
+            else:
+                assert original_state == "degraded"
+                assert cdp.evaluate("IC.api('/v1/cells/stack-frontend/stop',{method:'POST'}).then(c=>c.state==='stopped')")
+            changed = store_inventory()
+            assert changed != baseline
+            start = mark()
+            click("#memos-apply-button")
+            accept()
+            wait_http(start, "POST", "/v1/catalog/memos/apply", 409)
+            cdp.wait(exists('#memos-deploy-form[data-state="stale"]'), "Memos stale plan refused")
+            assert cdp.evaluate("window.__smokeMemosChecks") == [True,True,True]
+            assert writes_since(start) == [{"method":"POST","path":"/v1/catalog/memos/apply","status":409}]
+            assert store_inventory() == changed and cdp.evaluate("document.querySelector('#memos-apply-button').disabled")
+        finally:
+            cdp.evaluate("window.__smokeMemosExpected=null;window.__smokeMemosChecks=[]")
+
     def exercise_stacks(viewer):
         baseline = store_inventory()
         start = mark()
@@ -793,6 +883,7 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     exercise_readonly_store(viewer=True, template="whoami")
     exercise_readonly_store(viewer=True, template="cyberchef")
     exercise_kuma_store(viewer=True)
+    exercise_private_memos_store(viewer=True)
     exercise_stacks(viewer=True)
     exercise_host_update(viewer=True)
     click("#logout")
@@ -842,6 +933,7 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     exercise_readonly_store(viewer=False, template="whoami")
     exercise_readonly_store(viewer=False, template="cyberchef")
     exercise_kuma_store(viewer=False)
+    exercise_private_memos_store(viewer=False)
     from web_public_oci_browser_smoke import exercise_public_oci
     exercise_public_oci(cdp, navigate, click, mark, writes_since, wait_http)
     exercise_stacks(viewer=False)

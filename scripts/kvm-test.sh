@@ -746,6 +746,17 @@ cap_probe() {
   ip netns exec client curl --noproxy '*' --retry 5 --retry-connrefused --max-time 10 \
     --max-filesize 128 -fsS "http://192.0.2.1:$host_port/" | grep -Fxq 'ironcell-capability-profile-verified'
 }
+# Direct host-to-guest mapped listener as well as existing peer DNAT.
+# Both ports/cell names are fixed by the reviewed BusyBox fixtures.
+cap_direct_probe() {
+  local name=$1 host_port=$2 ip
+  case "$name:$host_port" in iso-cap-zero:18100|iso-cap-bind:18101) ;; *) return 1 ;; esac
+  ip=$(ctl cell list | jq -er --arg name "$name" '.[]|select(.name==$name and .state=="running")|.ip_address')
+  [[ "$ip" =~ ^10\.77\.0\.([1-9][0-9]{0,2})$ ]] || return 1
+  (( BASH_REMATCH[1] >= 2 && BASH_REMATCH[1] <= 254 )) || return 1
+  curl -q --noproxy '*' --retry 5 --retry-connrefused --connect-timeout 2 --max-time 10 \
+    --max-filesize 128 -fsS "http://$ip:$host_port/" | grep -Fxq 'ironcell-capability-profile-verified'
+}
 cap_zero=$(jq -cn --arg image "$volume_image" --arg script "$cap_script" --arg check "$cap_awk" --arg mount_check "$cap_mount_awk" '
   {name:"cap-zero",image:$image,stack:"frontend",vcpus:1,memory_mib:128,
    user:"1000:1000",ports:[{host_port:18100,container_port:8080,protocol:"tcp"}],
@@ -757,7 +768,25 @@ store_api /v1/containers "$cap_zero" 300 |
   jq -e --arg image "$volume_image" '.name == "cap-zero" and .image == $image
     and .cell_name == "iso-cap-zero" and .state == "running" and .last_error == null'
 cap_probe 18100
+# The fixed command execs foreground BusyBox httpd as the selected init,
+# not a background child; actual HTTP is the fixture readiness gate.
+# The separate Viewer route observes the live selected process; it does
+# not certify the image policy, descendant processes or a rootless engine.
+cap_direct_probe iso-cap-zero 18100
+python3 -B scripts/kvm-init-security-observation.py zero
+cap_zero_identity=$(ctl cell list | jq -ce '.[]|select(.name=="iso-cap-zero" and .state=="running" and .process_identity!=null)|{created_at,process_identity}')
+ctl cell stop iso-cap-zero | jq -e --argjson old "$cap_zero_identity" '
+  .state=="stopped" and .created_at==$old.created_at and .pid==null and .process_identity==null' >/dev/null
+python3 -B scripts/kvm-init-security-observation.py zero-stopped
+ctl cell start iso-cap-zero | jq -e --argjson old "$cap_zero_identity" '
+  .state=="running" and .created_at==$old.created_at and .process_identity!=null and .process_identity!=$old.process_identity' >/dev/null
+cap_probe 18100
+cap_direct_probe iso-cap-zero 18100
+python3 -B scripts/kvm-init-security-observation.py zero-restarted
+cap_probe 18100
+cap_direct_probe iso-cap-zero 18100
 ctl container delete cap-zero
+python3 -B scripts/kvm-init-security-observation.py zero-missing
 
 # A separate dedicated cell, with UID 0 only for this fixed
 # low-port test. Linux CAP_NET_BIND_SERVICE is bit 10 (0x400); no other
@@ -782,6 +811,12 @@ store_api /v1/containers "$cap_bind" 300 |
   jq -e --arg image "$volume_image" '.name == "cap-bind" and .image == $image
     and .cell_name == "iso-cap-bind" and .state == "running" and .last_error == null'
 cap_probe 18101
+cap_direct_probe iso-cap-bind 18101
+# Existing root/NET_BIND_SERVICE fixture is a negative zero-cap observation,
+# not a permission exception or a new privileged workload.
+python3 -B scripts/kvm-init-security-observation.py bind
+cap_probe 18101
+cap_direct_probe iso-cap-bind 18101
 ctl container delete cap-bind
 ctl cell delete iso-cap-bind
 ctl cell delete iso-cap-zero
@@ -795,6 +830,7 @@ if nft list chain inet ironcell prerouting | grep -Eq 'dport (18100|18101) '; th
   exit 1
 fi
 echo "Guest zero-cap non-root high-port and explicit NET_BIND_SERVICE low-port profiles verified with NoNewPrivs, Seccomp mode 2, pids.max=512, readonly mount and masked-proc checks, and real HTTP"
+echo "Authenticated selected-init security observation verified for existing ordinary numeric workloads and same-cell restart; stopped/missing fail closed, no rootless or descendant claim"
 
 # Universal image VOLUME policy on a real ordinary deployment, even for
 # an existing supported image: no implicit anonymous volume or workload.

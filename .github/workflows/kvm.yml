@@ -230,6 +230,7 @@ jobs:
           python3 -B scripts/test-api-benchmark.py
           python3 -B scripts/test-kvm-benchmark.py
           python3 -B scripts/test-kvm-capability-status.py
+          python3 -B scripts/test-kvm-init-security-observation.py
           python3 -B scripts/test-kvm-pids-limit-check.py
           python3 -B scripts/test-kvm-proc-profile.py
           browser="$(command -v google-chrome || command -v chromium)"

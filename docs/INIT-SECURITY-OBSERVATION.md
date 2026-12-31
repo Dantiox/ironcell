@@ -68,3 +68,39 @@ VM, disk, guest process, networking or schema is modified. No bootstrap,
 runtime, UI or catalog activation is claimed by this held host-only
 implementation; actual accepted guest/host integration and disposable
 KVM evidence are separate.
+
+## Hosted acceptance extension (held)
+
+The ordinary mandatory KVM workload sequence now includes the existing
+pinned BusyBox `cap-zero` numeric 1000:1000 workload and the existing
+explicitly reviewed `cap-bind` 0:0/NET_BIND_SERVICE low-port regression
+fixture. No new workload, root allowance, capability or policy is added.
+Their fixed command runs the original independent process checks and then
+`exec`s foreground BusyBox HTTP as the selected init, so successful HTTP
+is a readiness witness rather than selecting a random child process.
+Both the existing routed peer HTTP and direct host-to-guest mapped
+listener must remain healthy across the new read-only observations.
+
+A short-lived Viewer credential is issued and revoked for each bounded
+GET receipt, with token only in process memory, private Unix HTTP
+headers, no raw body output, and exact anonymous 401 / no-store checks.
+For the nonroot sample the response must report numeric identity matches,
+nonzero UID/GID, all five capability sets zero, NNP, seccomp filter and its
+own pids.max=512. For the existing root/cap sample the numeric comparison
+also matches, but UID/GID nonzero and all-capabilities-zero are false;
+NNP/filter/pids facts must still be true. The supplementary-root-group
+fact must be a boolean but is not assumed to be a particular value in
+either sample. These are selected-init facts, not an exact capability
+mask, original durable request, enforcement, descendant or rootless
+claim. The actual typed observed response is contingent on both guest
+samples passing the exact cgroup leaf and PID membership proof internally;
+no raw PID, cgroup path or proc data leaves the observer.
+
+The state file hash is checked before/after each observation (not a live
+disk hash). The same zero-cap cell is stopped and reports exact unknown
+workload_not_running, started with its original creation identity and a
+new VMM process identity, then must again produce the exact observed
+receipt and both HTTP checks. After explicit workload removal its
+observation returns 404. The existing named-placement denial, cleanup,
+kernel trial and 13 benchmark timing windows remain separate and
+unchanged. This is test-only held evidence pending an actual hosted run.

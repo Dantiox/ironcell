@@ -32,7 +32,7 @@ const cell = (name, owner) => ({
     vcpus: 2, reserved_memory_mib: 0, memory_mib: 1024, disk_gib: 8, container_count: 0,
 });
 function fixture(options = {}) {
-    const calls = [], views = new Map(), confirmations = [], notices = [], modalText = [];
+    const calls = [], views = new Map(), confirmations = [], notices = [], modalText = [], securitySignals = [];
     let generation = 0, observation = null, securitySample = null;
     const cells = options.cells || [cell("plain-cell", undefined), cell("iso-owner", "owner"), cell("broken-cell", "UNSAFE_OWNER")];
     const records = options.records || [
@@ -49,6 +49,7 @@ function fixture(options = {}) {
         refresh: async () => { options.refreshCount = (options.refreshCount || 0) + 1; },
         currentRole: () => options.role ?? null,
         captureScope: () => { const captured = generation; return () => captured === generation; },
+        observeInitSecurity: (name,signal) => { securitySignals.push(signal); return IC.api('/v1/containers/'+name+'/security',{method:'GET',responseLimit:4096}); },
         api: async (path, opts = {}) => {
             calls.push({path, opts});
             if (path === "/v1/maintenance") return options.policy || {enabled:false,persistence_healthy:true};
@@ -97,7 +98,7 @@ function fixture(options = {}) {
         await views.get(id)(host);
         return host;
     }
-    return {window,render,calls,confirmations,notices,modalText,
+    return {window,render,calls,confirmations,notices,modalText,securitySignals,
         setObservation: value => { observation = value; }, setSecuritySample: value => { securitySample = value; }, invalidateScope: () => { generation++; }};
 }
 const byId = (root,id) => nodes(root).find(item => item.id === id);
@@ -476,12 +477,14 @@ test("close, another selection, detached DOM and changed shell scope discard lat
     assert.equal(securityStatus(host),"loading");assert.ok(owner.disabled);
     await owner.trigger("click");assert.equal(securityCalls(f).length,1);
     await byId(host,"init-security-close").trigger("click");
+    assert.equal(f.securitySignals.at(-1).aborted,true);
     release(observedSecurity());await pending;
     assert.equal(panel.hidden,true);assert.equal(securityStatus(host),"idle");
     assert.equal(byId(host,"init-security-facts").children.length,0);
     f.setSecuritySample(path=>path.includes("/owner/")?new Promise(resolve=>{release=resolve;}):
         {name:"other",status:"unknown",reason:"workload_not_running",observation:null});
-    const old=owner.trigger("click");await other.trigger("click");
+    const old=owner.trigger("click");const replacedSignal=f.securitySignals.at(-1);await other.trigger("click");
+    assert.equal(replacedSignal.aborted,true);
     assert.equal(securityStatus(host),"unknown");
     release(observedSecurity());await old;
     assert.equal(securityStatus(host),"unknown");

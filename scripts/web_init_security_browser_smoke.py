@@ -11,13 +11,14 @@ import json
 def exercise_init_security(cdp, navigate, click, mark, writes_since):
     cdp.evaluate("""(() => {
         const original=window.fetch;
-        const fixture={original,mode:"matches",reads:[],release:null};
+        const fixture={original,mode:"matches",reads:[],release:null,delayedSignal:null,oversizeCancelled:false};
         window.__initSecurityFixture=fixture;
         const records=["web-init-first","web-init-stopped"].map((name,i)=>({
             name,image:"alpine",cell_name:"mock-cell",state:i?"stopped":"running",
             vcpus:1,memory_mib:128,ports:[],volumes:[]}));
-        const payload=(data,status=200)=>new Response(JSON.stringify(data),{
+        const rawPayload=(raw,status=200)=>new Response(raw,{
             status,headers:{"Content-Type":"application/json","Cache-Control":"no-store"}});
+        const payload=(data,status=200)=>rawPayload(JSON.stringify(data),status);
         window.fetch=async(input,options)=>{
             const path=new URL(typeof input==="string"?input:input.url,location.origin).pathname;
             const method=(options?.method||"GET").toUpperCase();
@@ -28,7 +29,9 @@ def exercise_init_security(cdp, navigate, click, mark, writes_since):
                options.credentials!=="omit"||options.redirect!=="error") throw Error("invalid fixture request");
             fixture.reads.push(record.name);
             const mode=fixture.mode;
-            if(mode==="delayed"&&record.state==="running") await new Promise(resolve=>{fixture.release=resolve;});
+            if(mode==="delayed"&&record.state==="running") await new Promise(resolve=>{
+                fixture.release=resolve;fixture.delayedSignal=options.signal;
+            });
             if(record.state==="stopped") return payload({name:record.name,status:"unknown",
                 reason:"workload_not_running",observation:null});
             const observation={version:1,configured_numeric_identity:"matches",guest_uid_nonzero:true,
@@ -45,6 +48,21 @@ def exercise_init_security(cdp, navigate, click, mark, writes_since):
                 reason:"node_busy",observation:null});
             if(mode==="denied") return payload({error:"PRIVATE_RAW_ERROR"},403);
             if(mode==="missing") return payload({error:"PRIVATE_RAW_ERROR"},404);
+            if(mode==="status201") return payload(result,201);
+            if(mode==="status206") return payload(result,206);
+            const raw=JSON.stringify(result), slash=String.fromCharCode(92);
+            if(mode==="escaped-valid") return rawPayload(raw.replace('"name":','"na'+slash+'u006de":'));
+            if(mode==="duplicate-root") return rawPayload(raw.replace('"name":','"name":"PRIVATE_RAW_ERROR","name":'));
+            if(mode==="duplicate-escaped") return rawPayload(raw.replace('"name":','"na'+slash+'u006de":"PRIVATE_RAW_ERROR","name":'));
+            if(mode==="duplicate-nested") return rawPayload(raw.replace('"guest_uid_nonzero":','"guest_uid_nonzero":false,"guest_uid_nonzero":'));
+            if(mode==="duplicate-nested-escaped") return rawPayload(raw.replace('"guest_uid_nonzero":','"guest_uid_nonzer'+slash+'u006f":false,"guest_uid_nonzero":'));
+            if(mode==="malformed") return rawPayload(raw+'{');
+            if(mode==="oversize") return rawPayload(new ReadableStream({
+                start(controller){controller.enqueue(new TextEncoder().encode(raw+' '.repeat(4096)));},
+                cancel(){fixture.oversizeCancelled=true;}
+            }));
+            if(mode==="bom") return rawPayload(String.fromCharCode(0xfeff)+raw);
+            if(mode==="invalid-utf8") return rawPayload(new Uint8Array([0xff,0xfe]));
             return payload(result);
         };
         return true;
@@ -62,7 +80,7 @@ def exercise_init_security(cdp, navigate, click, mark, writes_since):
         assert cdp.evaluate("IC.currentRole()==='viewer' && window.__initSecurityFixture.reads.length===0")
         assert cdp.evaluate("document.querySelector('#init-security-panel').hidden")
         assert cdp.evaluate(f"!document.querySelector({json.dumps(first)}).disabled")
-        for mode, expected, message in (
+        cases = (
             ("matches", "observed", "не оценка безопасности"),
             ("root", "observed", "не оценка безопасности"),
             ("not-numeric", "observed", "не оценка безопасности"),
@@ -71,7 +89,19 @@ def exercise_init_security(cdp, navigate, click, mark, writes_since):
             ("stale", "stale", "другой записи"),
             ("denied", "denied", "авторизоваться"),
             ("missing", "unsupported", "удалена"),
-        ):
+            ("escaped-valid", "observed", "не оценка безопасности"),
+            ("status201", "invalid-response", "Не удалось подтвердить"),
+            ("status206", "invalid-response", "Не удалось подтвердить"),
+            ("duplicate-root", "invalid-response", "Не удалось подтвердить"),
+            ("duplicate-escaped", "invalid-response", "Не удалось подтвердить"),
+            ("duplicate-nested", "invalid-response", "Не удалось подтвердить"),
+            ("duplicate-nested-escaped", "invalid-response", "Не удалось подтвердить"),
+            ("malformed", "invalid-response", "Не удалось подтвердить"),
+            ("oversize", "invalid-response", "Не удалось подтвердить"),
+            ("bom", "invalid-response", "Не удалось подтвердить"),
+            ("invalid-utf8", "invalid-response", "Не удалось подтвердить"),
+        )
+        for mode, expected, message in cases:
             cdp.evaluate("window.__initSecurityFixture.mode="+json.dumps(mode))
             click(first)
             cdp.wait("!!"+status(expected), "selected init "+mode)
@@ -79,7 +109,7 @@ def exercise_init_security(cdp, navigate, click, mark, writes_since):
             if expected=="observed":
                 assert cdp.evaluate("document.querySelectorAll('#init-security-facts [data-security-fact]').length===8")
                 assert cdp.evaluate("document.querySelector('#init-security-panel').innerText.includes('не к эффективному пределу предков')")
-                identity = {"matches":"Совпадает", "root":"Отличается", "not-numeric":"Не сравнивалось"}[mode]
+                identity = {"matches":"Совпадает", "escaped-valid":"Совпадает", "root":"Отличается", "not-numeric":"Не сравнивалось"}[mode]
                 assert cdp.evaluate("document.querySelector('[data-security-fact=configured_numeric_identity]').innerText.includes("+json.dumps(identity)+")")
                 if mode=="root":
                     assert cdp.evaluate("document.querySelector('[data-security-fact=guest_uid_nonzero]').innerText.includes('UID равен 0') && "
@@ -88,6 +118,8 @@ def exercise_init_security(cdp, navigate, click, mark, writes_since):
             else:
                 assert cdp.evaluate("document.querySelector('#init-security-facts').childElementCount===0")
             assert cdp.evaluate("!document.querySelector('#init-security-panel').innerText.includes('PRIVATE_RAW_ERROR')")
+            if mode=="oversize":
+                assert cdp.evaluate("window.__initSecurityFixture.oversizeCancelled")
         click(stopped)
         cdp.wait("!!"+status("unknown"),"stopped selected init unknown")
         assert cdp.evaluate(status("unknown")+".innerText.includes('не работает')")
@@ -95,6 +127,8 @@ def exercise_init_security(cdp, navigate, click, mark, writes_since):
         click(first)
         cdp.wait("typeof window.__initSecurityFixture.release==='function'","delayed init observation")
         click("#init-security-close")
+        cdp.wait("window.__initSecurityFixture.delayedSignal.aborted && "
+                 f"!document.querySelector({json.dumps(first)}).disabled","close aborts even unresolved transport")
         cdp.evaluate("window.__initSecurityFixture.release();window.__initSecurityFixture.release=null")
         cdp.wait("document.querySelector('#init-security-panel').hidden && "
                  f"!document.querySelector({json.dumps(first)}).disabled","closed init observation remains hidden")
@@ -103,6 +137,7 @@ def exercise_init_security(cdp, navigate, click, mark, writes_since):
         cdp.wait("typeof window.__initSecurityFixture.release==='function'","second delayed init")
         click(stopped)
         cdp.wait("!!"+status("unknown"),"selected another workload")
+        assert cdp.evaluate("window.__initSecurityFixture.delayedSignal.aborted")
         cdp.evaluate("window.__initSecurityFixture.release();window.__initSecurityFixture.release=null")
         cdp.wait(f"!document.querySelector({json.dumps(first)}).disabled","late first result discarded")
         assert cdp.evaluate(status("unknown")+".innerText.includes('не работает') && "
@@ -110,11 +145,24 @@ def exercise_init_security(cdp, navigate, click, mark, writes_since):
         click(first)
         cdp.wait("typeof window.__initSecurityFixture.release==='function'","navigation delayed init")
         navigate("ports","#view-content")
+        assert cdp.evaluate("window.__initSecurityFixture.delayedSignal.aborted")
         cdp.evaluate("window.__initSecurityFixture.release();window.__initSecurityFixture.release=null")
         navigate("containers",first)
         cdp.wait("document.querySelector('#init-security-panel').hidden","new render has no stale init facts")
-        assert cdp.evaluate("window.__initSecurityFixture.reads.length===13 && "
+        assert cdp.evaluate(f"window.__initSecurityFixture.reads.length==={len(cases)+5} && "
                             "document.querySelector('#init-security-facts').childElementCount===0")
+        # A noncompliant transport that ignores abort cannot keep the UI
+        # waiting indefinitely, and its later valid body remains discarded.
+        click(first)
+        cdp.wait("typeof window.__initSecurityFixture.release==='function'","deadline fixture waiting")
+        cdp.wait("!!"+status("unavailable"),"explicit client observation deadline")
+        assert cdp.evaluate(status("unavailable")+".innerText.includes('Истёк срок') && "
+                            "window.__initSecurityFixture.delayedSignal.aborted && "
+                            f"!document.querySelector({json.dumps(first)}).disabled")
+        cdp.evaluate("window.__initSecurityFixture.release();window.__initSecurityFixture.release=null")
+        assert cdp.evaluate("!!"+status("unavailable")+" && "
+                            "document.querySelector('#init-security-facts').childElementCount===0 && "
+                            f"window.__initSecurityFixture.reads.length==={len(cases)+6}")
         assert writes_since(start)==[]
     finally:
         cdp.evaluate("""(() => {

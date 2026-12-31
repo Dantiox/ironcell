@@ -220,7 +220,7 @@
             el("p",{className:"muted"},"Только явный запрос без изменений. Снимок относится к выбранному процессу контейнера с этим именем на момент проверки; не подтверждает прежнюю запись или исходную заявку. Состояние может измениться сразу после ответа."),
             status,facts,
             el("p",{className:"muted"},"Не подтверждает rootless Podman, ограничения всех дочерних процессов, личность фильтра seccomp или запрет записи. pids.max относится к собственной группе выбранного init, не к эффективному пределу предков или всем потомкам. Числовая настройка сравнивается с текущим Podman, а не с исходной заявкой."));
-        let generation=0, selected=null;
+        let generation=0, selected=null, request=null;
         const scopeCurrent=IC.captureScope();
         const current=(captured,name)=>scopeCurrent() && panel.isConnected && generation===captured && selected===name && !panel.hidden;
         function state(value,message) {
@@ -229,6 +229,8 @@
         }
         close.addEventListener("click",()=>{
             generation++;
+            request?.abort();
+            request=null;
             selected=null;
             panel.hidden=true;
             panel.removeAttribute("aria-busy");
@@ -239,6 +241,9 @@
         async function observe(name) {
             if (!volumeSlug(name) || !scopeCurrent() || !panel.isConnected) return;
             const captured=++generation;
+            request?.abort();
+            const controller=new AbortController();
+            request=controller;
             selected=name;
             panel.hidden=false;
             panel.setAttribute("aria-busy","true");
@@ -247,20 +252,25 @@
             state("loading","Запрашиваем наблюдение выбранного процесса…");
             panel.scrollIntoView?.({block:"nearest"});
             try {
-                const result=await api(containerPath(name)+"/security",{method:"GET",responseLimit:4096});
+                const result=await IC.observeInitSecurity(name,controller.signal);
                 if (!current(captured,name)) return;
                 const receipt=securityReceipt(result,name);
                 state(receipt.state,receipt.message);
                 if (receipt.facts) facts.replaceChildren(securityFacts(receipt.facts));
             } catch(error) {
                 if (!current(captured,name) || error?.name==="AbortError") return;
-                if ([401,403].includes(error?.status)) state("denied","Требуется заново авторизоваться или получить доступ к этой проверке.");
+                if (error?.name==="ObservationResponseError") state("invalid-response","Не удалось подтвердить формат ответа узла.");
+                else if (error?.name==="ObservationTimeout") state("unavailable","Истёк срок ожидания наблюдения. Автоматического повтора нет.");
+                else if ([401,403].includes(error?.status)) state("denied","Требуется заново авторизоваться или получить доступ к этой проверке.");
                 else if (error?.status===404) state("unsupported","Нагрузка уже удалена или эта версия API не предоставляет наблюдение. Обновите раздел.");
                 else if ([405,501].includes(error?.status)) state("unsupported","Эта версия API не предоставляет наблюдение.");
                 else if (error?.status===429) state("unavailable","Слишком много запросов. Повторите вручную позже.");
                 else state("unavailable","Не удалось получить наблюдение от узла. Автоматического повтора нет.");
             } finally {
-                if (current(captured,name)) panel.removeAttribute("aria-busy");
+                if (current(captured,name)) {
+                    panel.removeAttribute("aria-busy");
+                    if (request===controller) request=null;
+                }
             }
         }
         return {panel,observe};

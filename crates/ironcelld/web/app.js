@@ -134,7 +134,61 @@
     resetScope();
   }
 
-  async function api(path, { method = "GET", body, responseLimit } = {}) {
+  // Private policy used only by the selected-init observation method.
+  // JSON.parse alone collapses duplicate object keys (including escaped
+  // equivalents). This bounded scanner accepts only the two object
+  // levels and primitive JSON values of the closed observation receipt.
+  const INIT_OBSERVATION_POLICY = Symbol("init observation");
+  const INIT_OBSERVATION_DEADLINE_MS = 7000;
+  function observationResponseError() {
+    const error = new ApiError(0, "Не удалось подтвердить формат ответа наблюдения.");
+    error.name = "ObservationResponseError";
+    return error;
+  }
+  function parseInitObservation(raw) {
+    const result = JSON.parse(raw);
+    const stringToken = /"(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"/y;
+    const primitiveToken = /(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)/y;
+    let offset = 0;
+    function space() { while (/[ \t\r\n]/.test(raw[offset] || "") && offset < raw.length) offset++; }
+    function take(char) {
+      space();
+      if (raw[offset] !== char) throw observationResponseError();
+      offset++;
+    }
+    function readToken(pattern) {
+      space(); pattern.lastIndex = offset;
+      const match = pattern.exec(raw);
+      if (!match) throw observationResponseError();
+      offset = pattern.lastIndex;
+      return match[0];
+    }
+    function object(depth) {
+      if (depth > 1) throw observationResponseError();
+      take("{");
+      const keys = new Set();
+      space();
+      if (raw[offset] === "}") { offset++; return; }
+      while (true) {
+        const name = JSON.parse(readToken(stringToken));
+        if (keys.has(name)) throw observationResponseError();
+        keys.add(name);
+        take(":"); space();
+        if (raw[offset] === "{") object(depth + 1);
+        else if (raw[offset] === '"') readToken(stringToken);
+        else readToken(primitiveToken);
+        space();
+        if (raw[offset] === "}") { offset++; return; }
+        take(",");
+      }
+    }
+    object(0); space();
+    if (offset !== raw.length) throw observationResponseError();
+    return result;
+  }
+
+  async function api(path, { method = "GET", body, responseLimit } = {}, observationPolicy = null) {
+    const initObservation = observationPolicy?.marker === INIT_OBSERVATION_POLICY;
     if (!token) throw new ApiError(401, "Подключитесь к узлу, прежде чем отправлять запрос.");
     if (typeof path !== "string" || !path.startsWith("/v1/") || /[\\\u0000-\u001f\u007f]/.test(path)) {
       throw new ApiError(0, "Недопустимый путь API управления.");
@@ -169,7 +223,7 @@
 
     const capturedSession = sessionVersion;
     const capturedView = viewVersion;
-    const signal = scope.signal;
+    const signal = initObservation ? observationPolicy.signal : scope.signal;
     const live = () => !signal.aborted && capturedSession === sessionVersion && capturedView === viewVersion;
     const headers = { "Accept": "application/json", "Authorization": "Bearer " + token };
     const options = {
@@ -188,11 +242,18 @@
     let response, raw;
     try {
       response = await fetch(url.pathname + url.search, options);
+      if (initObservation && response.ok && response.status !== 200) {
+        // Never accept another successful-looking status (e.g. partial 206).
+        void response.body?.cancel().catch(() => {});
+        throw observationResponseError();
+      }
       if (response.status === 204 || response.status === 205 || verb === "HEAD") {
         raw = "";
       } else if (responseLimit !== undefined && response.body) {
         const reader = response.body.getReader();
-        const decoder = new TextDecoder("utf-8", { fatal: true });
+        // Observation wire is canonical UTF-8 JSON: preserve an initial BOM
+        // for the JSON parser to reject. Other endpoint behavior is unchanged.
+        const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: initObservation });
         let received = 0;
         raw = "";
         try {
@@ -201,25 +262,34 @@
             if (done) break;
             received += value.byteLength;
             if (received > responseLimit) {
+              if (initObservation) {
+                void reader.cancel().catch(() => {});
+                throw observationResponseError();
+              }
               await reader.cancel();
               throw new ApiError(0, "Размер ответа API управления превысил допустимый предел.");
             }
-            raw += decoder.decode(value, { stream: true });
+            try { raw += decoder.decode(value, { stream: true }); }
+            catch (error) { if (initObservation) throw observationResponseError(); throw error; }
           }
-          raw += decoder.decode();
+          try { raw += decoder.decode(); }
+          catch (error) { if (initObservation) throw observationResponseError(); throw error; }
         } finally { reader.releaseLock(); }
       } else {
-        raw = await response.text();
+        raw = initObservation ? "" : await response.text();
       }
-    } catch {
+    } catch (error) {
       if (!live()) throw interrupted();
+      if (initObservation && error?.name === "ObservationResponseError") throw error;
       setConnection(false);
       throw new ApiError(0, "Не удалось связаться с API управления. Проверьте подключение к узлу.");
     }
     if (!live()) throw interrupted();
 
     let data = null;
-    if (raw) {
+    if (initObservation && response.status === 200) {
+      try { data = parseInitObservation(raw); } catch { throw observationResponseError(); }
+    } else if (raw) {
       try { data = JSON.parse(raw); } catch {
         if (response.ok) throw new ApiError(response.status, "Узел вернул неожиданный ответ.");
       }
@@ -236,6 +306,42 @@
     if (!live()) throw interrupted();
     if (signedIn) setConnection(true);
     return data;
+  }
+
+  // Only this fixed GET gets the additional explicit deadline, receipt
+  // constraints and selected-operation cancellation. Keep the existing API
+  // auth, same-origin headers, error handling and view/session scope.
+  async function observeInitSecurity(name, cancelSignal) {
+    if (typeof name !== "string" || !/^[a-z0-9][a-z0-9-]{0,47}$/.test(name) ||
+        /[\r\n]/.test(name) || !(cancelSignal instanceof AbortSignal)) throw observationResponseError();
+    const deadline = new AbortController();
+    const viewSignal = scope.signal;
+    const signal = AbortSignal.any([viewSignal, cancelSignal, deadline.signal]);
+    if (signal.aborted) throw interrupted();
+    const timer = setTimeout(() => deadline.abort(), INIT_OBSERVATION_DEADLINE_MS);
+    let cancelWait;
+    const interruptedWait = new Promise((_, reject) => {
+      cancelWait = () => {
+        if (deadline.signal.aborted && !cancelSignal.aborted && !viewSignal.aborted) {
+          const error = new ApiError(0, "Истёк срок ожидания наблюдения.");
+          error.name = "ObservationTimeout";
+          reject(error);
+        } else reject(interrupted());
+      };
+      signal.addEventListener("abort", cancelWait, { once: true });
+    });
+    try {
+      // Racing the cancellation also bounds UI wait if a transport
+      // implementation resolves late or ignores the abort signal.
+      return await Promise.race([
+        api("/v1/containers/" + encodeURIComponent(name) + "/security", {method:"GET",responseLimit:4096},
+            {marker:INIT_OBSERVATION_POLICY,signal}),
+        interruptedWait,
+      ]);
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener("abort",cancelWait);
+    }
   }
 
   function routeGroup(id) {
@@ -661,7 +767,7 @@
   }
 
   window.IC = Object.freeze({
-    api, el, view, notify, confirm: confirmAction, refresh, format, captureScope,
+    api, observeInitSecurity, el, view, notify, confirm: confirmAction, refresh, format, captureScope,
     // Presentation hint only: server authorizes every request.
     currentRole: () => signedIn && sessionIdentity &&
       (!sessionIdentity.expires_at || Date.parse(sessionIdentity.expires_at) > Date.now()) ? sessionIdentity.role : null,

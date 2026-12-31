@@ -544,10 +544,14 @@ there is no assertion that previously displayed registry state or the
 original deployment request was measured.
 
 Close the panel to discard a pending result, or explicitly select
-another workload. An already issued request may still complete at the
-node, but its result is not displayed after selection change, close,
-refresh, navigation or session change. No polling resumes; request
-another sample explicitly if needed. Unknown, unsupported, malformed or
+another workload. The browser aborts the previous request and stops
+waiting at a seven-second client deadline; an already issued request
+may still complete at the node, but its result is not displayed after
+selection change, close, refresh, navigation or session change.
+No polling resumes; request another sample explicitly if needed.
+Only exact HTTP 200, at most 4096 response bytes in strict UTF-8 without
+BOM, and duplicate-free JSON object keys (including escaped equivalence)
+are eligible for typed validation. Unknown, unsupported, malformed or
 stale responses show no individual facts. See
 [the precise endpoint contract](INIT-SECURITY-OBSERVATION.md).
 

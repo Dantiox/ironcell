@@ -235,6 +235,12 @@ class Contract(unittest.TestCase):
         workflow=(ROOT/".github/workflows/kvm.yml").read_text()
         self.assertTrue(all('inputs.memos_phase2_candidate' in line for line in workflow.splitlines() if 'OTHER_CANDIDATE:' in line or 'always() && !(' in line))
         self.assertIn('scripts/kvm-candidate-output.py memos-phase2 --',workflow)
+        ordinary=workflow.split("      - name: Boot microVMs and test workloads",1)[1].split("      - name: Validate KVM timing evidence independently",1)[0]
+        self.assertIn('IRONCELL_KVM_MEMOS_PHASE_TWO_ACCEPTANCE="$IRONCELL_KVM_MEMOS_PHASE_TWO_ACCEPTANCE"',ordinary)
+        normal=(ROOT/"scripts/kvm-test.sh").read_text()
+        self.assertIn('memos_phase2_candidate="${IRONCELL_KVM_MEMOS_PHASE_TWO_ACCEPTANCE:-}"',normal)
+        self.assertIn('if [[ "$memos_phase2_candidate" == memos-phase2-v1 ||',normal)
+
         gate=(ROOT/"scripts/kvm-candidate-output.py").read_text()
         label=re.search(r"'memos-phase2': \('[^']+', '([^']+)'\)",gate).group(1)
         for phase in ["preflight",*re.findall(r"^stage='([^']+)'",s,re.M)]:

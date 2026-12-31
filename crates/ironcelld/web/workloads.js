@@ -152,6 +152,120 @@
         return inventory;
     }
 
+    // One explicitly selected init-process sample. Keep the protocol closed,
+    // render only individual facts, and never turn them into a security score.
+    const securityUnknownReasons=Object.freeze({
+        node_busy:"Узел занят другой операцией; проверка не ожидала освобождения блокировки.",
+        persistence_unhealthy:"Постоянное хранилище реестра недоступно.",
+        pending_deployment:"В этой микроВМ есть незавершённое развёртывание.",
+        invalid_registry:"Состояние реестра не подтверждено.",
+        unsupported_guest_variant:"Этот вариант гостя не поддерживает наблюдение.",
+        workload_not_running:"Контейнер или микроВМ не работает.",
+        vmm_unverified:"Не подтверждён текущий процесс микроВМ.",
+        guest_unavailable:"Гостевой агент недоступен или не ответил в установленный срок.",
+        guest_capability_unavailable:"Гостевой агент не подтвердил поддержку этой версии наблюдения.",
+        observation_unverified:"Не удалось подтвердить принадлежность или стабильность выбранного процесса и его метаданных.",
+    });
+    const securityIdentity=Object.freeze({
+        matches:"Совпадает с текущей числовой настройкой Podman",
+        differs:"Отличается от текущей числовой настройки Podman",
+        not_numeric:"Не сравнивалось: текущая настройка Podman не является канонической числовой парой UID:GID",
+    });
+    const securityBooleanFields=Object.freeze([
+        "guest_uid_nonzero","guest_gid_nonzero","root_supplementary_group","all_capability_sets_zero",
+        "no_new_privileges","seccomp_filter","pids_limit_512",
+    ]);
+    const securityRecord=(value,keys)=>value!==null && typeof value==="object" && !Array.isArray(value) &&
+        Object.keys(value).length===keys.length && keys.every(key=>Object.hasOwn(value,key));
+    function securityReceipt(result,name) {
+        const invalid={state:"invalid-response",message:"Не удалось подтвердить формат ответа узла."};
+        if (!securityRecord(result,["name","status","reason","observation"]) || !volumeSlug(result.name)) return invalid;
+        if (result.name!==name) return {state:"stale",message:"Ответ относится к другой записи. Обновите раздел перед повторной проверкой."};
+        if (result.status==="unknown" && result.observation===null &&
+            typeof result.reason==="string" && Object.hasOwn(securityUnknownReasons,result.reason)) {
+            return {state:"unknown",message:"Неизвестно. "+securityUnknownReasons[result.reason]};
+        }
+        const facts=result.observation;
+        if (result.status!=="observed" || result.reason!=="init_process_observed" ||
+            !securityRecord(facts,["version","configured_numeric_identity",...securityBooleanFields]) ||
+            facts.version!==1 || typeof facts.configured_numeric_identity!=="string" ||
+            !Object.hasOwn(securityIdentity,facts.configured_numeric_identity) ||
+            !securityBooleanFields.every(key=>typeof facts[key]==="boolean")) return invalid;
+        return {state:"observed",message:"Получено наблюдение выбранного главного процесса (init). Это отдельные факты, а не оценка безопасности.",facts};
+    }
+    function securityFacts(facts) {
+        const fact=(key,label,value)=>el("div",{"data-security-fact":key},el("dt",{},label),el("dd",{},value));
+        return el("dl",{className:"definition-list","aria-label":"Наблюдаемые факты выбранного процесса"},
+            fact("configured_numeric_identity","UID:GID и текущий Config.User",securityIdentity[facts.configured_numeric_identity]),
+            fact("guest_uid_nonzero","UID (реальный, эффективный, сохранённый, файловый) в обычном госте",
+                facts.guest_uid_nonzero?"Все четыре ненулевые":"По меньшей мере один UID равен 0"),
+            fact("guest_gid_nonzero","GID (реальный, эффективный, сохранённый, файловый) в обычном госте",
+                facts.guest_gid_nonzero?"Все четыре ненулевые":"По меньшей мере один GID равен 0"),
+            fact("root_supplementary_group","Дополнительная группа GID 0",
+                facts.root_supplementary_group?"Присутствует":"Не наблюдалась"),
+            fact("all_capability_sets_zero","Все пять наборов capabilities (inheritable, permitted, effective, bounding, ambient)",
+                facts.all_capability_sets_zero?"Все нулевые":"Не все наборы нулевые"),
+            fact("no_new_privileges","NoNewPrivileges",facts.no_new_privileges?"Включён":"Не включён"),
+            fact("seccomp_filter","Seccomp",facts.seccomp_filter?"Наблюдается фильтр":"Наличие фильтра не наблюдалось"),
+            fact("pids_limit_512","Собственный cgroup-v2 pids.max выбранного init",
+                facts.pids_limit_512?"Равен 512":"Не равен 512"));
+    }
+    function initSecurityPanel() {
+        const panel=el("section",{id:"init-security-panel",className:"card stack",hidden:true});
+        const title=el("h2",{id:"init-security-title"},"Наблюдение процесса init");
+        const close=el("button",{id:"init-security-close",className:"btn",type:"button"},"Закрыть / не ждать");
+        const status=el("p",{id:"init-security-status",className:"muted",role:"status","aria-live":"polite","data-security-observation":"idle"});
+        const facts=el("div",{id:"init-security-facts"});
+        panel.append(el("div",{className:"toolbar"},title,close),
+            el("p",{className:"muted"},"Только явный запрос без изменений. Снимок относится к выбранному процессу контейнера с этим именем на момент проверки; не подтверждает прежнюю запись или исходную заявку. Состояние может измениться сразу после ответа."),
+            status,facts,
+            el("p",{className:"muted"},"Не подтверждает rootless Podman, ограничения всех дочерних процессов, личность фильтра seccomp или запрет записи. pids.max относится к собственной группе выбранного init, не к эффективному пределу предков или всем потомкам. Числовая настройка сравнивается с текущим Podman, а не с исходной заявкой."));
+        let generation=0, selected=null;
+        const scopeCurrent=IC.captureScope();
+        const current=(captured,name)=>scopeCurrent() && panel.isConnected && generation===captured && selected===name && !panel.hidden;
+        function state(value,message) {
+            status.setAttribute("data-security-observation",value);
+            status.replaceChildren(message);
+        }
+        close.addEventListener("click",()=>{
+            generation++;
+            selected=null;
+            panel.hidden=true;
+            panel.removeAttribute("aria-busy");
+            title.replaceChildren("Наблюдение процесса init");
+            facts.replaceChildren();
+            state("idle","Результат скрыт. Уже отправленный запрос может завершиться на узле; повтор не выполняется.");
+        });
+        async function observe(name) {
+            if (!volumeSlug(name) || !scopeCurrent() || !panel.isConnected) return;
+            const captured=++generation;
+            selected=name;
+            panel.hidden=false;
+            panel.setAttribute("aria-busy","true");
+            title.replaceChildren("Наблюдение процесса init: "+name);
+            facts.replaceChildren();
+            state("loading","Запрашиваем наблюдение выбранного процесса…");
+            panel.scrollIntoView?.({block:"nearest"});
+            try {
+                const result=await api(containerPath(name)+"/security",{method:"GET",responseLimit:4096});
+                if (!current(captured,name)) return;
+                const receipt=securityReceipt(result,name);
+                state(receipt.state,receipt.message);
+                if (receipt.facts) facts.replaceChildren(securityFacts(receipt.facts));
+            } catch(error) {
+                if (!current(captured,name) || error?.name==="AbortError") return;
+                if ([401,403].includes(error?.status)) state("denied","Требуется заново авторизоваться или получить доступ к этой проверке.");
+                else if (error?.status===404) state("unsupported","Нагрузка уже удалена или эта версия API не предоставляет наблюдение. Обновите раздел.");
+                else if ([405,501].includes(error?.status)) state("unsupported","Эта версия API не предоставляет наблюдение.");
+                else if (error?.status===429) state("unavailable","Слишком много запросов. Повторите вручную позже.");
+                else state("unavailable","Не удалось получить наблюдение от узла. Автоматического повтора нет.");
+            } finally {
+                if (current(captured,name)) panel.removeAttribute("aria-busy");
+            }
+        }
+        return {panel,observe};
+    }
+
     function identifier(value, label) {
         if (!slugPattern.test(value)) {
             throw new Error(label + ": от 1 до 48 строчных латинских букв, цифр или дефисов, первый символ — буква или цифра.");
@@ -1018,12 +1132,16 @@
         return new Error(message);
     }
 
-    function containerActions(workload, logPanel, cell, p) {
+    function containerActions(workload, logPanel, cell, p, securityPanel) {
         const name = workload.name;
         const reachable = cell?.state === "running" && Boolean(cell.ip_address);
         const offlineHold = p.frozen && cell?.state === "stopped" && cell.pid == null && cell.process_identity == null;
         return el("div", { className: "toolbar", "data-container-name": name },
             recoveryRequired(cell) ? el("p", { className: "error" }, recoveryNotice) : null,
+            button("Наблюдать процесс init", () => securityPanel.observe(name), {
+                disabled: !volumeSlug(name), action: "observe-init-security",
+                title: "Явное наблюдение главного процесса; доступно наблюдателю, оператору и администратору",
+            }),
             button("Журнал / состояние", async () => {
                 const result = await api(containerPath(name) + "/logs", { responseLimit: 1024 * 1024 });
                 if (!logPanel.isConnected) return;
@@ -1080,6 +1198,7 @@
         const [workloads, cells, p] = await Promise.all([api("/v1/containers"), api("/v1/cells"), readPolicy()]);
         const logPanel = el("section", { className: "card stack" });
         logPanel.hidden = true;
+        const securityPanel = initSecurityPanel();
         const rows = workloads.map(workload => [
             el("div", {}, el("strong", {}, workload.name),
                 workload.last_error ? el("p", { className: "error" }, "Узел сообщает об ошибке. Проверьте диагностику или защищённый журнал аудита.") : null),
@@ -1092,14 +1211,15 @@
             volumeInventory(workload),
             workload.stack || "—",
             workload.placement?.reason ? placementLabel(workload.placement.reason) : "—",
-            containerActions(workload, logPanel, cells.find(cell => cell.name === workload.cell_name), p),
+            containerActions(workload, logPanel, cells.find(cell => cell.name === workload.cell_name), p, securityPanel),
         ]);
         container.append(
             admissionPanel(p),
-            card("Реестр контейнеров", "Состояние нагрузки и заявленные тома из реестра. Метаданные можно проверить явно для каждой нагрузки с заявками; автоматической проверки нет. Содержимое томов не проверяется. Запуск существующего контейнера доступен только для поддерживаемых типизированных профилей в уже работающей микроВМ; старые записи могут быть отклонены узлом. Проверка метаданных, журнал, запуск и остановка требуют прав оператора; удаление требует прав администратора и доступного гостя.",
+            card("Реестр контейнеров", "Состояние нагрузки и заявленные тома из реестра. Наблюдение выбранного главного процесса (init) доступно наблюдателю, оператору и администратору только по явному нажатию; автоматической проверки нет. Метаданные можно проверить явно для каждой нагрузки с заявками; автоматической проверки нет. Содержимое томов не проверяется. Запуск существующего контейнера доступен только для поддерживаемых типизированных профилей в уже работающей микроВМ; старые записи могут быть отклонены узлом. Проверка метаданных, журнал, запуск и остановка требуют прав оператора; удаление требует прав администратора и доступного гостя.",
                 table(["Имя", "Образ", "МикроВМ", "Состояние", "Зарезервированные vCPU", "Память", "Порты (режим публикации)", "Заявленные тома", "Стек", "Причина размещения", "Действия"],
                     rows, "Нагрузки пока не развёрнуты.")),
             pendingPanel(cells, p),
+            securityPanel.panel,
             logPanel,
             stackPlanPanel(),
             card("Развернуть нагрузку", "Повторное развёртывание существующего имени возможно только при полном совпадении спецификации. API проверяет приём, ёмкость и изоляцию.",

@@ -878,6 +878,8 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     assert cdp.evaluate("document.querySelector('#stack-plan-result').textContent === ''")
     from web_start_browser_smoke import exercise_individual_start
     exercise_individual_start(cdp,navigate,click,mark,writes_since,wait_http,viewer=True)
+    from web_init_security_browser_smoke import exercise_init_security
+    exercise_init_security(cdp,navigate,click,mark,writes_since)
     exercise_store(viewer=True)
     exercise_readonly_store(viewer=True)
     exercise_readonly_store(viewer=True, template="whoami")

@@ -33,7 +33,7 @@ const cell = (name, owner) => ({
 });
 function fixture(options = {}) {
     const calls = [], views = new Map(), confirmations = [], notices = [], modalText = [];
-    let generation = 0, observation = null;
+    let generation = 0, observation = null, securitySample = null;
     const cells = options.cells || [cell("plain-cell", undefined), cell("iso-owner", "owner"), cell("broken-cell", "UNSAFE_OWNER")];
     const records = options.records || [
         { name: "owner", image: "alpine", cell_name: "iso-owner", state: "running", vcpus: 1, memory_mib: 128,
@@ -60,6 +60,11 @@ function fixture(options = {}) {
             if (path.endsWith("/start") && path.startsWith("/v1/containers/")) {
                 if (options.startError) throw options.startError;
                 return options.startResult;
+            }
+            if (path.startsWith("/v1/containers/") && path.endsWith("/security")) {
+                if (typeof securitySample === "function") return securitySample(path);
+                if (securitySample instanceof Error) throw securitySample;
+                return securitySample;
             }
             if (path === "/v1/containers/owner/volumes") {
                 if (typeof observation === "function") return observation();
@@ -93,7 +98,7 @@ function fixture(options = {}) {
         return host;
     }
     return {window,render,calls,confirmations,notices,modalText,
-        setObservation: value => { observation = value; }, invalidateScope: () => { generation++; }};
+        setObservation: value => { observation = value; }, setSecuritySample: value => { securitySample = value; }, invalidateScope: () => { generation++; }};
 }
 const byId = (root,id) => nodes(root).find(item => item.id === id);
 const byName = (root,name) => nodes(root).find(item => item.attrs.name === name);
@@ -374,4 +379,130 @@ test("interrupted VM state has visible no-clear warning and all target mutation 
     const form=byId(snapshots,"snapshot-create-form");
     assert.ok(nodes(form).find(n=>n.attrs.type==="submit").disabled);
     assert.equal(f.calls.filter(c=>c.opts.method==="POST"||c.opts.method==="DELETE").length,0);
+});
+
+
+const observedSecurity=(name="owner",overrides={})=>({name,status:"observed",reason:"init_process_observed",observation:{
+    version:1,configured_numeric_identity:"matches",guest_uid_nonzero:true,guest_gid_nonzero:true,root_supplementary_group:false,
+    all_capability_sets_zero:true,no_new_privileges:true,seccomp_filter:true,pids_limit_512:true,...overrides
+}});
+const securityAction=(host,name)=>nodes(nodes(host).find(e=>e.attrs["data-container-name"]===name))
+    .find(e=>e.dataset.action==="observe-init-security");
+const securityStatus=host=>byId(host,"init-security-status").attrs["data-security-observation"];
+const securityFact=(host,key)=>nodes(byId(host,"init-security-facts")).find(e=>e.attrs["data-security-fact"]===key);
+const securityCalls=f=>f.calls.filter(c=>c.path.endsWith("/security"));
+
+test("selected init observations are explicit, bounded and available to Viewer; each true and false fact is independent",async()=>{
+    const f=fixture({role:"viewer"}), host=await f.render("containers");
+    assert.equal(securityCalls(f).length,0);
+    const action=securityAction(host,"owner");
+    assert.ok(action && !action.disabled);
+    f.setSecuritySample(observedSecurity());
+    await action.trigger("click");
+    assert.deepEqual(securityCalls(f),[{path:"/v1/containers/owner/security",opts:{method:"GET",responseLimit:4096}}]);
+    assert.equal(securityStatus(host),"observed");
+    assert.match(visible(securityFact(host,"configured_numeric_identity")),/Совпадает с текущей числовой настройкой/);
+    assert.match(visible(securityFact(host,"guest_uid_nonzero")),/Все четыре ненулевые/);
+    assert.match(visible(securityFact(host,"root_supplementary_group")),/Не наблюдалась/);
+    assert.match(visible(securityFact(host,"pids_limit_512")),/Равен 512/);
+    assert.match(visible(byId(host,"init-security-panel")),/не к эффективному пределу предков/);
+    assert.match(visible(byId(host,"init-security-status")),/не оценка безопасности/);
+    assert.match(visible(byId(host,"init-security-panel")),/не подтверждает прежнюю запись или исходную заявку/);
+    f.setSecuritySample(observedSecurity("owner",{configured_numeric_identity:"differs",guest_uid_nonzero:false,guest_gid_nonzero:false,
+        root_supplementary_group:true,all_capability_sets_zero:false,no_new_privileges:false,seccomp_filter:false,pids_limit_512:false}));
+    await action.trigger("click");
+    assert.equal(securityStatus(host),"observed");
+    for(const [key,text] of [
+        ["configured_numeric_identity","Отличается от текущей"],["guest_uid_nonzero","один UID равен 0"],
+        ["guest_gid_nonzero","один GID равен 0"],["root_supplementary_group","Присутствует"],
+        ["all_capability_sets_zero","Не все наборы нулевые"],["no_new_privileges","Не включён"],
+        ["seccomp_filter","Наличие фильтра не наблюдалось"],["pids_limit_512","Не равен 512"]
+    ]) assert.ok(visible(securityFact(host,key)).includes(text),key);
+    f.setSecuritySample(observedSecurity("owner",{configured_numeric_identity:"not_numeric"}));
+    await action.trigger("click");
+    assert.match(visible(securityFact(host,"configured_numeric_identity")),/Не сравнивалось/);
+    assert.ok(!f.calls.some(c=>c.opts.method==="POST"||c.opts.method==="DELETE"));
+    assert.equal(securityCalls(f).length,3);
+});
+
+test("unknown/stopped reasons are closed and malformed or stale receipts never display facts",async()=>{
+    const f=fixture(),host=await f.render("containers"), action=securityAction(host,"other");
+    assert.ok(action&&!action.disabled);
+    const unknown=reason=>({name:"other",status:"unknown",reason,observation:null});
+    for(const reason of ["node_busy","persistence_unhealthy","pending_deployment","invalid_registry","unsupported_guest_variant",
+        "workload_not_running","vmm_unverified","guest_unavailable","guest_capability_unavailable","observation_unverified"]) {
+        f.setSecuritySample(unknown(reason));await action.trigger("click");
+        assert.equal(securityStatus(host),"unknown");
+        assert.equal(byId(host,"init-security-facts").children.length,0);
+    }
+    const good=observedSecurity("other");
+    for(const response of [null,[],{...good,extra:"PRIVATE_RAW_ERROR"},
+        {...good,observation:{...good.observation,pid:"PRIVATE_RAW_ERROR"}},
+        {...good,observation:{...good.observation,version:2}},
+        {...good,observation:{...good.observation,guest_uid_nonzero:1}},
+        {...good,observation:{...good.observation,configured_numeric_identity:"PRIVATE_RAW_ERROR"}},
+        {...good,observation:{...good.observation,pids_limit_512:null}},
+        {...good,observation:null},unknown("PRIVATE_RAW_ERROR"),
+        {...unknown("workload_not_running"),observation:good.observation},
+        {...good,reason:"workload_not_running"},
+        {...good,observation:Object.fromEntries(Object.entries(good.observation).filter(([k])=>k!=="seccomp_filter"))}
+    ]) {
+        f.setSecuritySample(response);await action.trigger("click");
+        assert.equal(securityStatus(host),"invalid-response");
+        assert.equal(byId(host,"init-security-facts").children.length,0);
+        assert.ok(!visible(byId(host,"init-security-panel")).includes("PRIVATE_RAW_ERROR"));
+    }
+    f.setSecuritySample(observedSecurity("owner"));await action.trigger("click");
+    assert.equal(securityStatus(host),"stale");
+    assert.equal(byId(host,"init-security-facts").children.length,0);
+    for(const [code,expected] of [[401,"denied"],[403,"denied"],[404,"unsupported"],[405,"unsupported"],[501,"unsupported"],
+        [429,"unavailable"],[503,"unavailable"],[504,"unavailable"]]){
+        const count=securityCalls(f).length;
+        f.setSecuritySample(Object.assign(new Error("PRIVATE_RAW_ERROR"),{status:code}));
+        await action.trigger("click");
+        assert.equal(securityStatus(host),expected);
+        assert.equal(securityCalls(f).length,count+1);
+        assert.equal(byId(host,"init-security-facts").children.length,0);
+        assert.ok(!visible(byId(host,"init-security-panel")).includes("PRIVATE_RAW_ERROR"));
+    }
+});
+
+test("close, another selection, detached DOM and changed shell scope discard late result",async()=>{
+    const f=fixture(),host=await f.render("containers"), owner=securityAction(host,"owner"),other=securityAction(host,"other");
+    const panel=byId(host,"init-security-panel");
+    let release;
+    f.setSecuritySample(()=>new Promise(resolve=>{release=resolve;}));
+    const pending=owner.trigger("click");
+    assert.equal(securityStatus(host),"loading");assert.ok(owner.disabled);
+    await owner.trigger("click");assert.equal(securityCalls(f).length,1);
+    await byId(host,"init-security-close").trigger("click");
+    release(observedSecurity());await pending;
+    assert.equal(panel.hidden,true);assert.equal(securityStatus(host),"idle");
+    assert.equal(byId(host,"init-security-facts").children.length,0);
+    f.setSecuritySample(path=>path.includes("/owner/")?new Promise(resolve=>{release=resolve;}):
+        {name:"other",status:"unknown",reason:"workload_not_running",observation:null});
+    const old=owner.trigger("click");await other.trigger("click");
+    assert.equal(securityStatus(host),"unknown");
+    release(observedSecurity());await old;
+    assert.equal(securityStatus(host),"unknown");
+    assert.match(visible(byId(host,"init-security-title")),/other/);
+    f.setSecuritySample(()=>new Promise(resolve=>{release=resolve;}));
+    const stale=owner.trigger("click");f.invalidateScope();release(observedSecurity());await stale;
+    assert.equal(securityStatus(host),"loading");
+    assert.equal(byId(host,"init-security-facts").children.length,0);
+    const fresh=await f.render("containers");
+    assert.equal(securityStatus(fresh),"idle");
+    f.setSecuritySample(()=>new Promise(resolve=>{release=resolve;}));
+    const detached=securityAction(fresh,"owner").trigger("click");byId(fresh,"init-security-panel").isConnected=false;
+    release(observedSecurity());await detached;
+    assert.equal(byId(fresh,"init-security-facts").children.length,0);
+    assert.equal(securityCalls(f).length,5);
+});
+
+test("invalid workload names cannot issue observation requests",async()=>{
+    const f=fixture({records:[{name:"../raw",image:"alpine",cell_name:"plain-cell",state:"running",vcpus:1,memory_mib:128,ports:[],volumes:[]}]});
+    const host=await f.render("containers");
+    const action=securityAction(host,"../raw");assert.ok(action.disabled);
+    await action.trigger("click");
+    assert.equal(securityCalls(f).length,0);
 });

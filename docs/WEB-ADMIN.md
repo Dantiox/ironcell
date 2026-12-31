@@ -519,3 +519,38 @@ unchanged.
 Hypervisor на хосте и его накопленное время CPU (не процент загрузки).
 Неизвестные/неподтверждённые значения не равны нулю. Это не использование
 ОЗУ внутри гостя и не метрики отдельных контейнеров. См. [METRICS.md](METRICS.md).
+
+### Selected container init-process security observation
+
+In **Контейнеры** (Containers), choose **Наблюдать процесс init** for
+one registered workload. Viewer, Operator and Admin can explicitly
+request this bounded read-only observation; opening or refreshing the
+view never queries a workload's security endpoint. No mutation, polling,
+automatic retry, aggregate pass/fail score or profile certification is
+provided. A stopped, busy, unsupported or unverified guest returns an
+explicit unknown reason, not a passing or failing security assertion.
+
+For an observed version-one receipt, the panel separately displays the
+configured numeric Podman identity comparison (including not-numeric),
+whether all four guest UID values and separately all four GID values
+are nonzero, supplementary root group,
+all five capability sets zero, NoNewPrivileges, seccomp filter presence,
+and the selected init's own current cgroup-v2 pids.max equals 512.
+Negative facts are valid observations. They are not raw numeric IDs or
+capability masks, descendant observations, rootless Podman proof,
+identification of the seccomp program, or a guarantee of effective
+ancestor limits. The selected name is checked against the response;
+there is no assertion that previously displayed registry state or the
+original deployment request was measured.
+
+Close the panel to discard a pending result, or explicitly select
+another workload. An already issued request may still complete at the
+node, but its result is not displayed after selection change, close,
+refresh, navigation or session change. No polling resumes; request
+another sample explicitly if needed. Unknown, unsupported, malformed or
+stale responses show no individual facts. See
+[the precise endpoint contract](INIT-SECURITY-OBSERVATION.md).
+
+The disposable browser Viewer test uses the real production HTML/JS
+and same-origin API client with deterministic sanitized observation
+responses; it does not run a guest or replace actual KVM evidence.

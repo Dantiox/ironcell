@@ -170,6 +170,7 @@ jobs:
             IRONCELL_KVM_PUBLIC_ACCEPTANCE="$IRONCELL_KVM_PUBLIC_ACCEPTANCE" \
             IRONCELL_KVM_PROVIDER_ACCEPTANCE="$IRONCELL_KVM_PROVIDER_ACCEPTANCE" \
             IRONCELL_KVM_READONLY_ACCEPTANCE="$IRONCELL_KVM_READONLY_ACCEPTANCE" \
+            IRONCELL_KVM_REMAP_ACCEPTANCE="$IRONCELL_KVM_REMAP_ACCEPTANCE" \
             IRONCELL_KVM_CANDIDATE_PYTHON="$RUNNER_TEMP/ironcell-kuma-venv/bin/python" \
             IRONCELL_KVM_CANDIDATE_BROWSER=/usr/bin/google-chrome \
             IRONCELL_KVM_BENCHMARK_PATH="$benchmark_dir/report.json" \
@@ -294,6 +295,12 @@ jobs:
             echo "Dedicated remap fixture failed (raw diagnostics withheld)" >&2
             exit 1
           fi
+      - name: Summarize opted-in remap experiment
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.remap_candidate && steps.remap_fixture.outcome == 'success' }}
+        run: echo 'Dedicated workload-root remap experiment passed in separate instrumented guest; not a production or rootless-engine claim.' >>"$GITHUB_STEP_SUMMARY"
+      - name: Report opted-in remap failure without raw logs
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.remap_candidate && steps.remap_fixture.outcome != 'success' }}
+        run: echo 'Dedicated workload-root remap experiment did not complete; no runtime claim.' >>"$GITHUB_STEP_SUMMARY"
       - name: Summarize opted-in candidate acceptance
         if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.stateful_candidate && steps.kvm.outcome == 'success' }}
         run: |
@@ -330,7 +337,7 @@ jobs:
         if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.provider_catalog_candidate && steps.kvm.outcome != 'success' }}
         run: echo 'Dedicated dual-provider catalog acceptance did not complete; no runtime claim.' >>"$GITHUB_STEP_SUMMARY"
       - name: Collect diagnostic logs
-        if: ${{ always() && !(github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate)) }}
+        if: ${{ always() && !(github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate)) }}
         run: |
           mkdir -p diagnostics
           sudo bash -c '
@@ -345,7 +352,7 @@ jobs:
             tail -30 "$f"
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: ${{ always() && !(github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate)) }}
+        if: ${{ always() && !(github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate)) }}
         with:
           name: kvm-diagnostics
           path: diagnostics/

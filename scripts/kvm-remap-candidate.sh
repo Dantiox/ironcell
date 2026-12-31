@@ -117,4 +117,9 @@ ctl cell delete iso-remap-demo >/dev/null
 ctl status | jq -e '.cells_total==0 and .containers_total==0 and .port_forwards_total==0' >/dev/null
 test ! -e /var/lib/ironcell/vms/iso-remap-demo
 test ! -e /run/ironcell/vms/iso-remap-demo.sock
+jq -e '.schema_version==2 and (.cells|length==0) and (.containers|length==0)
+  and (.pending_deployments|length==0) and (.port_forwards|length==0)' "$state_file" >/dev/null
+if nft list chain inet ironcell prerouting | grep -q 'dport 23006 '; then exit 1; fi
+if ip netns exec client curl -q --noproxy '*' --connect-timeout 2 --max-time 3 \
+  -fsS -o /dev/null http://192.0.2.1:23006/; then exit 1; fi
 printf 'Remap fixture completed (workload root only)\n'

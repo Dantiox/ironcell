@@ -25,6 +25,21 @@ if [[ ! -f "$GUESTD_BIN" ]]; then
   exit 1
 fi
 
+# Reject invalid remap invocations before creating assets or pulling anything.
+if [[ -n "${IRONCELL_KVM_REMAP_BUILD:-}" ]]; then
+  test "$IRONCELL_KVM_REMAP_BUILD" = fixture-v1
+  test "${GITHUB_ACTIONS:-}" = true
+  test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+  test "${GITHUB_EVENT_NAME:-}" = workflow_dispatch
+  test "$OUT_DIR" = dist/guest-remap-fixture
+  grep -aq '/guest/v1/kvm/remap-observe' "$GUESTD_BIN"
+else
+  if grep -aq '/guest/v1/kvm/remap-observe' "$GUESTD_BIN"; then
+    echo "ERROR: remap observer binary requires the isolated CI fixture build" >&2
+    exit 1
+  fi
+fi
+
 mkdir -p "$OUT_DIR"
 # An interrupted rebuild must not retain an apparently valid old manifest.
 rm -f -- "$OUT_DIR/SHA256SUMS.txt"
@@ -164,14 +179,8 @@ exec unshare --user --map-users=0:0:65536 --map-groups=0:0:65536 --mount --propa
   --listen "0.0.0.0:$AGENT_PORT" \
   --token-hash-file /run/ironcell-guest/token.sha256
 EOF
-# Only the separately instrumented disposable CI fixture widens the guest map.
+# The preflight above permits the wider mapping only for the separate fixture.
 if [[ -n "${IRONCELL_KVM_REMAP_BUILD:-}" ]]; then
-  test "$IRONCELL_KVM_REMAP_BUILD" = fixture-v1
-  test "${GITHUB_ACTIONS:-}" = true
-  test "${RUNNER_ENVIRONMENT:-}" = github-hosted
-  test "${GITHUB_EVENT_NAME:-}" = workflow_dispatch
-  test "$OUT_DIR" = dist/guest-remap-fixture
-  grep -aq '/guest/v1/kvm/remap-observe' "$GUESTD_BIN"
   sed -i 's/--map-users=0:0:65536 --map-groups=0:0:65536/--map-users=0:0:131072 --map-groups=0:0:131072/' "$TMPDIR/rootfs/sbin/init"
   grep -q -- '--map-users=0:0:131072 --map-groups=0:0:131072' "$TMPDIR/rootfs/sbin/init"
 fi

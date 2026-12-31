@@ -597,12 +597,18 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, guest_router(state)).await.unwrap() });
-        let mut connection = tokio::net::TcpStream::connect(addr).await.unwrap();
-        connection.write_all(b"GET /guest/v1/kvm/readonly-observe HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
-        let mut result = Vec::new();
-        tokio::time::timeout(std::time::Duration::from_secs(5), connection.read_to_end(&mut result)).await.unwrap().unwrap();
-        let expected = if cfg!(feature = "kvm-readonly-observer") { "HTTP/1.1 401 " } else { "HTTP/1.1 404 " };
-        assert!(String::from_utf8_lossy(&result).starts_with(expected));
+        for (path, enabled) in [
+            ("readonly-observe", cfg!(feature = "kvm-readonly-observer")),
+            ("remap-observe", cfg!(feature = "kvm-remap-observer")),
+        ] {
+            let mut connection = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let request = format!("GET /guest/v1/kvm/{path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            connection.write_all(request.as_bytes()).await.unwrap();
+            let mut result = Vec::new();
+            tokio::time::timeout(std::time::Duration::from_secs(5), connection.read_to_end(&mut result)).await.unwrap().unwrap();
+            let expected = if enabled { "HTTP/1.1 401 " } else { "HTTP/1.1 404 " };
+            assert!(String::from_utf8_lossy(&result).starts_with(expected));
+        }
         server.abort();
     }
 

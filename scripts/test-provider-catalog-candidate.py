@@ -156,7 +156,8 @@ class ProviderCandidate(unittest.TestCase):
         self.assertEqual(workflow.count(
             "always() && !(github.event_name == 'workflow_dispatch' && "
             "(inputs.stateful_candidate || inputs.public_catalog_candidate || "
-            "inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate))"), 2)
+            "inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || "
+            "inputs.remap_candidate))"), 2)
         # The independent readonly fixture must also suppress raw diagnostics
         # and cannot select a second candidate or replace ordinary guest evidence.
         self.assertIn('test -z "$IRONCELL_KVM_READONLY_ACCEPTANCE" || { '
@@ -167,6 +168,17 @@ class ProviderCandidate(unittest.TestCase):
                         workflow.index("Build separate opt-in readonly guest instrumentation"))
         self.assertLess(workflow.index("Build separate opt-in readonly guest instrumentation"),
                         workflow.index("Run dedicated readonly candidate with kernel observation"))
+        self.assertIn('test -z "$IRONCELL_KVM_REMAP_ACCEPTANCE" || { '
+                      'test -z "$IRONCELL_KVM_READONLY_ACCEPTANCE" && '
+                      'test -z "$IRONCELL_KVM_PROVIDER_ACCEPTANCE" && '
+                      'test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE" && '
+                      'test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE"; }', workflow)
+        self.assertIn('IRONCELL_KVM_REMAP_ACCEPTANCE="$IRONCELL_KVM_REMAP_ACCEPTANCE"', workflow)
+        self.assertIn('"$remap_candidate" == fixture-v1', shell)
+        self.assertLess(workflow.index("Upload complete KVM timing evidence"),
+                        workflow.index("Build separate opt-in root remap guest"))
+        self.assertLess(workflow.index("Build separate opt-in root remap guest"),
+                        workflow.index("Run dedicated root-remap workload experiment"))
 
 
 if __name__=="__main__":

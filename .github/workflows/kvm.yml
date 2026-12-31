@@ -69,11 +69,16 @@ on:
         required: false
         type: boolean
         default: false
+      guest_kernel_readonly_recheck:
+        description: "Opt in to fixed historic min and stock readonly diagnosis (no kernel rebuild)"
+        required: false
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
   integration:
-    if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse)) }}
+    if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck)) }}
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate) && 45 || 25 }}
     env:
@@ -572,7 +577,7 @@ jobs:
     steps:
       - name: Require exclusive hosted manual kernel build
         env:
-          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse) && 'selected' || '' }}
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck) && 'selected' || '' }}
         run: |
           test "$GITHUB_ACTIONS" = true
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -629,7 +634,7 @@ jobs:
     steps:
       - name: Require exclusive hosted manual kernel trial
         env:
-          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse) && 'selected' || '' }}
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck) && 'selected' || '' }}
         run: |
           test "$GITHUB_ACTIONS" = true
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -884,7 +889,7 @@ jobs:
     steps:
       - name: Require independent hosted kernel performance dispatch
         env:
-          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse) && 'selected' || '' }}
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck) && 'selected' || '' }}
         run: |
           test "$GITHUB_ACTIONS" = true
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -958,7 +963,7 @@ jobs:
     steps:
       - name: Require exclusive hosted compile-only preflight
         env:
-          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_pinned_reuse) && 'selected' || '' }}
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck) && 'selected' || '' }}
         run: |
           test "$GITHUB_ACTIONS" = true
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -974,6 +979,195 @@ jobs:
           sudo apt-get install -y --no-install-recommends build-essential libc6-dev binutils e2fsprogs
           python3 -B scripts/test-paired-kernel-benchmark.py
           echo "Hosted Noble static fixture and bounded synthetic contracts passed; no actual benchmark or kernel build." >>"$GITHUB_STEP_SUMMARY"
+  kernel-fixed-readonly-recheck:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_readonly_recheck }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        kernel: [stock, hardened]
+    env:
+      KERNEL_TRIAL: ${{ matrix.kernel }}
+      KERNEL_FIXTURE: readonly
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - name: Require exclusive hosted fixed readonly recheck
+        env:
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_candidate || inputs.guest_kernel_performance) && 'selected' || '' }}
+        run: |
+          test "$GITHUB_ACTIONS" = true
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test -z "$OTHER_CANDIDATE"
+          [[ "$KERNEL_TRIAL" = stock || "$KERNEL_TRIAL" = hardened ]]
+          [[ "$KERNEL_FIXTURE" = readonly ]]
+          test "$(uname -m)" = x86_64
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Provision trial-only runner and verify KVM
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y podman nftables iproute2 e2fsprogs postgresql-client gnupg openssl jq
+          test -c /dev/kvm
+          test -c /dev/net/tun
+          sudo python3 - <<'PY'
+          import fcntl, os
+          with open('/dev/kvm', 'rb+') as kvm:
+              assert fcntl.ioctl(kvm, 0xAE00) == 12
+              os.close(fcntl.ioctl(kvm, 0xAE01, 0))
+          PY
+          rustup toolchain install 1.99.1 --profile minimal
+          rustup override set 1.99.1
+          python3 -B scripts/test-kernel-kvm-trial.py
+          python3 -B scripts/test-fixed-readonly-recheck.py
+      - name: Build checked stock services, VMM and rootfs
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/ironcell-kernel-cargo"
+          cargo build --locked --workspace
+          cargo test --locked --workspace
+          install -d target/debug dist/bin
+          for bin in ironcelld ironcellctl ironcell-guestd; do
+            install -m 0755 "$CARGO_TARGET_DIR/debug/$bin" "target/debug/$bin"
+          done
+          version=$(sed -n 's/^ARG CH_VERSION=//p' Containerfile)
+          for pair in cloud-hypervisor:CH_SHA256 ch-remote:CH_REMOTE_SHA256; do
+            bin=${pair%:*}
+            digest=$(sed -n "s/^ARG ${pair#*:}=//p" Containerfile)
+            curl --retry 3 -fsSL "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/$version/$bin-static" -o "dist/bin/$bin"
+            echo "$digest  dist/bin/$bin" | sha256sum -c -
+            chmod +x "dist/bin/$bin"
+          done
+          sudo env IRONCELL_BUILD_COMMIT="$GITHUB_SHA" bash scripts/build-guest.sh dist/guest target/debug/ironcell-guestd
+          sudo chown -R "$(id -u):$(id -g)" dist/guest
+          python3 -B scripts/verify-guest-assets.py dist/guest --production-variant standard --expected-source "$GITHUB_SHA"
+          cargo test --locked -p ironcell-guestd --features kvm-readonly-observer
+          cargo build --locked -p ironcell-guestd --features kvm-readonly-observer
+          test "$(sha256sum target/debug/ironcell-guestd | cut -d' ' -f1)" != "$(sha256sum "$CARGO_TARGET_DIR/debug/ironcell-guestd" | cut -d' ' -f1)"
+          sudo env IRONCELL_BUILD_COMMIT="$GITHUB_SHA" bash scripts/build-guest.sh dist/guest-readonly-fixture "$CARGO_TARGET_DIR/debug/ironcell-guestd"
+          sudo chown -R "$(id -u):$(id -g)" dist/guest-readonly-fixture
+          python3 -B scripts/verify-guest-assets.py dist/guest-readonly-fixture
+      - name: Download and stage only fixed historical min for current readonly trial
+        if: matrix.kernel == 'hardened'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          trial="$RUNNER_TEMP/ironcell-kernel-trial"
+          test ! -e "$trial" && test ! -L "$trial"
+          git worktree add --detach "$trial" "$GITHUB_SHA"
+          IRONCELL_KVM_READONLY_RECHECK=v1 python3 -B scripts/kvm-fixed-readonly-recheck.py
+      - name: Verify fixed min bundles and rebuild only trial daemon and CLI
+        if: matrix.kernel == 'hardened'
+        run: |
+          set -euo pipefail
+          trial="$RUNNER_TEMP/ironcell-kernel-trial"
+          git -C "$trial" diff --check
+          install -d "$trial/target/debug"
+          cp -a --reflink=auto dist/bin "$trial/dist/bin"
+          cmp -s dist/guest/rootfs.ext4 "$trial/dist/guest/rootfs.ext4"
+          cmp -s dist/guest-readonly-fixture/rootfs.ext4 "$trial/dist/guest-readonly-fixture/rootfs.ext4"
+          cmp -s dist/guest/GUEST-RPMS.txt "$trial/dist/guest/GUEST-RPMS.txt"
+          cmp -s dist/guest-readonly-fixture/GUEST-RPMS.txt "$trial/dist/guest-readonly-fixture/GUEST-RPMS.txt"
+          if python3 -B "$trial/scripts/verify-guest-assets.py" dist/guest --production-variant standard --expected-source "$GITHUB_SHA" >/dev/null 2>&1; then
+            echo "Fixed min verifier unexpectedly accepted stock kernel" >&2
+            exit 1
+          fi
+          cd "$trial"
+          rustup override set 1.99.1
+          python3 -B scripts/verify-guest-assets.py dist/guest --production-variant standard --expected-source "$GITHUB_SHA"
+          python3 -B scripts/verify-guest-assets.py dist/guest-readonly-fixture
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/ironcell-kernel-cargo"
+          cargo build --locked -p ironcelld -p ironcell-ctl
+          cargo test --locked -p ironcelld strict_manifest_and_evidence_reject_self_consistent_wrong_version
+          for bin in ironcelld ironcellctl; do
+            install -m 0755 "$CARGO_TARGET_DIR/debug/$bin" "target/debug/$bin"
+          done
+          candidate_sha=$(sha256sum dist/guest/vmlinux | cut -d' ' -f1)
+          grep -aqF "$candidate_sha" target/debug/ironcelld
+          if cmp -s "$GITHUB_WORKSPACE/target/debug/ironcelld" target/debug/ironcelld; then exit 1; fi
+          test -z "$(git -C "$GITHUB_WORKSPACE" diff --name-only)"
+      - name: Execute unchanged full normal KVM acceptance with selected kernel
+        run: |
+          set -euo pipefail
+          config_sha=""
+          if [[ "$KERNEL_TRIAL" = hardened ]]; then
+            config="$RUNNER_TEMP/ironcell-kernel-trial/dist/kernel-recheck-KERNEL-CONFIG.txt"
+            test -f "$config" && test ! -L "$config"
+            test "$(stat -c '%s' "$config")" -le 2097152
+            config_sha=$(sha256sum "$config" | cut -d' ' -f1)
+            [[ "$config_sha" =~ ^[0-9a-f]{64}$ ]]
+            cd "$RUNNER_TEMP/ironcell-kernel-trial"
+          fi
+          test ! -e /var/lib/ironcell
+          evidence="$RUNNER_TEMP/ironcell-kernel-evidence"
+          mkdir -m 700 "$evidence"
+          readonly_flag=nginx-readonly; remap_flag=""
+          ulimit -c 0
+          if ! sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" GITHUB_SHA="$GITHUB_SHA" GITHUB_RUN_ID="$GITHUB_RUN_ID" \
+            GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" RUNNER_TEMP="$RUNNER_TEMP" \
+            IRONCELL_KVM_KERNEL_TRIAL="$KERNEL_TRIAL" IRONCELL_KVM_KERNEL_CONFIG_SHA256="$config_sha" \
+            IRONCELL_KVM_READONLY_ACCEPTANCE="$readonly_flag" \
+            IRONCELL_KVM_PRODUCTION_REMAP_ACCEPTANCE="$remap_flag" \
+            IRONCELL_KVM_BENCHMARK_PATH="$evidence/report.json" \
+            IRONCELL_KVM_BENCHMARK_SOURCE_COMMIT="$GITHUB_SHA" \
+            IRONCELL_KVM_BENCHMARK_RUN_ID="$GITHUB_RUN_ID" IRONCELL_KVM_BENCHMARK_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+            timeout 900 bash scripts/kvm-test.sh >/dev/null 2>&1; then
+            echo "Full normal kernel trial failed (raw diagnostics withheld)" >&2
+            exit 1
+          fi
+          python3 -B scripts/kvm-benchmark.py verify --source-commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" --guest-dir dist/guest --containerfile Containerfile --report "$evidence/report.json"
+      - name: Execute exact dedicated readonly acceptance
+        run: |
+          set -euo pipefail
+          if [[ "$KERNEL_TRIAL" = hardened ]]; then cd "$RUNNER_TEMP/ironcell-kernel-trial"; fi
+          ulimit -c 0
+          if ! sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" GITHUB_SHA="$GITHUB_SHA" GITHUB_RUN_ID="$GITHUB_RUN_ID" \
+            GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" RUNNER_TEMP="$RUNNER_TEMP" \
+            IRONCELL_KVM_KERNEL_TRIAL="$KERNEL_TRIAL" IRONCELL_KVM_READONLY_ACCEPTANCE=nginx-readonly \
+            timeout 900 bash scripts/kvm-readonly-candidate.sh 2>/dev/null |
+            grep -Ex 'Readonly profile dedicated KVM acceptance completed \(no write probe\)|Readonly profile KVM acceptance failed at (preflight|checked fresh typed deployment|initial HTTP response|authenticated kernel mount observation|live kernel boot identity evidence|real cell restart and repeated observation|readonly cleanup and sticky schema|schema five named volume coexistence)'; then
+            echo "Dedicated kernel readonly trial failed (raw diagnostics withheld)" >&2; exit 1
+          fi
+          IRONCELL_KVM_KERNEL_TRIAL="$KERNEL_TRIAL" python3 -B scripts/kvm-kernel-live-evidence.py verify \
+            --mode "$KERNEL_TRIAL" --fixture "$KERNEL_FIXTURE"
+      - name: Preserve bounded kernel test evidence only after every gate passes
+        run: |
+          set -euo pipefail
+          if [[ "$KERNEL_TRIAL" = hardened ]]; then cd "$RUNNER_TEMP/ironcell-kernel-trial"; fi
+          evidence="$RUNNER_TEMP/ironcell-kernel-evidence"
+          for file in GUEST-BUILD.txt GUEST-RPMS.txt SHA256SUMS.txt; do
+            cp "dist/guest/$file" "$evidence/ordinary-$file"
+            cp "dist/guest-readonly-fixture/$file" "$evidence/profile-$file"
+          done
+          if [[ "$KERNEL_TRIAL" = hardened ]]; then
+            for file in GUEST-BUILD.txt GUEST-RPMS.txt SHA256SUMS.txt; do
+              cp "$GITHUB_WORKSPACE/dist/guest/$file" "$evidence/stock-source-ordinary-$file"
+              cp "$GITHUB_WORKSPACE/dist/guest-readonly-fixture/$file" "$evidence/stock-source-profile-$file"
+            done
+            cp dist/kernel-recheck-provenance.json "$evidence/kernel-recheck-provenance.json"
+            for file in KERNEL-BUILD.txt KERNEL-CONFIG.txt KERNEL-BUILDER-RPMS.txt SECUREBLUE-PATCH-CHECK.txt SHA256SUMS.txt; do
+              cp "dist/kernel-recheck-$file" "$evidence/kernel-$file"
+            done
+          fi
+          echo "Fixed historical kernel readonly diagnostic passed: $KERNEL_TRIAL. Unpaired independent runners; no promotion, installed or speed claim." >>"$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: guest-fixed-readonly-${{ matrix.kernel }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ironcell-kernel-evidence/
+          if-no-files-found: error
+          retention-days: 7
+
   # Closed reuse of exactly two historical verified build artifacts. No
   # arbitrary artifact ID/ref, current-source kernel build, or install path.
   kernel-pinned-reuse-performance:
@@ -988,7 +1182,7 @@ jobs:
     steps:
       - name: Require exclusive hosted fixed historical reuse
         env:
-          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_compile_check) && 'selected' || '' }}
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_compile_check || inputs.guest_kernel_readonly_recheck) && 'selected' || '' }}
         run: |
           test "$GITHUB_ACTIONS" = true
           test "$RUNNER_ENVIRONMENT" = github-hosted

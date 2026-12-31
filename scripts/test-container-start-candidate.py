@@ -45,10 +45,11 @@ class Contract(unittest.TestCase):
         kernel=("guest_kernel_candidate","guest_kernel_performance")
         compile_only=("guest_kernel_compile_check",)
         reuse_only=("guest_kernel_pinned_reuse",)
+        recheck_only=("guest_kernel_readonly_recheck",)
         inputs=workflow.split("    inputs:",1)[1].split("permissions:",1)[0]
-        self.assertEqual(set(re.findall(r"^      ([a-z_]+):$",inputs,re.M)),set(names+kernel+compile_only+reuse_only))
-        self.assertEqual(len(re.findall(r"^        type: boolean$",inputs,re.M)),13)
-        self.assertEqual(len(re.findall(r"^        default: false$",inputs,re.M)),13)
+        self.assertEqual(set(re.findall(r"^      ([a-z_]+):$",inputs,re.M)),set(names+kernel+compile_only+reuse_only+recheck_only))
+        self.assertEqual(len(re.findall(r"^        type: boolean$",inputs,re.M)),14)
+        self.assertEqual(len(re.findall(r"^        default: false$",inputs,re.M)),14)
         # Execute only the workflow's small shell guard, not a workflow/job.
         gate=workflow.split("      - name: Require independent candidate dispatch",1)[1].split("      - name: Check hardware virtualization",1)[0]
         guard=textwrap.dedent(gate.split("        run: |",1)[1]).strip()
@@ -74,15 +75,16 @@ class Contract(unittest.TestCase):
             "kernel-paired-performance":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_performance }}",
             "kernel-compile-check":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_compile_check }}",
             "kernel-pinned-reuse-performance":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_pinned_reuse }}",
+            "kernel-fixed-readonly-recheck":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_readonly_recheck }}",
         }
-        self.assertIn("integration:\n    if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse)) }}",workflow)
+        self.assertIn("integration:\n    if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck)) }}",workflow)
         for job,selector in expected.items():
             block=workflow.split(f"  {job}:\n",1)[1]
             first=block.split("        run: |",1)[0]
             self.assertIn(f"    if: {selector}",first)
             expression=re.search(r"OTHER_CANDIDATE: \$\{\{ \(([^)]+)\) && 'selected' \|\| '' \}\}",first).group(1)
             actual=expression.split(" || ")
-            excluded=names+(kernel+reuse_only if job=="kernel-compile-check" else kernel+compile_only if job=="kernel-pinned-reuse-performance" else compile_only+reuse_only)
+            excluded=names+(kernel+reuse_only+recheck_only if job=="kernel-compile-check" else kernel+compile_only+recheck_only if job=="kernel-pinned-reuse-performance" else kernel+compile_only+reuse_only if job=="kernel-fixed-readonly-recheck" else compile_only+reuse_only+recheck_only)
             self.assertEqual(len(actual),len(excluded))
             self.assertEqual(set(actual),{"inputs."+name for name in excluded})
             before_checkout=block.split("      - uses:",1)[0]
@@ -92,7 +94,8 @@ class Contract(unittest.TestCase):
                      'test "$GITHUB_EVENT_NAME" = workflow_dispatch','test -z "$OTHER_CANDIDATE"',
                      'test "$(uname -m)" = x86_64',
                      '[[ "$KERNEL_TRIAL" = stock || "$KERNEL_TRIAL" = hardened ]]',
-                     '[[ "$KERNEL_FIXTURE" = readonly || "$KERNEL_FIXTURE" = remap ]]'}
+                     '[[ "$KERNEL_FIXTURE" = readonly || "$KERNEL_FIXTURE" = remap ]]',
+                     '[[ "$KERNEL_FIXTURE" = readonly ]]'}
             self.assertTrue(all(line.strip() in allowed for line in guard.splitlines() if line.strip()))
             def kernel_guard(selected):
                 # Feed the actual OR expression truth value to the real
@@ -102,7 +105,7 @@ class Contract(unittest.TestCase):
                               GITHUB_EVENT_NAME="workflow_dispatch",OTHER_CANDIDATE=other,
                               KERNEL_TRIAL="stock",KERNEL_FIXTURE="readonly")
                 return subprocess.run(["bash","-ec",guard],env=supplied,capture_output=True,timeout=5).returncode
-            lanes=(compile_only,) if job=="kernel-compile-check" else (reuse_only,) if job=="kernel-pinned-reuse-performance" else (kernel[:1],kernel[1:],kernel)
+            lanes=(compile_only,) if job=="kernel-compile-check" else (reuse_only,) if job=="kernel-pinned-reuse-performance" else (recheck_only,) if job=="kernel-fixed-readonly-recheck" else (kernel[:1],kernel[1:],kernel)
             for lane in lanes:
                 self.assertFalse(any("inputs."+flag in actual for flag in lane),lane)
                 self.assertEqual(kernel_guard(lane),0,(job,lane))

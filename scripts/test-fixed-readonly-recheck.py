@@ -22,6 +22,28 @@ class Recheck(unittest.TestCase):
         self.assertEqual(result.returncode,1)
         self.assertEqual(result.stderr,b"Fixed readonly recheck staging failed (details withheld)\n")
 
+    def test_workflow_uses_fixed_readonly_control_without_rebuild(self):
+        workflow=(ROOT/".github/workflows/kvm.yml").read_text()
+        block=workflow.split("  kernel-fixed-readonly-recheck:\n",1)[1].split("  # Closed reuse",1)[0]
+        self.assertIn("inputs.guest_kernel_readonly_recheck",block)
+        self.assertIn("kernel: [stock, hardened]",block)
+        self.assertIn("KERNEL_FIXTURE: readonly",block)
+        self.assertIn("actions: read",block)
+        self.assertIn("fetch-depth: 0",block)
+        self.assertEqual(block.count("GITHUB_TOKEN:"),1)
+        self.assertNotIn("guest_kernel_candidate }}",block)
+        for prohibited in ("needs: kernel-build","build-hardened-guest-kernel.sh","actions/download-artifact",
+                           "diagnostics/","dist/guest-remap-v1","scripts/kvm-production-remap-candidate.sh"):
+            self.assertNotIn(prohibited,block)
+        for required in ("scripts/kvm-fixed-readonly-recheck.py","git worktree add --detach",
+                         "scripts/kvm-test.sh >/dev/null 2>&1","scripts/kvm-readonly-candidate.sh 2>/dev/null",
+                         "scripts/kvm-kernel-live-evidence.py verify","scripts/kvm-benchmark.py verify",
+                         "kernel-recheck-provenance.json","guest-fixed-readonly-"):
+            self.assertIn(required,block)
+        self.assertLess(block.index("scripts/kvm-test.sh"),block.index("scripts/kvm-readonly-candidate.sh"))
+        self.assertLess(block.index("scripts/kvm-kernel-live-evidence.py verify"),block.index("actions/upload-artifact"))
+        self.assertIn("Fixed historical kernel readonly diagnostic passed",block)
+
     def test_bundle_preserves_current_guest_source_and_exact_rootfs(self):
         with tempfile.TemporaryDirectory() as work:
             root=Path(work); original=root/"original";original.mkdir()

@@ -124,7 +124,7 @@ class MatrixEvidence(unittest.TestCase):
         patterns=[line.split("grep -Ex '",1)[1].split("'; then",1)[0]
                   for line in workflow.splitlines()
                   if "Readonly profile KVM acceptance failed at (" in line]
-        self.assertEqual(len(patterns),2)
+        self.assertEqual(len(patterns),3)
         cases={"http":"initial HTTP response","observer":"authenticated kernel mount observation",
                "evidence":"live kernel boot identity evidence"}
         for fail,stage in cases.items():

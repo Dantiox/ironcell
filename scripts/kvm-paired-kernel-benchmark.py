@@ -124,6 +124,53 @@ def tool_version(command):
     require(re.fullmatch(r"[A-Za-z0-9.+:~_-]{1,128}",value),"invalid compiler/tool version")
     return value
 
+COMPILE_DIAGNOSTIC_LIMIT=16*1024
+
+def compile_category(raw):
+    # Fixed allowlisted categories only. Never echo compiler source excerpts,
+    # absolute paths, environment or arbitrary stderr into CI diagnostics.
+    data=raw[:COMPILE_DIAGNOSTIC_LIMIT].lower()
+    if b"warn_unused_result" in data or b"[-werror=unused-result]" in data:
+        return "fortified-unused-result"
+    if any(fragment in data for fragment in (b"cannot find -lc",b"cannot find -lgcc",
+            b"cannot find crt",b"cannot find scrt",b"cannot find libc.a",b"static version of the c library")):
+        return "static-link-prerequisite"
+    if b"fatal error:" in data and b"no such file or directory" in data:
+        return "missing-header-or-tool"
+    if b"[-werror" in data or b"warnings being treated as errors" in data:
+        return "strict-compiler-warning"
+    if b"undefined reference" in data:
+        return "static-link-symbol"
+    if b"unrecognized command-line option" in data or b"unknown argument" in data:
+        return "compiler-option"
+    return "compiler-or-linker-failure"
+
+class CompileFailed(ValueError):
+    def __init__(self,category):
+        self.category=category
+        super().__init__("fixed guest fixture compile failed")
+
+def compile_guest(target,*,static=True,fortified=False,object_only=False):
+    require_running()
+    flags=["/usr/bin/cc","-std=c17","-O2","-Wall","-Wextra","-Werror"]
+    if fortified:flags.append("-D_FORTIFY_SOURCE=3")
+    if object_only:flags.append("-c")
+    elif static:flags.append("-static")
+    # Keep compiler diagnostics private and transient; only bounded prefix
+    # classification survives. The entire static build still fails closed.
+    with tempfile.TemporaryFile() as diagnostic:
+        try:
+            completed=subprocess.run(flags+[str(SOURCE),"-o",str(target)],stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL,stderr=diagnostic,timeout=60,check=False)
+        except subprocess.TimeoutExpired:
+            raise CompileFailed("compiler-timeout") from None
+        except OSError:
+            raise CompileFailed("compiler-unavailable") from None
+        if completed.returncode:
+            diagnostic.seek(0)
+            raise CompileFailed(compile_category(diagnostic.read(COMPILE_DIAGNOSTIC_LIMIT)))
+    require_running()
+
 def static_x86_elf(path):
     # Independent ELF header/program-table check: exact x86_64, no interpreter.
     with path.open("rb") as stream:
@@ -166,7 +213,7 @@ def inputs(commit):
 
 def prepare(base,work):
     binary=work/"bench-init"
-    checked(["/usr/bin/cc","-std=c17","-O2","-Wall","-Wextra","-Werror","-static",str(SOURCE),"-o",str(binary)])
+    compile_guest(binary)
     static_x86_elf(binary)
     selftest=subprocess.check_output([str(binary),"--selftest"],stdin=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=5).decode("ascii").strip()
     require(selftest==cpu_checksum(1024),"guest deterministic compute selftest mismatch")
@@ -411,6 +458,9 @@ def main():
         else:
             validate_report(bench.load_report(args.report),ci,expected)
             print("Verified complete paired kernel report and exact input pins")
+    except CompileFailed as error:
+        print(f"paired guest-kernel benchmark: static fixture compile failed ({error.category})",file=sys.stderr)
+        return 1
     except (OSError,ValueError,TypeError,KeyError,UnicodeError,RuntimeError,subprocess.SubprocessError):
         print("paired guest-kernel benchmark: fixed input, trial, teardown or report verification failed",file=sys.stderr)
         return 1

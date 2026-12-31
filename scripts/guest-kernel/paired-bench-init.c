@@ -31,7 +31,11 @@
 
 static void fail(void) {
     // No contents, paths, credentials, or errno-derived dynamic text.
-    (void)write(STDOUT_FILENO, "IRONCELL_BENCH_FAILED v1\n", 25);
+    static const char marker[] = "IRONCELL_BENCH_FAILED v1\n";
+    ssize_t emitted = write(STDOUT_FILENO, marker, sizeof(marker) - 1);
+    // Fortified libc marks write() warn_unused_result. There is no second
+    // output path on failure; consume the result without weakening warnings.
+    (void)emitted;
     for (;;) pause();
 }
 static void check(int ok) { if (!ok) fail(); }

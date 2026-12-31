@@ -59,11 +59,16 @@ on:
         required: false
         type: boolean
         default: false
+      guest_kernel_compile_check:
+        description: "Opt in to static paired fixture compile/selftest only (no kernel build or KVM)"
+        required: false
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
   integration:
-    if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.guest_kernel_candidate || inputs.guest_kernel_performance)) }}
+    if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_compile_check)) }}
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate) && 45 || 25 }}
     env:
@@ -562,7 +567,7 @@ jobs:
     steps:
       - name: Require exclusive hosted manual kernel build
         env:
-          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate) && 'selected' || '' }}
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.guest_kernel_compile_check) && 'selected' || '' }}
         run: |
           test "$GITHUB_ACTIONS" = true
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -619,7 +624,7 @@ jobs:
     steps:
       - name: Require exclusive hosted manual kernel trial
         env:
-          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate) && 'selected' || '' }}
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.guest_kernel_compile_check) && 'selected' || '' }}
         run: |
           test "$GITHUB_ACTIONS" = true
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -874,7 +879,7 @@ jobs:
     steps:
       - name: Require independent hosted kernel performance dispatch
         env:
-          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate) && 'selected' || '' }}
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.guest_kernel_compile_check) && 'selected' || '' }}
         run: |
           test "$GITHUB_ACTIONS" = true
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -939,3 +944,28 @@ jobs:
           path: ${{ runner.temp }}/ironcell-kernel-paired/report.json
           if-no-files-found: error
           retention-days: 7
+  # Independent static portability proof. No source kernel build, downloads,
+  # actual guest boot, microbenchmark, or production/normal job side effect.
+  kernel-compile-check:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_compile_check }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Require exclusive hosted compile-only preflight
+        env:
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.guest_kernel_candidate || inputs.guest_kernel_performance) && 'selected' || '' }}
+        run: |
+          test "$GITHUB_ACTIONS" = true
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test -z "$OTHER_CANDIDATE"
+          test "$(uname -m)" = x86_64
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Compile strict fortified and static paired fixture, tiny selftest only
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential libc6-dev binutils e2fsprogs
+          python3 -B scripts/test-paired-kernel-benchmark.py
+          echo "Hosted Noble static fixture and bounded synthetic contracts passed; no actual benchmark or kernel build." >>"$GITHUB_STEP_SUMMARY"

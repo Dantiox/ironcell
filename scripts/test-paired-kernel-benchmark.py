@@ -69,17 +69,39 @@ class PairedBenchmark(unittest.TestCase):
     def test_compile_refuse_host_and_exact_tiny_selftest(self):
         with tempfile.TemporaryDirectory() as work:
             target=Path(work)/"init"
-            command=["cc","-std=c17","-O2","-Wall","-Wextra","-Werror"]
-            # Hosted Ubuntu includes static libc. Laptop may lack it; retain
-            # strict dynamic compilation for source/selftest, never run benchmark.
-            built=subprocess.run(command+["-static",str(paired.SOURCE),"-o",str(target)],capture_output=True,timeout=60)
-            if built.returncode==0:paired.static_x86_elf(target)
-            else:
-                if os.environ.get("GITHUB_ACTIONS")=="true":self.fail("static CI guest fixture build failed")
-                subprocess.run(command+[str(paired.SOURCE),"-o",str(target)],check=True,timeout=60)
+            # Explicit fortified regression for libc's write()
+            # warn_unused_result; no -Werror relaxation.
+            paired.compile_guest(Path(work)/"fortified.o",static=False,fortified=True,object_only=True)
+            try:
+                paired.compile_guest(target)
+                paired.static_x86_elf(target)
+            except paired.CompileFailed as error:
+                if os.environ.get("GITHUB_ACTIONS")=="true":
+                    self.fail(f"static CI guest fixture build failed ({error.category})")
+                # Local source-only fallback is allowed only for a proven
+                # missing static link prerequisite, never a compiler failure.
+                if error.category!="static-link-prerequisite":raise
+                paired.compile_guest(target,static=False)
                 with self.assertRaises(ValueError):paired.static_x86_elf(target)
             self.assertEqual(subprocess.check_output([target,"--selftest"],timeout=5).decode().strip(),paired.cpu_checksum(1024))
             self.assertEqual(subprocess.run([target],timeout=5).returncode,2)
+            if os.environ.get("GITHUB_ACTIONS")=="true":
+                print("Verified hosted static fixture SHA256",paired.digest(target,16<<20)[0],
+                      "compiler",paired.tool_version(["/usr/bin/cc","-dumpfullversion","-dumpversion"]),
+                      "selftest",paired.cpu_checksum(1024),"non-PID1 refusal")
+
+    def test_compile_diagnostic_categories_are_fixed_and_bounded(self):
+        for raw,want in ((b"secret/path: [-Werror=unused-result]", "fortified-unused-result"),
+                         (b"private: cannot find -lc", "static-link-prerequisite"),
+                         (b"fatal error: secret: No such file or directory", "missing-header-or-tool"),
+                         (b"private warning [-Werror=other]", "strict-compiler-warning"),
+                         (b"undefined reference to private_symbol", "static-link-symbol"),
+                         (b"unknown argument private", "compiler-option"),
+                         (b"private arbitrary error", "compiler-or-linker-failure"),
+                         (b"x"*paired.COMPILE_DIAGNOSTIC_LIMIT+b"cannot find -lc", "compiler-or-linker-failure")):
+            got=paired.compile_category(raw)
+            self.assertEqual(got,want)
+            self.assertNotIn("private",got)
 
     def test_synthetic_ext4_injection_preserves_original(self):
         with tempfile.TemporaryDirectory() as work:
@@ -195,5 +217,14 @@ class PairedBenchmark(unittest.TestCase):
         self.assertNotIn("diagnostics/",block)
         self.assertIn("guest-hardened-kernel-build-attempt-",block)
         self.assertNotIn("kernel-paired-performance",workflow.split("  kernel-comparison:",1)[1].split("  kernel-comparison-evidence:",1)[0])
+        compile_only=workflow.split("  kernel-compile-check:",1)[1]
+        self.assertIn("inputs.guest_kernel_compile_check",compile_only.split("run: |",1)[0])
+        self.assertIn("inputs.guest_kernel_candidate || inputs.guest_kernel_performance",compile_only.split("run: |",1)[0])
+        self.assertIn("inputs.container_start_candidate",compile_only.split("run: |",1)[0])
+        self.assertIn('test -z "$OTHER_CANDIDATE"',compile_only)
+        self.assertIn("scripts/test-paired-kernel-benchmark.py",compile_only)
+        for forbidden in ("needs: kernel-build","build-hardened-guest-kernel.sh","/dev/kvm","scripts/kvm-paired-kernel-benchmark.py run","actions/download-artifact"):
+            self.assertNotIn(forbidden,compile_only)
+
 
 if __name__=="__main__":unittest.main()

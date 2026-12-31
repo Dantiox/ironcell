@@ -8,6 +8,18 @@ timing observations per kernel use independent runners with uncontrolled
 registry/cache/CPU conditions. Those results alone cannot establish
 a meaningful performance percentage.
 
+## Compile-only portability preflight
+
+If the hosted benchmark's static fixture fails to compile, first dispatch
+`guest_kernel_compile_check=true` alone (all other eleven inputs false).
+This runs the exact Ubuntu 24.04 hosted compiler/static libc prerequisite,
+explicit `_FORTIFY_SOURCE=3` strict object compilation, the static ELF
+and tiny checksum selftest, and synthetic report/teardown fixtures.
+It does not build a kernel, access KVM, or measure performance. Compiler
+failures retain only a bounded allowlisted category, never raw compiler
+stderr. The real benchmark still refuses dynamic linkage and has no
+hosted fallback.
+
 ## Reproduce
 
 Manually dispatch the existing **IronCell KVM integration** workflow with

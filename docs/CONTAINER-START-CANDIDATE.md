@@ -2,7 +2,7 @@
 
 Manual hosted KVM workflow input: container_start_candidate. Mutually exclusive
 with all eight other application/profile candidates and both kernel workflow
-inputs (guest_kernel_candidate, guest_kernel_performance). The normal KVM
+inputs (guest_kernel_candidate, guest_kernel_performance, guest_kernel_compile_check). The normal KVM
 suite and independently verified
 timing artifact must finish first. A distinct standard optimized guest and remap
 optimized production guest are built and their source, image, init, binary and

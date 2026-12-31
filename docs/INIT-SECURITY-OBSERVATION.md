@@ -51,6 +51,12 @@ exact current VMM process identity. It checks VMM identity before and
 after a private authenticated guest RPC and requires the guest's exact
 init_security_observation capability and version-one strict typed
 receipt. Older/remap guests are not silently treated as observed.
+Both guest GETs require one exact HTTP/1.1 200 JSON response with
+complete, unambiguous Content-Length or plain chunked framing, bounded
+to 4096 bytes including framing; unsupported status, malformed or
+conflicting HTTP headers/body, repeated recognized health keys or
+invalid receipt fields never become observed security facts. No raw
+response or credentials are returned.
 The host try-locks the existing node mutation lock (single observation,
 never queued), takes a bounded snapshot without waiting for registry
 locks, and uses one absolute five-second budget for health (at most two

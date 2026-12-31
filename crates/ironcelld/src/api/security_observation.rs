@@ -52,6 +52,9 @@ pub(super) async fn no_store(req: Request<axum::body::Body>, next: axum::middlew
     response
 }
 
+// Guest health includes unrelated versioned capability markers. Project only
+// these recognized fields; the typed deserializer rejects duplicate recognized
+// keys or wrong field types, and no other health data crosses this boundary.
 #[derive(Deserialize)]
 struct Health {
     status: String,
@@ -62,16 +65,14 @@ struct Health {
 
 async fn inspect_guest(client: &ApiClient, name: &str, deadline: Instant) -> Result<InitSecurityObservation, Reason> {
     let health_deadline = deadline.min(Instant::now() + HEALTH_DEADLINE);
-    let Ok(Ok(health)) = timeout_at(health_deadline, client.request_with_response_limit::<(), Health>(
-        "GET", "/guest/v1/health", None, MAX_RECEIPT)).await else { return Err(Reason::GuestUnavailable); };
+    let Ok(Ok(health)) = timeout_at(health_deadline, client.get_strict_json_200::<Health>("/guest/v1/health", MAX_RECEIPT)).await else { return Err(Reason::GuestUnavailable); };
     if health.status != "ok" || health.agent != "ironcell-guestd"
         || health.guest_variant.is_some() || health.init_security_observation != Some(INIT_SECURITY_OBSERVATION_CAPABILITY)
     {
         return Err(Reason::GuestCapabilityUnavailable);
     }
     let path = format!("/guest/v1/containers/{name}/security/observe");
-    let Ok(Ok(receipt)) = timeout_at(deadline, client.request_with_response_limit::<(), InitSecurityObservation>(
-        "GET", &path, None, MAX_RECEIPT)).await else { return Err(Reason::ObservationUnverified); };
+    let Ok(Ok(receipt)) = timeout_at(deadline, client.get_strict_json_200::<InitSecurityObservation>(&path, MAX_RECEIPT)).await else { return Err(Reason::ObservationUnverified); };
     if receipt.version != INIT_SECURITY_OBSERVATION_CAPABILITY { return Err(Reason::ObservationUnverified); }
     Ok(receipt)
 }
@@ -200,6 +201,89 @@ mod tests {
             assert_eq!(count.load(Ordering::SeqCst),observations);
             task.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn guest_observation_refuses_non200_ambiguous_transport_and_duplicate_markers() {
+        use tokio::io::{AsyncReadExt,AsyncWriteExt};
+        // Complete typed payloads are intentionally used inside invalid
+        // HTTP replies so serde alone would not have caught the problem.
+        let health=r#"{"status":"ok","agent":"ironcell-guestd","init_security_observation":1}"#;
+        let observation=r#"{"version":1,"configured_numeric_identity":"matches","guest_uid_nonzero":true,"guest_gid_nonzero":true,"root_supplementary_group":false,"all_capability_sets_zero":true,"no_new_privileges":true,"seccomp_filter":true,"pids_limit_512":true}"#;
+        fn plain(status:u16,body:&str)->Vec<u8>{
+            format!("HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).into_bytes()
+        }
+        fn invalid_frames(body:&str)->Vec<Vec<u8>>{
+            let length=body.len();
+            let head="HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n";
+            let chunk=format!("{length:x}\r\n{body}\r\n0\r\n\r\n");
+            vec![
+                plain(101,body),plain(204,body),plain(302,body),
+                plain(200,&format!("{body}{}"," ".repeat(MAX_RECEIPT))),
+                format!("{head}Content-Length: {length}\r\nContent-Length: {length}\r\n\r\n{body}").into_bytes(),
+                format!("{head}Content-Length: {}\r\n\r\n{body}",length+1).into_bytes(),
+                format!("{head}Content-Length: {length}\r\n\r\n{body} ").into_bytes(),
+                format!("{head}Content-Length: {length}\r\nTransfer-Encoding: chunked\r\n\r\n{chunk}").into_bytes(),
+                format!("{head}Transfer-Encoding: xchunked\r\n\r\n{chunk}").into_bytes(),
+                format!("{head}Transfer-Encoding: chunked\r\n\r\n{length:x}\r\n{body}XX0\r\n\r\n").into_bytes(),
+                format!("{head}Transfer-Encoding: chunked\r\n\r\n{length:x}\r\n{body}\r\n0\r\n").into_bytes(),
+                format!("{head}Transfer-Encoding: chunked\r\n\r\n{chunk}EXTRA").into_bytes(),
+                format!("{head}Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}",usize::MAX).into_bytes(),
+            ]
+        }
+        async fn run(responses:Vec<Vec<u8>>)->Result<InitSecurityObservation,Reason> {
+            let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address=listener.local_addr().unwrap();
+            let server=tokio::spawn(async move {
+                for (index,response) in responses.into_iter().enumerate() {
+                    let (mut socket,_)=tokio::time::timeout(Duration::from_secs(2),listener.accept()).await.unwrap().unwrap();
+                    let mut request=Vec::new();
+                    let mut bytes=[0;512];
+                    loop {
+                        let n=socket.read(&mut bytes).await.unwrap();
+                        assert_ne!(n,0);
+                        request.extend_from_slice(&bytes[..n]);
+                        assert!(request.len()<=4096);
+                        if request.ends_with(b"\r\n\r\n") {break;}
+                    }
+                    let path=if index==0 {"/guest/v1/health"} else {"/guest/v1/containers/owner/security/observe"};
+                    let header=std::str::from_utf8(&request).unwrap();
+                    assert!(header.starts_with(&format!("GET {path} HTTP/1.1\r\n")));
+                    assert!(header.contains("Authorization: Bearer fixture\r\n"));
+                    let _=socket.write_all(&response).await;
+                    let _=socket.shutdown().await;
+                }
+                // A failed health must not reach the observation endpoint,
+                // and a failed observation must never be retried.
+                assert!(tokio::time::timeout(Duration::from_millis(40),listener.accept()).await.is_err());
+            });
+            let client=ApiClient::new(&format!("http://{address}"),Some("fixture".into()),None,None).unwrap();
+            let result=inspect_guest(&client,"owner",Instant::now()+TOTAL_DEADLINE).await;
+            server.await.unwrap();
+            result
+        }
+        for response in invalid_frames(health) {
+            assert_eq!(run(vec![response]).await,Err(Reason::GuestUnavailable));
+        }
+        for response in invalid_frames(observation) {
+            assert_eq!(run(vec![plain(200,health),response]).await,Err(Reason::ObservationUnverified));
+        }
+        // serde-derived recognized fields reject duplicate capability,
+        // status, agent and version even when repeated values agree.
+        for repeated in [
+            r#"{"status":"ok","status":"ok","agent":"ironcell-guestd","init_security_observation":1}"#,
+            r#"{"status":"ok","agent":"ironcell-guestd","agent":"ironcell-guestd","init_security_observation":1}"#,
+            r#"{"status":"ok","agent":"ironcell-guestd","init_security_observation":1,"init_security_observation":1}"#,
+            r#"{"status":"ok","agent":"ironcell-guestd","init_security_observation":1,"guest_variant":null,"guest_variant":null}"#,
+        ] {
+            assert_eq!(run(vec![plain(200,repeated)]).await,Err(Reason::GuestUnavailable));
+        }
+        let duplicate=observation.replacen(r#""version":1"#,r#""version":1,"version":1"#,1);
+        assert_eq!(run(vec![plain(200,health),plain(200,&duplicate)]).await,Err(Reason::ObservationUnverified));
+        // Preserve the actual strict success shape and support complete,
+        // unambiguous chunked HTTP/1.1 if the transport emits it.
+        let chunked=format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{observation}\r\n0\r\n\r\n",observation.len()).into_bytes();
+        assert_eq!(run(vec![plain(200,health),chunked]).await.unwrap().version,1);
     }
 
     #[tokio::test]

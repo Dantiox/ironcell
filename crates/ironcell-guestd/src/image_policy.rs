@@ -92,9 +92,9 @@ fn check_metadata(bytes:&[u8],selected:&str,requested:&str,claims:&[VolumeMount]
     ensure!(m.volumes.iter().all(|path|claims.iter().any(|c|c.target()==path)),"image declares an unmatched managed volume");
     Ok(m.digest)
 }
-async fn command(args:&[&str],deadline:Duration,limit:usize)->Result<Vec<u8>> {
+async fn bounded_command(mut command:Command,deadline:Duration,limit:usize)->Result<Vec<u8>> {
     tokio::time::timeout(deadline,async{
-        let mut child=Command::new("podman").args(args).stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped())
+        let mut child=command.stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped())
             .kill_on_drop(true).spawn()?;
         let mut bytes=Vec::new();
         child.stdout.take().context("missing image selection output")?.take((limit+1) as u64).read_to_end(&mut bytes).await?;
@@ -102,17 +102,46 @@ async fn command(args:&[&str],deadline:Duration,limit:usize)->Result<Vec<u8>> {
         Ok(bytes)
     }).await.context("image selection timed out")?
 }
+async fn command(args:&[&str],deadline:Duration,limit:usize)->Result<Vec<u8>> {
+    let mut command=Command::new("podman");
+    command.args(args);
+    bounded_command(command,deadline,limit).await
+}
+// Go template fields follow ImageData.ID, not the JSON alias Id.
+const IMAGE_FORMAT:&str=r#"{"id":{{json .ID}},"digest":{{json .Digest}},"repo_digests":{{json .RepoDigests}},"volumes":{{json .Config.Volumes}}}"#;
 pub(super) async fn select(requested:&str,claims:&[VolumeMount])->Result<SelectedImage> {
     // Preserve former run default pull=missing, but use the full ID returned
     // by this explicit pull, never resolve the mutable name a second time.
     let bytes=command(&["pull","--policy=missing","--quiet","--",requested],PULL_TIMEOUT,256).await?;
     let selected=pull_id(&bytes)?;
-    // Go template fields follow ImageData.ID, not the JSON alias Id.
-    // Podman normalizes bare {{ .Id }} only, not a nested json call.
-    const FORMAT:&str=r#"{"id":{{json .ID}},"digest":{{json .Digest}},"repo_digests":{{json .RepoDigests}},"volumes":{{json .Config.Volumes}}}"#;
-    let metadata=command(&["image","inspect","--format",FORMAT,&selected],INSPECT_TIMEOUT,LIMIT).await?;
+    let metadata=command(&["image","inspect","--format",IMAGE_FORMAT,&selected],INSPECT_TIMEOUT,LIMIT).await?;
     let manifest=check_metadata(&metadata,&selected,requested,claims)?;
     Ok(SelectedImage{id:selected,manifest})
+}
+// Disposable seed only: exact image selection, fixed anonymous registry
+// settings, and *equality* of declared volumes (never create a mount).
+#[cfg(feature="kvm-app-prefetch")]
+pub(super) async fn prefetch_exact(requested:&str,config:&str,claims:&[VolumeMount],
+    authfile:&str,registries_file:&str)->Result<()> {
+    let mut pull=Command::new("/usr/bin/podman");
+    pull.args(["--remote=false","pull","--policy=missing","--quiet","--tls-verify=true",
+        "--authfile",authfile,"--",requested])
+        .env("CONTAINERS_REGISTRIES_CONF",registries_file)
+        .env_remove("CONTAINERS_REGISTRIES_CONF_OVERRIDE");
+    let selected=pull_id(&bounded_command(pull,PULL_TIMEOUT,256).await?)?;
+    let mut inspect=Command::new("/usr/bin/podman");
+    inspect.args(["--remote=false","image","inspect","--format",IMAGE_FORMAT,&selected]);
+    let bytes=bounded_command(inspect,INSPECT_TIMEOUT,LIMIT).await?;
+    check_prefetch_metadata(&bytes,&selected,requested,config,claims)
+}
+#[cfg(feature="kvm-app-prefetch")]
+fn check_prefetch_metadata(bytes:&[u8],selected:&str,requested:&str,config:&str,claims:&[VolumeMount])->Result<()> {
+    let manifest=check_metadata(bytes,selected,requested,claims)?;
+    SelectedImage{id:selected.to_owned(),manifest}.verify_exact(requested,config)?;
+    let metadata:Metadata=serde_json::from_slice(bytes).map_err(|_|anyhow::anyhow!("invalid image metadata"))?;
+    ensure!(metadata.volumes==claims.iter().map(|claim|claim.target().to_owned()).collect(),
+        "fixed prefetch volume declarations mismatch");
+    Ok(())
 }
 pub(super) async fn verify_container(workload:&str,selected:&SelectedImage)->Result<()> {
     const FORMAT:&str=r#"{"id":{{json .Image}},"digest":{{json .ImageDigest}}}"#;
@@ -170,6 +199,16 @@ mod tests{
         assert!(selected.verify_exact(&image,&digest('b')).is_err());
         assert!(selected.verify_exact(&format!("ghcr.io/traefik/whoami@{}",digest('c')),&digest('a')).is_err());
         assert!(selected.verify_exact("ghcr.io/traefik/whoami:v1",&digest('a')).is_err());
+    }
+    #[cfg(feature="kvm-app-prefetch")]
+    #[test] fn seed_requires_exact_config_manifest_and_volume_set() {
+        let claims=ironcell_core::volumes::parse_volume_claims(&["data:/data".into()]).unwrap();
+        let image=format!("docker.io/library/demo@{}",digest('b'));
+        assert!(check_prefetch_metadata(&receipt(serde_json::json!({"/data":{}})),&digest('a'),&image,&digest('a'),&claims).is_ok());
+        assert!(check_prefetch_metadata(&receipt(serde_json::Value::Null),&digest('a'),&image,&digest('a'),&[]).is_ok());
+        assert!(check_prefetch_metadata(&receipt(serde_json::Value::Null),&digest('a'),&image,&digest('a'),&claims).is_err());
+        assert!(check_prefetch_metadata(&receipt(serde_json::json!({"/data":{}})),&digest('a'),&image,&digest('c'),&claims).is_err());
+        assert!(check_prefetch_metadata(&receipt(serde_json::json!({"/data":{},"/other":{}})),&digest('a'),&image,&digest('a'),&claims).is_err());
     }
     #[test] fn exact_single_pull_id_only(){
         assert_eq!(pull_id(format!("{}\n",digest('a')).as_bytes()).unwrap(),digest('a'));

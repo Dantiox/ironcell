@@ -27,6 +27,12 @@ if [[ ! -f "$GUESTD_BIN" ]]; then
   exit 1
 fi
 
+# Prefetch is injected only into a private disposable preparation clone,
+# never into a regular guest bundle. Refuse even a caller-selected seed agent.
+if grep -aqF '/guest/v1/kvm/app-prefetch' "$GUESTD_BIN" || grep -aqF 'paired_app_prefetch_v1' "$GUESTD_BIN"; then
+  echo "ERROR: seed-only prefetch binary forbidden in guest bundle" >&2; exit 1
+fi
+
 # The production remap bundle is a distinct release-only artifact. Never
 # widen the ordinary guest or reuse either debug observer binary.
 if [[ "$PRODUCTION_VARIANT" = workload_root_remap_v1 ]]; then

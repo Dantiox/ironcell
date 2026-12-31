@@ -34,6 +34,20 @@ class GuestAssetsTest(unittest.TestCase):
         self.assertEqual(result.returncode == 0, ok, result.stderr)
         return result
 
+    def test_build_refuses_seed_only_agent_before_side_effects(self):
+        for marker in (b"/guest/v1/kvm/app-prefetch", b"paired_app_prefetch_v1"):
+            with self.subTest(marker=marker):
+                agent = self.directory / "seed-agent"
+                agent.write_bytes(b"synthetic " + marker)
+                output = self.directory / "not-created"
+                result = subprocess.run(
+                    ["bash", str(SCRIPT.with_name("build-guest.sh")), str(output), str(agent)],
+                    capture_output=True, timeout=5, check=False,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"seed-only prefetch binary forbidden", result.stderr)
+                self.assertFalse(output.exists())
+
     def test_roundtrip(self):
         self.check_cli(ok=True)
 

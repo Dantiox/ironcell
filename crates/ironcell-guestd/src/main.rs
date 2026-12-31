@@ -31,6 +31,12 @@ use tower_http::limit::RequestBodyLimitLayer;
 use tracing::{info, warn};
 
 mod security;
+#[cfg(all(feature = "kvm-app-prefetch", not(debug_assertions)))]
+compile_error!("the disposable KVM app prefetch cannot be built in a release profile");
+#[cfg(all(feature = "kvm-app-prefetch", any(feature = "kvm-readonly-observer", feature = "kvm-remap-observer", feature = "kvm-whoami-readonly-observer", feature = "kvm-cyberchef-readonly-observer", feature = "guest-remap-v1")))]
+compile_error!("the disposable KVM app prefetch must be built independently");
+#[cfg(feature = "kvm-app-prefetch")]
+mod kvm_app_prefetch;
 #[cfg(all(feature = "kvm-readonly-observer", not(debug_assertions)))]
 compile_error!("the disposable KVM readonly observer cannot be built in a release profile");
 #[cfg(any(feature = "kvm-readonly-observer", feature = "kvm-cyberchef-readonly-observer"))]
@@ -98,6 +104,8 @@ async fn main() -> Result<()> {
 
     #[cfg(feature = "kvm-remap-observer")]
     kvm_remap_observer::outer_ready()?;
+    #[cfg(feature = "kvm-app-prefetch")]
+    kvm_app_prefetch::outer_ready()?;
     let args = Args::parse();
     #[cfg(feature = "guest-remap-v1")]
     remap_variant::outer_ready()?;
@@ -127,6 +135,16 @@ async fn main() -> Result<()> {
 }
 
 fn guest_router(state: AppState) -> Router {
+    // The prefetch VM is not an ordinary guest: no workload lifecycle,
+    // inventory or generic execution route is mounted.
+    #[cfg(feature = "kvm-app-prefetch")]
+    if cfg!(feature = "kvm-app-prefetch") {
+        return Router::new()
+            .route("/guest/v1/health", get(kvm_app_prefetch::health))
+            .route("/guest/v1/kvm/app-prefetch", post(kvm_app_prefetch::prefetch))
+            .layer(RequestBodyLimitLayer::new(1))
+            .with_state(state);
+    }
     // The dedicated release variant uses a separate closed lifecycle and
     // never mounts ordinary guest handlers or debug observers.
     #[cfg(feature = "guest-remap-v1")]
@@ -716,15 +734,16 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, guest_router(state)).await.unwrap() });
-        for (path, enabled) in [
-            ("/guest/v1/kvm/readonly-observe", cfg!(feature = "kvm-readonly-observer")),
-            ("/guest/v1/kvm/remap-observe", cfg!(feature = "kvm-remap-observer")),
-            ("/guest/v1/debug/whoami-readonly", cfg!(feature = "kvm-whoami-readonly-observer")),
-            ("/guest/v1/debug/cyberchef-readonly", cfg!(feature = "kvm-cyberchef-readonly-observer")),
-            ("/guest/v1/containers/remap-demo/remap-proof", cfg!(feature = "guest-remap-v1")),
+        for (method, path, enabled) in [
+            ("GET", "/guest/v1/kvm/readonly-observe", cfg!(feature = "kvm-readonly-observer")),
+            ("GET", "/guest/v1/kvm/remap-observe", cfg!(feature = "kvm-remap-observer")),
+            ("GET", "/guest/v1/debug/whoami-readonly", cfg!(feature = "kvm-whoami-readonly-observer")),
+            ("GET", "/guest/v1/debug/cyberchef-readonly", cfg!(feature = "kvm-cyberchef-readonly-observer")),
+            ("GET", "/guest/v1/containers/remap-demo/remap-proof", cfg!(feature = "guest-remap-v1")),
+            ("POST", "/guest/v1/kvm/app-prefetch", cfg!(feature = "kvm-app-prefetch")),
         ] {
             let mut connection = tokio::net::TcpStream::connect(addr).await.unwrap();
-            let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            let request = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
             connection.write_all(request.as_bytes()).await.unwrap();
             let mut result = Vec::new();
             tokio::time::timeout(std::time::Duration::from_secs(5), connection.read_to_end(&mut result)).await.unwrap().unwrap();

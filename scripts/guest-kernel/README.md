@@ -57,12 +57,22 @@ make ARCH=x86_64 olddefconfig
 python3 /path/to/verify-config.py .config
 ```
 
+The Fedora base configuration still lists historical `CONFIG_PROC_SYSCTL`,
+but Linux 7.3.11 removed that separate switch. In the exact upstream
+[fs/proc/Kconfig](https://github.com/gregkh/linux/blob/v7.3.11/fs/proc/Kconfig)
+`CONFIG_SYSCTL` depends on `PROC_FS`, and
+[fs/proc/Makefile](https://github.com/gregkh/linux/blob/v7.3.11/fs/proc/Makefile)
+builds `proc_sysctl.o` under that switch. Thus require both `PROC_FS=y` and
+`SYSCTL=y`, not the obsolete symbol; hosted KVM must still prove a bounded
+read of the actual fixed, non-sensitive `/proc/sys` interface.
+
 All required features must explicitly resolve to built-in `y`, not `m`.
 The parser recognizes authoritative generated Linux configuration syntax,
 rejects duplicate/malformed records, any loadable module, missing enabled
 dependency and mismatched exact strings. A disabled symbol omitted by
 Kconfig because its parent dependency is off is considered off. This is
-appropriate for OFF switches only; silently dropped ON switches always fail.
+appropriate for OFF switches only; silently dropped ON switches always fail. The verifier reports all resolved
+policy mismatches together, rather than only the first one.
 The verification checks Fedora's default LSM order still contains the four
 compiled security hooks; it does not set a new LSM order. The build must
 also compare the embedded configuration extracted from the resulting kernel

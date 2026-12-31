@@ -111,6 +111,7 @@ class MatrixEvidence(unittest.TestCase):
         self.assertIn("2097152",workflow)
         script=(ROOT/"scripts/kvm-test.sh").read_text()
         self.assertIn("zcat /proc/config.gz | head -c 2097153 | sha256sum",script)
+        self.assertIn("timeout 5 head -c 16 /proc/sys/kernel/ostype",script)
 
     def test_exact_four_lanes_two_samples_no_performance_claim(self):
         result=self.verify()

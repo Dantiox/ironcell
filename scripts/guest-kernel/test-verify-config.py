@@ -45,7 +45,7 @@ class Contract(unittest.TestCase):
         for symbol in (
             "CONFIG_X86_64", "CONFIG_PCI", "CONFIG_VIRTIO_BLK", "CONFIG_VIRTIO_NET",
             "CONFIG_VIRTIO_CONSOLE", "CONFIG_HW_RANDOM_VIRTIO", "CONFIG_SERIAL_8250_CONSOLE",
-            "CONFIG_EXT4_FS", "CONFIG_OVERLAY_FS", "CONFIG_FUSE_FS", "CONFIG_TMPFS",
+            "CONFIG_EXT4_FS", "CONFIG_OVERLAY_FS", "CONFIG_FUSE_FS", "CONFIG_TMPFS", "CONFIG_PROC_FS", "CONFIG_SYSCTL",
             "CONFIG_USER_NS", "CONFIG_NET_NS", "CONFIG_CGROUP_PIDS", "CONFIG_MEMCG",
             "CONFIG_CGROUP_BPF", "CONFIG_SECCOMP_FILTER", "CONFIG_TUN", "CONFIG_INET",
             "CONFIG_SECURITY_SELINUX", "CONFIG_HARDENED_USERCOPY", "CONFIG_IKCONFIG",
@@ -58,6 +58,13 @@ class Contract(unittest.TestCase):
                        "CONFIG_KVM","CONFIG_DEBUG_FS","CONFIG_USB_SUPPORT"):
             self.assertEqual(POLICY[symbol], "n")
             self.assert_invalid(fixture({symbol: "y"}), symbol)
+
+    def test_reports_all_resolved_policy_failures(self):
+        with self.assertRaises(ver.InvalidConfig) as failure:
+            ver.verify(fixture({"CONFIG_USER_NS": "n", "CONFIG_TUN": "m"}, omit=("CONFIG_SYSCTL",)), POLICY)
+        text = str(failure.exception)
+        for symbol in ("CONFIG_USER_NS", "CONFIG_TUN", "CONFIG_SYSCTL", "loadable modules"):
+            self.assertIn(symbol, text)
 
     def test_malformed_duplicate_modules_lsm_and_cmdline(self):
         good = fixture()

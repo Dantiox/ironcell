@@ -68,13 +68,19 @@ def verify(data: bytes, policy: dict[str, str]) -> tuple[str, int, int]:
     values = parse(data, generated=True)
     enabled = 0
     disabled = 0
+    mismatches = []
     for symbol, expected in policy.items():
         # Kconfig omits symbols whose parent dependencies are disabled.
         # An absent OFF symbol is effectively off; every requested ON
         # symbol must be explicitly present as built-in, never as a module.
         actual = values.get(symbol, "n")
         if actual != expected:
-            raise InvalidConfig(f"required config policy not satisfied: {symbol}")
+            # Report every requested mismatch at once; no config values or
+            # arbitrary external text beyond parsed symbol names.
+            observed = actual if actual in ("y", "m", "n") else "other"
+            if symbol not in values:
+                observed = "absent"
+            mismatches.append(f"{symbol} ({observed})")
         if expected == "y":
             enabled += 1
         elif expected == "n":
@@ -82,7 +88,9 @@ def verify(data: bytes, policy: dict[str, str]) -> tuple[str, int, int]:
         elif expected != '""':
             raise InvalidConfig("unsupported policy value")
     if any(value == "m" for value in values.values()):
-        raise InvalidConfig("loadable modules are forbidden in guest config")
+        mismatches.append("loadable modules are forbidden in guest config")
+    if mismatches:
+        raise InvalidConfig("required config policy not satisfied: " + ", ".join(mismatches))
     # Keep Fedora's existing default LSM order rather than replacing it.
     # Require the selected compiled security hooks to be represented;
     # SELinux enforcement needs a separate policy/runtime acceptance.

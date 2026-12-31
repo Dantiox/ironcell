@@ -642,6 +642,9 @@ if [[ -n "${IRONCELL_KVM_KERNEL_TRIAL:-}" ]]; then
     *) exit 1 ;;
   esac
   cap_script+=$'test "$(timeout 5 sh -c \'head -c 32 /dev/random | wc -c\')" -eq 32; '
+  # Linux 7.3.11 builds proc_sysctl.o with CONFIG_SYSCTL, not the
+  # removed PROC_SYSCTL symbol. Verify a fixed harmless read in both lanes.
+  cap_script+='test "$(timeout 5 head -c 16 /proc/sys/kernel/ostype)" = Linux; '
 fi
 cap_script+='test "$(id -u)" = "$1"; awk -v expected="$2" "$3" /proc/self/status; check_pids_limit /proc/self/cgroup /sys/fs/cgroup; check_mountinfo_profile /proc/self/mountinfo "$5"; check_masked_proc /proc /dev/null; mkdir -p /tmp/ironcell-cap-test; printf "ironcell-capability-profile-verified\n" >/tmp/ironcell-cap-test/index.html; exec /bin/busybox httpd -f -p "$4" -h /tmp/ironcell-cap-test'
 cap_probe() {

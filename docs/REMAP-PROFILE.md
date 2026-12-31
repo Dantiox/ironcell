@@ -32,5 +32,29 @@ and only after matching the private stable remap proof. Re-POST of an
 existing typed workload remains refused. A quarantined workload requires
 a verified explicit stop or deletion/reconciliation before another start;
 never retry deployment or fall back to the standard guest.
+## Held proof strengthening and exact bundle compatibility
+
+The separate reviewed implementation binds each sample to an open proc
+directory, the exact full Podman object ID in the cgroupfs leaf and
+selected PID membership in that cgroup. Both samples compare cgroup and
+namespace inode identity, process start ticks, maps and existing status
+proof. This strengthens the **same closed profile**, with no new workload
+or wire/schema semantics. Fresh hosted production-remap and typed-start
+acceptance must be repeated for the rebuilt variant.
+
+Rebuilding the guest agent changes the exact remap rootfs and bundle pin.
+Previously deployed remap cells retain their original bundle pin and
+existing disk; an already running old guest does not acquire the new
+observer just because the host is updated. Its earlier evidence is not
+retroactively strengthened. Lifecycle verification of a missing or
+changed installed bundle must fail closed (including start and network
+recovery after a daemon restart), not clone the new rootfs over its disk,
+rewrite its pin, use ordinary assets or silently reinitialize it.
+There is no approved in-place migration of an existing remap cell to the
+new pin; keep the exact historical verified artifact available for the
+old cell or follow an explicit operator recovery plan. Do not delete the
+retained disk as an automatic repair. Removing a dedicated remap cell is
+an explicit destructive lifecycle operation, not a proof upgrade.
+
 See [checked start](TYPED-START.md). The current held candidate requires full isolated KVM
 acceptance before claiming production runtime support.

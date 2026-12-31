@@ -218,4 +218,3 @@ semantics; that is a different project, not delivered by this mapping.
    secret and multi-workload mapping. Do not make it universal/default
    or advertise rootless, data migration, portable backup, all registry
    compatibility or stronger all-process security.
-

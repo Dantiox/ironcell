@@ -103,8 +103,12 @@ logs or environment. It checks actual process UID 101 as seen in the guest
 namespace (not a rootless-runtime claim), mountinfo root ro, exact /tmp
 tmpfs rw,nosuid,nodev,noexec, 16 MiB and mode 1777 via statfs/stat, and no
 unapproved writable image-data mounts or anonymous volume mount metadata.
-Runtime pseudo mounts and exact generated runtime files are distinguished;
-unexpected or ambiguous mounts/identity fail closed. No process-root file
+Runtime pseudo mounts and exact generated runtime files are distinguished.
+crun 1.32 creates six standard character-device binds in user namespaces;
+a writable bind at one of these fixed paths is accepted only with
+devtmpfs/tmpfs, nosuid/noexec and exact character-device numbers and the
+same underlying guest device/inode. No other device path is accepted.
+Unexpected or ambiguous mounts/identity fail closed. No process-root file
 contents are accessed. The candidate must pass again after real cell restart,
 then teardown and a legacy named-volume workload must retain schema 3.
 

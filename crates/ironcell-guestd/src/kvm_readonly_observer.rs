@@ -125,10 +125,67 @@ fn uid_101(text: &str) -> Result<()> {
     Ok(())
 }
 
+// crun 1.32's needed_devs table binds these exact character devices in
+// a user namespace (src/libcrun/linux.c:2637-2643, 4249-4260). The guest
+// already exposes them through its private /dev. A writable device bind
+// is not writable image data, but only if both endpoint identities and
+// the kernel mount flags are verified. No arbitrary device is accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StandardDevice {
+    path: &'static str,
+    major: u32,
+    minor: u32,
+}
+
+fn standard_device(target:&str)->Option<StandardDevice> {
+    let (path,major,minor)=match target {
+        "/dev/null"=>("/dev/null",1,3),
+        "/dev/zero"=>("/dev/zero",1,5),
+        "/dev/full"=>("/dev/full",1,7),
+        "/dev/tty"=>("/dev/tty",5,0),
+        "/dev/random"=>("/dev/random",1,8),
+        "/dev/urandom"=>("/dev/urandom",1,9),
+        _=>return None,
+    };
+    Some(StandardDevice{path,major,minor})
+}
+
+#[derive(Clone, Copy)]
+struct DeviceIdentity {
+    character:bool,
+    rdev:u64,
+    dev:u64,
+    inode:u64,
+}
+
+impl From<std::fs::Metadata> for DeviceIdentity {
+    fn from(m:std::fs::Metadata)->Self {
+        Self{character:m.file_type().is_char_device(),rdev:m.rdev(),dev:m.dev(),inode:m.ino()}
+    }
+}
+
+fn exact_bound_device(device:StandardDevice,guest:DeviceIdentity,workload:DeviceIdentity)->bool {
+    guest.character && workload.character
+        && guest.rdev==libc::makedev(device.major,device.minor)
+        && workload.rdev==guest.rdev && guest.dev==workload.dev
+        && guest.inode!=0 && guest.inode==workload.inode
+}
+
+fn verify_bound_device(root:&Path,device:StandardDevice)->ObservationResult<()> {
+    use ObservationStage as Stage;
+    let guest=at(std::fs::symlink_metadata(device.path),Stage::MountStandardDeviceContract)?.into();
+    let workload=at(std::fs::symlink_metadata(root.join(device.path.trim_start_matches('/'))),Stage::MountStandardDeviceContract)?.into();
+    if !exact_bound_device(device,guest,workload) {
+        return Err(Stage::MountStandardDeviceContract);
+    }
+    Ok(())
+}
+
 #[derive(Debug, Default)]
 struct WritableExceptions {
     generated_files: Vec<String>,
     masked_devices: Vec<String>,
+    standard_devices: Vec<StandardDevice>,
 }
 
 fn mount_contract(text: &str) -> ObservationResult<WritableExceptions> {
@@ -189,6 +246,15 @@ fn mount_contract(text: &str) -> ObservationResult<WritableExceptions> {
                 ("/proc/kcore" | "/proc/keys" | "/proc/timer_list" | "/proc/sched_debug"
                     | "/proc/latency_stats" | "/proc/timer_stats" | "/proc/interrupts", _) =>
                     extras.masked_devices.push(target.to_owned()),
+                (path,_) if standard_device(path).is_some() => {
+                    let device=standard_device(path).ok_or(Stage::MountStandardDeviceContract)?;
+                    if !matches!(kind,"devtmpfs"|"tmpfs")
+                        || !["nosuid","noexec"].iter().all(|flag|opts.contains(flag))
+                        || ["suid","exec"].iter().any(|flag|opts.contains(flag)) {
+                        return Err(Stage::MountStandardDeviceContract);
+                    }
+                    extras.standard_devices.push(device);
+                },
                 _ => {
                     // This is a fixed diagnostic family, NOT an allowlist
                     // expansion. All unapproved writable mounts still deny.
@@ -285,6 +351,7 @@ enum ObservationStage {
     MountCgroup,
     MountUnexpectedWritable,
     MountUnexpectedWritableKernel,
+    MountStandardDeviceContract,
     MountRootMissing,
     MountTmpMissing,
     MountProcSysMissing,
@@ -315,6 +382,7 @@ impl ObservationStage {
             Self::MountCgroup => "mount_cgroup",
             Self::MountUnexpectedWritable => "mount_unexpected_writable",
             Self::MountUnexpectedWritableKernel => "mount_unexpected_writable_kernel",
+            Self::MountStandardDeviceContract => "mount_standard_device_contract",
             Self::MountRootMissing => "mount_root_missing",
             Self::MountTmpMissing => "mount_tmp_missing",
             Self::MountProcSysMissing => "mount_proc_sys_missing",
@@ -359,6 +427,9 @@ fn process_observation(identity: &Identity) -> ObservationResult<u64> {
             return Err(Stage::GeneratedFileIdentity);
         }
     }
+    for device in &extras.standard_devices {
+        verify_bound_device(&root,*device)?;
+    }
     let null = at(std::fs::symlink_metadata(root.join("dev/null")), Stage::MaskedDeviceIdentity)?;
     if !null.file_type().is_char_device() || null.rdev() != libc::makedev(1, 3) {
         return Err(Stage::MaskedDeviceIdentity);
@@ -375,6 +446,9 @@ fn process_observation(identity: &Identity) -> ObservationResult<u64> {
         if at(cyberchef_pids(&proc), Stage::ProcessStability)? != cgroup {
             return Err(Stage::ProcessStability);
         }
+    }
+    for device in &extras.standard_devices {
+        verify_bound_device(&root,*device)?;
     }
     if at(read_proc(&proc.join("mountinfo")), Stage::ProcessStability)? != mounts ||
         at(start_time(identity.pid, &at(read_proc(&proc.join("stat")), Stage::ProcessStability)?), Stage::ProcessStability)? != before {
@@ -449,6 +523,7 @@ mod tests {
             (Stage::MountTmpfsFlags,"mount_tmpfs_flags"),(Stage::MountProcSys,"mount_proc_sys"),
             (Stage::MountCgroup,"mount_cgroup"),(Stage::MountUnexpectedWritable,"mount_unexpected_writable"),
             (Stage::MountUnexpectedWritableKernel,"mount_unexpected_writable_kernel"),
+            (Stage::MountStandardDeviceContract,"mount_standard_device_contract"),
             (Stage::MountRootMissing,"mount_root_missing"),(Stage::MountTmpMissing,"mount_tmp_missing"),
             (Stage::MountProcSysMissing,"mount_proc_sys_missing"),(Stage::MountCgroupMissing,"mount_cgroup_missing"),
             (Stage::TmpfsContract,"tmpfs_contract"),(Stage::GeneratedFileIdentity,"generated_file_identity"),
@@ -464,6 +539,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn exact_crun_standard_device_bindings_only() {
+        use ObservationStage as Stage;
+        let good=format!("{ROOT}{TMP}{KERNEL}");
+        let mut mounted=good.clone();
+        let paths=["/dev/null","/dev/zero","/dev/full","/dev/tty","/dev/random","/dev/urandom"];
+        for (i,path) in paths.iter().enumerate() {
+            mounted.push_str(&format!("{} 1 0:9 /{} {path} rw,nosuid,noexec - devtmpfs udev rw\n", i+20, path.trim_start_matches("/dev/")));
+        }
+        let extras=mount_contract(&mounted).unwrap();
+        assert_eq!(extras.standard_devices.iter().map(|d|d.path).collect::<Vec<_>>(),paths);
+        for device in extras.standard_devices {
+            let identity=DeviceIdentity{character:true,rdev:libc::makedev(device.major,device.minor),dev:9,inode:123};
+            assert!(exact_bound_device(device,identity,identity));
+            for bad in [DeviceIdentity{character:false,..identity}, DeviceIdentity{rdev:libc::makedev(8,0),..identity},
+                DeviceIdentity{dev:10,..identity},DeviceIdentity{inode:124,..identity}] {
+                assert!(!exact_bound_device(device,identity,bad));
+                assert!(!exact_bound_device(device,bad,identity));
+            }
+        }
+        for (kind,flags) in [("ext4","rw,nosuid,noexec"),("devtmpfs","rw,nosuid"),
+            ("devtmpfs","rw,noexec"),("devtmpfs","rw,nosuid,noexec,suid"),("devtmpfs","rw,nosuid,noexec,exec")] {
+            let text=format!("{good}20 1 0:9 /null /dev/null {flags} - {kind} none rw\n");
+            assert_eq!(mount_contract(&text).unwrap_err(),Stage::MountStandardDeviceContract);
+        }
+        for path in ["/dev/sda","/dev/net/tun","/dev/null/child","/dev/kvm","/proc/acpi","/sys/kernel"] {
+            let text=format!("{good}20 1 0:9 /other {path} rw,nosuid,noexec - devtmpfs none rw\n");
+            assert_eq!(mount_contract(&text).unwrap_err(),Stage::MountUnexpectedWritableKernel);
+        }
+        let duplicate=format!("{mounted}30 1 0:9 /null /dev/null rw,nosuid,noexec - devtmpfs none rw\n");
+        assert_eq!(mount_contract(&duplicate).unwrap_err(),Stage::MountTargetAmbiguous);
+        assert!(mount_contract(&mounted.replace(" - devtmpfs ", " - tmpfs ")).is_ok());
+    }
     #[test]
     fn mount_diagnostic_families_still_deny_every_failed_contract() {
         use ObservationStage as Stage;

@@ -63,7 +63,10 @@ exact UID/GID 101, zero capabilities, NoNewPrivs, Seccomp, readonly cgroup
 and PID limit 512. The same cell incarnation restarts, serves the page and
 referenced asset again, and repeats observation. Runtime pseudo-mounts,
 generated files and masked devices are not a claim that every mount is
-readonly. No actual write/EROFS probe is performed.
+readonly. The same strict observer validates the six crun 1.32 standard
+device binds by exact type, flags, character-device number and identical
+guest device/inode, not by accepting arbitrary devices.
+No actual write/EROFS probe is performed.
 
 The mixed stage keeps CyberChef running while the previously accepted
 Whoami readonly profile and a legacy managed named-volume workload are

@@ -7,6 +7,8 @@ import base64
 import hashlib
 import json
 import os
+import re
+import stat
 from pathlib import Path
 import socket
 import struct
@@ -104,6 +106,70 @@ class DevTools:
         raise AssertionError(f"browser did not reach expected state: {description}")
 
 
+# Chromium may need longer than ten seconds on a busy hosted runner. Only
+# start-up readiness is extended; the existing page/assertion timeouts are
+# unchanged and no failed browser interaction is retried.
+BROWSER_STARTUP_TIMEOUT = 30.0
+DEVTOOLS_PORT_FILE_LIMIT = 512
+_DEVTOOLS_PATH = re.compile(rb"/devtools/browser/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+
+def _read_devtools_port(active):
+    """Missing/partial local startup file is pending; unsafe data fails closed."""
+    try:
+        fd = os.open(active, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise AssertionError("browser startup failed: port-file-invalid") from None
+    try:
+        metadata = os.fstat(fd)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > DEVTOOLS_PORT_FILE_LIMIT:
+            raise AssertionError("browser startup failed: port-file-invalid")
+        raw = os.read(fd, DEVTOOLS_PORT_FILE_LIMIT + 1)
+    except OSError:
+        raise AssertionError("browser startup failed: port-file-invalid") from None
+    finally:
+        os.close(fd)
+    if len(raw) > DEVTOOLS_PORT_FILE_LIMIT:
+        raise AssertionError("browser startup failed: port-file-invalid")
+    first, separator, path = raw.partition(b"\n")
+    # Chromium writes the generated port and browser WebSocket path in the
+    # same file. It can be observed before both writes have completed.
+    if not separator:
+        if not first or re.fullmatch(rb"[0-9]{1,5}", first):
+            return None
+        raise AssertionError("browser startup failed: port-file-invalid")
+    if not re.fullmatch(rb"[0-9]{1,5}", first) or not 1 <= int(first) <= 65535:
+        raise AssertionError("browser startup failed: port-file-invalid")
+    # Last line may be newline-terminated or not. A short path prefix can
+    # still be a partially-written file. It is not treated as ready.
+    path = path.removesuffix(b"\n")
+    if _DEVTOOLS_PATH.fullmatch(path):
+        return int(first)
+    if b"\n" not in path and len(path) < len(b"/devtools/browser/" + b"x" * 36) and (
+            b"/devtools/browser/".startswith(path) or path.startswith(b"/devtools/browser/")):
+        return None
+    raise AssertionError("browser startup failed: port-file-invalid")
+
+
+def wait_for_devtools_port(process, active, timeout=BROWSER_STARTUP_TIMEOUT):
+    """One bounded readiness wait, never a browser/process retry."""
+    deadline = time.monotonic() + timeout
+    while True:
+        if process.poll() is not None:
+            raise AssertionError("browser startup failed: child-exited")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError("browser startup failed: port-file-timeout")
+        port = _read_devtools_port(active)
+        if process.poll() is not None:
+            raise AssertionError("browser startup failed: child-exited")
+        if port is not None:
+            return port
+        time.sleep(min(.1, remaining))
+
+
 def browser_smoke(browser, remote, admin_token, viewer_token, work):
     profile = Path(work) / "browser-profile"
     profile.mkdir()
@@ -125,14 +191,7 @@ def browser_smoke(browser, remote, admin_token, viewer_token, work):
         cdp = None
         try:
             active = profile / "DevToolsActivePort"
-            for _ in range(100):
-                assert process.poll() is None, "test browser exited"
-                if active.exists():
-                    break
-                time.sleep(.1)
-            else:
-                raise AssertionError("test browser never started")
-            port = int(active.read_text().splitlines()[0])
+            port = wait_for_devtools_port(process, active)
             targets = json.load(urlopen(f"http://127.0.0.1:{port}/json/list", timeout=5))
             page = next(target for target in targets if target["type"] == "page")
             cdp = DevTools(page["webSocketDebuggerUrl"])

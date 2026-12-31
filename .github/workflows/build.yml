@@ -44,6 +44,7 @@ jobs:
         run: |
           python3 scripts/test-login-prompt.py
           python3 scripts/test-guest-assets.py
+          python3 -B scripts/test-web-browser-startup.py
           python3 -B scripts/test-whoami-readonly-candidate.py
           python3 -B scripts/test-production-remap-candidate.py
           python3 scripts/test-release-assets.py

@@ -1903,6 +1903,7 @@ jobs:
           python3 -B scripts/ch-v55-oracle-provision.py --self-test
           python3 -B scripts/ch-v55-config-oracle.py --self-test
           bash -n scripts/ch-v55-oracle-hosted.sh
+          python3 -B scripts/test-ch-v55-oracle-stage.py
           bash -n scripts/ch-v55-oracle-compile.sh
       - name: Verify fixed inputs and run parser-only test without network
         run: bash scripts/ch-v55-oracle-hosted.sh

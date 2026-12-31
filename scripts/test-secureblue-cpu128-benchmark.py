@@ -222,7 +222,12 @@ class CPU128Benchmark(unittest.TestCase):
         self.assertIn("needs: kernel-secureblue-cpu128-build",perf)
         self.assertIn("guest-secureblue-cpu128-paired-performance-attempt-",perf)
         self.assertIn("download-full",perf);self.assertIn("actions: read",perf)
-        self.assertIn("fetch-depth: 0",perf)
+        # Both jobs run the historical-source benchmark prerequisite. A
+        # depth-one build checkout cannot resolve the fixed full commit.
+        for block in (build,perf):
+            checkout=block.split("      - uses: actions/checkout@",1)[1].split("      - name:",1)[0]
+            self.assertIn("fetch-depth: 0",checkout)
+            self.assertIn("persist-credentials: false",checkout)
         self.assertNotIn("build-secureblue-cpu128-guest-kernel.sh",perf)
         self.assertEqual((build+perf).count("GITHUB_TOKEN:"),1)
 

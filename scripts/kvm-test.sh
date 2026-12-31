@@ -324,7 +324,7 @@ ip netns exec client curl -fsS --max-time 5 http://192.0.2.1:8081/ | grep -i ngi
 # creating a workload, independent of host registry admission.
 cache_ip=$(ctl cell list | jq -er '.[] | select(.name == "iso-cache") | .ip_address')
 cache_token=$(jq -er '.guest_tokens["iso-cache"]' /var/lib/ironcell/state.json)
-cache_guest_request='{"name":"unclaimed-cache","image":"docker.io/library/redis:7-alpine"}'
+cache_guest_request='{"name":"unclaimed-cache","image":"docker.io/library/redis:7-alpine","user":"1000:1000"}'
 cache_state_before=$(sha256sum /var/lib/ironcell/state.json)
 cache_guest_status=$(curl --silent --show-error --max-time 120 --max-filesize 4096 \
   -o /tmp/ironcell-cache-unclaimed.json -w '%{http_code}' \
@@ -345,7 +345,7 @@ ctl status | jq -e '.cells_total == 0 and .containers_total == 0 and .port_forwa
 # with an explicitly chosen published host port. Use the same typed payload
 # for a read-only plan and actual actor-bound checked application; no pre-pull or
 # registry fallback that could hide a failed preset.
-store_request='{"name":"store-nginx","image":"docker.io/nginx/nginx-unprivileged:stable-alpine","placement":"isolated","vcpus":1,"memory_mib":128,"ports":[{"host_port":18080,"container_port":8080,"protocol":"tcp"}],"cap_add":[]}'
+store_request='{"name":"store-nginx","image":"docker.io/nginx/nginx-unprivileged:stable-alpine","placement":"isolated","identity_policy":"image_user_acknowledged","vcpus":1,"memory_mib":128,"ports":[{"host_port":18080,"container_port":8080,"protocol":"tcp"}],"cap_add":[]}'
 store_api() {
   local path=$1 body=$2 deadline=$3
   curl --unix-socket /run/ironcell/api.sock --max-time "$deadline" -fsS \
@@ -415,6 +415,7 @@ volume_writer=$(python3 - "$volume_image" "$volume_marker" <<'PYVOL'
 import json,sys
 print(json.dumps({
     "name": "volume-data", "image": sys.argv[1], "placement": "isolated",
+    "identity_policy": "image_user_acknowledged",
     "vcpus": 1, "memory_mib": 128, "volumes": ["data:/data"],
     "ports": [{"host_port": 18081, "container_port": 8080, "protocol": "tcp"}],
     "command": ["/bin/sh", "-ec",
@@ -510,7 +511,7 @@ volume_unreachable
 # Target the retained volume cell with a different workload and no claims:
 # this must be the durable owner-pin conflict, not a generic mount error.
 volume_before=$(sha256sum /var/lib/ironcell/state.json)
-intruder=$(jq -cn --arg image "$volume_image" '{name:"volume-intruder",image:$image,placement:{named:"iso-volume-data"}}')
+intruder=$(jq -cn --arg image "$volume_image" '{name:"volume-intruder",image:$image,user:"1000:1000",placement:{named:"iso-volume-data"}}')
 store_api /v1/containers/plan "$(jq -cn --argjson workload "$intruder" '{containers:[$workload]}')" 30 |
   jq -e '(.entries | length == 1) and .entries[0].action == "conflict"
     and (.entries[0].reason | contains("retains named-volume data"))'
@@ -590,12 +591,12 @@ ctl container delete cap-zero
 # missing-cap denial of port 80 from a guest's unprivileged-port sysctl.
 cap_bind=$(jq -cn --arg image "$volume_image" --arg script "$cap_script" --arg check "$cap_awk" --arg mount_check "$cap_mount_awk" '
   {name:"cap-bind",image:$image,placement:"isolated",vcpus:1,memory_mib:128,
-   user:"0:0",cap_add:["NET_BIND_SERVICE"],ports:[{host_port:18101,container_port:80,protocol:"tcp"}],
+   user:"0:0",identity_policy:"explicit_user_acknowledged",cap_add:["NET_BIND_SERVICE"],ports:[{host_port:18101,container_port:80,protocol:"tcp"}],
    command:["/bin/sh","-ec",$script,"ironcell-cap-test","0","0000000000000400",$check,"80",$mount_check]}')
 # Named placement cannot sneak a capability-bearing workload into any
 # pre-existing cell, even the empty dedicated zero-cap fixture cell.
 cap_before=$(sha256sum /var/lib/ironcell/state.json)
-cap_named=$(jq -c '.placement={named:"iso-cap-zero"}' <<<"$cap_bind")
+cap_named=$(jq -c '.placement={named:"iso-cap-zero"} | .user="1000:1000" | del(.identity_policy)' <<<"$cap_bind")
 cap_denied=$(curl --unix-socket /run/ironcell/api.sock --max-time 20 --silent --show-error \
   -o /tmp/ironcell-cap-denied.json -w '%{http_code}' \
   -H "Authorization: Bearer $(cat /etc/ironcell/auth/bootstrap-token)" \
@@ -626,7 +627,7 @@ echo "Guest zero-cap non-root high-port and explicit NET_BIND_SERVICE low-port p
 # Redis was exercised with an explicit managed /data claim above. The
 # unclaimed request must fail before Podman run, and the host must leave
 # only its own recoverable pending reservation (no inventory or DNAT).
-unclaimed='{"name":"volume-unclaimed","image":"docker.io/library/redis:7-alpine","placement":"isolated","vcpus":1,"memory_mib":128,"ports":[{"host_port":18102,"container_port":6379}]}'
+unclaimed='{"name":"volume-unclaimed","image":"docker.io/library/redis:7-alpine","placement":"isolated","identity_policy":"image_user_acknowledged","vcpus":1,"memory_mib":128,"ports":[{"host_port":18102,"container_port":6379}]}'
 unclaimed_status=$(curl --unix-socket /run/ironcell/api.sock --max-time 300 --silent --show-error \
   --max-filesize 4096 -o /tmp/ironcell-unclaimed-denial.json -w '%{http_code}' \
   -H "Authorization: Bearer $(cat /etc/ironcell/auth/bootstrap-token)" \

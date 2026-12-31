@@ -122,6 +122,10 @@ test("manual deployment requires isolated placement and retention confirmation; 
     await form.trigger("submit");
     assert.ok(!f.calls.some(c=>c.opts.method==="POST"));
     volumes.value="data:/data\nwork:/var/lib/postgresql/data";
+    assert.equal(byId(form,"container-identity-ack").checked,false);
+    await form.trigger("submit");
+    assert.ok(!f.calls.some(c=>c.opts.method==="POST"));
+    byId(form,"container-identity-ack").checked=true;
     f.confirmations.push(false);
     await form.trigger("submit");
     assert.ok(!f.calls.some(c=>c.opts.method==="POST"));
@@ -129,6 +133,7 @@ test("manual deployment requires isolated placement and retention confirmation; 
     const post=f.calls.find(c=>c.opts.method==="POST");
     assert.deepEqual(post.opts.body.volumes,["data:/data","work:/var/lib/postgresql/data"]);
     assert.equal(post.opts.body.placement,"isolated");
+    assert.equal(post.opts.body.identity_policy,"image_user_acknowledged");
     assert.ok(f.notices.some(item=>item.kind==="success"));
     assert.match(f.modalText.at(-1), /Удаление микроВМ уничтожает/);
     assert.match(visible(byId(host,"container-volume-warning")), /схему v2/);
@@ -141,7 +146,7 @@ test("manual deployment requires isolated placement and retention confirmation; 
 test("checked stack accepts exact validated volume manifest, blocks invalid claims and applies only reviewed digest", async () => {
     const f = fixture(), host = await f.render("stacks");
     const input=byId(host,"stack-batch-manifest"), preview=byId(host,"stack-batch-preview"), apply=byId(host,"stack-batch-apply");
-    const entry={name:"db",image:"alpine",placement:"isolated",volumes:["data:/var/lib/postgresql/data"]};
+    const entry={name:"db",image:"alpine",placement:"isolated",user:"1000:1000",volumes:["data:/var/lib/postgresql/data"]};
     for (const invalid of [{...entry,placement:"auto"},{...entry,volumes:["/etc:/data"]},{...entry,volumes:["a:/data","b:/data/sub"]}]) {
         input.value=JSON.stringify({containers:[invalid]}); await input.trigger("input");
         assert.ok(preview.disabled);

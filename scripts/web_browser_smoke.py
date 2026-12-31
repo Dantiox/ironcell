@@ -314,7 +314,11 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
             field.dispatchEvent(new Event('input',{bubbles:true}));
             field.dispatchEvent(new Event('change',{bubbles:true}));
         })()""")
-        cdp.wait("!document.querySelector('[data-action=review-template]')?.disabled", "valid catalog instance")
+        assert cdp.evaluate("document.querySelector('#store-image-user-ack')?.checked === false && "
+                            "document.querySelector('[data-action=review-template]').disabled")
+        assert writes_since(start) == []
+        click("#store-image-user-ack")
+        cdp.wait("!document.querySelector('[data-action=review-template]')?.disabled", "acknowledged catalog identity")
         start = mark()
         click("[data-action=review-template]")
         wait_http(start, "POST", "/v1/containers/plan", 403 if viewer else 200)
@@ -516,7 +520,7 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
         localized("#stack-batch-status", "localized independent stack workflow")
         assert cdp.evaluate("document.querySelector('#stack-batch-apply').disabled")
         manifest = json.dumps({"containers": [{
-            "name": "web-stack-preview", "image": "docker.io/library/alpine:latest",
+            "name": "web-stack-preview", "image": "docker.io/library/alpine:latest", "user": "1000:1000",
         }]})
         cdp.evaluate("""(() => {
             const field = document.querySelector('#stack-batch-manifest');
@@ -682,7 +686,7 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     localized("#notifications", "localized cell permission denial")
     assert cdp.evaluate("IC.api('/v1/cells').then(cells=>!cells.some(cell=>cell.name==='web-denied'))")
     navigate("containers", "#stack-plan-form")
-    preview = json.dumps({"containers": [{"name": "web-preview", "image": "docker.io/library/alpine:latest",
+    preview = json.dumps({"containers": [{"name": "web-preview", "image": "docker.io/library/alpine:latest", "user": "1000:1000",
                                           "command": ["SMOKE_SECRET_COMMAND"], "env": {"SECRET": "SMOKE_SECRET_VALUE"}}]})
     def set_stack_manifest(value):
         cdp.evaluate("(()=>{const t=document.querySelector('#stack-plan-manifest');t.value=" +

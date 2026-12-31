@@ -9,6 +9,8 @@
 # - cache/db: separate owner-pinned cells with explicit image-declared data volumes.
 # Named data is retained while the cell exists; deleting the cell removes it.
 # Database secrets and persistence require operator review.
+# Redis requires its image USER entrypoint and PostgreSQL its named USER;
+# each compatibility exception is explicit and confined to a dedicated cell.
 
 [[containers]]
 name = "web-a"
@@ -35,6 +37,7 @@ memory_mib = 128
 name = "cache"
 image = "docker.io/library/redis:7-alpine"
 placement = "isolated"
+identity_policy = "image_user_acknowledged"
 volumes = ["data:/data"]
 cap_add = ["CHOWN", "SETUID", "SETGID", "FOWNER"]
 memory_mib = 128
@@ -43,6 +46,7 @@ memory_mib = 128
 name = "db"
 image = "docker.io/library/postgres:17-alpine"
 placement = "isolated"
+identity_policy = "explicit_user_acknowledged"
 volumes = ["data:/var/lib/postgresql/data"]
 user = "postgres"
 memory_mib = 512

@@ -64,7 +64,7 @@ api_get() {
     --max-time 30 --max-filesize 4096 -fsS "http://localhost$1"
 }
 image='docker.io/hashicorp/http-echo@sha256:2c213d6c05a0f68adfe9c7fe1a78a314e5c4fee783e2ee8592d49f10d0c4513f'
-request=$(jq -cn --arg image "$image" '{name:"remap-demo",image:$image,user:"0:0",
+request=$(jq -cn --arg image "$image" '{name:"remap-demo",image:$image,user:"0:0",identity_policy:"explicit_user_acknowledged",
    placement:"isolated",vcpus:1,memory_mib:128,ports:[{host_port:23006,container_port:5678,protocol:"tcp"}]}')
 manifest=$(jq -cn --argjson request "$request" '{containers:[$request]}')
 stage='exact checked deployment'

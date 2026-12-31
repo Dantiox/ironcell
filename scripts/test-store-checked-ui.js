@@ -70,10 +70,14 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
         const byId = id => nodes(host).find(n=>n.attrs.id===id);
         const byAction = action => nodes(host).find(n=>n.attrs["data-action"]===action);
         const select = id => nodes(host).find(n=>n.attrs["data-action"]==="select-template"&&n.attrs["data-template"]===id).handlers.click();
+        function acknowledgeImage() {
+            const field=byId("store-image-user-ack");assert.ok(field);
+            field.checked=true;field.handlers.change();
+        }
         function change(id,value) { const field=byId(id); field.value=String(value); field.handlers.input(); }
         async function review() { await byId("store-deploy-form").handlers.submit({preventDefault(){}}); }
         async function deploy() { await byAction("deploy-template").handlers.click(); }
-        return {host,calls,confirms,confirmationText,clipboardWrites,byId,byAction,select,change,review,deploy,invalidateScope:()=>scope++,state:()=>byId("store-deploy-form").dataset.state};
+        return {host,calls,confirms,confirmationText,clipboardWrites,byId,byAction,select,acknowledgeImage,change,review,deploy,invalidateScope:()=>scope++,state:()=>byId("store-deploy-form").dataset.state};
     }
 
     // Preserve all six fixed template inputs, including unpublished defaults
@@ -89,9 +93,13 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
     for (const [id,image,cpu,memory,port,hostPort,caps] of templates) {
         const f=await fixture(); f.select(id);
         assert.equal(f.calls.length,0);
+        assert.equal(f.byId("store-image-user-ack").checked,false);
+        assert.equal(f.byAction("review-template").disabled,true);
+        await f.review();assert.equal(f.calls.length,0);
+        f.acknowledgeImage();
         await f.review();
         assert.equal(f.state(),"ready");
-        assert.deepEqual(f.calls[0].opts.body,{containers:[{name:id,image,placement:"isolated",vcpus:cpu,memory_mib:memory,ports:[],cap_add:caps}]});
+        assert.deepEqual(f.calls[0].opts.body,{containers:[{name:id,image,placement:"isolated",vcpus:cpu,memory_mib:memory,ports:[],cap_add:caps,identity_policy:"image_user_acknowledged"}]});
         assert.ok(visible(f.byId("store-review")).includes("USER образа (может быть UID 0"));
         assert.ok(!Object.hasOwn(f.calls[0].opts.body.containers[0],"user"));
         const publish=f.byId("store-publish");
@@ -103,7 +111,7 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
         assert.deepEqual(f.calls[1].opts.body.containers[0].ports,[{host_port:hostPort,container_port:port,protocol:"tcp"}]);
     }
 
-    let f=await fixture(); f.select("nginx"); await f.review();
+    let f=await fixture(); f.select("nginx");f.acknowledgeImage(); await f.review();
     f.confirms.push(false); await f.deploy();
     assert.equal(f.calls.length,1); assert.equal(f.state(),"ready");
     await f.deploy();
@@ -120,20 +128,20 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
         p=>{p.maintenance_enabled=true}, p=>{p.persistence_healthy=false},
     ]) {
         f=await fixture(async body=>{const p=await plan(body);alter(p);return p;});
-        f.select("nginx"); await f.review();
+        f.select("nginx");f.acknowledgeImage(); await f.review();
         assert.equal(f.state(),"blocked"); assert.equal(f.byAction("deploy-template").disabled,true);
         await f.deploy(); assert.equal(f.calls.length,1);
     }
     f=await fixture(async body=>{const p=await plan(body);p.entries[0].name="different";return p;});
-    f.select("nginx");await f.review();assert.equal(f.state(),"failed");assert.equal(f.byAction("deploy-template").disabled,true);
+    f.select("nginx");f.acknowledgeImage();await f.review();assert.equal(f.state(),"failed");assert.equal(f.byAction("deploy-template").disabled,true);
 
     // Direct DOM edit without event cannot apply a different request.
-    f=await fixture();f.select("nginx");await f.review();
+    f=await fixture();f.select("nginx");f.acknowledgeImage();await f.review();
     f.byId("store-instance-name").value="other";await f.deploy();
     assert.equal(f.calls.length,1);assert.equal(f.byAction("deploy-template").disabled,true);
 
     // Long names preserve deterministic server placement suffix.
-    f=await fixture();f.select("nginx");const long="a".repeat(48);
+    f=await fixture();f.select("nginx");f.acknowledgeImage();const long="a".repeat(48);
     assert.equal(await expected(long), "iso-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-e638aa0ae163");
     f.change("store-instance-name",long);await f.review();assert.equal(f.state(),"ready");
     await f.deploy();assert.equal(f.state(),"complete");
@@ -142,15 +150,15 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
         entry:1,name:body.name,action:"failed",reason:"deployment_failed_or_uncertain",registered_cell:null,
         registered_state:null,pending_cell:await expected(body.name),failure_status:503,
     }]});
-    f=await fixture(plan,partial);f.select("nginx");await f.review();await f.deploy();
+    f=await fixture(plan,partial);f.select("nginx");f.acknowledgeImage();await f.review();await f.deploy();
     assert.equal(f.state(),"partial");assert.ok(visible(f.byId("store-review")).includes("Незавершённая операция"));
     assert.equal(f.byAction("deploy-template").disabled,true);
 
     f=await fixture(plan, async()=>{throw Object.assign(Error("SECRET_ERROR"),{status:409})});
-    f.select("nginx");await f.review();await f.deploy();assert.equal(f.state(),"stale");
+    f.select("nginx");f.acknowledgeImage();await f.review();await f.deploy();assert.equal(f.state(),"stale");
     assert.ok(!visible(f.byId("store-status")).includes("SECRET_ERROR"));assert.equal(f.calls.length,2);
     f=await fixture(plan, async()=>{throw Object.assign(Error("SECRET_ERROR"),{status:0})});
-    f.select("nginx");await f.review();await f.deploy();assert.equal(f.state(),"uncertain");
+    f.select("nginx");f.acknowledgeImage();await f.review();await f.deploy();assert.equal(f.state(),"uncertain");
     assert.ok(!visible(f.byId("store-status")).includes("SECRET_ERROR"));assert.equal(f.calls.length,2);
 
     for (const alter of [
@@ -159,12 +167,12 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
         r=>{r.live_guest_checked=true}, r=>{r.entries[0].failure_status=503},
     ]) {
         f=await fixture(plan,async body=>{const r=await success(body);alter(r);return r;});
-        f.select("nginx");await f.review();await f.deploy();
+        f.select("nginx");f.acknowledgeImage();await f.review();await f.deploy();
         assert.equal(f.state(),"uncertain");assert.ok(!visible(f.host).includes("SECRET_ERROR"));
         assert.equal(f.byAction("deploy-template").disabled,true);assert.equal(f.calls.length,2);
     }
     f=await fixture(async()=>{throw Object.assign(Error("SECRET_ERROR"),{status:403})});
-    f.select("nginx");await f.review();assert.equal(f.state(),"denied");assert.equal(f.byAction("deploy-template").disabled,true);
+    f.select("nginx");f.acknowledgeImage();await f.review();assert.equal(f.state(),"denied");assert.equal(f.byAction("deploy-template").disabled,true);
 
     // Stateful preset has a dedicated typed contract and never falls back
     // to the generic checked stack routes. No arbitrary mount UI or secret.

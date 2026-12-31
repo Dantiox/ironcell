@@ -73,6 +73,7 @@ CONDITIONS = {
         "requested_workload_memory_mib": [128, 128, 128, 512],
         "requested_workload_placement": ["auto", "auto", "isolated", "isolated"],
         "requested_workload_user": ["101:101", "101:101", None, "postgres"],
+        "requested_identity_policy": [None, None, "image_user_acknowledged", "explicit_user_acknowledged"],
         "requested_workload_volume_claims": [[], [], ["data:/data"], ["data:/var/lib/postgresql/data"]],
         "requested_workload_vcpus": "unset/default",
         "shared_cell_vcpus": 3,
@@ -84,6 +85,7 @@ CONDITIONS = {
     },
     "store": {
         "requested_image": "docker.io/nginx/nginx-unprivileged:stable-alpine",
+        "identity_policy": "image_user_acknowledged",
         "placement": "isolated",
         "requested_vcpus": 1,
         "requested_memory_mib": 128,

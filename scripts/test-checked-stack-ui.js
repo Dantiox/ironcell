@@ -19,8 +19,8 @@ async function testCheckedStack(source, assert, Encoder) {
         ...element.children.map(item => item instanceof Element ? visible(item) : String(item ?? ""))].join(" ");
     const digest = "a".repeat(64);
     const manifest = { containers: [
-        { name: "app", image: "alpine", env: { SECRET_KEY: "SECRET_VALUE" } },
-        { name: "other", image: "alpine" },
+        { name: "app", image: "alpine", user: "1000:1000", env: { SECRET_KEY: "SECRET_VALUE" } },
+        { name: "other", image: "alpine", user: "1000:1000" },
     ] };
     const plan = {
         mode: "live_registered_preview", live_guest_checked: false, maintenance_enabled: false,

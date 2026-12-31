@@ -34,6 +34,10 @@ def exercise_named_volume_panel(cdp, navigate, click, mark, writes_since, wait_h
     set_value("#container-volume-claims", "data:/data")
     start = mark()
     click(form + " button[type=submit]")
+    assert cdp.evaluate("document.querySelector(\'#confirm-dialog\')?.open === false")
+    assert writes_since(start) == [], "missing USER intent must not send a request"
+    click("#container-identity-ack")
+    click(form + " button[type=submit]")
     cdp.wait("document.querySelector('#confirm-dialog')?.open === true", "volume retention confirmation")
     assert cdp.evaluate("document.querySelector('#confirm-dialog').innerText.includes('схему v2')")
     click("#confirm-cancel")
@@ -44,7 +48,7 @@ def exercise_named_volume_panel(cdp, navigate, click, mark, writes_since, wait_h
     navigate("stacks", "#stack-batch-manifest")
     assert cdp.evaluate("document.querySelector('#stack-volume-warning').innerText.includes('схему v2')")
     manifest = {"containers": [{"name": "web-volume-preview", "image": "alpine",
-                                "placement": "auto", "volumes": ["data:/data"]}]}
+                                "placement": "auto", "user": "1000:1000", "volumes": ["data:/data"]}]}
     set_value("#stack-batch-manifest", json.dumps(manifest))
     assert cdp.evaluate("document.querySelector('#stack-batch-preview').disabled")
     manifest["containers"][0]["placement"] = "isolated"

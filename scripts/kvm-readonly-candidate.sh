@@ -142,7 +142,7 @@ if nft list chain inet ironcell prerouting | grep -q 'dport 23005 '; then exit 1
 stage='schema five named volume coexistence'
 volume_image='docker.io/library/busybox@sha256:b7f3d86d6e84fc17718c48bcde1450807faa2d56704205c697b4bd5df7b9e29f'
 volume=$(jq -cn --arg image "$volume_image" '
-  {name:"readonly-schema-volume",image:$image,placement:"isolated",vcpus:1,memory_mib:128,
+  {name:"readonly-schema-volume",image:$image,placement:"isolated",identity_policy:"image_user_acknowledged",vcpus:1,memory_mib:128,
    volumes:["data:/data"],command:["/bin/sh","-ec","printf fixture >/data/marker; exec sleep 3600"]}')
 api_post /v1/containers "$volume" 300 |
   jq -e '.name=="readonly-schema-volume" and .state=="running" and .runtime_profile==null

@@ -284,6 +284,7 @@ benchmark_finish fixture "$actual_started"
         self.assertEqual([entry["memory_mib"] for entry in stack], declared["requested_workload_memory_mib"])
         self.assertEqual([entry["placement"] for entry in stack], declared["requested_workload_placement"])
         self.assertEqual([entry.get("user") for entry in stack], declared["requested_workload_user"])
+        self.assertEqual([entry.get("identity_policy") for entry in stack], declared["requested_identity_policy"])
         self.assertEqual([entry.get("volumes", []) for entry in stack], declared["requested_workload_volume_claims"])
         self.assertTrue(all("vcpus" not in entry for entry in stack))
         config = tomllib.loads((ROOT / "config/config.toml").read_text())["placement"]
@@ -297,6 +298,7 @@ benchmark_finish fixture "$actual_started"
         store = benchmark.CONDITIONS["store"]
         self.assertEqual(request["image"], store["requested_image"])
         self.assertEqual(request["placement"], store["placement"])
+        self.assertEqual(request["identity_policy"], store["identity_policy"])
         self.assertEqual(request["vcpus"], store["requested_vcpus"])
         self.assertEqual(request["memory_mib"], store["requested_memory_mib"])
         self.assertEqual(request["ports"][0]["host_port"], store["published_host_port"])

@@ -176,7 +176,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert not json.loads(cli(local, "cell", "list"))
         print("Disabled OS update routes, admin-only roles and no reboot endpoint verified on Unix and HTTPS")
         stack = work / "preview.toml"
-        stack.write_text("[[containers]]\nname='planned-app'\nimage='docker.io/library/alpine:latest'\n"
+        stack.write_text("[[containers]]\nname='planned-app'\nimage='docker.io/library/alpine:latest'\nuser='1000:1000'\n"
                          "command=['SMOKE_PREVIEW_COMMAND']\n[containers.env]\nSECRET='SMOKE_PREVIEW_VALUE'\n")
         for url in (local, remote):
             raw = cli(url, "stack", stack, "--plan", secret=operator)
@@ -188,7 +188,7 @@ with tempfile.TemporaryDirectory() as tmp:
             assert plan["entries"][0]["action"] == "create" and plan["entries"][0]["name"] == "planned-app"
             assert "operator credentials" in cli(url, "stack", stack, "--plan", secret=viewer, success=False)
             assert json.loads(cli(url, "cell", "list", secret=viewer)) == []
-        preview = {"containers": [{"name": "planned-app", "image": "docker.io/library/alpine:latest"}]}
+        preview = {"containers": [{"name": "planned-app", "image": "docker.io/library/alpine:latest", "user": "1000:1000"}]}
         code, plan_headers, plan_bytes = https_request("POST", "/v1/containers/plan", operator, body=preview)
         assert code == 200 and "no-store" in plan_headers["cache-control"]
         assert https_request("POST", "/v1/containers/plan", viewer, body=preview)[0] == 403
@@ -197,7 +197,7 @@ with tempfile.TemporaryDirectory() as tmp:
         # operation, and the operator's reviewed digest cannot be reused
         # by a different actor or altered manifest.
         checked = {**preview, "plan_digest": json.loads(plan_bytes)["plan_digest"]}
-        changed = {**checked, "containers": [{"name": "planned-app", "image": "docker.io/library/busybox:latest"}]}
+        changed = {**checked, "containers": [{"name": "planned-app", "image": "docker.io/library/busybox:latest", "user": "1000:1000"}]}
         for request in (unix_request, https_request):
             assert request("POST", "/v1/containers/apply", body=checked)[0] == 401
             assert request("POST", "/v1/containers/apply", viewer, body=checked)[0] == 403
@@ -274,7 +274,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert json.loads(cli(local, "diagnostics", secret=viewer))["ready_for_workloads"] is False
         assert "503" in cli(local, "cell", "create", "frozen", success=False)
         assert "503" in cli(local, "container", "deploy", "--name", "frozen",
-                            "--image", "nginx", success=False)
+                            "--image", "nginx", "--user", "1000:1000", success=False)
         assert not json.loads(cli(local, "cell", "list"))
         assert not json.loads(cli(local, "maintenance", "disable"))["enabled"]
         print("Maintenance freeze verified on Unix and HTTPS")
@@ -303,6 +303,15 @@ with tempfile.TemporaryDirectory() as tmp:
         assert direct_cells[0]["kind"] == "isolated"
         cli(local, "cell", "delete", "iso-direct-safe")
         assert not json.loads(cli(local, "cell", "list"))
+        # Missing identity and compatibility without a literal isolated mode
+        # are prospective policy denials, before any reservation or Podman.
+        for policy in ({}, {"user": "0:0"}, {"identity_policy": "image_user_acknowledged"},
+                       {"user": "0:0", "identity_policy": "explicit_user_acknowledged"},
+                       {"user": "1000:0"}):
+            code, _, _ = unix_request("POST", "/v1/containers", secret=token, body={
+                "name": "identity-denied", "image": "nginx", **policy})
+            assert code == 400
+            assert not json.loads(cli(local, "cell", "list"))
         # Explicit shared admission must not bypass the numeric non-root gate.
         code, _, _ = unix_request("POST", "/v1/containers", secret=token, body={
             "name": "direct-unsafe", "image": "nginx", "placement": "shared"})
@@ -352,7 +361,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert metrics["allocation"]["cells"]["used"] > 0
         assert metrics["containers"]["total"] == 0
         assert "400" in cli(local, "container", "deploy", "--name", "web",
-                            "--image", "nginx", "--placement", "named:invalid_name", success=False)
+                            "--image", "nginx", "--user", "1000:1000", "--placement", "named:invalid_name", success=False)
         assert "HTTPS" in cli(f"http://127.0.0.1:{port}", "status", success=False)
         assert not json.loads(cli(local, "ports"))
         replacement = cli(local, "token", "rotate").splitlines()[0].split()[-1]
@@ -558,6 +567,13 @@ import sys
 args = sys.argv[1:]
 with open(os.environ["TRACE"], "a") as trace:
     trace.write("\\n".join(args) + "\\n")
+mock_state = Path(os.environ["TRACE"] + ".inventory")
+residents = json.loads(mock_state.read_text()) if mock_state.exists() else []
+if args == ["ps", "-a", "--format", "json"]:
+    print(json.dumps([{"Names": [name], "Image": "nginx", "State": "running"} for name in residents]))
+if args[:2] == ["rm", "-f"]:
+    residents.remove(args[-1])
+    mock_state.write_text(json.dumps(residents))
 if args[:1] == ["pull"]:
     assert args[:4] == ["pull", "--policy=missing", "--quiet", "--"]
     assert args[-1] in ("nginx", "redis")
@@ -581,6 +597,8 @@ if args[:1] == ["run"]:
     if "broken" in args:
         print("sample-secret=with-spaces", file=sys.stderr)
         sys.exit(42)
+    residents.append(args[args.index("--name") + 1])
+    mock_state.write_text(json.dumps(residents))
 if args[:2] == ["container", "inspect"]:
     if args[3] == '{"id":{{json .Image}},"digest":{{json .ImageDigest}}}':
         print(json.dumps({"id": "sha256:" + "a" * 64, "digest": "sha256:" + "b" * 64}))
@@ -677,6 +695,7 @@ else:
         health = json.loads(response.read())
         assert health["status"] == "ok" and health["admission_inventory"] == 1
         assert health["managed_image_volume_policy"] == 1
+        assert health["explicit_identity_policy"] == 1
         for field, expected in (("vendor_seccomp_policy", 1), ("fixed_pids_limit", 512)):
             if field in health:
                 assert type(health[field]) is int and health[field] == expected, field
@@ -687,10 +706,24 @@ else:
             expected_denial = (b"guest vendor seccomp policy unavailable for new workload"
                                if not seccomp_ready else b"guest pids controller unavailable for new workload")
         for host_port in (8080, 8081):
+            if capable and host_port == 8081:
+                # A root compatibility request cannot enter an occupied
+                # guest. Assert only the inventory check occurred.
+                occupied = json.dumps(dict(name="occupied", image="nginx", user="0:0",
+                                           identity_policy="explicit_user_acknowledged"))
+                previous_trace = trace.read_text().splitlines()
+                conn.request("POST", "/guest/v1/containers", occupied,
+                             {"Content-Type": "application/json", **auth})
+                denied = conn.getresponse()
+                assert denied.status == 409 and b"empty guest inventory" in denied.read()
+                assert trace.read_text().splitlines()[len(previous_trace):] == ["ps", "-a", "--format", "json"]
+                conn.request("DELETE", "/guest/v1/containers/web-8080", headers=auth)
+                removed = conn.getresponse()
+                assert removed.status == 200 and json.loads(removed.read())["status"] == "deleted"
             body = json.dumps(dict(name=f"web-{host_port}", image="nginx",
                                    env={"DEMO": "  sample-secret=with-spaces  ", "LD_PRELOAD": "#workload-only"},
                                    ports=[dict(host_port=host_port, container_port=80)],
-                                   **({"cap_add": ["NET_BIND_SERVICE"], "user": "0:0"} if host_port == 8081 else {})))
+                                   **({"cap_add": ["NET_BIND_SERVICE"], "user": "0:0", "identity_policy": "explicit_user_acknowledged"} if host_port == 8081 else {"user": "1000:1000"})))
             conn.request("POST", "/guest/v1/containers", body,
                          {"Content-Type": "application/json", "Authorization": "Bearer guest-test"})
             response = conn.getresponse()
@@ -712,7 +745,7 @@ else:
             assert args.count("--image-volume=ignore") == 2
             assert args.count("--cap-drop=ALL") == 2
             assert [arg for arg in args if arg.startswith("--cap-add=")] == ["--cap-add=NET_BIND_SERVICE"]
-            assert [arg for arg in args if arg.startswith("--user=")] == ["--user=0:0"]
+            assert [arg for arg in args if arg.startswith("--user=")] == ["--user=1000:1000", "--user=0:0"]
             # Explicit permissions belong only to the second actual guest child.
             assert args.index("--cap-add=NET_BIND_SERVICE") > args.index("web-8081")
             assert args.index("--user=0:0") > args.index("web-8081")
@@ -722,8 +755,11 @@ else:
         else:
             print("Host guest preflight absent; verified exact 503 and no Podman call (positive argv fixture is in Rust tests)")
         if capable:
+            conn.request("DELETE", "/guest/v1/containers/web-8081", headers=auth)
+            removed = conn.getresponse()
+            assert removed.status == 200 and json.loads(removed.read())["status"] == "deleted"
             before_volume = trace.read_text().splitlines()
-            body = json.dumps(dict(name="unclaimed", image="redis"))
+            body = json.dumps(dict(name="unclaimed", image="redis", identity_policy="image_user_acknowledged"))
             conn.request("POST", "/guest/v1/containers", body,
                          {"Content-Type": "application/json", "Authorization": "Bearer guest-test"})
             response = conn.getresponse()
@@ -732,13 +768,13 @@ else:
             assert b"image selection or declared volume policy not verified; no workload created" in denied
             assert b"/data" not in denied
             extra = trace.read_text().splitlines()[len(before_volume):]
-            assert extra[0] == "pull" and "inspect" in extra
+            assert extra[:5] == ["ps", "-a", "--format", "json", "pull"] and "inspect" in extra
             assert "run" not in extra and "volume" not in extra
         before = trace.read_text() if trace.exists() else None
         def unchanged_trace():
             return (trace.read_text() if trace.exists() else None) == before
         # Invalid multiline values must be rejected before invoking Podman.
-        body = json.dumps(dict(name="invalid", image="nginx", env={"DEMO": "sample-secret\nINJECT=true"}))
+        body = json.dumps(dict(name="invalid", image="nginx", user="1000:1000", env={"DEMO": "sample-secret\nINJECT=true"}))
         conn.request("POST", "/guest/v1/containers", body,
                      {"Content-Type": "application/json", "Authorization": "Bearer guest-test"})
         response = conn.getresponse()
@@ -747,16 +783,26 @@ else:
         assert unchanged_trace()
         for fields in ({"user":"private invalid"}, {"cap_add":["NET_BIND_SERVICE","NET_BIND_SERVICE"]},
                        {"cap_add":["SYS_ADMIN"]}, {"security_opt":"private"}, {"host_network":True}):
-            body = json.dumps(dict(name="invalid", image="nginx", **fields))
+            body = json.dumps({"name": "invalid", "image": "nginx", "user": "1000:1000", **fields})
             conn.request("POST", "/guest/v1/containers", body,
                          {"Content-Type": "application/json", "Authorization": "Bearer guest-test"})
             response = conn.getresponse()
             assert response.status == 400
             assert b"private" not in response.read()
             assert unchanged_trace()
+        for fields in ({}, {"user": "0:0"}, {"user": "1000:0"},
+                       {"user": "1000:1000", "identity_policy": "image_user_acknowledged"},
+                       {"user": "1000:1000", "cap_add": ["SETUID"]}):
+            body = json.dumps({"name": "identity-invalid", "image": "nginx", **fields})
+            conn.request("POST", "/guest/v1/containers", body,
+                         {"Content-Type": "application/json", "Authorization": "Bearer guest-test"})
+            response = conn.getresponse()
+            assert response.status == 400
+            response.read()
+            assert unchanged_trace()
         # A subprocess can echo a secret on failure; never expose that output
         # to host API responses or audit logs.
-        body = json.dumps(dict(name="broken", image="nginx",
+        body = json.dumps(dict(name="broken", image="nginx", user="1000:1000",
                                env={"DEMO": "  sample-secret=with-spaces  ", "LD_PRELOAD": "#workload-only"}))
         conn.request("POST", "/guest/v1/containers", body,
                      {"Content-Type": "application/json", "Authorization": "Bearer guest-test"})

@@ -1041,6 +1041,7 @@ jobs:
           mkdir -m 700 "$evidence"
           ulimit -c 0
           sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" \
+            GITHUB_WORKSPACE="$GITHUB_WORKSPACE" GITHUB_SHA="$GITHUB_SHA" \
             IRONCELL_KVM_FIXED_REUSE=v1 timeout 3900 python3 -B scripts/kvm-fixed-kernel-reuse.py run \
             --source-commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
             --report "$evidence/report.json"

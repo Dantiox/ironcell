@@ -51,6 +51,26 @@ class FixedReuse(unittest.TestCase):
             self.assertEqual({mode:sum(order[position]==mode for order in reuse.ORDERS) for mode in reuse.WARMUP},
                              {"stock":2,"broad":2,"min":2})
 
+    def test_root_git_exact_command_local_owned_workspace_only(self):
+        env={"GITHUB_ACTIONS":"true","RUNNER_ENVIRONMENT":"github-hosted",
+             "GITHUB_EVENT_NAME":"workflow_dispatch","IRONCELL_KVM_FIXED_REUSE":"v1",
+             "GITHUB_WORKSPACE":str(ROOT),"GITHUB_SHA":"a"*40}
+        with patch.object(reuse.os,"geteuid",return_value=0),patch.dict(reuse.os.environ,env,clear=True):
+            self.assertEqual(reuse.git_command("rev-parse","HEAD"),
+                             ["git","-c","safe.directory="+str(ROOT),"rev-parse","HEAD"])
+            with patch.object(reuse.subprocess,"check_output",side_effect=["a"*40,str(ROOT)]) as call:
+                reuse.current_source("a"*40)
+                self.assertEqual(call.call_count,2)
+                for invocation in call.call_args_list:
+                    self.assertEqual(invocation.args[0][:3],["git","-c","safe.directory="+str(ROOT)])
+                with self.assertRaises(ValueError):reuse.current_source("b"*40)
+            with patch.dict(reuse.os.environ,{"GITHUB_WORKSPACE":"/tmp"}):
+                with self.assertRaises(ValueError):reuse.git_command("rev-parse","HEAD")
+            with patch.dict(reuse.os.environ,{"GITHUB_EVENT_NAME":"push"}):
+                with self.assertRaises(ValueError):reuse.git_command("rev-parse","HEAD")
+        with patch.object(reuse.os,"geteuid",return_value=1001):
+            self.assertEqual(reuse.git_command("rev-parse","HEAD"),["git","rev-parse","HEAD"])
+
     def test_exact_historical_verifiers_are_independent(self):
         with tempfile.TemporaryDirectory() as work:
             for mode,pin in reuse.PINNED.items():
@@ -168,6 +188,7 @@ class FixedReuse(unittest.TestCase):
         self.assertIn("actions: read",block)
         self.assertIn("fetch-depth: 0",block)
         self.assertIn("GITHUB_TOKEN:",block)
+        self.assertIn('GITHUB_WORKSPACE="$GITHUB_WORKSPACE" GITHUB_SHA="$GITHUB_SHA"',block)
         self.assertEqual(block.count("GITHUB_TOKEN:"),1)
         self.assertIn("guest-fixed-kernel-reuse-performance-attempt-",block)
         self.assertNotIn("needs: kernel-build",block)

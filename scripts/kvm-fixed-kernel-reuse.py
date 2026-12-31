@@ -81,20 +81,37 @@ def validate_pins():
             and PINNED["min"]["kernel_release"]=="7.3.11-ironcell-hardened-min-v1"
             and PINNED["broad"]["kernel_sha256"]!=PINNED["min"]["kernel_sha256"],"fixed kernels not distinct")
 
+def git_command(*args):
+    # The disposable runner's checkout belongs to the runner user; sudo's
+    # SUDO_UID usually handles Git ownership, but do not depend on it.
+    # Root trusts only this canonical checkout, for this command alone.
+    if os.geteuid()==0:
+        require(hosted(),"root Git requires hosted manual fixed reuse")
+        workspace=os.environ.get("GITHUB_WORKSPACE","")
+        require(bool(workspace) and Path(workspace).is_absolute()
+                and Path(workspace).resolve(strict=True)==ROOT
+                and ROOT.is_dir() and ROOT.resolve(strict=True)==ROOT,
+                "root Git workspace mismatch")
+        return ["git","-c","safe.directory="+str(ROOT),*args]
+    return ["git",*args]
+
 def current_source(commit):
     require(re.fullmatch(r"[0-9a-f]{40}",commit) is not None,"invalid harness commit")
-    head=subprocess.check_output(["git","rev-parse","HEAD"],cwd=ROOT,text=True,timeout=10).strip()
-    require(head==commit,"harness source commit mismatch")
+    if os.geteuid()==0:
+        require(os.environ.get("GITHUB_SHA","")==commit,"root Git source commit mismatch")
+    head=subprocess.check_output(git_command("rev-parse","HEAD"),cwd=ROOT,text=True,timeout=10,stderr=subprocess.DEVNULL).strip()
+    top=subprocess.check_output(git_command("rev-parse","--show-toplevel"),cwd=ROOT,text=True,timeout=10,stderr=subprocess.DEVNULL).strip()
+    require(head==commit and Path(top).resolve(strict=True)==ROOT,"harness source commit/workspace mismatch")
 
 def historical_verifier(pin,directory):
     commit=pin["source_commit"]
-    resolved=subprocess.check_output(["git","rev-parse",commit+"^{commit}"],cwd=ROOT,text=True,timeout=10,stderr=subprocess.DEVNULL).strip()
-    require(resolved==commit and subprocess.run(["git","merge-base","--is-ancestor",commit,"HEAD"],cwd=ROOT,
+    resolved=subprocess.check_output(git_command("rev-parse",commit+"^{commit}"),cwd=ROOT,text=True,timeout=10,stderr=subprocess.DEVNULL).strip()
+    require(resolved==commit and subprocess.run(git_command("merge-base","--is-ancestor",commit,"HEAD"),cwd=ROOT,
             stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10).returncode==0,
             "historical source is not an exact ancestor")
     directory.mkdir()
     for name,limit in HISTORICAL_FILES.items():
-        raw=subprocess.check_output(["git","show",f"{commit}:{name}"],cwd=ROOT,timeout=10,stderr=subprocess.DEVNULL)
+        raw=subprocess.check_output(git_command("show",f"{commit}:{name}"),cwd=ROOT,timeout=10,stderr=subprocess.DEVNULL)
         require(0<len(raw)<=limit,"historical verifier source exceeds bound")
         path=directory/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(raw)
     verifier=module("fixed_historic_"+commit[:12],directory/"scripts/verify-hardened-kernel.py")

@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# Runs only inside the isolated, no-network candidate build container.
+set -euo pipefail
+umask 022
+test "$(uname -m)" = x86_64
+[[ "${IRONCELL_BUILD_COMMIT:-}" =~ ^[0-9a-f]{40}$ ]]
+cd /work
+test ! -e payload
+test ! -e source
+pin() { python3 -c 'import json,sys; print(json.load(open("/policy/source-pins.json"))[sys.argv[1]])' "$1"; }
+check256() { printf '%s  %s\n' "$(pin "$1")" "$2" | sha256sum -c -; }
+check512() { printf '%s  %s\n' "$(pin "$1")" "$2" | sha512sum -c -; }
+test "$(stat -c '%s' kernel.src.rpm)" = "$(pin source_srpm_size_bytes)"
+check256 source_srpm_sha256 kernel.src.rpm
+check256 fedora_key_sha256 fedora45.asc
+mkdir -m 700 gnupg rpmdb payload source
+export GNUPGHOME=/work/gnupg
+test "$(gpg --batch --show-keys --with-colons fedora45.asc | awk -F: '$1=="fpr"{print $10}')" = "$(pin fedora_key_fingerprint)"
+rpmkeys --dbpath /work/rpmdb --import fedora45.asc
+LC_ALL=C rpmkeys --dbpath /work/rpmdb --checksig --verbose kernel.src.rpm >signature.txt
+grep -Fq "key fingerprint: $(pin fedora_key_fingerprint | tr '[:upper:]' '[:lower:]'): OK" signature.txt
+grep -Fxq '    Header SHA256 digest: OK' signature.txt
+grep -Fxq '    Payload SHA256 digest: OK' signature.txt
+test "$(rpm --dbpath /work/rpmdb -qp --qf '%{NAME}-%{VERSION}-%{RELEASE} %{SOURCEPACKAGE}' kernel.src.rpm)" = "$(pin source_nvr) 1"
+(
+  cd payload
+  rpm2cpio ../kernel.src.rpm | cpio --extract --make-directories --no-absolute-filenames --no-preserve-owner --quiet
+)
+check256 fedora_spec_sha256 payload/kernel.spec
+check256 fedora_patch_sha256 payload/patch-7.3-redhat.patch
+check256 fedora_makefile_rhelver_sha256 payload/Makefile.rhelver
+check256 base_config_sha256 payload/kernel-x86_64-fedora.config
+check512 source_tar_sha512 payload/linux-7.3.11.tar.xz
+# Fedora spec's optional test patch is only applied if >9 lines. This exact
+# signed SRPM is expected to contain an empty/placeholder test patch; reject
+# any nonempty configured patch rather than silently ignoring it.
+test -f payload/linux-kernel-test.patch
+test "$(wc -l < payload/linux-kernel-test.patch)" -le 9
+tar --no-same-owner -xJf payload/linux-7.3.11.tar.xz -C source
+cd source/linux-7.3.11
+cp /work/payload/Makefile.rhelver .
+# Match Fedora spec's patch application, without invoking unrelated RPM
+# packaging/host kABI signing or creating an installable RPM.
+git apply --check /work/payload/patch-7.3-redhat.patch
+git apply /work/payload/patch-7.3-redhat.patch
+# Test each Secureblue reference patch independently against exactly this
+# Fedora-patched tree. --check has no side effects; applicability is not
+# acceptance, and no Secureblue patch is applied.
+python3 - <<'CHECK'
+import hashlib,json,subprocess
+from pathlib import Path
+pins=json.loads(Path("/policy/secureblue-reference-patches.json").read_text())
+with open("/work/SECUREBLUE-PATCH-CHECK.txt","w",encoding="ascii") as output:
+    for name,digest in sorted(pins.items()):
+        patch=Path("/work/secureblue")/name
+        if hashlib.sha256(patch.read_bytes()).hexdigest()!=digest:
+            raise SystemExit("Secureblue reference digest mismatch")
+        result=subprocess.run(["git","apply","--check",str(patch)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30)
+        status="applies" if result.returncode==0 else "check_failed"
+        output.write(f"{name} {digest} {status}"+chr(10))
+CHECK
+cp /work/payload/kernel-x86_64-fedora.config .config
+scripts/kconfig/merge_config.sh -m .config /policy/ironcell.fragment
+export ARCH=x86_64 LOCALVERSION=-ironcell-hardened-v1
+export SOURCE_DATE_EPOCH="$(pin source_date_epoch)"
+export KBUILD_BUILD_TIMESTAMP="$(date --utc --date="@$SOURCE_DATE_EPOCH" '+%a %b %d %T UTC %Y')"
+export KBUILD_BUILD_USER=ironcell KBUILD_BUILD_HOST=hosted-ci KBUILD_BUILD_VERSION=1
+make olddefconfig
+python3 /policy/verify-config.py .config
+test "$(make -s kernelrelease)" = "$(pin kernel_release)"
+jobs=$(nproc)
+if [[ "$jobs" -gt 6 ]]; then jobs=6; fi
+timeout 7200 make -j"$jobs" bzImage
+test "$(make -s kernelrelease)" = "$(pin kernel_release)"
+test -s arch/x86/boot/bzImage
+scripts/extract-ikconfig arch/x86/boot/bzImage > /work/embedded.config
+cmp -s .config /work/embedded.config
+python3 /policy/verify-config.py /work/embedded.config
+mkdir /work/output
+install -m 0644 arch/x86/boot/bzImage /work/output/bzImage
+install -m 0644 .config /work/output/KERNEL-CONFIG.txt
+install -m 0644 /work/SECUREBLUE-PATCH-CHECK.txt /work/output/SECUREBLUE-PATCH-CHECK.txt
+rpm -qa --qf '%{NAME}\t%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\n' | LC_ALL=C sort > /work/output/KERNEL-BUILDER-RPMS.txt
+python3 - <<'PY'
+from pathlib import Path
+import hashlib,json,os
+root=Path("/work/output")
+pins=json.loads(Path("/policy/source-pins.json").read_text())
+def sha(p):
+    return hashlib.file_digest(p.open("rb"),"sha256").hexdigest()
+pins.update(schema="1",ironcell_source_commit=os.environ["IRONCELL_BUILD_COMMIT"],
+            fragment_sha256=sha(Path("/policy/ironcell.fragment")),
+            final_config_sha256=sha(root/"KERNEL-CONFIG.txt"),
+            kernel_sha256=sha(root/"bzImage"),
+            builder_rpms_sha256=sha(root/"KERNEL-BUILDER-RPMS.txt"),
+            secureblue_patch_check_sha256=sha(root/"SECUREBLUE-PATCH-CHECK.txt"),
+            kernel_size_bytes=str((root/"bzImage").stat().st_size))
+(root/"KERNEL-BUILD.txt").write_text("".join(f"{key}={value}\n" for key,value in sorted(pins.items())),encoding="ascii")
+PY
+(cd /work/output && sha256sum bzImage KERNEL-BUILD.txt KERNEL-CONFIG.txt KERNEL-BUILDER-RPMS.txt SECUREBLUE-PATCH-CHECK.txt > SHA256SUMS.txt)

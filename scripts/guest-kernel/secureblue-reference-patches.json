@@ -1,0 +1,7 @@
+{
+  "correct-spectre-flag-behavior.patch": "6bc50bb108d3053a0bad259ab081d5b7551032bfdcfbaa418f24b73a3183fe6f",
+  "openpax.patch": "b3fe0e71cc50eb9cd66a30c8df2e2c9a0f473ec09ca1a987f98f6b7a2158084a",
+  "perf-events-restrict.patch": "b9baf7b245a1dae39d3bf358967da2c70f7ef1b9ef50b5dff7a2d63ec8e825dd",
+  "sysctl-modes.patch": "72be72f4fd7e54c5ec3ed466c1bd29fb98dde7c2d2f91fdc194ab99498583a87",
+  "userns-restricted.patch": "65c4166ae46c8afec464344ee8bc5afeafb250be154f2ade27010be0197f84c1"
+}

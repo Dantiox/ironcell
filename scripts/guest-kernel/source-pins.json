@@ -1,0 +1,19 @@
+{
+  "source_nvr": "kernel-7.3.11-300.fc45",
+  "source_commit": "63d1933c595231d27c65aca8a39e8afd740a2917",
+  "source_srpm_sha256": "0372a0b3ff937c5a788fefb0f3290a51964597c54ceb5da99c39daa45ef32201",
+  "source_srpm_size_bytes": "169527302",
+  "fedora_key_fingerprint": "4F50A6114CD5C6976A7F1179655A4B02F577861E",
+  "fedora_key_sha256": "846912c73a910dab32da8ef0c0d68cb89d11ff514f598d2d1dd96d04d58b2425",
+  "secureblue_reference_commit": "b58f957aae3bf8e70ddd8c7e1204b242914c1e11",
+  "patch_policy": "fedora-srpm-only",
+  "fedora_patch_sha256": "09dc8e5d74bbbfc860d2874b3827281ac74818acc01406d0fe7356dbe83327cc",
+  "fedora_spec_sha256": "4d204cc6d5875c2178a0a8e9c307cc3ab36527a1d75fe6ced2abf1c5c42b8deb",
+  "fedora_makefile_rhelver_sha256": "30632f2ad526043a64f24b421b4eccfcae6072209bbf9aed92134e4b565dc24d",
+  "source_tar_sha512": "91f3efc154e8874076f770768f2f2767349e8f2d31bee5db6593fd92683e443f7b0d2b06d58428d415e35b4b3d8db0a7b15da8a6b391f3b7e39635116c50c37c",
+  "base_config_sha256": "c45daab40c7bc0db4ea9b3a90d28ed98b0460e3362e951bf1f7b52e554570419",
+  "kernel_release": "7.3.11-ironcell-hardened-v1",
+  "builder_digest": "sha256:aacbc26b38361ba0cb3d10f268da40b61b36aed6ed6fe5831a35871636bedb06",
+  "source_date_epoch": "1798040026",
+  "builder_amd64_digest": "sha256:82cf57b28207d33f2bfe8ff043325b5bbf28b9aa9853e6469933d977edbd7e7f"
+}

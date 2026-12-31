@@ -4,6 +4,7 @@
 import ctypes
 import hashlib
 import http.client
+import importlib.util
 import json
 import os
 import pathlib
@@ -32,14 +33,39 @@ IMAGE="docker.io/nginx/nginx-unprivileged@sha256:eacb615ec4fa54e6b5d0781606f43b0
 PORT=23021
 SIBLING_PORT=23022
 LIMIT=1024*1024
+_spec=importlib.util.spec_from_file_location("fixture_wrapper",WRAPPER)
+_wrapper=importlib.util.module_from_spec(_spec);_spec.loader.exec_module(_wrapper)
 
 def require(test):
     if not test: raise RuntimeError("fixture assertion")
 
 def command(args,timeout=20):
-    run=subprocess.run(args,cwd=ROOT,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=timeout,check=True)
-    require(len(run.stdout)<=LIMIT)
-    return run.stdout
+    # Fixed local utility only. Stream bounded output before allocating it,
+    # and signal its own stable kernel handle if deadline/size is exceeded.
+    proc=subprocess.Popen(args,cwd=ROOT,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+    fd=os.pidfd_open(proc.pid)
+    try:
+        deadline=time.monotonic()+timeout
+        poll=select.poll();poll.register(proc.stdout,select.POLLIN|select.POLLHUP)
+        output=bytearray()
+        while True:
+            remain=deadline-time.monotonic()
+            require(remain>0 and bool(poll.poll(max(1,int(remain*1000)))))
+            data=os.read(proc.stdout.fileno(),min(65536,LIMIT+1-len(output)))
+            if not data: break
+            output.extend(data);require(len(output)<=LIMIT)
+        status=proc.wait(timeout=max(.1,deadline-time.monotonic()))
+        if status: raise subprocess.CalledProcessError(status,args)
+        return bytes(output)
+    finally:
+        try:
+            if proc.poll() is None:
+                signal.pidfd_send_signal(fd,signal.SIGKILL)
+                proc.wait(timeout=10)
+        finally:
+            proc.stdout.close()
+            os.close(fd)
+
 
 def guarded():
     return (os.geteuid()==0 and os.getenv("GITHUB_ACTIONS")=="true" and os.getenv("RUNNER_ENVIRONMENT")=="github-hosted"
@@ -128,10 +154,10 @@ def tap_name(name): return "irtap-"+hashlib.sha256(name.encode()).hexdigest()[:8
 
 class Fixture:
     def __init__(self,work):
-        self.work=work;self.daemon=None;self.popen=None;self.owned=[];self.launches={}
+        self.work=work;self.daemon=None;self.popen=None;self.owned=[];self.launches={};self.launch_counts={TARGET:0,SIBLING:0}
         self.gate=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
         self.gate.bind(str(work/"gate.sock"));self.gate.listen(2);self.gate.settimeout(.2)
-        self.done=threading.Event();self.armed=False;self.barrier=threading.Event();self.release=threading.Event();self.error=False
+        self.done=threading.Event();self.armed=False;self.no_new_launches=False;self.unexpected_launch=False;self.barrier=threading.Event();self.release=threading.Event();self.error=False
         self.token=pathlib.Path("/etc/ironcell/auth/bootstrap-token").read_text().strip()
         require(bool(re.fullmatch(r"ic_[0-9a-f]{64}",self.token)))
         self.thread=threading.Thread(target=self.serve,daemon=True);self.thread.start()
@@ -152,9 +178,22 @@ class Fixture:
                     name=raw[:-1].decode("ascii")
                     require(uid==0 and name in (TARGET,SIBLING) and self.daemon is not None and self.daemon.alive())
                     child=Owned(pid,self.daemon.pid)
+                    try:
+                        argv=pathlib.Path(f"/proc/{pid}/cmdline").read_bytes()
+                        require(len(argv)<=8192 and argv.endswith(b"\0"))
+                        args=argv[:-1].split(b"\0")
+                        index=args.index(str(WRAPPER).encode())
+                        require(_wrapper.permitted([arg.decode("ascii") for arg in args[index+1:]])==name)
+                        require(proc_stat(pid)[2]==child.start and child.alive())
+                    except BaseException:
+                        os.close(child.fd)
+                        raise
                     self.owned.append(child)
-                    argv=pathlib.Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
-                    require(str(WRAPPER).encode() in argv and str(socket_path(name)).encode() in argv)
+                    self.launch_counts[name]+=1
+                    expected=2 if self.armed and name==TARGET else 1
+                    if self.no_new_launches or self.launch_counts[name]!=expected:
+                        self.unexpected_launch=True
+                        continue # close gate, never exec an unexpected new VMM
                     self.launches[name]=child
                     if self.armed and name==TARGET:
                         self.barrier.set()
@@ -162,7 +201,7 @@ class Fixture:
                     conn.sendall(b"G")
             except Exception:
                 self.error=True;self.barrier.set()
-    def daemon_start(self,use_wrapper):
+    def daemon_start(self,use_wrapper,expect_fence=False):
         original=CONFIG.read_text()
         cfg=tomllib.loads(original)
         require(cfg["runtime"]["cloud_hypervisor_bin"]==str(CH))
@@ -177,7 +216,24 @@ class Fixture:
         env={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LANG":"C.UTF-8","GITHUB_ACTIONS":"true","RUNNER_ENVIRONMENT":"github-hosted","GITHUB_EVENT_NAME":"workflow_dispatch","IRONCELL_KVM_INTERRUPTED_LAUNCH_ACCEPTANCE":"fixture-v1","IRONCELL_CRASH_GATE":str(self.work/"gate.sock")}
         self.popen=subprocess.Popen([str(ROOT/"target/debug/ironcelld"),"--config",str(config)],cwd=ROOT,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
         self.daemon=Owned(self.popen.pid,os.getpid());self.owned.append(self.daemon)
-        eventually(lambda:self.api("GET","/v1/status")[0]==200)
+        if expect_fence:
+            def first_inventory():
+                code,cells=self.api("GET","/v1/cells")
+                if code!=200: return False
+                target=[c for c in cells if c["name"]==TARGET]
+                require(len(target)==1 and target[0]["state"]=="recovery_required" and target[0]["pid"] is None and target[0]["process_identity"] is None)
+                require(not self.unexpected_launch)
+                return True
+            # A successful but ambiguous first authenticated response is a
+            # failure, not a condition to poll until the fence appears.
+            deadline=time.monotonic()+50
+            while True:
+                require(time.monotonic()<deadline)
+                try: result=first_inventory()
+                except (OSError,http.client.HTTPException):
+                    time.sleep(.2);continue
+                require(result);break
+        else: eventually(lambda:self.api("GET","/v1/status")[0]==200)
     def api(self,method,path,body=None,timeout=15):
         require(self.daemon is not None and self.daemon.alive())
         return request(UnixHTTP(API,timeout,self.daemon.pid),method,path,self.token,body)
@@ -227,8 +283,9 @@ class Fixture:
             ("POST",f"/v1/cells/{TARGET}/snapshots/other"),("POST",f"/v1/cells/{TARGET}/snapshots/before-crash/restore"),
             ("DELETE",f"/v1/cells/{TARGET}/snapshots/before-crash"),("POST","/v1/containers/crash-fence/stop"),("DELETE","/v1/containers/crash-fence")]:
             self.expect(method,path,409,{} if method=="POST" else None)
-        code,_=self.api("POST",f"/v1/cells/{TARGET}/start",{})
-        require(code in ((409,503) if frozen else (409,)))
+        for path in (f"/v1/cells/{TARGET}/start","/v1/containers/crash-fence/start"):
+            code,_=self.api("POST",path,{})
+            require(code==(503 if frozen else 409))
         if not frozen:
             self.expect("POST","/v1/containers",409,body)
             plan=self.expect("POST","/v1/containers/plan",200,{"containers":[body]})
@@ -250,7 +307,7 @@ class Fixture:
         if self.popen:
             try: self.popen.wait(timeout=5)
             except Exception: failed=True
-        return not failed and not self.thread.is_alive()
+        return not failed and not self.error and not self.unexpected_launch and not self.thread.is_alive()
 
 def run():
     stage="preflight";fixture=None;success=False
@@ -327,19 +384,27 @@ def run():
                 eventually(lambda:fixture.vm_running(child,TARGET),60)
                 agent=cell["ip_address"];require(re.fullmatch(r"10\.77\.0\.[0-9]{1,3}",agent))
                 guest_token=interrupted["guest_tokens"][TARGET]
+                require(re.fullmatch(r"ic_[0-9a-f]{64}",guest_token) is not None)
+                require(not interrupted["pending_deployments"])
                 def health():
-                    code,_=request(http.client.HTTPConnection(agent,9444,3),"GET","/guest/v1/health",guest_token)
-                    return code==200
+                    code,report=request(http.client.HTTPConnection(agent,9444,3),"GET","/guest/v1/health",guest_token)
+                    return code==200 and all(report.get(k)==v for k,v in {"status":"ok","agent":"ironcell-guestd","admission_inventory":1,"minimal_capabilities":1,"named_volume_mounts":1,"volume_observation":1,"managed_image_volume_policy":1,"explicit_identity_policy":1}.items()) and "guest_variant" not in report
+
                 eventually(health,60)
+                code,_=request(http.client.HTTPConnection(agent,9444,3),"GET","/guest/v1/health")
+                require(code==401)
                 require(read_state()==interrupted and stopped())
+                require(fixture.launch_counts=={TARGET:2,SIBLING:1})
+                fixture.no_new_launches=True
                 before=fixture.target_resources()
                 fixture.kill_daemon();requester.join(timeout=10)
                 require(not requester.is_alive() and fixture.vm_running(child,TARGET))
                 stage="normal recovery and denials"
-                fixture.daemon_start(False)
+                fixture.daemon_start(True,expect_fence=True)
                 def fenced():
                     live=read_state();item=live["cells"][TARGET]
                     return (item["state"]=="recovery_required" and item["pid"] is None and item["process_identity"] is None
+                        and not live["pending_deployments"] and not fixture.unexpected_launch and fixture.launch_counts=={TARGET:2,SIBLING:1}
                         and TARGET not in live["desired_cells"] and live["guest_tokens"][TARGET]==guest_token
                         and live["containers"]["crash-fence"]["state"]=="unknown"
                         and {k:v for k,v in live["containers"]["crash-fence"].items() if k!="state"}=={k:v for k,v in interrupted["containers"]["crash-fence"].items() if k!="state"}
@@ -359,7 +424,7 @@ def run():
                 stage="frozen restart and denials"
                 fixture.expect("POST","/v1/maintenance",200,{"enabled":True})
                 fixture.kill_daemon()
-                fixture.daemon_start(False)
+                fixture.daemon_start(True,expect_fence=True)
                 require(fenced() and fixture.vm_running(child,TARGET) and fixture.vm_running(sibling,SIBLING))
                 require(any(c["name"]==TARGET and c["state"]=="recovery_required" and c["pid"] is None for c in fixture.expect("GET","/v1/cells",200)))
                 require(fixture.expect("GET","/v1/maintenance",200)["enabled"] is True)
@@ -380,6 +445,7 @@ def run():
             return 0
     except BaseException:
         pass
+    if fixture is not None and fixture.unexpected_launch: stage="unexpected new launch"
     print("Interrupted launch KVM acceptance failed at "+stage)
     return 1
 

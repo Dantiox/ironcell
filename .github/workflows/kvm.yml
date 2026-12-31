@@ -617,7 +617,7 @@ jobs:
           if ! (
             ulimit -c 0
             sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" IRONCELL_BUILD_COMMIT="$GITHUB_SHA" IRONCELL_KVM_INTERRUPTED_LAUNCH_ACCEPTANCE=fixture-v1 timeout --foreground --kill-after=60 1200 python3 -B scripts/kvm-interrupted-launch.py
-          ) 2>/dev/null | grep -Ex 'Interrupted launch dedicated KVM acceptance completed|Interrupted launch KVM acceptance failed at (preflight|retained target and sibling|exact interrupted launch window|normal recovery and denials|frozen restart and denials|disposable teardown)'; then
+          ) 2>/dev/null | grep -Ex 'Interrupted launch dedicated KVM acceptance completed|Interrupted launch KVM acceptance failed at (preflight|retained target and sibling|exact interrupted launch window|normal recovery and denials|frozen restart and denials|disposable teardown|unexpected new launch)'; then
             echo "Dedicated interrupted launch fixture failed (raw diagnostics withheld)" >&2
             exit 1
           fi

@@ -60,6 +60,27 @@ class Fixture(unittest.TestCase):
         self.assertIn("require(read_state()==interrupted and stopped())",src)
         self.assertIn("require(STATE.read_bytes()==before",src)
         self.assertNotIn("STATE.write",src)
+    def test_bounded_fixed_utility_output(self):
+        self.assertEqual(h.command([sys.executable,"-c","print('fixture')"],5),b"fixture\n")
+        with self.assertRaises(RuntimeError):
+            h.command([sys.executable,"-c","import sys; sys.stdout.buffer.write(b'x'*(1024*1024+1))"],5)
+        with self.assertRaises(subprocess.CalledProcessError):
+            h.command([sys.executable,"-c","raise SystemExit(7)"],5)
+
+    def test_no_new_launch_and_exact_peer_before_retained_pidfd(self):
+        src=SCRIPT.read_text()
+        self.assertLess(src.index("_wrapper.permitted"),src.index("self.owned.append(child)"))
+        self.assertLess(src.index("self.no_new_launches or"),src.index('conn.sendall(b"G")'))
+        self.assertIn("fixture.no_new_launches=True",src)
+        self.assertEqual(src.count("fixture.daemon_start(True,expect_fence=True)"),2)
+        self.assertIn('fixture.launch_counts=={TARGET:2,SIBLING:1}',src)
+        self.assertIn('code==(503 if frozen else 409)',src)
+        self.assertIn('"/v1/containers/crash-fence/start"',src)
+        self.assertIn("code==401",src)
+        self.assertIn('not interrupted["pending_deployments"]',src)
+        self.assertIn("LIMIT+1-len(output)",src)
+        self.assertIn('proc.wait(timeout=10)',src)
+
     def test_workflow_independence_and_sanitized_output(self):
         workflow=(ROOT/".github/workflows/kvm.yml").read_text()
         flag="inputs.interrupted_launch_candidate"

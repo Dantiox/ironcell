@@ -103,7 +103,7 @@ schema](https://github.com/cloud-hypervisor/cloud-hypervisor/blob/v55.0/vmm/src/
 defines these read-only observations. No production binary or release
 instrumentation is modified.
 
-After normal and frozen daemon restarts the fixture checks sticky recovery
+During normal and frozen daemon restarts the wrapper stays installed only in the temporary configuration, in a deny-all-new-launch mode. Any attempted new wrapper execution is recorded as a fixed failure without releasing it; a passing run proves no additional launch reached the wrapper. The first successful authenticated inventory response must already contain the durable fence. The fixture checks sticky recovery
 state, the same VMM PID/identity and open disk, target registration and denied
 mutations, no target DNAT, retained disk/socket/TAP inode/address, unchanged
 snapshot bytes and unchanged state during denied operations. It does not hash

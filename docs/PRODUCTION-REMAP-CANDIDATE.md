@@ -1,4 +1,4 @@
-# Held production workload-root remap-v1 acceptance (Phase B)
+# Production workload-root remap-v1 hosted acceptance (Phase B)
 
 This is a distinct, opt-in **hosted KVM gate**, not an installed-host test,
 generic UID/GID mapping mechanism, rootless Podman engine, or Store card.
@@ -6,6 +6,17 @@ The earlier experiment used a disposable debug observer. The new gate uses
 only the exact production release guest binary built with `guest-remap-v1`,
 verified against the fixed variant schema and actual ext4 init/agent evidence.
 Ordinary guest configuration and 65536-ID bundle remain unchanged.
+
+Exact strengthened-proof source
+[948f33c](https://github.com/Dantiox/ironcell/commit/948f33cadfd4f5a46a3cedc10b0466149f0825ff)
+passed the dedicated physical hosted gate
+[53055488095](https://github.com/Dantiox/ironcell/actions/runs/53055488095)
+with exactly one fixed success marker and no failure marker. The companion
+typed-start gate [53055499925](https://github.com/Dantiox/ironcell/actions/runs/53055499925)
+also passed on that exact source. Both used fresh verified guest bundles
+after the proof change, so the rebuilt bundle pin is not interchangeable
+with an older deployed remap cell. See [REMAP-PROFILE.md](REMAP-PROFILE.md);
+no old-pin migration or universal rootless/installed-host claim follows.
 
 Dispatch only `production_remap_candidate=true` on a GitHub-hosted runner.
 The ordinary KVM suite and independently validated timing artifact must

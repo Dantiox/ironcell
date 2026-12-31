@@ -1,4 +1,4 @@
-# Dedicated remapped-root HTTP Echo profile (Phase B candidate)
+# Dedicated remapped-root HTTP Echo profile (closed Phase B)
 
 This profile is a closed runtime contract, not generic rootless Podman.
 It uses an independently pinned variant guest bundle at
@@ -26,13 +26,13 @@ owner pin. Do not manually boot an older image on that state format.
 
 Lifecycle scope: a **cell stop/start** preserves its desired workload
 intent and rechecks evidence on recovery. An explicit **container stop**
-clears intent. The held explicit checked-start endpoint can start this
+clears intent. The explicit checked-start endpoint can start this
 registered stopped workload only in its existing verified running cell
 and only after matching the private stable remap proof. Re-POST of an
 existing typed workload remains refused. A quarantined workload requires
 a verified explicit stop or deletion/reconciliation before another start;
 never retry deployment or fall back to the standard guest.
-## Held proof strengthening and exact bundle compatibility
+## Accepted proof strengthening and exact bundle compatibility
 
 The separate reviewed implementation binds each sample to an open proc
 directory, the exact full Podman object ID in the cgroupfs leaf and
@@ -40,7 +40,13 @@ selected PID membership in that cgroup. Both samples compare cgroup and
 namespace inode identity, process start ticks, maps and existing status
 proof. This strengthens the **same closed profile**, with no new workload
 or wire/schema semantics. Fresh hosted production-remap and typed-start
-acceptance must be repeated for the rebuilt variant.
+gates both passed for the rebuilt variant on exact source
+[948f33c](https://github.com/Dantiox/ironcell/commit/948f33cadfd4f5a46a3cedc10b0466149f0825ff):
+[production remap 53055488095](https://github.com/Dantiox/ironcell/actions/runs/53055488095)
+and [typed start 53055499925](https://github.com/Dantiox/ironcell/actions/runs/53055499925).
+Each strict job emitted exactly one fixed success marker and no failure
+marker. The specialized disposable fixtures used the new exact verified
+guest bundle pin and real VMM workloads, not old deployed disks.
 
 Rebuilding the guest agent changes the exact remap rootfs and bundle pin.
 Previously deployed remap cells retain their original bundle pin and
@@ -56,5 +62,7 @@ old cell or follow an explicit operator recovery plan. Do not delete the
 retained disk as an automatic repair. Removing a dedicated remap cell is
 an explicit destructive lifecycle operation, not a proof upgrade.
 
-See [checked start](TYPED-START.md). The current held candidate requires full isolated KVM
-acceptance before claiming production runtime support.
+See [checked start](TYPED-START.md). These are exact hosted runtime
+acceptances for the closed profile and rebuilt bundle, not installed
+appliance or signed release evidence, an old-pin migration, or a claim
+of universal rootless Podman/other workload remapping.

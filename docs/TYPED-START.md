@@ -1,4 +1,4 @@
-# Explicit checked start of an existing typed workload (held candidate)
+# Explicit checked start of an existing typed workload
 
 `POST /v1/containers/{name}/start` accepts an empty body or `{}`.
 Operators and administrators can request this operation; maintenance freeze
@@ -48,6 +48,19 @@ recovery. A subsequent checked start is denied until an explicit live
 authenticated stop is confirmed and the exact forwarding identities have
 been withdrawn, or the workload and cell are deleted. No auto retry.
 
-Only a real dedicated KVM gate can establish installed runtime behavior;
-the host tests use authenticated synthetic guest responses and counted
-network operations without changing the laptop's firewall.
+The dedicated hosted KVM gate
+[53055499925](https://github.com/Dantiox/ironcell/actions/runs/53055499925)
+on exact [948f33c](https://github.com/Dantiox/ironcell/commit/948f33cadfd4f5a46a3cedc10b0466149f0825ff)
+passed with one exact success marker and no failure marker, including
+the four fresh typed profiles, specialized remap proof and explicit
+stop/start lifecycle. The companion production-remap gate
+[53055488095](https://github.com/Dantiox/ironcell/actions/runs/53055488095)
+passed for the rebuilt pinned variant. The host tests separately use
+authenticated synthetic guest responses and counted network operations
+without changing the laptop's firewall.
+
+These disposable fixture results are not an installed-host test,
+generic start support, proof of historical standard object identity,
+universal rootless Podman, or migration of an existing remap cell to a
+new bundle pin. See [REMAP-PROFILE.md](REMAP-PROFILE.md) for the exact
+old-pin refusal and operator recovery boundary.

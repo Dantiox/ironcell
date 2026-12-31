@@ -134,3 +134,11 @@ informational responses, other statuses, malformed or conflicting
 headers, unsupported encodings and trailing/truncated data are never
 interpreted as observation receipts. Connection-configuration errors
 also omit endpoint and certificate path values.
+
+The combined CLI/UI implementation has local strict-wire and disposable
+API/browser fixture coverage using bounded synthetic receipts. The
+browser test is not a real guest security observation. The combined
+normal hosted KVM observation gate has not yet been established in
+this evidence record; specialized remap/typed-start acceptance on
+948f33c is separate and does not prove the ordinary observation route
+or its CLI/UI on a running guest.

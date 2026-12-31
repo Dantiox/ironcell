@@ -1,4 +1,4 @@
-# Held explicit typed container start acceptance
+# Explicit typed container start hosted acceptance
 
 Manual hosted KVM workflow input: container_start_candidate. Mutually exclusive
 with all eight other application/profile candidates and all four kernel workflow
@@ -33,5 +33,12 @@ are isolated; the independent generic service demonstrates no cross-cell effect,
 not shared same-cell support. The test does not grant generic restart, implicit
 cell boot, named-volume mutation, or restore. It is not installed ISO evidence.
 
-Status: held pending a real dedicated hosted KVM run against the integrated exact
-commit. Synthetic script and workflow predicates are not runtime evidence.
+Status: dedicated physical hosted KVM accepted on exact
+[948f33c](https://github.com/Dantiox/ironcell/commit/948f33cadfd4f5a46a3cedc10b0466149f0825ff),
+[run 53055499925](https://github.com/Dantiox/ironcell/actions/runs/53055499925),
+with exactly one fixed success marker and no failure marker. The
+companion specialized [production-remap run 53055488095](https://github.com/Dantiox/ironcell/actions/runs/53055488095)
+also passed on that source. This includes fresh rebuilt and verified
+variant bundles, not old remap bundle migration, arbitrary/rootless
+workloads, or an installed ISO. Synthetic script/workflow predicates
+alone remain insufficient runtime evidence.

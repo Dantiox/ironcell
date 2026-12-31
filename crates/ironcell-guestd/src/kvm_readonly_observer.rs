@@ -9,10 +9,28 @@ use serde::Deserialize;
 use std::{collections::BTreeSet, fs::File, io::Read, os::unix::{ffi::OsStrExt, fs::{FileTypeExt, MetadataExt}}, path::{Path, PathBuf}, process::Stdio};
 use tokio::{io::AsyncReadExt, process::Command};
 
+// Two mutually exclusive build-time fixtures share only the fixed
+// observation implementation, never a caller-selectable profile or path.
+#[cfg(not(feature="kvm-cyberchef-readonly-observer"))]
 pub(super) const NAME: &str = "readonly-demo";
+#[cfg(feature="kvm-cyberchef-readonly-observer")]
+pub(super) const NAME: &str = "cyberchef-ro";
+#[cfg(not(feature="kvm-cyberchef-readonly-observer"))]
 pub(super) const LABEL_ARG: &str = "--label=io.ironcell.kvm.readonly=nginx_readonly_v1";
-const MANIFEST: &str = "sha256:eacb615ec4fa54e6b5d0781606f43b015fcee40016a309be63f22b41464d0ec8";
-const CONFIG: &str = "005e8888e201134b2cc14026d226638eb1ff8e3f011360b3cdd707c4c66cf4f1";
+#[cfg(feature="kvm-cyberchef-readonly-observer")]
+pub(super) const LABEL_ARG: &str = "--label=io.ironcell.kvm.cyberchef-readonly=cyberchef_readonly_v1";
+#[cfg(not(feature="kvm-cyberchef-readonly-observer"))]
+const LABEL_KEY:&str="io.ironcell.kvm.readonly";
+#[cfg(feature="kvm-cyberchef-readonly-observer")]
+const LABEL_KEY:&str="io.ironcell.kvm.cyberchef-readonly";
+#[cfg(not(feature="kvm-cyberchef-readonly-observer"))]
+const PROFILE:ironcell_core::RuntimeProfile=ironcell_core::RuntimeProfile::NginxReadonlyV1;
+#[cfg(feature="kvm-cyberchef-readonly-observer")]
+const PROFILE:ironcell_core::RuntimeProfile=ironcell_core::RuntimeProfile::CyberchefReadonlyV1;
+#[cfg(not(feature="kvm-cyberchef-readonly-observer"))]
+const INSPECT_USER:&str="101";
+#[cfg(feature="kvm-cyberchef-readonly-observer")]
+const INSPECT_USER:&str="101:101";
 const MAX_PROC: usize = 64 * 1024;
 const MAX_INSPECT: usize = 16 * 1024;
 const TMP_BYTES: u64 = 16 * 1024 * 1024;
@@ -42,13 +60,16 @@ struct Identity {
 }
 
 fn valid_identity(identity: &Identity) -> Result<()> {
+    let spec=PROFILE.spec();
+    let (_,manifest)=spec.image.rsplit_once('@').context("fixed image not pinned")?;
+    let config=spec.config_digest.strip_prefix("sha256:").context("fixed config invalid")?;
     ensure!(identity.name == NAME && identity.id.len() == 64
         && identity.id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        && identity.digest == MANIFEST
-        && identity.image_id.strip_prefix("sha256:").unwrap_or(&identity.image_id) == CONFIG
+        && identity.digest == manifest
+        && identity.image_id.strip_prefix("sha256:").unwrap_or(&identity.image_id) == config
         && identity.pid > 1 && identity.pid <= i32::MAX as u32 && identity.running
-        && identity.readonly && identity.user == "101"
-        && identity.label.as_deref() == Some("nginx_readonly_v1"), "candidate identity not verified");
+        && identity.readonly && identity.user == INSPECT_USER
+        && identity.label.as_deref() == Some(spec.name), "candidate identity not verified");
     // Podman may report a null/empty mount list for tmpfs (also recorded in
     // HostConfig). Never accept a declared volume or bind here. Kernel
     // mountinfo below independently verifies the actual mount tree.
@@ -61,9 +82,10 @@ fn valid_identity(identity: &Identity) -> Result<()> {
 async fn inspect() -> Result<Identity> {
     // Request selected fields only; never obtain full inspect containing env.
     // The projected mount JSON is assembled with only the fields we validate.
-    const FORMAT: &str = r#"{"id":{{json .ID}},"name":{{json .Name}},"digest":{{json .ImageDigest}},"image_id":{{json .Image}},"pid":{{.State.Pid}},"running":{{json .State.Running}},"readonly":{{json .HostConfig.ReadonlyRootfs}},"user":{{json .Config.User}},"label":{{json (index .Config.Labels "io.ironcell.kvm.readonly")}},"mounts":[{{range $i, $m := .Mounts}}{{if $i}},{{end}}{"Type":{{json $m.Type}},"Destination":{{json $m.Destination}}}{{end}}]}"#;
+    const FORMAT: &str = r#"{"id":{{json .ID}},"name":{{json .Name}},"digest":{{json .ImageDigest}},"image_id":{{json .Image}},"pid":{{.State.Pid}},"running":{{json .State.Running}},"readonly":{{json .HostConfig.ReadonlyRootfs}},"user":{{json .Config.User}},"label":{{json (index .Config.Labels "FIXED_LABEL_KEY")}},"mounts":[{{range $i, $m := .Mounts}}{{if $i}},{{end}}{"Type":{{json $m.Type}},"Destination":{{json $m.Destination}}}{{end}}]}"#;
+    let format=FORMAT.replace("FIXED_LABEL_KEY",LABEL_KEY);
     let mut child = Command::new("podman")
-        .args(["container", "inspect", "--format", FORMAT, NAME])
+        .args(["container", "inspect", "--format", &format, NAME])
         .stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped())
         .kill_on_drop(true).spawn()?;
     let stdout = child.stdout.take().context("missing inspect output")?;
@@ -178,14 +200,67 @@ fn tmp_contract(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature="kvm-cyberchef-readonly-observer")]
+fn status_field<'a>(value:&'a str,key:&str)->Result<&'a str>{
+    let mut fields=value.lines().filter_map(|line|line.strip_prefix(key));
+    let field=fields.next().context("missing process status field")?.trim();
+    ensure!(fields.next().is_none(),"duplicate process status field");Ok(field)
+}
+#[cfg(feature="kvm-cyberchef-readonly-observer")]
+fn cyberchef_security(value:&str)->Result<()>{
+    uid_101(value)?;
+    ensure!(status_field(value,"Gid:")?.split_whitespace().eq(["101";4]),"observed gid mismatch");
+    for key in ["CapInh:","CapPrm:","CapEff:","CapBnd:","CapAmb:"]{
+        ensure!(u64::from_str_radix(status_field(value,key)?,16)?==0,"capability present");
+    }
+    ensure!(status_field(value,"NoNewPrivs:")?=="1"&&status_field(value,"Seccomp:")?=="2"
+        &&status_field(value,"Seccomp_filters:")?.parse::<u32>()?>0,"filter missing");
+    Ok(())
+}
+#[cfg(feature="kvm-cyberchef-readonly-observer")]
+fn cgroup_path(value:&str)->Result<PathBuf>{
+    let row=value.strip_suffix('\n').context("missing cgroup line")?;
+    let relative=row.strip_prefix("0::/").context("not unified cgroup")?;
+    ensure!(!relative.is_empty()&&relative.len()<=1024,"invalid workload cgroup path");
+    let mut path=PathBuf::from("/sys/fs/cgroup");
+    for part in relative.split('/'){
+        ensure!(!part.is_empty()&&part!="."&&part!=".."&&part.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.'|b':')),"invalid cgroup component");
+        path.push(part);
+    }
+    Ok(path)
+}
+#[cfg(feature="kvm-cyberchef-readonly-observer")]
+fn cyberchef_pids(proc:&Path)->Result<PathBuf>{
+    let path=cgroup_path(&read_proc(&proc.join("cgroup"))?)?;
+    ensure!(std::fs::symlink_metadata(&path)?.is_dir(),"invalid workload cgroup");
+    ensure!(read_proc(&path.join("pids.max"))?=="512\n","actual pids limit mismatch");
+    Ok(path)
+}
+#[cfg(feature="kvm-cyberchef-readonly-observer")]
+fn root_readonly(path:&Path)->Result<()>{
+    let c_path=std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let mut info=std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: NUL-terminated fixed process-root path, statvfs writes this struct.
+    ensure!(unsafe {libc::statvfs(c_path.as_ptr(),info.as_mut_ptr())}==0,"root statvfs failed");
+    let info=unsafe {info.assume_init()};
+    ensure!(info.f_flag & libc::ST_RDONLY!=0,"root filesystem is not read-only");Ok(())
+}
+
 fn process_observation(identity: &Identity) -> Result<u64> {
     let proc = PathBuf::from(format!("/proc/{}", identity.pid));
     let before = start_time(identity.pid, &read_proc(&proc.join("stat"))?)?;
+    #[cfg(not(feature="kvm-cyberchef-readonly-observer"))]
     uid_101(&read_proc(&proc.join("status"))?)?;
+    #[cfg(feature="kvm-cyberchef-readonly-observer")]
+    cyberchef_security(&read_proc(&proc.join("status"))?)?;
+    #[cfg(feature="kvm-cyberchef-readonly-observer")]
+    let cgroup=cyberchef_pids(&proc)?;
     let mounts = read_proc(&proc.join("mountinfo"))?;
     let extras = mount_contract(&mounts)?;
     let root = proc.join("root");
     tmp_contract(&root.join("tmp"))?;
+    #[cfg(feature="kvm-cyberchef-readonly-observer")]
+    root_readonly(&root)?;
     // Generated runtime files must really be regular files, never a writable
     // directory mounted over image data. Paths are fixed by the allowlist.
     for path in extras.generated_files {
@@ -199,6 +274,11 @@ fn process_observation(identity: &Identity) -> Result<u64> {
         let object = std::fs::symlink_metadata(root.join(path.trim_start_matches('/')))?;
         ensure!(object.file_type().is_char_device() && object.rdev() == null.rdev(),
             "unexpected writable pseudo mount");
+    }
+    #[cfg(feature="kvm-cyberchef-readonly-observer")]
+    {
+        cyberchef_security(&read_proc(&proc.join("status"))?)?;
+        ensure!(cyberchef_pids(&proc)?==cgroup,"candidate cgroup changed");
     }
     ensure!(read_proc(&proc.join("mountinfo"))? == mounts &&
         start_time(identity.pid, &read_proc(&proc.join("stat"))?)? == before,
@@ -223,6 +303,13 @@ pub(super) async fn observe(headers: HeaderMap, State(state): State<AppState>) -
     if !matches!(tokio::time::timeout(std::time::Duration::from_secs(8), verified()).await, Ok(Ok(()))) {
         return err_resp(StatusCode::SERVICE_UNAVAILABLE, "readonly fixture observation not verified".into());
     }
+    #[cfg(feature="kvm-cyberchef-readonly-observer")]
+    { Json(serde_json::json!({"verified":true,"root_readonly":true,
+        "tmpfs_rw_nosuid_nodev_noexec":true,"tmpfs_bytes":TMP_BYTES,
+        "tmpfs_mode":"1777","no_unapproved_writable_mounts":true,"uid_gid_101":true,
+        "zero_capabilities":true,"no_new_privileges":true,"seccomp_filter":true,
+        "cgroup_readonly":true,"pids_limit":512,"write_probe_performed":false})).into_response() }
+    #[cfg(not(feature="kvm-cyberchef-readonly-observer"))]
     Json(serde_json::json!({"verified":true,"root_readonly":true,
         "tmpfs_rw_nosuid_nodev_noexec":true,"tmpfs_bytes":TMP_BYTES,
         "tmpfs_mode":"1777","no_unapproved_writable_mounts":true,"uid101":true,
@@ -252,6 +339,22 @@ mod tests {
         assert!(mount_contract(TMP).is_err());
         assert!(mount_contract(ROOT).is_err());
     }
+    #[cfg(feature="kvm-cyberchef-readonly-observer")]
+    #[test]
+    fn cyberchef_exact_security_and_cgroup_reject_unknown() {
+        let status="Uid: 101 101 101 101\nGid: 101 101 101 101\nCapInh: 0\nCapPrm: 0\nCapEff: 0\nCapBnd: 0\nCapAmb: 0\nNoNewPrivs: 1\nSeccomp: 2\nSeccomp_filters: 1\n";
+        assert!(cyberchef_security(status).is_ok());
+        for (old,new) in [("Gid: 101","Gid: 0"),("CapEff: 0","CapEff: 1"),("CapBnd: 0","CapBnd: 1"),
+            ("NoNewPrivs: 1","NoNewPrivs: 0"),("Seccomp: 2","Seccomp: 0"),("Seccomp_filters: 1","Seccomp_filters: 0")]{
+            assert!(cyberchef_security(&status.replace(old,new)).is_err());
+        }
+        assert!(cyberchef_security(&format!("{status}Gid: 0\n")).is_err());
+        assert_eq!(cgroup_path("0::/libpod/a.scope\n").unwrap(),Path::new("/sys/fs/cgroup/libpod/a.scope"));
+        for invalid in ["0::/\n","0::/x/..\n","0::/x//b\n","0::/x/./b\n","1:pids:/x\n","0::/x\n0::/y\n","0::/x"]{
+            assert!(cgroup_path(invalid).is_err());
+        }
+    }
+
     #[test]
     fn process_start_identity_matches_field_22() {
         let mut fields = vec!["S"; 20];
@@ -264,8 +367,8 @@ mod tests {
     #[test]
     fn exact_inspected_identity_and_profile_metadata() {
         let identity = serde_json::json!({"id":"a".repeat(64),"name":NAME,
-            "digest":MANIFEST,"image_id":CONFIG,"pid":42,"running":true,"readonly":true,
-            "user":"101","label":"nginx_readonly_v1","mounts":[{"Type":"tmpfs","Destination":"/tmp"}]});
+            "digest":PROFILE.spec().image.rsplit_once('@').unwrap().1,"image_id":PROFILE.spec().config_digest,"pid":42,"running":true,"readonly":true,
+            "user":INSPECT_USER,"label":PROFILE.spec().name,"mounts":[{"Type":"tmpfs","Destination":"/tmp"}]});
         assert!(valid_identity(&serde_json::from_value(identity.clone()).unwrap()).is_ok());
         for (field, bad) in [("digest", serde_json::json!("sha256:wrong")),
             ("image_id", serde_json::json!("wrong")), ("pid",serde_json::json!(1)),

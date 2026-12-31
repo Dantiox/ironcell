@@ -43,17 +43,51 @@ class Fixture(unittest.TestCase):
         self.assertIn('--interface 10.66.0.2',SOURCE)
 
     def test_structured_policy_preflight_predicate(self):
+        import copy
         import json
         expression=SOURCE.split("nft -j list chain inet ironcell forward | jq -e '\n",1)[1].split("' >/dev/null",1)[0]
-        rule={"family":"inet","table":"ironcell","chain":"forward","expr":[
-            {"match":{"left":{"ct":{"key":"direction"}},"right":"original","op":"=="}},
-            {"match":{"left":{"ct":{"key":"daddr","family":"ip","dir":"original"}},"right":{"set":["10.0.0.0/8"]},"op":"=="}},
-            {"drop":None}]}
-        def status(rule):
-            return subprocess.run(["jq","-e",expression],input=json.dumps({"nftables":[{"rule":rule}]}),text=True,capture_output=True,timeout=5).returncode
-        self.assertEqual(status(rule),0)
-        self.assertNotEqual(status({**rule,"expr":rule["expr"][:-1]}),0)
-        self.assertNotEqual(status({**rule,"chain":"other"}),0)
+        # Upstream nftables 1.0.9 tests/py/inet/ct.t.json, exact old
+        # key token and direction. The alternative structured family
+        # representation is accepted without weakening IPv4/direction.
+        old={"key":"ip daddr","dir":"original"}
+        new={"key":"daddr","family":"ip","dir":"original"}
+        def rule(destination):
+            return {"family":"inet","table":"ironcell","chain":"forward","expr":[
+                {"match":{"left":{"ct":{"key":"direction"}},"right":"original","op":"=="}},
+                {"match":{"left":{"ct":destination},"right":{"set":["10.0.0.0/8"]},"op":"=="}},
+                {"counter":{"packets":0,"bytes":0}},
+                {"drop":None}]}
+        def status(*rules):
+            return subprocess.run(["jq","-e",expression],input=json.dumps({"nftables":[{"rule":r} for r in rules]}),text=True,capture_output=True,timeout=5).returncode
+        self.assertEqual(status(rule(old)),0)
+        self.assertEqual(status(rule(new)),0)
+        self.assertNotEqual(status(rule(old),rule(new)),0)
+        for destination in ({"key":"ip6 daddr","dir":"original"},
+                {"key":"ip daddr","dir":"reply"}, {"key":"ip daddr","dir":"original","family":"ip"},
+                {"key":"daddr","family":"ip6","dir":"original"},
+                {"key":"daddr","family":"ip","dir":"reply"}, {"key":"daddr","dir":"original"},
+                {"key":"ip saddr","dir":"original"}, {"key":"unknown","dir":"original"}):
+            with self.subTest(destination=destination):
+                self.assertNotEqual(status(rule(destination)),0)
+        for key,value in (("right","reply"),("op","!=")):
+            wrong=copy.deepcopy(rule(old))
+            wrong["expr"][0]["match"][key]=value
+            self.assertNotEqual(status(wrong),0)
+        wrong=copy.deepcopy(rule(old))
+        wrong["expr"][1]["match"]["op"]="!="
+        self.assertNotEqual(status(wrong),0)
+        for verdict in ({"accept":None},{"drop":False},{"reject":None},{"jump":{"target":"other"}}):
+            wrong=copy.deepcopy(rule(new))
+            wrong["expr"][-1]=verdict
+            self.assertNotEqual(status(wrong),0)
+        wrong=rule(old)
+        self.assertNotEqual(status({**wrong,"expr":wrong["expr"][:-1]}),0)
+        self.assertNotEqual(status({**wrong,"chain":"other"}),0)
+        self.assertNotEqual(status({**wrong,"family":"ip6"}),0)
+        # Direction and destination in different rules must not combine.
+        left={**wrong,"expr":[wrong["expr"][0],wrong["expr"][-1]]}
+        right={**wrong,"expr":[wrong["expr"][1],wrong["expr"][-1]]}
+        self.assertNotEqual(status(left,right),0)
 
     def test_workflow_opt_in_and_reciprocal_guards(self):
         flag="inputs.egress_internet_only_candidate"

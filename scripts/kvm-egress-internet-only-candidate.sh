@@ -65,11 +65,17 @@ daemon=$!
 for i in {1..100}; do if ctl status >/dev/null 2>&1; then break; fi; kill -0 "$daemon"; sleep .2; done
 ctl status | jq -e '.cells_total==0 and .containers_total==0 and .port_forwards_total==0' >/dev/null
 # Check structured nft output, not human-readable statement rendering.
+# nftables 1.0.9 (including the historical hosted runner's
+# 1.0.9-1ubuntu0.2) emits key "ip daddr" and dir "original".
+# Upstream src/json.c ct_expr_json and tests/py/inet/ct.t.json prove
+# this older shape. Accept only that exact form or the structured
+# family form documented by libnftables-json, never IPv6/other directions.
 nft -j list chain inet ironcell forward | jq -e '
   [.nftables[] | .rule? | select(.family=="inet" and .table=="ironcell" and .chain=="forward")
-    | .expr | select(any(.[]; .match?.left?.ct? == {"key":"direction"} and .match.right=="original")
-      and any(.[]; .match?.left?.ct? == {"key":"daddr","family":"ip","dir":"original"})
-      and any(.[]; has("drop")))] | length==1' >/dev/null
+    | .expr | select(any(.[]; .match?.left?.ct? == {"key":"direction"} and .match.op=="==" and .match.right=="original")
+      and any(.[]; (.match?.left?.ct? == {"key":"ip daddr","dir":"original"}
+        or .match?.left?.ct? == {"key":"daddr","family":"ip","dir":"original"}) and .match.op=="==")
+      and .[-1] == {"drop":null})] | length==1' >/dev/null
 ip netns exec client ip addr add 10.66.0.2/32 dev ic-peer
 alias_added=true
 ip route add 10.66.0.2/32 dev ic-host

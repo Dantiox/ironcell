@@ -363,6 +363,7 @@ mod tests {
             r#"{"name":"web","image":"nginx","env":{"KEY":"private-value"}}"#,
         )?;
         let cell = CellInfo {
+            guest_variant: Default::default(), guest_bundle_pin: None, remap_owner: None,
             name: "shared-1".into(),
             kind: CellKind::Shared,
             state: CellState::Running,

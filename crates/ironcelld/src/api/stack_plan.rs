@@ -995,6 +995,7 @@ fn classify_checked(
         store.cells.insert(
             decision.cell_name.clone(),
             CellInfo {
+                guest_variant: Default::default(), guest_bundle_pin: None, remap_owner: None,
                 name: decision.cell_name.clone(),
                 kind: decision.cell_kind,
                 state: CellState::Running,

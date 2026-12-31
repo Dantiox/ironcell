@@ -482,6 +482,7 @@ mod tests {
         let request: DeployContainerRequest =
             serde_json::from_value(json!({"name":"web","image":"nginx"})).unwrap();
         let cell = CellInfo {
+            guest_variant: Default::default(), guest_bundle_pin: None, remap_owner: None,
             name: cell_name.clone(),
             kind: CellKind::Shared,
             state: CellState::Running,

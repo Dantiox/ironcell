@@ -458,6 +458,9 @@ async fn stopped_identity(
             "stop and quiesce the cell completely before snapshot/restore".into(),
         ));
     }
+    if !cell.guest_variant.is_standard() {
+        return Err((StatusCode::CONFLICT,"remap cell snapshots and restore are unsupported".into()));
+    }
     if let Some(owner) = &cell.volume_owner {
         super::workload_admission::check_volume_owner(cell, owner)?;
     }
@@ -1433,6 +1436,7 @@ mod tests {
         store.cells.insert(
             "alpha".into(),
             CellInfo {
+                guest_variant: Default::default(), guest_bundle_pin: None, remap_owner: None,
                 name: "alpha".into(),
                 kind: CellKind::Isolated,
                 state: CellState::Stopped,

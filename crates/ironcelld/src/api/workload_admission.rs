@@ -55,6 +55,7 @@ pub(super) fn check_existing(
     vcpus: u32,
     max_shared: usize,
 ) -> Result<WorkloadUsage, (StatusCode, String)> {
+    if !cell.guest_variant.is_standard() { return Err((StatusCode::CONFLICT,"cell is reserved for remapped workload isolation; ordinary admission forbidden".into())); }
     if let Some((name, _)) = store
         .pending_deployments
         .iter()
@@ -282,7 +283,7 @@ pub(super) async fn reserve(
             store.cells.get_mut(&cell.name).expect("checked above").volume_owner = Some(name.into());
         }
         if request.runtime_profile.is_some() {
-            store.schema_version = super::RUNTIME_PROFILE_STATE_SCHEMA_VERSION;
+            store.schema_version = store.schema_version.max(super::RUNTIME_PROFILE_STATE_SCHEMA_VERSION);
         }
         store.pending_deployments.insert(
             name.into(),
@@ -605,6 +606,7 @@ mod tests {
         cfg.network.auto_port_forward = false;
         let mut store = PersistedState::default();
         let cell = CellInfo {
+            guest_variant: Default::default(), guest_bundle_pin: None, remap_owner: None,
             name: "test-cell".into(),
             kind: CellKind::Shared,
             state: CellState::Running,

@@ -156,3 +156,33 @@ production argv builder and a fake child, including the sealed environment
 file and redaction. These tests never substitute a host security policy
 or claim actual container filter enforcement; the mandatory KVM
 in-workload observations remain the separate runtime gate.
+
+### Reserved workload-root remap foundation (not active)
+
+The schema-4 host foundation recognizes a closed, internally reserved
+`workload_root_remap_v1` cell variant and exact manifest/kernel/rootfs
+SHA-256 pin. Standard cells omit these fields and use the unchanged schema-1
+guest build evidence. A remap bundle has its own fixed packaged directory
+`/usr/share/ironcell/guest-remap-v1`, separate verification cache and strict
+schema-2 build evidence (variant, exact outer UID/GID counts 131072, init
+digest). The checksum and build evidence are local artifact integrity, not
+an independent publisher signature. No remap profile is currently admitted
+or selectable through an API; even a complete inert reservation cannot
+launch. A standard cell cannot silently interpret remap fields.
+
+The sticky state schema 4 refuses an old schema-3 daemon even after deleting
+the last reservation. Existing schema-1/2/3 states remain readable, and
+standard volume/readonly reservations cannot lower schema 4. Inert remap
+reservations require an isolated cell, exact bundle pin and dedicated owner,
+no active/resident/pending workloads, port forwards or boot intent. Ordinary
+admission and restart are refused; no guest image fallback or disk clone
+is attempted. Snapshot creation/restore are refused, so no legitimate
+remap snapshot is exportable; historical offline standard exports remain
+unchanged. A future admitted variant must separately enforce exact
+profile-bound backup/snapshot identity and observed workload lifecycle
+before enabling these operations.
+
+The disposable KVM remap experiment is not production admission. The future
+workload-root remap mode must independently prove kernel UID/GID mapping and
+identity on creation/restart before service publication. This does not make
+the Podman engine rootless.

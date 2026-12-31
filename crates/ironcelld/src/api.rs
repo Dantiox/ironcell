@@ -62,6 +62,7 @@ const VOLUME_STATE_SCHEMA_VERSION: u32 = 2;
 // v3 is sticky on the first typed-profile reservation. Older readers must
 // reject it, not silently lose the policy from pending/registered records.
 const RUNTIME_PROFILE_STATE_SCHEMA_VERSION: u32 = 3;
+const REMAP_STATE_SCHEMA_VERSION: u32 = 4;
 
 // Bound secret-bearing registry input and output identically. This is a
 // file-format safety limit, not a physical node capacity guarantee.
@@ -278,10 +279,11 @@ fn read_state(path: &std::path::Path) -> anyhow::Result<PersistedState> {
         "persisted IronCell state changed while reading; operator recovery required");
     let state: PersistedState = serde_json::from_slice(&bytes)
         .context("invalid persisted IronCell state; refusing to initialize empty state")?;
-    anyhow::ensure!(matches!(state.schema_version, STATE_SCHEMA_VERSION | VOLUME_STATE_SCHEMA_VERSION | RUNTIME_PROFILE_STATE_SCHEMA_VERSION),
+    anyhow::ensure!(matches!(state.schema_version, STATE_SCHEMA_VERSION | VOLUME_STATE_SCHEMA_VERSION | RUNTIME_PROFILE_STATE_SCHEMA_VERSION | REMAP_STATE_SCHEMA_VERSION),
         "unsupported persisted state schema {}", state.schema_version);
-    anyhow::ensure!(!state.has_runtime_profile_state() || state.schema_version == RUNTIME_PROFILE_STATE_SCHEMA_VERSION,
+    anyhow::ensure!(!state.has_runtime_profile_state() || matches!(state.schema_version,RUNTIME_PROFILE_STATE_SCHEMA_VERSION|REMAP_STATE_SCHEMA_VERSION),
         "runtime profile state requires the durable v3 downgrade fence");
+    validate_remap_reservations(&state)?;
     for item in state.containers.values().filter(|item| item.runtime_profile.is_some()) {
         anyhow::ensure!(item.image == ironcell_core::NGINX_READONLY_IMAGE && item.volumes.is_empty()
             && item.memory_mib == 128 && item.vcpus == Some(1) && item.stack.is_none()
@@ -351,6 +353,34 @@ fn read_state(path: &std::path::Path) -> anyhow::Result<PersistedState> {
     Ok(state)
 }
 
+/// Phase A persists only complete inert reservations. No public admission
+/// creates one, and an active or incomplete remap record is refused rather
+/// than silently becoming a standard guest. Phase B must add observed
+/// workload lifecycle invariants before activating this variant.
+fn validate_remap_reservations(state:&PersistedState)->anyhow::Result<()> {
+    for cell in state.cells.values() {
+        if cell.guest_variant.is_standard() {
+            anyhow::ensure!(cell.guest_bundle_pin.is_none() && cell.remap_owner.is_none(),"standard cell carries unexpected remap metadata");
+            continue;
+        }
+        anyhow::ensure!(state.schema_version==REMAP_STATE_SCHEMA_VERSION
+            && cell.kind==ironcell_core::CellKind::Isolated
+            && cell.remap_owner.as_ref().is_some_and(|owner| validate_container_name(owner).is_ok())
+            && cell.guest_bundle_pin.as_ref().is_some_and(ironcell_core::GuestBundlePin::valid)
+            && cell.volume_owner.is_none()
+            && matches!(cell.state,CellState::Stopped|CellState::Degraded)
+            && cell.pid.is_none() && cell.process_identity.is_none()
+            && cell.container_count==0 && cell.reserved_memory_mib==0
+            && cell.pending_deployments.is_empty()
+            && !state.desired_cells.contains(&cell.name)
+            && !state.containers.values().any(|item|item.cell_name==cell.name)
+            && !state.pending_deployments.values().any(|item|item.cell_name==cell.name)
+            && !state.port_forwards.iter().any(|item|item.cell_name==cell.name),
+            "unsupported or incomplete remap reservation; operator reconciliation required");
+    }
+    Ok(())
+}
+
 struct BoundedStateBuffer {
     bytes: Vec<u8>,
     limit: usize,
@@ -369,9 +399,10 @@ impl std::io::Write for BoundedStateBuffer {
 }
 
 fn write_state_with_limit(path: &std::path::Path, state: &PersistedState, limit: usize) -> anyhow::Result<()> {
-    anyhow::ensure!(!state.has_named_volume_state() || matches!(state.schema_version, VOLUME_STATE_SCHEMA_VERSION | RUNTIME_PROFILE_STATE_SCHEMA_VERSION),
+    validate_remap_reservations(state)?;
+    anyhow::ensure!(!state.has_named_volume_state() || matches!(state.schema_version, VOLUME_STATE_SCHEMA_VERSION | RUNTIME_PROFILE_STATE_SCHEMA_VERSION | REMAP_STATE_SCHEMA_VERSION),
         "named volume state requires the durable v2 downgrade fence");
-    anyhow::ensure!(!state.has_runtime_profile_state() || state.schema_version == RUNTIME_PROFILE_STATE_SCHEMA_VERSION,
+    anyhow::ensure!(!state.has_runtime_profile_state() || matches!(state.schema_version,RUNTIME_PROFILE_STATE_SCHEMA_VERSION|REMAP_STATE_SCHEMA_VERSION),
         "runtime profile state requires the durable v3 downgrade fence");
     let mut buffer = BoundedStateBuffer { bytes: Vec::new(), limit };
     serde_json::to_writer_pretty(&mut buffer, state)?;
@@ -779,6 +810,9 @@ async fn boot_existing(state: &AppState, name: &str) -> Result<CellInfo, (Status
         let mut store = state.store.write().await;
         let existing = store.cells.get(name)
             .ok_or_else(|| (StatusCode::NOT_FOUND, "cell not found".into()))?;
+        if !existing.guest_variant.is_standard() {
+            return Err((StatusCode::CONFLICT,"remap cell admission not enabled; delete the reserved cell".into()));
+        }
         // Starting an existing reservation does not allocate another cell,
         // but a lowered cap blocks new boot side effects until reconciled.
         checked_node_usage(&state.cfg, &store)?;
@@ -1636,6 +1670,7 @@ async fn ensure_cell_exists_and_start(
             .map_err(|e| (StatusCode::CONFLICT, e.to_string()))?;
         let tok = generate_token().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let cell = CellInfo {
+            guest_variant: Default::default(), guest_bundle_pin: None, remap_owner: None,
             name: name.to_string(),
             kind,
             state: CellState::Starting,
@@ -1748,6 +1783,63 @@ mod persistence_tests {
     }
 
     #[tokio::test]
+    async fn inert_remap_reservation_schema_and_real_route_denials() {
+        use ironcell_core::{GuestVariant,GuestBundlePin};
+        let dir=TestDir::new();
+        let mut state=fixture_state(&dir);
+        Arc::make_mut(&mut state.cfg).runtime.run_dir=dir.0.join("run");
+        let name="iso-remap-test";
+        let cell=CellInfo{guest_variant:GuestVariant::WorkloadRootRemapV1,
+            guest_bundle_pin:Some(GuestBundlePin{manifest_sha256:"a".repeat(64),kernel_sha256:"b".repeat(64),rootfs_sha256:"c".repeat(64)}),
+            remap_owner:Some("remap-test".into()),
+            name:name.into(),kind:ironcell_core::CellKind::Isolated,state:CellState::Stopped,
+            vcpus:2,memory_mib:1024,reserved_memory_mib:0,disk_gib:8,ip_address:Some("10.77.0.10".into()),
+            socket_path:state.cfg.runtime.run_dir.join(format!("{name}.sock")).display().to_string(),
+            pid:None,process_identity:None,container_count:0,pending_deployments:vec![],volume_owner:None,
+            created_at:Utc::now(),last_error:None};
+        {
+            let mut store=state.store.write().await;
+            store.cells.insert(name.into(),cell.clone());
+            assert!(validate_remap_reservations(&store).is_err());
+            store.schema_version=REMAP_STATE_SCHEMA_VERSION;
+            assert!(validate_remap_reservations(&store).is_ok());
+            let mut malformed:PersistedState=serde_json::from_slice(&serde_json::to_vec(&*store).unwrap()).unwrap();
+            malformed.cells.get_mut(name).unwrap().guest_bundle_pin=None;
+            assert!(validate_remap_reservations(&malformed).is_err());
+            malformed=serde_json::from_slice(&serde_json::to_vec(&*store).unwrap()).unwrap();malformed.cells.get_mut(name).unwrap().guest_variant=GuestVariant::Standard;
+            assert!(validate_remap_reservations(&malformed).is_err());
+            malformed=serde_json::from_slice(&serde_json::to_vec(&*store).unwrap()).unwrap();malformed.desired_cells.insert(name.into());
+            assert!(validate_remap_reservations(&malformed).is_err());
+        }
+        state.save_state().await.unwrap();
+        let disk=read_state(&state.cfg.state_dir.join("state.json")).unwrap();
+        assert_eq!(disk.schema_version,4);
+        assert_eq!(disk.cells[name].guest_variant,GuestVariant::WorkloadRootRemapV1);
+        let before=serde_json::to_vec(&*state.store.read().await).unwrap();
+        let app=build_router(state.clone(),false);
+        for (path,body,status) in [
+            ("/v1/cells/iso-remap-test/start","{}",StatusCode::CONFLICT),
+            ("/v1/cells/iso-remap-test/snapshots/fixture","{}",StatusCode::CONFLICT),
+            ("/v1/cells/iso-remap-test/snapshots/fixture/restore","{}",StatusCode::CONFLICT),
+            ("/v1/containers",r#"{"name":"remap-test","image":"alpine","placement":{"named":"iso-remap-test"}}"#,StatusCode::CONFLICT),
+            ("/v1/cells",r#"{"name":"new","guest_variant":"workload_root_remap_v1"}"#,StatusCode::BAD_REQUEST),
+            ("/v1/containers",r#"{"name":"new","image":"alpine","runtime_profile":"http_echo_remap_v1"}"#,StatusCode::BAD_REQUEST),
+        ] {let response=call(app.clone(),"POST",path,Some("fixture"),body).await;assert_eq!(response.status(),status,"{path}");}
+        assert_eq!(serde_json::to_vec(&*state.store.read().await).unwrap(),before);
+        assert!(!state.cfg.runtime.run_dir.exists());
+        assert!(!crate::vmm::cell_disk_path(&state.cfg,name).exists());
+        assert!(!state.cfg.state_dir.join("snapshots").exists());
+        // Sticky schema4 survives deletion and old standard schema shape.
+        let mut store=state.store.write().await;
+        store.cells.clear();
+        write_state(&state.cfg.state_dir.join("state.json"),&store).unwrap();
+        assert_eq!(read_state(&state.cfg.state_dir.join("state.json")).unwrap().schema_version,4);
+        let ordinary=CellInfo{guest_variant:GuestVariant::Standard,guest_bundle_pin:None,remap_owner:None,..cell};
+        let ordinary=serde_json::to_value(ordinary).unwrap();
+        for field in ["guest_variant","guest_bundle_pin","remap_owner"]{assert!(ordinary.get(field).is_none());}
+    }
+
+    #[tokio::test]
     async fn router_auth_and_workload_policy_precede_side_effects() {
         let dir = TestDir::new();
         let state = fixture_state(&dir);
@@ -1797,6 +1889,7 @@ mod persistence_tests {
                     store.schema_version = VOLUME_STATE_SCHEMA_VERSION;
                 }
                 store.cells.insert(name.into(), CellInfo {
+                    guest_variant: Default::default(), guest_bundle_pin: None, remap_owner: None,
                     name: name.into(), kind: ironcell_core::CellKind::Isolated,
                     state: CellState::Stopped, vcpus: 2, memory_mib: 1024,
                     reserved_memory_mib: 0, disk_gib: 8,
@@ -2456,6 +2549,7 @@ mod persistence_tests {
             let mut store = state.store.write().await;
             store.schema_version = VOLUME_STATE_SCHEMA_VERSION;
             store.cells.insert("iso-uptime-kuma".into(), CellInfo {
+                guest_variant: Default::default(), guest_bundle_pin: None, remap_owner: None,
                 name: "iso-uptime-kuma".into(), kind: ironcell_core::CellKind::Isolated, state: CellState::Stopped,
                 vcpus: 2, memory_mib: 2048, reserved_memory_mib: 0, disk_gib: 8,
                 ip_address: Some("10.77.0.10".into()), socket_path: "unused".into(), pid: None, process_identity: None,
@@ -2559,6 +2653,7 @@ mod persistence_tests {
         {
             let mut store = state.store.write().await;
             store.cells.insert("fixture-cell".into(), CellInfo {
+                guest_variant: Default::default(), guest_bundle_pin: None, remap_owner: None,
                 name: "fixture-cell".into(), kind: decision.cell_kind, state: CellState::Stopped,
                 vcpus: 2, memory_mib: 1024, reserved_memory_mib: 128, disk_gib: 8,
                 ip_address: Some("10.77.0.10".into()), socket_path: "unused".into(), pid: None, process_identity: None,
@@ -2700,6 +2795,7 @@ mod persistence_tests {
         decision.cell_kind = ironcell_core::CellKind::Shared;
         let mut store = state.store.write().await;
         store.cells.insert("fixture-cell".into(), CellInfo {
+            guest_variant: Default::default(), guest_bundle_pin: None, remap_owner: None,
             name: "fixture-cell".into(), kind: decision.cell_kind, state: CellState::Running,
             vcpus: 2, memory_mib: 1024, reserved_memory_mib: 128, disk_gib: 8,
             ip_address: Some("10.77.0.10".into()), socket_path: "unused".into(), pid: None, process_identity: None,
@@ -2809,6 +2905,7 @@ mod persistence_tests {
             let mut store = state.store.write().await;
             store.schema_version = VOLUME_STATE_SCHEMA_VERSION;
             store.cells.insert(cell_name.clone(), CellInfo {
+                guest_variant: Default::default(), guest_bundle_pin: None, remap_owner: None,
                 name: cell_name.clone(), kind: decision.cell_kind, state: CellState::Stopped,
                 vcpus: 2, memory_mib: 1024, reserved_memory_mib: 128, disk_gib: 8,
                 ip_address: Some("10.77.0.10".into()), socket_path: "private-socket".into(),

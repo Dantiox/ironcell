@@ -62,6 +62,16 @@ pub async fn start_microvm(
     guest_token: &str,
     allow_disk_initialization: bool,
 ) -> Result<()> {
+    if !cell.guest_variant.is_standard() {
+        // Phase A: only verify the independently selected fixed bundle and
+        // its durable exact pin, then refuse all remap VMM side effects.
+        // No production profile is active yet, even if the package exists.
+        anyhow::ensure!(cell.guest_bundle_pin.as_ref().is_some_and(ironcell_core::GuestBundlePin::valid),
+            "remap cell lacks exact guest bundle pin");
+        let verified=crate::guest_assets::verify_for_variant(&cfg.runtime,cell.guest_variant).await?;
+        anyhow::ensure!(Some(verified.pin()?)==cell.guest_bundle_pin,"remap guest bundle changed; refusing fallback");
+        bail!("remap cell launch not enabled");
+    }
     let disk_path = cell_disk_path(cfg, &cell.name);
     anyhow::ensure!(allow_disk_initialization || disk_path.is_file(),
         "existing cell disk missing; refusing reinitialization");

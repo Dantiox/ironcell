@@ -129,6 +129,7 @@ mod tests {
 
     fn cell(state: CellState) -> CellInfo {
         CellInfo {
+            guest_variant: Default::default(), guest_bundle_pin: None, remap_owner: None,
             name: format!("{state:?}"),
             kind: CellKind::Shared,
             state,

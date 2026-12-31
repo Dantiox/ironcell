@@ -368,6 +368,7 @@ mod tests {
 
     fn sample_shared_cell(name: &str, containers: usize, reserved: u64) -> CellInfo {
         CellInfo {
+            guest_variant: Default::default(), guest_bundle_pin: None, remap_owner: None,
             name: name.to_string(),
             kind: CellKind::Shared,
             state: CellState::Running,

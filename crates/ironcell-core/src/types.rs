@@ -30,8 +30,38 @@ pub struct ProcessIdentity {
     pub start_ticks: u64,
 }
 
+/// Persistent cell guest artifact selection. Not a caller-selectable workload mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuestVariant {
+    #[default]
+    Standard,
+    WorkloadRootRemapV1,
+}
+impl GuestVariant {
+    pub fn is_standard(&self) -> bool { *self == Self::Standard }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuestBundlePin {
+    pub manifest_sha256: String,
+    pub kernel_sha256: String,
+    pub rootfs_sha256: String,
+}
+impl GuestBundlePin {
+    pub fn valid(&self) -> bool {
+        [&self.manifest_sha256,&self.kernel_sha256,&self.rootfs_sha256].into_iter()
+            .all(|s|s.len()==64 && s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)))
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CellInfo {
+    #[serde(default, skip_serializing_if = "GuestVariant::is_standard")]
+    pub guest_variant: GuestVariant,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_bundle_pin: Option<GuestBundlePin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remap_owner: Option<String>,
     pub name: String,
     pub kind: CellKind,
     pub state: CellState,
@@ -58,6 +88,7 @@ pub struct CellInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateCellRequest {
     pub name: String,
     #[serde(default = "default_cell_kind")]

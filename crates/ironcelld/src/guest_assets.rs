@@ -3,7 +3,7 @@
 //! is local build evidence, not an independently authenticated signature.
 
 use anyhow::{bail, ensure, Context, Result};
-use ironcell_core::RuntimeConfig;
+use ironcell_core::{RuntimeConfig, GuestVariant, GuestBundlePin};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -36,6 +36,8 @@ const FILES: [(&str, u64); 5] = [
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(90);
 static VERIFY_SLOT: Semaphore = Semaphore::const_new(1);
 static CACHE: Mutex<Option<CacheEntry>> = Mutex::new(None);
+static REMAP_CACHE: Mutex<Option<CacheEntry>> = Mutex::new(None);
+const REMAP_DIRECTORY:&str="/usr/share/ironcell/guest-remap-v1";
 
 struct CacheEntry {
     bundle: VerifiedBundle,
@@ -81,6 +83,7 @@ impl From<Metadata> for Stamp {
 pub(crate) struct VerifiedBundle {
     directory: PathBuf,
     kernel_pin: String,
+    variant: GuestVariant,
     directory_stamp: Stamp,
     files: BTreeMap<&'static str, Stamp>,
 }
@@ -110,6 +113,12 @@ fn stamp_file(path: &Path, name: &str, limit: u64) -> Result<Stamp> {
 }
 
 impl VerifiedBundle {
+    pub(crate) fn pin(&self)->Result<GuestBundlePin>{
+        let raw=self.small(MANIFEST)?;
+        let entries=manifest(&raw)?;
+        self.unchanged()?;
+        Ok(GuestBundlePin{manifest_sha256:hex::encode(Sha256::digest(&raw)), kernel_sha256:entries[KERNEL].into(), rootfs_sha256:entries[ROOTFS].into()})
+    }
     pub(crate) fn unchanged(&self) -> Result<()> {
         ensure!(
             stamp_directory(&self.directory)? == self.directory_stamp,
@@ -235,9 +244,9 @@ fn manifest(bytes: &[u8]) -> Result<BTreeMap<&str, &str>> {
     Ok(entries)
 }
 
-fn evidence(bytes: &[u8], pinned_kernel: &str, rootfs_size: u64) -> Result<()> {
+fn evidence(bytes: &[u8], pinned_kernel: &str, rootfs_size: u64,variant:GuestVariant) -> Result<()> {
     let mut fields = BTreeMap::new();
-    let expected_fields = [
+    let mut expected_fields = vec![
         "schema",
         "source_commit",
         "guest_base",
@@ -248,6 +257,7 @@ fn evidence(bytes: &[u8], pinned_kernel: &str, rootfs_size: u64) -> Result<()> {
         "guestd_sha256",
         "rootfs_size_mib",
     ];
+    if variant==GuestVariant::WorkloadRootRemapV1 { expected_fields.extend(["guest_variant","outer_uid_count","outer_gid_count","init_sha256"]); }
     for line in strict_text(bytes)?.split_terminator('\n') {
         let (key, value) = line
             .split_once('=')
@@ -264,9 +274,15 @@ fn evidence(bytes: &[u8], pinned_kernel: &str, rootfs_size: u64) -> Result<()> {
         "incomplete guest build evidence"
     );
     ensure!(
-        fields["schema"] == "1" && fields["guest_arch"] == "amd64",
+        fields["schema"] == (if variant.is_standard(){"1"}else{"2"}) && fields["guest_arch"] == "amd64",
         "unsupported guest build evidence schema or architecture"
     );
+    if variant==GuestVariant::WorkloadRootRemapV1 {
+        ensure!(fields["guest_variant"]=="workload_root_remap_v1"
+            && fields["outer_uid_count"]=="131072" && fields["outer_gid_count"]=="131072"
+            && lower_hex(fields["init_sha256"],64) && lower_hex(fields["source_commit"],40),
+            "unsupported remap guest build evidence");
+    }
     ensure!(
         fields["kernel_release"] == KERNEL_RELEASE && fields["kernel_sha256"] == pinned_kernel,
         "guest kernel release or digest violates pinned kernel policy"
@@ -300,7 +316,7 @@ fn evidence(bytes: &[u8], pinned_kernel: &str, rootfs_size: u64) -> Result<()> {
     Ok(())
 }
 
-fn inspect_directory(directory: &Path, kernel_pin: &str) -> Result<VerifiedBundle> {
+fn inspect_directory(directory: &Path, kernel_pin: &str, variant:GuestVariant) -> Result<VerifiedBundle> {
     let directory_stamp = stamp_directory(directory)?;
     let mut files = BTreeMap::new();
     for (name, limit) in FILES {
@@ -309,6 +325,7 @@ fn inspect_directory(directory: &Path, kernel_pin: &str) -> Result<VerifiedBundl
     let bundle = VerifiedBundle {
         directory: directory.to_owned(),
         kernel_pin: kernel_pin.to_owned(),
+        variant,
         directory_stamp,
         files,
     };
@@ -327,7 +344,7 @@ fn inspect_evidence(bundle: &VerifiedBundle) -> Result<BTreeMap<String, String>>
         hex::encode(Sha256::digest(&metadata)) == entries[BUILD],
         "guest checksum mismatch: {BUILD}"
     );
-    evidence(&metadata, &bundle.kernel_pin, bundle.files[ROOTFS].size)?;
+    evidence(&metadata, &bundle.kernel_pin, bundle.files[ROOTFS].size,bundle.variant)?;
     bundle.unchanged()?;
     Ok(entries.into_iter().map(|(key, value)| (key.to_owned(), value.to_owned())).collect())
 }
@@ -345,7 +362,7 @@ fn verify_bundle(bundle: &VerifiedBundle) -> Result<()> {
 
 #[cfg(test)]
 fn verify_directory(directory: &Path, kernel_pin: &str) -> Result<VerifiedBundle> {
-    let bundle = inspect_directory(directory, kernel_pin)?;
+    let bundle = inspect_directory(directory, kernel_pin,GuestVariant::Standard)?;
     verify_bundle(&bundle)?;
     Ok(bundle)
 }
@@ -355,6 +372,9 @@ fn verify_cached_in(
     kernel_pin: &str,
     cache: &Mutex<Option<CacheEntry>>,
 ) -> Result<VerifiedBundle> {
+    verify_cached_variant(directory,kernel_pin,GuestVariant::Standard,cache)
+}
+fn verify_cached_variant(directory:&Path,kernel_pin:&str,variant:GuestVariant,cache:&Mutex<Option<CacheEntry>>)->Result<VerifiedBundle>{
     let mut cache = cache
         .lock()
         .map_err(|_| anyhow::anyhow!("guest verification cache unavailable"))?;
@@ -363,13 +383,14 @@ fn verify_cached_in(
         if entry.verified
             && bundle.directory == directory
             && bundle.kernel_pin == kernel_pin
+            && bundle.variant==variant
             && bundle.unchanged().is_ok()
         {
             return Ok(bundle.clone());
         }
     }
     *cache = None;
-    let bundle = inspect_directory(directory, kernel_pin)?;
+    let bundle = inspect_directory(directory, kernel_pin,variant)?;
     let result = verify_bundle(&bundle);
     // Keep an unchanged rejected stamp for diagnostics, but never trust or
     // short-circuit a failed spawn verification: transient I/O may recover.
@@ -391,7 +412,7 @@ fn readiness_in(
     // At most the small evidence files are read. The diagnostic endpoint
     // never hashes large payloads, waits for a running verifier, nor changes
     // the spawn verifier's cache.
-    let Ok(bundle) = inspect_directory(directory, kernel_pin) else {
+    let Ok(bundle) = inspect_directory(directory, kernel_pin,GuestVariant::Standard) else {
         return Readiness::Invalid;
     };
     if inspect_evidence(&bundle).is_err() {
@@ -443,7 +464,13 @@ pub(crate) async fn verify_for_diagnostics(cfg: &RuntimeConfig) -> Readiness {
 }
 
 pub(crate) async fn verify_for_spawn(cfg: &RuntimeConfig) -> Result<VerifiedBundle> {
-    let directory = configured_directory(cfg).context("guest asset policy")?;
+    verify_for_variant(cfg,GuestVariant::Standard).await
+}
+pub(crate) async fn verify_for_variant(cfg:&RuntimeConfig,variant:GuestVariant)->Result<VerifiedBundle>{
+    let (directory,cache)=match variant {
+        GuestVariant::Standard=>(configured_directory(cfg).context("guest asset policy")?,&CACHE),
+        GuestVariant::WorkloadRootRemapV1=>(PathBuf::from(REMAP_DIRECTORY),&REMAP_CACHE),
+    };
     // A timed-out hashing task retains the slot until it exits. Mutations
     // serialize spawn requests; they wait for a single diagnostic flight
     // within the same total deadline and reuse its successful result.
@@ -454,7 +481,7 @@ pub(crate) async fn verify_for_spawn(cfg: &RuntimeConfig) -> Result<VerifiedBund
         .map_err(|_| anyhow::anyhow!("guest asset policy: verifier unavailable"))?;
     let task = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        verify_cached_in(&directory, KERNEL_SHA256, &CACHE)
+        verify_cached_variant(&directory,KERNEL_SHA256,variant,cache)
     });
     let outcome = tokio::time::timeout_at(deadline, task).await;
     match outcome {
@@ -550,6 +577,35 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    fn variant_evidence_is_exact_and_cache_is_not_cross_compatible() {
+        let f=Fixture::new();
+        let cache=Mutex::new(None);
+        assert!(verify_cached_variant(&f.directory,&f.pin,GuestVariant::Standard,&cache).is_ok());
+        assert!(verify_cached_variant(&f.directory,&f.pin,GuestVariant::WorkloadRootRemapV1,&cache).is_err());
+        let build=fs::read_to_string(f.directory.join(BUILD)).unwrap()
+            .replace("schema=1","schema=2").replace("source_commit=unknown",&format!("source_commit={}","b".repeat(40)));
+        let build=build+&format!("guest_variant=workload_root_remap_v1\nouter_uid_count=131072\nouter_gid_count=131072\ninit_sha256={}\n","c".repeat(64));
+        put(&f.directory.join(BUILD),build.as_bytes());f.manifest();
+        let verified=verify_cached_variant(&f.directory,&f.pin,GuestVariant::WorkloadRootRemapV1,&cache).unwrap();
+        let pin=verified.pin().unwrap();
+        assert!(pin.valid());
+        assert_eq!(pin.kernel_sha256,f.pin);
+        assert_eq!(pin.manifest_sha256,digest(&fs::read(f.directory.join(MANIFEST)).unwrap()));
+        assert!(verify_cached_variant(&f.directory,&f.pin,GuestVariant::Standard,&cache).is_err());
+        for malformed in [build.replace("outer_uid_count=131072","outer_uid_count=65536"),
+            build.replace("workload_root_remap_v1","standard"),
+            build.replace(&"c".repeat(64),"invalid"),format!("{build}outer_gid_count=131072\n")] {
+            put(&f.directory.join(BUILD),malformed.as_bytes());f.manifest();
+            assert!(verify_cached_variant(&f.directory,&f.pin,GuestVariant::WorkloadRootRemapV1,&cache).is_err());
+        }
+        put(&f.directory.join(BUILD),build.as_bytes());f.manifest();
+        put(&f.directory.join(ROOTFS),&vec![8u8;MIB as usize]);f.manifest();
+        let changed=verify_cached_variant(&f.directory,&f.pin,GuestVariant::WorkloadRootRemapV1,&cache).unwrap().pin().unwrap();
+        assert_ne!(pin,changed);
+        assert_ne!(pin.rootfs_sha256,changed.rootfs_sha256);
     }
 
     #[test]

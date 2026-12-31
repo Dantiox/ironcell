@@ -1,7 +1,8 @@
 # Held Secureblue guest CPU128 scalability experiment
 
-This is a proposal and tested config policy, not a built or booted candidate.
-Do not install or activate this kernel, change the host, or change cell quotas.
+This is a separate held build-only and measurement candidate, not an installed
+or KVM-accepted kernel. Do not install or activate this kernel, change the host,
+or change cell quotas.
 
 ## One controlled difference
 
@@ -16,6 +17,45 @@ Secureblue gates and additionally requires MAXSMP disabled and NR_CPUS exactly
 128. Compare resolved configs for changes solely caused by these two requests;
 if other dependencies change unexpectedly, stop and inspect before a build.
 No module, namespace, mitigation, security or storage feature is relaxed.
+
+The exact signed Fedora 7.3.11 source plus all five pinned Secureblue patches
+resolved the following eight-symbol diff on the authorized native build host.
+Its regenerated full configuration byte-matched the previous full native
+artifact before the CPU128 overlay.
+
+| Symbol | Full | CPU128 |
+|---|---|---|
+| MAXSMP | y | n |
+| NR_CPUS | 8192 | 128 |
+| CPUMASK_OFFSTACK | y | absent |
+| NR_CPUS_DEFAULT | 8192 | 64 |
+| NR_CPUS_RANGE_BEGIN | 8192 | 2 |
+| NR_CPUS_RANGE_END | 8192 | 512 |
+| ARCH_SUPPORTS_KMAP_LOCAL_FORCE_MAP | absent | y |
+| DEBUG_KMAP_LOCAL_FORCE_MAP | absent | n |
+
+MAXSMP selects CPUMASK_OFFSTACK and forces the three numeric limits in
+arch/x86/Kconfig. That file also selects
+ARCH_SUPPORTS_KMAP_LOCAL_FORCE_MAP only when NR_CPUS <= 4096; the dependent
+optional debugging switch in lib/Kconfig.debug becomes visible but stays
+disabled. The exact diff verifier checks both complete resolved policies and
+rejects any additional, missing, or differently resolved symbol; no arbitrary
+config values are printed on failure.
+
+The separate hosted builder
+scripts/build-secureblue-cpu128-guest-kernel.sh uses the same signed-source,
+five-patch order and pinned builder as the full candidate. It resolves and
+preserves the full baseline first, merges the CPU128 fragment, verifies the
+exact diff before compilation, and repeats it against the embedded config.
+The hosted artifact directory is dist/guest-kernel-secureblue-cpu128, with
+distinct release 7.3.11-ironcell-secureblue-cpu128-v1, bounded manifest,
+full baseline config and canonical eight-line diff evidence. Its verifier
+also reads the actual x86 boot-header release. Native build-only results
+use distinct KERNEL-LOCAL-BUILD.txt, not hosted CI provenance. A paired
+hosted comparison must compare the regenerated full baseline and builder
+RPM inventory byte-for-byte against the independently verified historical
+full hosted artifact; a mismatch is a failed comparison, not permission
+to mix toolchains or configurations.
 
 The prior Fedora-derived minimized config has MAXSMP=y, NR_CPUS=8192, whereas
 the Cloud Hypervisor v7.2.8 *reference source config* has NR_CPUS=128. Linux

@@ -21,6 +21,20 @@ remap_candidate="${IRONCELL_KVM_REMAP_ACCEPTANCE:-}"
 whoami_candidate="${IRONCELL_KVM_WHOAMI_READONLY_ACCEPTANCE:-}"
 production_remap_candidate="${IRONCELL_KVM_PRODUCTION_REMAP_ACCEPTANCE:-}"
 cyberchef_candidate="${IRONCELL_KVM_CYBERCHEF_READONLY_ACCEPTANCE:-}"
+container_start_candidate="${IRONCELL_KVM_CONTAINER_START_ACCEPTANCE:-}"
+if [[ -n "$container_start_candidate" ]]; then
+  test "$container_start_candidate" = typed-start-v1
+  test -z "$cyberchef_candidate"
+  test -z "$production_remap_candidate"
+  test -z "$whoami_candidate"
+  test -z "$remap_candidate"
+  test -z "$readonly_candidate"
+  test -z "$provider_candidate"
+  test -z "$public_candidate"
+  test -z "$stateful_candidate"
+  test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+  test "${GITHUB_EVENT_NAME:-}" = workflow_dispatch
+fi
 if [[ -n "$cyberchef_candidate" ]]; then
   test "$cyberchef_candidate" = cyberchef-readonly
   test -z "$production_remap_candidate"

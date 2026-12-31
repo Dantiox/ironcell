@@ -1,0 +1,35 @@
+# Held explicit typed container start acceptance
+
+Manual hosted KVM workflow input: container_start_candidate. Mutually exclusive
+with all eight other candidates. The normal KVM suite and independently verified
+timing artifact must finish first. A distinct standard optimized guest and remap
+optimized production guest are built and their source, image, init, binary and
+observer exclusions are checked by the existing production bundle verifier.
+The fixture changes only the disposable daemon's standard asset path and installs
+the separate fixed remap bundle at its previously absent package path. No production
+host or signed image is updated.
+
+The fixture uses new exact pinned NGINX, Whoami, CyberChef and HTTP Echo remap
+profiles. Each runs in a separate guest. Real HTTP, separate guest inventory,
+container metadata and live VMM process identity, durable desired intent, registered
+DNAT and external peer denial/success are checked through explicit stop and start.
+It also tests unrelated running HTTP service continuity, already-running conflict,
+generic stopped workload conflict, unknown name, unauthorized/viewer denial,
+maintenance admission freeze, operator start and no implicit cell boot. CyberChef
+serves a bounded referenced static JS asset after start; remap independently repeats
+the full authenticated kernel receipt and requires the same private SHA256 object
+identity and retained owner/bundle pin, including after stop/start. The standard
+guest's checked start validates exact existing Podman object in its private route;
+the public fixture cannot independently observe historical standard IDs and does
+not claim otherwise. No debug guest, arbitrary exec or EROFS test is used.
+
+Pending/unknown operation and failure compensation, old/missing label, exact
+no-recreate/no-pull argv, and guest identity mismatch must be covered by isolated
+Rust tests in the host and agent integration. Do not manually mutate the live KVM
+state or simulate a verified production receipt to obtain a pass. Typed profiles
+are isolated; the independent generic service demonstrates no cross-cell effect,
+not shared same-cell support. The test does not grant generic restart, implicit
+cell boot, named-volume mutation, or restore. It is not installed ISO evidence.
+
+Status: held pending a real dedicated hosted KVM run against the integrated exact
+commit. Synthetic script and workflow predicates are not runtime evidence.

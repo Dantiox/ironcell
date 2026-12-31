@@ -39,6 +39,11 @@ on:
         required: false
         type: boolean
         default: false
+      container_start_candidate:
+        description: "Opt in to explicit typed container stop/start acceptance (disposable runner only)"
+        required: false
+        type: boolean
+        default: false
       remap_candidate:
         description: "Opt in to disposable isolated workload-root UID/GID remap experiment"
         required: false
@@ -60,8 +65,9 @@ jobs:
   integration:
     if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.guest_kernel_candidate || inputs.guest_kernel_performance)) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate) && 45 || 25 }}
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate) && 45 || 25 }}
     env:
+      IRONCELL_KVM_CONTAINER_START_ACCEPTANCE: ${{ github.event_name == 'workflow_dispatch' && inputs.container_start_candidate && 'typed-start-v1' || '' }}
       IRONCELL_KVM_CYBERCHEF_READONLY_ACCEPTANCE: ${{ github.event_name == 'workflow_dispatch' && inputs.cyberchef_readonly_candidate && 'cyberchef-readonly' || '' }}
       IRONCELL_KVM_PRODUCTION_REMAP_ACCEPTANCE: ${{ github.event_name == 'workflow_dispatch' && inputs.production_remap_candidate && 'production-v1' || '' }}
       IRONCELL_KVM_WHOAMI_READONLY_ACCEPTANCE: ${{ github.event_name == 'workflow_dispatch' && inputs.whoami_readonly_candidate && 'whoami-readonly' || '' }}
@@ -87,6 +93,7 @@ jobs:
 
 
 
+          test -z "$IRONCELL_KVM_CONTAINER_START_ACCEPTANCE" || { test -z "$IRONCELL_KVM_CYBERCHEF_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_PRODUCTION_REMAP_ACCEPTANCE" && test -z "$IRONCELL_KVM_WHOAMI_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_REMAP_ACCEPTANCE" && test -z "$IRONCELL_KVM_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_PROVIDER_ACCEPTANCE" && test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE" && test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE"; }
       - name: Check hardware virtualization
         run: |
           ls -l /dev/kvm /dev/net/tun
@@ -121,6 +128,7 @@ jobs:
           python3 -B scripts/test-whoami-readonly-candidate.py
           python3 -B scripts/test-production-remap-candidate.py
           python3 -B scripts/test-cyberchef-readonly-candidate.py
+          python3 -B scripts/test-container-start-candidate.py
           cargo build --locked --workspace
           cargo test --locked --workspace
           # GitHub's Ubuntu runners can restrict unprivileged user namespaces.
@@ -212,6 +220,7 @@ jobs:
             IRONCELL_KVM_REMAP_ACCEPTANCE="$IRONCELL_KVM_REMAP_ACCEPTANCE" \
             IRONCELL_KVM_WHOAMI_READONLY_ACCEPTANCE="$IRONCELL_KVM_WHOAMI_READONLY_ACCEPTANCE" \
             IRONCELL_KVM_PRODUCTION_REMAP_ACCEPTANCE="$IRONCELL_KVM_PRODUCTION_REMAP_ACCEPTANCE" \
+            IRONCELL_KVM_CONTAINER_START_ACCEPTANCE="$IRONCELL_KVM_CONTAINER_START_ACCEPTANCE" \
             IRONCELL_KVM_CYBERCHEF_READONLY_ACCEPTANCE="$IRONCELL_KVM_CYBERCHEF_READONLY_ACCEPTANCE" \
             IRONCELL_KVM_CANDIDATE_PYTHON="$RUNNER_TEMP/ironcell-kuma-venv/bin/python" \
             IRONCELL_KVM_CANDIDATE_BROWSER=/usr/bin/google-chrome \
@@ -460,6 +469,35 @@ jobs:
       - name: Report opted-in CyberChef readonly failure without raw logs
         if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.cyberchef_readonly_candidate && steps.cyberchef_fixture.outcome != 'success' }}
         run: echo 'Dedicated CyberChef readonly acceptance did not complete; no runtime claim.' >>"$GITHUB_STEP_SUMMARY"
+      - name: Build separate production release guest bundles for typed start
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.container_start_candidate && steps.kvm.outcome == 'success' && steps.timing_evidence.outcome == 'success' }}
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          cargo build --locked --release -p ironcell-guestd --target-dir "$RUNNER_TEMP/ironcell-typed-start-standard-build"
+          cargo build --locked --release -p ironcell-guestd --features guest-remap-v1 --target-dir "$RUNNER_TEMP/ironcell-typed-start-remap-build"
+          sudo env IRONCELL_BUILD_COMMIT="$GITHUB_SHA" bash scripts/build-guest.sh dist/guest-container-start "$RUNNER_TEMP/ironcell-typed-start-standard-build/release/ironcell-guestd"
+          sudo env IRONCELL_BUILD_COMMIT="$GITHUB_SHA" bash scripts/build-guest.sh dist/guest-remap-v1 "$RUNNER_TEMP/ironcell-typed-start-remap-build/release/ironcell-guestd" workload_root_remap_v1
+          sudo chown -R "$(id -u):$(id -g)" dist/guest-container-start dist/guest-remap-v1
+          python3 scripts/verify-guest-assets.py dist/guest-container-start --production-variant standard --expected-source "$GITHUB_SHA"
+          python3 scripts/verify-guest-assets.py dist/guest-remap-v1 --production-variant workload_root_remap_v1 --expected-source "$GITHUB_SHA"
+      - name: Run dedicated typed container stop/start acceptance
+        id: container_start_fixture
+        if: github.event_name == 'workflow_dispatch' && inputs.container_start_candidate
+        run: |
+          if ! (
+            ulimit -c 0
+            sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" IRONCELL_BUILD_COMMIT="$GITHUB_SHA" IRONCELL_KVM_CONTAINER_START_ACCEPTANCE=typed-start-v1 timeout 1200 bash scripts/kvm-container-start-candidate.sh
+          ) 2>/dev/null | grep -Ex 'Typed container start KVM acceptance completed|Typed container start KVM acceptance failed at (preflight|generic denial|standard profiles|remap profile|cleanup)'; then
+            echo "Dedicated typed start acceptance failed (raw diagnostics withheld)" >&2
+            exit 1
+          fi
+      - name: Summarize opted-in typed container start acceptance
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.container_start_candidate && steps.container_start_fixture.outcome == 'success' }}
+        run: echo 'Dedicated explicit typed container stop/start acceptance: same verified running cell, durable intent and managed port withdrawal/publication, actual HTTP, independently stable remap proof; ordinary historical identity and generic restart are not claimed.' >>"$GITHUB_STEP_SUMMARY"
+      - name: Report opted-in typed start failure without raw logs
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.container_start_candidate && steps.container_start_fixture.outcome != 'success' }}
+        run: echo 'Dedicated typed container start acceptance did not complete; no runtime claim.' >>"$GITHUB_STEP_SUMMARY"
       - name: Summarize opted-in candidate acceptance
         if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.stateful_candidate && steps.kvm.outcome == 'success' }}
         run: |
@@ -496,7 +534,7 @@ jobs:
         if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.provider_catalog_candidate && steps.kvm.outcome != 'success' }}
         run: echo 'Dedicated dual-provider catalog acceptance did not complete; no runtime claim.' >>"$GITHUB_STEP_SUMMARY"
       - name: Collect diagnostic logs
-        if: ${{ always() && !(github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate)) }}
+        if: ${{ always() && !(github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate)) }}
         run: |
           mkdir -p diagnostics
           sudo bash -c '
@@ -511,7 +549,7 @@ jobs:
             tail -30 "$f"
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: ${{ always() && !(github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate)) }}
+        if: ${{ always() && !(github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate)) }}
         with:
           name: kvm-diagnostics
           path: diagnostics/

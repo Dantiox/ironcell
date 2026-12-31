@@ -32,6 +32,19 @@ ancestor-effective or every-descendant limit guarantee. No raw UID/GID,
 PID, capability mask, namespace identifier, path, process command, mount,
 guest address, token or guest response is exposed.
 
+The guest must bind both samples to the exact full Podman object ID in
+its expected cgroupfs leaf and verify the selected numeric PID in
+cgroup.procs. This prevents a stable but stale, recycled PID outside the
+container's group from being presented as this container's observation.
+For the packaged cgroupfs, rootful, no-pod/no custom-parent path this is
+the exact components libpod_parent/libpod-<full 64-hex container ID>, not
+a substring, alternate layout or descendant. The basis is Podman v6.2.1
+[default parent](https://github.com/containers/podman/blob/v6.2.1/libpod/container.go#L30-L31),
+[parent selection](https://github.com/containers/podman/blob/v6.2.1/libpod/runtime_ctr.go#L389-L415)
+and [cgroupfs OCI path](https://github.com/containers/podman/blob/v6.2.1/libpod/container_internal_linux.go#L372-L375).
+Any unrecognized or unreadable layout is unknown; the actual packaged
+guest layout must still be confirmed in disposable KVM.
+
 The host accepts only a running, coherent, registered standard guest and
 workload, no pending deployment in that cell, healthy persistence and the
 exact current VMM process identity. It checks VMM identity before and

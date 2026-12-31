@@ -62,22 +62,25 @@ pub async fn start_microvm(
     guest_token: &str,
     allow_disk_initialization: bool,
 ) -> Result<()> {
-    if !cell.guest_variant.is_standard() {
-        // Phase A: only verify the independently selected fixed bundle and
-        // its durable exact pin, then refuse all remap VMM side effects.
-        // No production profile is active yet, even if the package exists.
-        anyhow::ensure!(cell.guest_bundle_pin.as_ref().is_some_and(ironcell_core::GuestBundlePin::valid),
-            "remap cell lacks exact guest bundle pin");
-        let verified=crate::guest_assets::verify_for_variant(&cfg.runtime,cell.guest_variant).await?;
-        anyhow::ensure!(Some(verified.pin()?)==cell.guest_bundle_pin,"remap guest bundle changed; refusing fallback");
-        bail!("remap cell launch not enabled");
+    let remap=!cell.guest_variant.is_standard();
+    let disk_path=cell_disk_path(cfg,&cell.name);
+    if remap {
+        anyhow::ensure!(cell.guest_bundle_pin.as_ref().is_some_and(ironcell_core::GuestBundlePin::valid)
+            && cell.remap_owner.is_some(),"remap cell lacks exact guest bundle pin");
+        // Fresh clone only; an unexpected existing disk is not an owned variant.
+        anyhow::ensure!(if allow_disk_initialization {
+            matches!(std::fs::symlink_metadata(&disk_path),Err(e) if e.kind()==io::ErrorKind::NotFound)
+        } else {std::fs::symlink_metadata(&disk_path).is_ok_and(|m|m.is_file())},
+            "remap disk missing, unexpected, or uncertain; refusing reinitialization");
     }
-    let disk_path = cell_disk_path(cfg, &cell.name);
     anyhow::ensure!(allow_disk_initialization || disk_path.is_file(),
         "existing cell disk missing; refusing reinitialization");
-    // No disk cloning, TAP or VMM side effects before the complete
-    // packaged guest bundle passes integrity and version policy.
-    let verified_guest = crate::guest_assets::verify_for_spawn(&cfg.runtime).await?;
+    let verified_guest=if remap{crate::guest_assets::verify_for_variant(&cfg.runtime,cell.guest_variant).await?}else{crate::guest_assets::verify_for_spawn(&cfg.runtime).await?};
+    if remap {
+        anyhow::ensure!(Some(verified_guest.pin()?)==cell.guest_bundle_pin,"remap guest bundle changed; refusing fallback");
+    }
+    let kernel=verified_guest.kernel();
+    let rootfs=verified_guest.rootfs();
     let checks = probe_host_checks(cfg);
     if !checks.kvm_available {
         bail!(
@@ -90,14 +93,6 @@ pub async fn start_microvm(
             cfg.runtime.cloud_hypervisor_bin.display()
         );
     }
-    if !checks.guest_kernel_present || !checks.guest_rootfs_present {
-        bail!(
-            "guest kernel ({}) or rootfs ({}) missing",
-            cfg.runtime.guest_kernel.display(),
-            cfg.runtime.guest_rootfs.display()
-        );
-    }
-
     verified_guest.unchanged()?;
     let vm_dir = cfg.state_dir.join("vms").join(&cell.name);
     tokio::fs::create_dir_all(&vm_dir).await?;
@@ -111,7 +106,7 @@ pub async fn start_microvm(
         // Only publish a complete image. Never truncate an existing guest disk.
         let tmp = vm_dir.join("rootfs.ext4.new");
         let size = cell.disk_gib.checked_mul(1 << 30).context("disk size overflow")?;
-        if size < tokio::fs::metadata(&cfg.runtime.guest_rootfs).await?.len() {
+        if size < tokio::fs::metadata(&rootfs).await?.len() {
             bail!("requested disk is smaller than the guest image");
         }
         // A pre-existing incomplete clone is unowned; never overwrite it.
@@ -122,7 +117,7 @@ pub async fn start_microvm(
         verified_guest.unchanged()?;
         let status = Command::new("cp")
             .arg("--reflink=auto")
-            .arg(&cfg.runtime.guest_rootfs)
+            .arg(&rootfs)
             .arg(&tmp)
             .status().await.context("copy base guest rootfs")?;
         if !status.success() {
@@ -182,7 +177,7 @@ pub async fn start_microvm(
     cmd.arg("--api-socket")
         .arg(&sock)
         .arg("--kernel")
-        .arg(&cfg.runtime.guest_kernel)
+        .arg(&kernel)
         .arg("--cmdline")
         .arg(&cmdline)
         .arg("--disk")
@@ -240,8 +235,10 @@ pub async fn start_microvm(
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if tokio::time::timeout(remaining.min(Duration::from_secs(2)), client
-            .request::<(), serde_json::Value>("GET", "/guest/v1/health", None)).await
-            .is_ok_and(|result| result.is_ok())
+            .request_with_response_limit::<(), serde_json::Value>("GET", "/guest/v1/health", None, 64*1024)).await
+            .is_ok_and(|result|result.is_ok_and(|health| if remap {
+                health["guest_variant"]=="workload_root_remap_v1" && health["http_echo_remap_profile"]==1
+            } else {health["guest_variant"].is_null()}))
         {
             ready = true;
             break;
@@ -321,6 +318,10 @@ pub fn recover_process_identity(cfg: &Config, cell: &CellInfo) -> Result<bool> {
 /// Restore anti-spoof rules for a verified VMM surviving daemon restart.
 pub async fn restore_cell_network(cfg: &Config, cell: &CellInfo) -> Result<()> {
     anyhow::ensure!(recover_process_identity(cfg, cell)?, "VMM identity no longer verified");
+    if !cell.guest_variant.is_standard(){
+        let bundle=crate::guest_assets::verify_for_variant(&cfg.runtime,cell.guest_variant).await?;
+        anyhow::ensure!(Some(bundle.pin()?)==cell.guest_bundle_pin,"remap guest bundle changed; refusing fallback");
+    }
     let tap = tap_name_for_cell(&cell.name);
     let mac = mac_for_cell(&cell.name);
     let ip = cell.ip_address.as_deref().context("missing cell IP")?;

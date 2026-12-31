@@ -134,6 +134,9 @@ async fn inventory(client: &ApiClient, new_deploy: bool, profile: Option<ironcel
             return Err((StatusCode::SERVICE_UNAVAILABLE,format!("guest does not support {}; use an upgraded guest before deploying",spec.name)));
         }
     }
+    if new_deploy && if profile==Some(ironcell_core::RuntimeProfile::HttpEchoRemapV1){health["guest_variant"]!="workload_root_remap_v1"}else{!health["guest_variant"].is_null()} {
+        return Err((StatusCode::SERVICE_UNAVAILABLE,"guest variant does not match workload profile".into()));
+    }
     let records = tokio::time::timeout(
         Duration::from_secs(10),
         client.request_with_response_limit::<(), Vec<GuestContainerSummary>>(
@@ -162,6 +165,15 @@ async fn inventory(client: &ApiClient, new_deploy: bool, profile: Option<ironcel
         ));
     }
     Ok(records)
+}
+
+/// Fetch independent bounded authenticated evidence; never propagate guest output.
+pub(super) async fn remap_proof(client:&ApiClient,name:&str)->Result<ironcell_core::RemapEvidence,(StatusCode,String)>{
+    validate_container_name(name).map_err(|_|(StatusCode::BAD_REQUEST,"invalid remap workload name".into()))?;
+    tokio::time::timeout(Duration::from_secs(10),client.request_with_response_limit::<(),ironcell_core::RemapEvidence>(
+        "GET",&format!("/guest/v1/containers/{name}/remap-proof"),None,4096))
+        .await.ok().and_then(Result::ok).filter(ironcell_core::RemapEvidence::valid)
+        .ok_or((StatusCode::BAD_GATEWAY,"remap evidence unavailable or invalid; admission retained".into()))
 }
 
 const GUEST_DEPLOY_TIMEOUT: Duration = Duration::from_secs(180);
@@ -274,13 +286,22 @@ pub(super) async fn reserve(
         if named_volumes && current_cell.kind != ironcell_core::CellKind::Isolated {
             return Err((StatusCode::CONFLICT, "named volumes require an isolated cell".into()));
         }
-        let projected = check_existing(
+        let projected = if request.runtime_profile==Some(ironcell_core::RuntimeProfile::HttpEchoRemapV1) {
+            if current_cell.guest_variant.is_standard() || current_cell.remap_owner.as_deref()!=Some(name)
+                || store.schema_version!=super::REMAP_PROFILE_STATE_SCHEMA_VERSION || current_cell.guest_bundle_pin.is_none()
+                || store.pending_deployments.values().any(|item|item.cell_name==cell.name) {
+                return Err((StatusCode::CONFLICT,"remap reservation does not match exact owner and variant".into()));
+            }
+            WorkloadUsage::from_records(store.containers.values().filter(|item|item.cell_name==cell.name))
+                .and_then(|usage|usage.admit_existing(current_cell,memory_mib,vcpus,state.cfg.placement.shared_max_containers))
+                .map_err(|e|(StatusCode::CONFLICT,e.to_string()))?
+        } else {check_existing(
             &store,
             current_cell,
             memory_mib,
             vcpus,
             state.cfg.placement.shared_max_containers,
-        )?;
+        )?};
         validate_inventory(
             &records,
             store
@@ -316,6 +337,7 @@ pub(super) async fn reserve(
             let floor=match profile{
                 ironcell_core::RuntimeProfile::NginxReadonlyV1=>super::RUNTIME_PROFILE_STATE_SCHEMA_VERSION,
                 ironcell_core::RuntimeProfile::WhoamiReadonlyV1=>super::WHOAMI_PROFILE_STATE_SCHEMA_VERSION,
+                ironcell_core::RuntimeProfile::HttpEchoRemapV1=>super::REMAP_PROFILE_STATE_SCHEMA_VERSION,
             };
             store.schema_version=store.schema_version.max(floor);
         }
@@ -454,7 +476,11 @@ async fn cleanup_pending_checked(state: &AppState, name: &str) -> Result<(), (St
         // VMM cannot execute that original guest request.
         return Err((StatusCode::CONFLICT, "pending workload absent but original guest may still have an unfinished request; stop/start the cell then retry cleanup".into()));
     }
-    state.store.write().await.pending_deployments.remove(name);
+    {
+        let mut store=state.store.write().await;
+        store.pending_deployments.remove(name);
+        store.remap_container_ids.remove(name);
+    }
     state.save_state().await?;
     Ok(())
 }
@@ -496,6 +522,38 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[tokio::test]
+    async fn remap_proof_requires_exact_authenticated_bounded_receipt(){
+        use axum::{routing::get,Router,http::HeaderMap};
+        let proof=serde_json::json!({"profile":"http_echo_remap_v1","version":1,"container_id_sha256":"a".repeat(64),
+            "manifest_digest":ironcell_core::HTTP_ECHO_REMAP_MANIFEST_DIGEST,"config_digest":ironcell_core::HTTP_ECHO_REMAP_CONFIG_DIGEST,
+            "outer_uid_count":131072,"outer_gid_count":131072,"child_uid_base":65536,"child_gid_base":65536,
+            "child_uid_count":65536,"child_gid_count":65536,"guest_uid":65536,"guest_gid":65536,
+            "distinct_user_namespace":true,"zero_capabilities":true,"no_new_privileges":true,"seccomp_filter":true,"pids_limit":512});
+        let reply=Arc::new(Mutex::new(proof.clone()));
+        let server=Router::new().route("/guest/v1/containers/echo/remap-proof",get({
+            let reply=reply.clone();
+            move |headers:HeaderMap|{let reply=reply.clone();async move{
+                assert_eq!(headers.get("authorization").unwrap(),"Bearer guest-fixture");
+                Json(reply.lock().await.clone())
+            }}
+        }));
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr=listener.local_addr().unwrap();
+        let handle=tokio::spawn(async move{axum::serve(listener,server).await.unwrap()});
+        let client=ApiClient::new(&format!("http://{addr}"),Some("guest-fixture".into()),None,None).unwrap();
+        assert_eq!(remap_proof(&client,"echo").await.unwrap().container_id_sha256,"a".repeat(64));
+        for (field,invalid) in [("guest_uid",serde_json::json!(0)),("child_gid_base",serde_json::json!(0)),
+            ("zero_capabilities",serde_json::json!(false)),("container_id_sha256",serde_json::json!("short")),
+            ("manifest_digest",serde_json::json!("sha256:wrong")),("pids_limit",serde_json::json!(0)),
+            ("raw_pid",serde_json::json!(123)),("config_digest",serde_json::json!("x".repeat(8192)))]{
+            let mut bad=proof.clone();bad[field]=invalid;*reply.lock().await=bad;
+            assert_eq!(remap_proof(&client,"echo").await.unwrap_err().0,StatusCode::BAD_GATEWAY, "{field}");
+        }
+        assert_eq!(remap_proof(&client,"missing").await.unwrap_err().0,StatusCode::BAD_GATEWAY);
+        handle.abort();
     }
 
     #[derive(Clone, Default)]

@@ -11,9 +11,10 @@ impl PersistedState {
         // a legacy stopped container, which may have been stopped by the user.
         let mut verified_active = BTreeSet::new();
         for cell in self.cells.values_mut() {
-            if cell.state == CellState::Running {
+            if cell.state == CellState::Running && (cell.guest_variant.is_standard() || self.containers.values().any(|item|item.cell_name==cell.name)) {
                 self.desired_cells.insert(cell.name.clone());
             }
+            if !cell.guest_variant.is_standard() && !self.containers.values().any(|item|item.cell_name==cell.name){self.desired_cells.remove(&cell.name);}
             match crate::vmm::recover_process_identity(cfg, cell) {
                 Ok(true) => { if maintenance { verified_active.insert(cell.name.clone()); } },
                 Ok(false) => {
@@ -49,6 +50,7 @@ impl PersistedState {
     pub(super) fn forget_container(&mut self, name: &str) {
         self.desired_containers.remove(name);
         self.spec_hashes.remove(name);
+        self.remap_container_ids.remove(name);
         self.containers.remove(name);
     }
 
@@ -299,8 +301,12 @@ async fn resume(state: &AppState, cell: &CellInfo, name: &str, token: &str) -> R
         None,
     )
     .map_err(|e| e.to_string())?;
+    let bundle_valid=if cell.guest_variant.is_standard(){true}else{
+        crate::guest_assets::verify_for_variant(&state.cfg.runtime,cell.guest_variant).await
+            .ok().and_then(|bundle|bundle.pin().ok()).is_some_and(|pin|Some(pin)==cell.guest_bundle_pin)
+    };
     let path = format!("/guest/v1/containers/{name}/start");
-    let started = tokio::time::timeout(
+    let mut started = if !bundle_valid{Err("remap guest bundle missing or changed; refusing start".into())}else{tokio::time::timeout(
         Duration::from_secs(30),
         client.request::<(), serde_json::Value>("POST", &path, None),
     )
@@ -313,7 +319,15 @@ async fn resume(state: &AppState, cell: &CellInfo, name: &str, token: &str) -> R
         } else {
             Err("guest did not confirm container startup".into())
         }
-    });
+    })};
+    if !cell.guest_variant.is_standard() && started.is_ok() {
+        let expected=state.store.read().await.remap_container_ids.get(name).cloned();
+        started=workload_admission::remap_proof(&client,name).await
+            .map_err(|(_,message)|message).and_then(|proof|{
+                if expected.as_deref()==Some(proof.container_id_sha256.as_str()){Ok(())}
+                else{Err("remap stable identity mismatch".into())}
+            });
+    }
     let running = started.is_ok();
     let mut error = started.err();
     let mut rules = state
@@ -335,16 +349,20 @@ async fn resume(state: &AppState, cell: &CellInfo, name: &str, token: &str) -> R
                 Err(e) => error = Some(format!("port forward {} failed: {e}", rule.host_port)),
             }
         } else if rule.active {
-            if let Err(e) = remove_port_forward(&state.cfg.network, rule).await { error = Some(e.to_string()); continue; }
+            if let Err(e) = remove_port_forward(&state.cfg.network, rule).await {
+                error = Some(e.to_string());
+                if !cell.guest_variant.is_standard(){state.persistence_failed.store(true,Ordering::Release);}
+                continue;
+            }
             rule.active = false;
         }
     }
     let mut store = state.store.write().await;
     if running {
         store.desired_containers.insert(name.into());
-    }
+    } else if !cell.guest_variant.is_standard(){store.desired_containers.remove(name);}
     if let Some(item) = store.containers.get_mut(name) {
-        item.state = if running { "running" } else { "stopped" }.into();
+        item.state = if running { "running" } else if !cell.guest_variant.is_standard(){"unknown"} else { "stopped" }.into();
         item.last_error.clone_from(&error);
     }
     store.port_forwards.retain(|r| r.container_name != name);

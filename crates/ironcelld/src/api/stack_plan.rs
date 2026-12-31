@@ -746,6 +746,7 @@ fn snapshot(store: &PersistedState) -> Option<PersistedState> {
         .checked_add(store.containers.len())?
         .checked_add(store.port_forwards.len())?
         .checked_add(store.spec_hashes.len())?
+        .checked_add(store.remap_container_ids.len())?
         .checked_add(store.pending_deployments.len())?
         .checked_add(store.desired_cells.len())?
         .checked_add(store.desired_containers.len())?;
@@ -765,6 +766,7 @@ fn snapshot(store: &PersistedState) -> Option<PersistedState> {
         containers: store.containers.clone(),
         port_forwards: store.port_forwards.clone(),
         spec_hashes: store.spec_hashes.clone(),
+        remap_container_ids: store.remap_container_ids.clone(),
         pending_deployments: store.pending_deployments.clone(),
         desired_cells: store.desired_cells.clone(),
         desired_containers: store.desired_containers.clone(),
@@ -1028,6 +1030,12 @@ fn classify_checked(
     cell.reserved_memory_mib = usage.memory_mib;
     cell.container_count = usage.count;
     if !req.volumes.is_empty() { cell.volume_owner = Some(req.name.clone()); }
+    // This is a read-only synthetic projection. Never read or fabricate asset
+    // pins in a plan, but fence subsequent entries from the remap cell.
+    if req.runtime_profile==Some(ironcell_core::RuntimeProfile::HttpEchoRemapV1){
+        cell.guest_variant=ironcell_core::GuestVariant::WorkloadRootRemapV1;
+        cell.remap_owner=Some(req.name.clone());
+    }
     // Projection assumes admission/boot succeeded and never writes it.
     cell.state = CellState::Running;
     if cfg.network.auto_port_forward {

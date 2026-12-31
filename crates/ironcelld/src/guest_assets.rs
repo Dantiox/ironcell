@@ -113,6 +113,8 @@ fn stamp_file(path: &Path, name: &str, limit: u64) -> Result<Stamp> {
 }
 
 impl VerifiedBundle {
+    pub(crate) fn kernel(&self)->PathBuf{self.directory.join(KERNEL)}
+    pub(crate) fn rootfs(&self)->PathBuf{self.directory.join(ROOTFS)}
     pub(crate) fn pin(&self)->Result<GuestBundlePin>{
         let raw=self.small(MANIFEST)?;
         let entries=manifest(&raw)?;
@@ -466,7 +468,13 @@ pub(crate) async fn verify_for_diagnostics(cfg: &RuntimeConfig) -> Readiness {
 pub(crate) async fn verify_for_spawn(cfg: &RuntimeConfig) -> Result<VerifiedBundle> {
     verify_for_variant(cfg,GuestVariant::Standard).await
 }
+#[cfg(test)]
+tokio::task_local!{pub(crate) static REMAP_BUNDLE_UNAVAILABLE: bool;}
 pub(crate) async fn verify_for_variant(cfg:&RuntimeConfig,variant:GuestVariant)->Result<VerifiedBundle>{
+    #[cfg(test)]
+    if variant==GuestVariant::WorkloadRootRemapV1 && REMAP_BUNDLE_UNAVAILABLE.try_with(|v|*v).unwrap_or(false){
+        bail!("fixture remap bundle unavailable");
+    }
     let (directory,cache)=match variant {
         GuestVariant::Standard=>(configured_directory(cfg).context("guest asset policy")?,&CACHE),
         GuestVariant::WorkloadRootRemapV1=>(PathBuf::from(REMAP_DIRECTORY),&REMAP_CACHE),

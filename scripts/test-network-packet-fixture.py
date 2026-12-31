@@ -20,6 +20,9 @@ session=importlib.util.module_from_spec(spec);spec.loader.exec_module(session)
 COUNTER=ROOT/"scripts/network-packet-counter.py"
 counter_spec=importlib.util.spec_from_file_location("counter",COUNTER)
 counter=importlib.util.module_from_spec(counter_spec);counter_spec.loader.exec_module(counter)
+BRIDGE=ROOT/"scripts/network-bridge-mac-session.py"
+bridge_spec=importlib.util.spec_from_file_location("bridge",BRIDGE)
+bridge=importlib.util.module_from_spec(bridge_spec);bridge_spec.loader.exec_module(bridge)
 
 
 class OfflinePacketFixture(unittest.TestCase):
@@ -76,6 +79,35 @@ class OfflinePacketFixture(unittest.TestCase):
             with self.assertRaises((ValueError,TypeError,KeyError,AttributeError)):
                 counter.observations(json.dumps(malformed).encode())
         with self.assertRaises(ValueError):counter.observations(b"x"*(counter.LIMIT+1))
+
+    def test_bridge_neighbor_exact_and_guarded(self):
+        expected="06:12:34:56:78:9a"
+        valid={"dst":"10.77.0.1","dev":"icgmac","lladdr":expected,"state":["REACHABLE"]}
+        self.assertTrue(bridge.neighbor_matches(json.dumps([valid]),expected))
+        for bad in ([{**valid,"lladdr":"02:00:00:00:00:01"}],[{**valid,"state":["FAILED"]}],
+                    [{**valid,"state":["INCOMPLETE"]}],[{**valid,"dev":"other"}],[valid,valid],[]):
+            self.assertFalse(bridge.neighbor_matches(json.dumps(bad),expected))
+        env={**os.environ,"IRONCELL_OUTER_NETNS":os.readlink("/proc/self/ns/net")}
+        result=subprocess.run([sys.executable,"-B",BRIDGE,"server","/tmp",expected],env=env,
+                              capture_output=True,timeout=5)
+        self.assertNotEqual(result.returncode,0)
+        self.assertIn(b"requires explicit disposable test namespace",result.stderr)
+
+    def test_bridge_fixture_phase_and_topology_contract(self):
+        rust=(ROOT/"crates/ironcelld/src/network.rs").read_text()
+        start=rust.index("async fn real_network_namespace_bridge_mac()")
+        end=rust.index("fn bridge_mac_pin_preserves_bytes_and_checks_ownership()",start)
+        test=rust[start:end]
+        for label in ("fresh managed bridge MAC pinned","established TCP/UDP and guest gateway neighbor",
+                      "unregistered non-TAP restart refused","registered TAP restart preserves pinned fresh identity",
+                      "legacy inherited identity preserved","unrelated nft policy unchanged"):
+            self.assertIn(label,test)
+        self.assertEqual(bridge.PHASES,5)
+        for phase in range(1,5):self.assertIn(f'go-{phase}',test)
+        self.assertIn("fixture_tap",test)
+        self.assertIn('known.insert("irtap-macold"',test)
+        self.assertIn("real_network_namespace_bridge_mac",(ROOT/"scripts/test-network-namespace.sh").read_text())
+        subprocess.run(["bash","-n",ROOT/"scripts/network-bridge-mac-fixture.sh"],check=True)
 
     def test_fixture_script_guards_and_embedded_python_syntax(self):
         script=(ROOT/"scripts/network-packet-fixture.sh").read_text()

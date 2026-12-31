@@ -17,7 +17,7 @@ for line in sys.stdin:
 assert len(matches)==1
 print(matches[0])')"
 [[ "$binary" = /* && -x "$binary" && ! -L "$binary" ]]
-for fixture in real_network_namespace_policy real_network_namespace_internet_only; do
+for fixture in real_network_namespace_policy real_network_namespace_internet_only real_network_namespace_bridge_mac; do
   [[ "$("$binary" --list --exact "network::tests::$fixture" | grep -Fxc "network::tests::$fixture: test")" = 1 ]]
   if [[ "${GITHUB_ACTIONS:-}" = true && "${RUNNER_ENVIRONMENT:-}" = github-hosted ]]; then
     # Hosted Ubuntu can prohibit unprivileged user namespaces. Only the

@@ -596,6 +596,192 @@ mod tests {
         assert!(!String::from_utf8_lossy(&out.stdout).contains("ic:identity:"));
     }
 
+    async fn fixture_bridge_identity(bridge: &str) -> BridgeMac {
+        let links = inspect_links().await.unwrap();
+        let link = links.iter().find(|item| item["ifname"] == bridge).unwrap();
+        assert_eq!(link["linkinfo"]["info_kind"], "bridge");
+        assert_eq!(link["link_type"], "ether");
+        assert!(link["master"].is_null());
+        BridgeMac {
+            ifindex: link["ifindex"].as_u64().unwrap(),
+            address: link["address"].as_str().unwrap().to_owned(),
+        }
+    }
+
+    async fn fixture_tap(cfg: &NetworkConfig, name: &str, address: &str, ip: &str, guest_mac: &str) {
+        run_checked("ip", &["tuntap", "add", "dev", name, "mode", "tap"]).await.unwrap();
+        run_checked("ip", &["link", "set", "dev", name, "address", address]).await.unwrap();
+        run_checked("ip", &["link", "set", name, "master", &cfg.bridge_name]).await.unwrap();
+        run_checked("bridge", &["link", "set", "dev", name, "isolated", "on"]).await.unwrap();
+        bind_guest_identity(cfg, name, ip, guest_mac).await.unwrap();
+        run_checked("ip", &["link", "set", name, "up"]).await.unwrap();
+        // Exercise the real rtnetlink ownership shape, not synthetic JSON.
+        let links = inspect_links().await.unwrap();
+        let link = links.iter().find(|item| item["ifname"] == name).unwrap();
+        assert_eq!(link["master"], cfg.bridge_name);
+        assert_eq!(link["linkinfo"]["info_kind"], "tun");
+        assert_eq!(link["linkinfo"]["info_data"]["type"], "tap");
+        assert_eq!(link["address"], address);
+    }
+
+    async fn fixture_unrelated_snapshot() -> Vec<Vec<u8>> {
+        let mut result = Vec::new();
+        for family in ["inet", "bridge"] {
+            let out = Command::new("nft").args(["-j", "list", "table", family, "unrelated_mac"])
+                .output().await.unwrap();
+            assert!(out.status.success());
+            result.push(out.stdout);
+        }
+        result
+    }
+
+    async fn fixture_wait_bridge_phase(child: &mut tokio::process::Child, signals: &std::path::Path, phase: u32) {
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                if signals.join(format!("ack-{phase}")).is_file() { break; }
+                assert!(child.try_wait().unwrap().is_none(), "bridge packet fixture exited early");
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            }
+        }).await.expect("bridge packet fixture phase deadline");
+    }
+
+    /// Real disposable bridge MAC freshness/legacy/restart test with TAP
+    /// ownership and continuous existing TCP+UDP/ARP cache observations.
+    #[tokio::test]
+    #[ignore = "requires explicit disposable network namespace; use scripts/test-network-namespace.sh"]
+    async fn real_network_namespace_bridge_mac() {
+        let outer = std::env::var("IRONCELL_OUTER_NETNS").expect("missing outer namespace guard");
+        assert_ne!(std::fs::read_link("/proc/self/ns/net").unwrap().to_string_lossy(), outer);
+        assert_eq!(unsafe { libc::geteuid() }, 0);
+        let mut cfg = NetworkConfig {
+            bridge_name: "icbrmac".into(), nft_table: "ic_mac_test".into(),
+            external_interface: "icext".into(), ..NetworkConfig::default()
+        };
+        // Unhooked unrelated chains and rules must remain byte-identical.
+        for family in ["inet", "bridge"] {
+            run_checked("nft", &["add", "table", family, "unrelated_mac"]).await.unwrap();
+            run_checked("nft", &["add", "chain", family, "unrelated_mac", "sentinel"]).await.unwrap();
+            run_checked("nft", &["add", "rule", family, "unrelated_mac", "sentinel", "counter"]).await.unwrap();
+        }
+        let unrelated = fixture_unrelated_snapshot().await;
+        let mut known = BTreeSet::new();
+        // Fresh bridge is pinned before any interface joins it.
+        ensure_bridge_and_nft(&cfg, &known).await.unwrap();
+        let fresh = fixture_bridge_identity(&cfg.bridge_name).await;
+        let low = "00:00:00:00:00:01";
+        let high = "fe:ff:ff:ff:ff:ff";
+        let bytes = parsed_mac(&fresh.address).unwrap();
+        assert!(parsed_mac(low).unwrap() < bytes && bytes < parsed_mac(high).unwrap());
+        println!("PASS fresh managed bridge MAC pinned");
+
+        // Data continuity uses a veth pair; genuine registered TAPs exercise
+        // topology changes. Startup must refuse the non-TAP data fixture
+        // until it is removed, exactly as with a foreign production port.
+        run_checked("ip", &["link", "add", "icvmac", "type", "veth", "peer", "name", "icgmac"]).await.unwrap();
+        run_checked("ip", &["link", "set", "icvmac", "master", &cfg.bridge_name]).await.unwrap();
+        run_checked("bridge", &["link", "set", "dev", "icvmac", "isolated", "on"]).await.unwrap();
+        bind_guest_identity(&cfg, "icvmac", "10.77.0.10", "02:49:43:01:00:01").await.unwrap();
+        run_checked("ip", &["link", "set", "icvmac", "up"]).await.unwrap();
+        assert_eq!(fixture_bridge_identity(&cfg.bridge_name).await, fresh);
+        struct SignalDir(std::path::PathBuf);
+        impl Drop for SignalDir {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let temp = Command::new("mktemp").args(["-d", "/tmp/ironcell-bridge-mac.XXXXXXXX"])
+            .output().await.unwrap();
+        assert!(temp.status.success());
+        let signals = SignalDir(std::path::PathBuf::from(String::from_utf8(temp.stdout).unwrap().trim()));
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/network-bridge-mac-fixture.sh");
+        let mut child = Command::new("bash").arg(fixture).arg(&signals.0).arg(&fresh.address)
+            .kill_on_drop(true).spawn().unwrap();
+        fixture_wait_bridge_phase(&mut child, &signals.0, 0).await;
+
+        fixture_tap(&cfg, "irtap-maclow", low, "10.77.0.11", "02:49:43:01:00:02").await;
+        known.insert("irtap-maclow".to_owned());
+        assert_eq!(fixture_bridge_identity(&cfg.bridge_name).await, fresh);
+        std::fs::write(signals.0.join("go-1"), b"1").unwrap();
+        fixture_wait_bridge_phase(&mut child, &signals.0, 1).await;
+
+        fixture_tap(&cfg, "irtap-machigh", high, "10.77.0.12", "02:49:43:01:00:03").await;
+        known.insert("irtap-machigh".to_owned());
+        assert_eq!(fixture_bridge_identity(&cfg.bridge_name).await, fresh);
+        assert!(ensure_bridge_and_nft(&cfg, &known).await.is_err(), "foreign attached veth accepted");
+        assert_eq!(fixture_bridge_identity(&cfg.bridge_name).await, fresh);
+        assert_eq!(fixture_unrelated_snapshot().await, unrelated);
+        std::fs::write(signals.0.join("go-2"), b"2").unwrap();
+        fixture_wait_bridge_phase(&mut child, &signals.0, 2).await;
+
+        delete_tap(&cfg, "irtap-maclow").await.unwrap();
+        known.remove("irtap-maclow");
+        assert_eq!(fixture_bridge_identity(&cfg.bridge_name).await, fresh);
+        std::fs::write(signals.0.join("go-3"), b"3").unwrap();
+        fixture_wait_bridge_phase(&mut child, &signals.0, 3).await;
+
+        delete_tap(&cfg, "irtap-machigh").await.unwrap();
+        known.remove("irtap-machigh");
+        assert_eq!(fixture_bridge_identity(&cfg.bridge_name).await, fresh);
+        std::fs::write(signals.0.join("go-4"), b"4").unwrap();
+        fixture_wait_bridge_phase(&mut child, &signals.0, 4).await;
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
+            .await.unwrap().unwrap().success());
+        println!("PASS established TCP/UDP and guest gateway neighbor across lower/higher TAP attach/delete");
+        println!("PASS unregistered non-TAP restart refused without breaking live data");
+
+        delete_tap(&cfg, "icvmac").await.unwrap();
+        // A genuine registered TAP survives a baseline restart and its MAC
+        // cannot replace the original bridge identity.
+        fixture_tap(&cfg, "irtap-maclow", low, "10.77.0.11", "02:49:43:01:00:02").await;
+        known.insert("irtap-maclow".to_owned());
+        assert_eq!(bridge_mac_candidate(&cfg.bridge_name, &inspect_links().await.unwrap(), &known).unwrap(), fresh);
+        assert!(ensure_bridge_and_nft(&cfg, &BTreeSet::new()).await.is_err(), "unregistered TAP accepted");
+        ensure_bridge_and_nft(&cfg, &known).await.unwrap();
+        assert_eq!(fixture_bridge_identity(&cfg.bridge_name).await, fresh);
+        assert_eq!(fixture_unrelated_snapshot().await, unrelated);
+        delete_tap(&cfg, "irtap-maclow").await.unwrap();
+        run_checked("ip", &["link", "delete", &cfg.bridge_name]).await.unwrap();
+        run_checked("nft", &["delete", "table", "inet", &cfg.nft_table]).await.unwrap();
+        run_checked("nft", &["delete", "table", "bridge", &cfg.nft_table]).await.unwrap();
+        println!("PASS registered TAP restart preserves pinned fresh identity");
+
+        // Legacy bridge existed before daemon startup and inherited the MAC
+        // from one genuine host TAP. Startup must pin those same bytes,
+        // never replace them with a new arbitrary MAC.
+        cfg.bridge_name = "icbrlegacy".into();
+        cfg.nft_table = "ic_mac_legacy".into();
+        run_checked("ip", &["link", "add", "name", &cfg.bridge_name, "type", "bridge"]).await.unwrap();
+        run_checked("ip", &["addr", "add", &cfg.bridge_cidr, "dev", &cfg.bridge_name]).await.unwrap();
+        run_checked("ip", &["tuntap", "add", "dev", "irtap-macold", "mode", "tap"]).await.unwrap();
+        let inherited = "06:12:34:56:78:9a";
+        run_checked("ip", &["link", "set", "dev", "irtap-macold", "address", inherited]).await.unwrap();
+        run_checked("ip", &["link", "set", "irtap-macold", "master", &cfg.bridge_name]).await.unwrap();
+        run_checked("ip", &["link", "set", &cfg.bridge_name, "up"]).await.unwrap();
+        let legacy = fixture_bridge_identity(&cfg.bridge_name).await;
+        assert_eq!(legacy.address, inherited, "legacy bridge did not inherit registered host TAP MAC");
+        known.clear();
+        assert!(ensure_bridge_and_nft(&cfg, &known).await.is_err(), "unregistered legacy TAP accepted");
+        known.insert("irtap-macold".to_owned());
+        ensure_bridge_and_nft(&cfg, &known).await.unwrap();
+        assert_eq!(fixture_bridge_identity(&cfg.bridge_name).await, legacy);
+        fixture_tap(&cfg, "irtap-maclow", low, "10.77.0.11", "02:49:43:01:00:02").await;
+        known.insert("irtap-maclow".to_owned());
+        assert_eq!(fixture_bridge_identity(&cfg.bridge_name).await, legacy);
+        fixture_tap(&cfg, "irtap-machigh", high, "10.77.0.12", "02:49:43:01:00:03").await;
+        known.insert("irtap-machigh".to_owned());
+        assert_eq!(fixture_bridge_identity(&cfg.bridge_name).await, legacy);
+        ensure_bridge_and_nft(&cfg, &known).await.unwrap();
+        assert_eq!(fixture_bridge_identity(&cfg.bridge_name).await, legacy);
+        for tap in ["irtap-maclow", "irtap-machigh", "irtap-macold"] {
+            delete_tap(&cfg, tap).await.unwrap();
+            assert_eq!(fixture_bridge_identity(&cfg.bridge_name).await, legacy);
+        }
+        known.clear();
+        ensure_bridge_and_nft(&cfg, &known).await.unwrap();
+        assert_eq!(fixture_bridge_identity(&cfg.bridge_name).await, legacy);
+        assert_eq!(fixture_unrelated_snapshot().await, unrelated);
+        println!("PASS legacy inherited identity preserved through pin/restart and port withdrawal");
+        println!("PASS unrelated nft policy unchanged");
+    }
+
     #[test]
     fn bridge_mac_pin_preserves_bytes_and_checks_ownership() {
         let cfg = NetworkConfig::default();

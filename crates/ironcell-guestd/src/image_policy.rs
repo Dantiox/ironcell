@@ -99,7 +99,9 @@ pub(super) async fn select(requested:&str,claims:&[VolumeMount])->Result<Selecte
     // by this explicit pull, never resolve the mutable name a second time.
     let bytes=command(&["pull","--policy=missing","--quiet","--",requested],PULL_TIMEOUT,256).await?;
     let selected=pull_id(&bytes)?;
-    const FORMAT:&str=r#"{"id":{{json .Id}},"digest":{{json .Digest}},"repo_digests":{{json .RepoDigests}},"volumes":{{json .Config.Volumes}}}"#;
+    // Go template fields follow ImageData.ID, not the JSON alias Id.
+    // Podman normalizes bare {{ .Id }} only, not a nested json call.
+    const FORMAT:&str=r#"{"id":{{json .ID}},"digest":{{json .Digest}},"repo_digests":{{json .RepoDigests}},"volumes":{{json .Config.Volumes}}}"#;
     let metadata=command(&["image","inspect","--format",FORMAT,&selected],INSPECT_TIMEOUT,LIMIT).await?;
     let manifest=check_metadata(&metadata,&selected,requested,claims)?;
     Ok(SelectedImage{id:selected,manifest})
@@ -142,6 +144,16 @@ mod tests{
         assert!(check_metadata(duplicate.as_bytes(),&digest('a'),"demo",&claims).is_err());
         let missing=format!(r#"{{"id":"{}","digest":"{}","repo_digests":[]}}"#,digest('a'),digest('b'));
         assert!(check_metadata(missing.as_bytes(),&digest('a'),"demo",&empty).is_err());
+    }
+    #[test] fn manifest_list_receipt_is_not_config_or_selected_manifest_identity() {
+        let index=digest('c');
+        let child=digest('b');
+        let selected=digest('a');
+        let image=format!("docker.io/library/demo@{index}");
+        let bytes=serde_json::to_vec(&serde_json::json!({"id":selected,"digest":child,
+             "repo_digests":[format!("docker.io/library/demo@{index}"),format!("docker.io/library/demo@{child}")],"volumes":null})).unwrap();
+        assert_eq!(check_metadata(&bytes,&selected,&image,&[]).unwrap(),child);
+        assert!(check_metadata(&bytes,&child,&image,&[]).is_err());
     }
     #[test] fn exact_single_pull_id_only(){
         assert_eq!(pull_id(format!("{}\n",digest('a')).as_bytes()).unwrap(),digest('a'));

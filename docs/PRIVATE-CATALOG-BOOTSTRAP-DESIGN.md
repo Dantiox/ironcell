@@ -232,3 +232,64 @@ layers fetched or code executed:
 
 Both paths remain held. Existing validated templates and ordinary catalog
 provider behavior are unchanged.
+
+### Held phase-one hosted feasibility fixture
+
+The exclusive manual `memos_phase1_candidate=true` mode (all other
+23 inputs false) is deliberately **not an app setup or catalog
+acceptance**. It follows successful ordinary KVM and independently
+verified timing, using the same standard guest bundle. The disposable
+daemon listens only on the protected Unix socket; no management HTTP,
+proxy, tunnel, external app publication or real user account is added.
+
+The single fixed deployment is the exact Linux/amd64 image child and
+previously hash-verified config above, with explicit numeric
+`10001:10001`, `non_root_numeric`, one owner-scoped
+`data:/var/opt/memos` volume, one guest-only TCP5230 mapping, no added
+caps and no privileged mode. The [tagged Dockerfile](https://raw.githubusercontent.com/usememos/memos/26.11.3/scripts/Dockerfile)
+already provides the Memos binary in ENTRYPOINT, so the fixed command
+array contains only flags. The [entrypoint](https://raw.githubusercontent.com/usememos/memos/26.11.3/scripts/entrypoint.sh)
+skips its root-only ownership-repair path when given the explicit
+nonroot user. There is no root/chown/privilege fallback or second
+attempt. A real failure remains an unaccepted candidate.
+
+The exact [server startup](https://raw.githubusercontent.com/usememos/memos/26.11.3/cmd/memos/main.go)
+migrates the SQLite store before serving;
+[healthz](https://raw.githubusercontent.com/usememos/memos/26.11.3/server/server.go)
+requires a live database ping and returns `Service ready.` as a
+[plain-text body](https://raw.githubusercontent.com/usememos/memos/26.11.3/internal/httphandler/httphandler.go).
+The fixture must observe real HTTP200 and these exact body bytes on
+the host's direct guest listener, and an anonymous instance profile
+with exact version, private access mode, non-demo and setup still
+required. It never creates an account, changes signup settings or
+posts app data. The authenticated IronCell volume metadata endpoint
+and durable registry must agree on the managed claim and both owner
+pins, with no pending or host DNAT/reply intent.
+
+The existing isolated peer has a fixed RFC1918 source and route.
+Counter-only SYN witnesses before DNAT and before/after managed
+forward filtering show the initial node tuple denial, then denial of
+node and direct private guest TCP while host health is positive.
+HTTP error responses are not counted as transport denial. The
+fixture stops the exact cell through its lifecycle before creating
+an 8 GiB snapshot and independently verifies its recorded digest.
+Read-only `debugfs stat` checks only the fixed owner-derived volume
+path to `memos_prod.db`: regular inode, positive size and UID/GID
+10001:10001. The [tagged profile source](https://raw.githubusercontent.com/usememos/memos/26.11.3/internal/profile/profile.go)
+defines that SQLite production path. No live disk inspection, database
+content reads, app shell or fixture writes to the app data are used.
+The named snapshot is deleted; the same cell restarts with the
+existing volume and repeats health/profile and ingress denial. Final
+cell removal drops the owner pins, disk and socket, clears all
+publications and retains schema v9. The witness table and exact peer
+alias/routes are removed.
+
+This gate is meant to establish fresh database initialization,
+on-disk database file ownership and basic private lifecycle feasibility
+only. It does **not** independently measure kernel process UID/GID or
+capability masks, verify real app account/signup/role control, memo or
+attachment bytes across restarts/recreation, or establish an
+authenticated setup transport. Those remain separate acceptance
+requirements and the catalog stays held. Only fixed stage diagnostics
+and the exact singleton success marker can appear in the hosted logs;
+a nonzero command exit is always failure.

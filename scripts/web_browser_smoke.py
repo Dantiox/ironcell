@@ -304,13 +304,18 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
                     try {
                         const body = JSON.parse(options.body);
                         const want = window.__smokeReadonlyExpected;
-                        const expectedKeys = ['name','image','placement','vcpus','memory_mib','ports','cap_add','runtime_profile'].sort();
+                        const whoami = want.profile === 'whoami_readonly_v1';
+                        const expectedKeys = ['name','image','placement','vcpus','memory_mib','ports','cap_add','runtime_profile',
+                            ...(whoami ? ['identity_policy','user','command'] : [])].sort();
                         const item = body.containers?.[0];
                         matched = body.containers?.length === 1 &&
                             JSON.stringify(Object.keys(item).sort()) === JSON.stringify(expectedKeys) &&
                             item.name === want.name &&
-                            item.image === 'docker.io/nginx/nginx-unprivileged@sha256:eacb615ec4fa54e6b5d0781606f43b015fcee40016a309be63f22b41464d0ec8' &&
-                            item.runtime_profile === 'nginx_readonly_v1' && item.placement === 'isolated' &&
+                            item.image === (whoami ? 'ghcr.io/traefik/whoami@sha256:4f90b33ddca9c4d4f06527070d6e503b16d71016edea036842be2a84e60c91cb' :
+                                'docker.io/nginx/nginx-unprivileged@sha256:eacb615ec4fa54e6b5d0781606f43b015fcee40016a309be63f22b41464d0ec8') &&
+                            item.runtime_profile === (whoami ? 'whoami_readonly_v1' : 'nginx_readonly_v1') && item.placement === 'isolated' &&
+                            (!whoami || (item.identity_policy === 'non_root_numeric' && item.user === '65534:65534' &&
+                                JSON.stringify(item.command) === '["--port=8080"]')) &&
                             item.vcpus === 1 && item.memory_mib === 128 &&
                             JSON.stringify(item.ports) === JSON.stringify(want.ports) &&
                             Array.isArray(item.cap_add) && item.cap_add.length === 0 &&
@@ -438,28 +443,34 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
                      "mobile store fits viewport")
             cdp.call("Emulation.clearDeviceMetricsOverride")
 
-    def exercise_readonly_store(viewer):
+    def exercise_readonly_store(viewer, whoami=False):
+        card = "whoami-readonly" if whoami else "nginx-readonly"
+        profile = "whoami_readonly_v1" if whoami else "nginx_readonly_v1"
+        fence = "схему v6" if whoami else "схему v3"
+        policy = "псевдомонтирования" if whoami else "16 МиБ"
+        instance = "web-whoami-preview" if whoami else "web-readonly-preview"
+        host_port = 8085 if whoami else 8080
         baseline = store_inventory()
         start = mark()
         navigate("store", "#store-catalog")
-        click("[data-action='select-template'][data-template='nginx-readonly']")
+        click(f"[data-action='select-template'][data-template='{card}']")
         cdp.wait(exists("#store-readonly-schema"), "pinned readonly catalog selected")
         assert cdp.evaluate("document.querySelector('#store-vcpus').disabled && "
                             "document.querySelector('#store-memory').disabled && "
                             "document.querySelector('#store-vcpus').value==='1' && "
                             "document.querySelector('#store-memory').value==='128' && "
                             "!document.querySelector('#store-publish').checked")
-        assert cdp.evaluate("document.querySelector('#store-readonly-policy').innerText.includes('16 МиБ') && "
-                            "document.querySelector('#store-readonly-schema').innerText.includes('схему v3') && "
+        assert cdp.evaluate(f"document.querySelector('#store-readonly-policy').innerText.includes({json.dumps(policy)}) && "
+                            f"document.querySelector('#store-readonly-schema').innerText.includes({json.dumps(fence)}) && "
                             "document.querySelector('#store-readonly-schema').innerText.includes('не перезагружайтесь')")
         assert writes_since(start) == [] and store_inventory() == baseline
-        cdp.evaluate("""(() => {
-            const field = document.querySelector('#store-instance-name');
-            field.value = 'web-readonly-preview';
-            field.dispatchEvent(new Event('input',{bubbles:true}));
-            window.__smokeReadonlyChecks = [];
-            window.__smokeReadonlyExpected = {name:'web-readonly-preview',ports:[]};
-        })()""")
+        cdp.evaluate("(() => {"
+                     "const field = document.querySelector('#store-instance-name');"
+                     f"field.value = {json.dumps(instance)};"
+                     "field.dispatchEvent(new Event('input',{bubbles:true}));"
+                     "window.__smokeReadonlyChecks = [];"
+                     f"window.__smokeReadonlyExpected = {json.dumps({'name':instance,'ports':[],'profile':profile})};"
+                     "})()")
         try:
             start = mark()
             click("[data-action=review-template]")
@@ -471,20 +482,24 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
             if viewer:
                 assert cdp.evaluate("document.querySelector('[data-action=deploy-template]').disabled")
                 return
-            assert cdp.evaluate("document.querySelector('#store-review').innerText.includes('nginx_readonly_v1') && "
-                                "document.querySelector('#store-review').innerText.includes('схему v3') && "
+            assert cdp.evaluate(f"document.querySelector('#store-review').innerText.includes({json.dumps(profile)}) && "
+                                f"document.querySelector('#store-review').innerText.includes({json.dumps(fence)}) && "
                                 "document.querySelector('#store-review').innerText.includes('Нет (не опубликован)')")
             start = mark()
             click("[data-action=deploy-template]")
             cdp.wait("document.querySelector('#confirm-dialog')?.open === true", "readonly explicit confirmation")
-            assert cdp.evaluate("document.querySelector('#confirm-dialog').innerText.includes('схему v3')")
+            assert cdp.evaluate(f"document.querySelector('#confirm-dialog').innerText.includes({json.dumps(fence)})")
+            if whoami:
+                assert cdp.evaluate("document.querySelector('#confirm-dialog').innerText.includes('не отправляйте токены и пароли') && "
+                                    "document.querySelector('#confirm-dialog').innerText.includes('не EROFS')")
             click("#confirm-cancel")
             cdp.wait(exists('#store-deploy-form[data-state="ready"]'), "readonly cancel")
             assert writes_since(start) == [] and store_inventory() == baseline
             click("#store-publish")
             cdp.wait(exists('#store-deploy-form[data-state="idle"]'), "readonly changed publication invalidates plan")
             assert cdp.evaluate("document.querySelector('[data-action=deploy-template]').disabled")
-            cdp.evaluate("window.__smokeReadonlyExpected = {name:'web-readonly-preview',ports:[{host_port:8080,container_port:8080,protocol:'tcp'}]}")
+            cdp.evaluate("window.__smokeReadonlyExpected = " + json.dumps({"name":instance,"profile":profile,
+                           "ports":[{"host_port":host_port,"container_port":8080,"protocol":"tcp"}]}))
             start = mark()
             click("[data-action=review-template]")
             wait_http(start, "POST", "/v1/containers/plan", 200)
@@ -762,6 +777,7 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     assert cdp.evaluate("document.querySelector('#stack-plan-result').textContent === ''")
     exercise_store(viewer=True)
     exercise_readonly_store(viewer=True)
+    exercise_readonly_store(viewer=True, whoami=True)
     exercise_kuma_store(viewer=True)
     exercise_stacks(viewer=True)
     exercise_host_update(viewer=True)
@@ -808,6 +824,7 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     exercise_named_volume_panel(cdp, navigate, click, mark, writes_since, wait_http)
     exercise_store(viewer=False)
     exercise_readonly_store(viewer=False)
+    exercise_readonly_store(viewer=False, whoami=True)
     exercise_kuma_store(viewer=False)
     from web_public_oci_browser_smoke import exercise_public_oci
     exercise_public_oci(cdp, navigate, click, mark, writes_since, wait_http)
@@ -894,7 +911,11 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     cdp.wait("!Array.from(document.querySelectorAll('#credential-list-body tr')).some("
              "r=>r.innerText.includes('browser-test'))", "credential revoked")
     navigate("audit", "#audit-events")
-    cdp.wait(exists('#audit-summary[data-status="ready"][data-page="1"]'), "first authenticated audit page")
+    try:
+        cdp.wait(exists('#audit-summary[data-status="ready"][data-page="1"]'), "first authenticated audit page")
+    except AssertionError as error:
+        # Status-only diagnostics: no request paths, data or credentials.
+        raise AssertionError(f"{error}; request count: {cdp.evaluate('window.__smokeHttp.length')}; trailing statuses: {cdp.evaluate('window.__smokeHttp.slice(-8).map(r=>r.status)')}") from error
     localized("#audit-summary", "localized audit page")
     cdp.evaluate("document.querySelector('#audit-limit').value='10';"
                  "document.querySelector('#audit-limit').dispatchEvent(new Event('change'))")

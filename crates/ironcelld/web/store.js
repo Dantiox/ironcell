@@ -70,6 +70,13 @@
             note: "Прослушивает TCP 80; запрашивается только NET_BIND_SERVICE. Запуск на конкретном узле не подтверждён. Отражает данные HTTP-запроса, включая заголовки: только для закрытой лабораторной сети, не отправляйте токены и пароли.",
         },
         {
+            id: "whoami-readonly", name: "Traefik whoami Read-only", category: "Диагностика · корень только для чтения", mark: "RO",
+            image: "ghcr.io/traefik/whoami@sha256:4f90b33ddca9c4d4f06527070d6e503b16d71016edea036842be2a84e60c91cb",
+            port: 8080, hostPort: 8085, cpu: 1, memory: 128, caps: [], runtimeProfile: "whoami_readonly_v1",
+            description: "Закреплённый linux/amd64 HTTP-ответчик для проверки маршрутизации с отдельным профилем корня только для чтения.",
+            note: "В отдельном KVM-сценарии проверены HTTP, UID:GID 65534:65534, ограничения монтирования и сохранение профиля после перезапуска microVM. Подпись издателя и совместимость вашего узла не подтверждены. Отражает данные HTTP-запроса, включая заголовки: только для закрытой лабораторной сети, не отправляйте токены и пароли.",
+        },
+        {
             id: "openspeedtest", name: "OpenSpeedTest", category: "Сеть", mark: "↔",
             image: "docker.io/openspeedtest/latest:latest", port: 3000, hostPort: 3000,
             cpu: 1, memory: 256, caps: [],
@@ -94,8 +101,27 @@
     ].map(template => Object.freeze({ ...template, caps: Object.freeze(template.caps),
         ...(template.stateful ? { volumes: Object.freeze(template.volumes) } : {}) }));
 
-    const readonlyPolicy = "Корневая файловая система контейнера только для чтения. Ограниченный временный /tmp (16 МиБ, rw,nosuid,nodev,noexec), UID 101 из закреплённого образа. Настраиваемые пользователь, команды, окружение, дополнительные capabilities, тома и подключения к хосту запрещены. Постоянные данные не поддерживаются; временные данные не сохраняются при перезапуске microVM. Это отдельный профиль для данного образа, не общая гарантия безопасности или режим для произвольных приложений.";
-    const readonlySchema = "Первая сохранённая заявка необратимо переводит реестр на схему v3 или новее; удаление экземпляра или microVM не отменяет переход. Подготовка обновления и откат ОС через API блокируются до подтверждения совместимости целевого образа. Уже подготовленная загрузка не отменяется автоматически: не перезагружайтесь в неподтверждённый или несовместимый образ.";
+    const readonlySchemaNotice = version => "Первая сохранённая заявка необратимо переводит реестр на схему v" + version + " или новее; удаление экземпляра или microVM не отменяет переход. Подготовка обновления и откат ОС через API блокируются до подтверждения совместимости целевого образа. Уже подготовленная загрузка не отменяется автоматически: не перезагружайтесь в неподтверждённый или несовместимый образ.";
+    // The catalog contains only reviewed closed descriptors. Never infer
+    // policy from a generic image, user-supplied flag, or registry receipt.
+    const readonlyProfiles = Object.freeze({
+        nginx_readonly_v1: Object.freeze({
+            request: Object.freeze({ runtime_profile: "nginx_readonly_v1" }),
+            userLabel: "UID 101 закреплённого образа",
+            policy: "Корневая файловая система контейнера только для чтения. Ограниченный временный /tmp (16 МиБ, rw,nosuid,nodev,noexec), UID 101 из закреплённого образа. Настраиваемые пользователь, команды, окружение, дополнительные capabilities, тома и подключения к хосту запрещены. Постоянные данные не поддерживаются; временные данные не сохраняются при перезапуске microVM. Это отдельный профиль для данного образа, не общая гарантия безопасности или режим для произвольных приложений.",
+            schema: readonlySchemaNotice(3),
+        }),
+        whoami_readonly_v1: Object.freeze({
+            request: Object.freeze({ runtime_profile: "whoami_readonly_v1", identity_policy: "non_root_numeric",
+                user: "65534:65534", command: Object.freeze(["--port=8080"]) }),
+            userLabel: "Фиксированный UID:GID 65534:65534",
+            policy: "Корневая файловая система контейнера только для чтения. Фиксированный UID:GID 65534:65534, аргумент --port=8080, ноль дополнительных capabilities. Пользовательские writable tmpfs, постоянные тома, подключения к хосту, изменения пользователя, argv и окружения запрещены. Сгенерированные файлы и системные псевдомонтирования (/dev, /proc) могут оставаться доступными для записи: это не доступ ко всей файловой системе только для чтения, не EROFS и не rootless/remap. Не гарантия безопасности произвольных приложений.",
+            schema: readonlySchemaNotice(6),
+        }),
+    });
+    function closedReadonlyProfile(id) {
+        return typeof id === "string" && Object.hasOwn(readonlyProfiles,id) ? readonlyProfiles[id] : null;
+    }
     const statefulRetention = "Том data:/app/data находится на диске изолированной microVM. Остановка и удаление контейнера сохраняют том и закрепление владельца в сохранившейся microVM; удаление microVM уничтожает её данные. Магазин создаёт только новый экземпляр и новую microVM, не восстанавливает удержанные данные. Восстановление того же владельца/тома в сохранившейся microVM — отдельная ручная операция; сделайте независимую резервную копию. Первая сохранённая заявка переводит реестр на схему v2 или новее: установка/откат ОС через API блокируются до подтверждения совместимости целевого образа; уже выбранная загрузка не отменяется автоматически. Не перезагружайтесь в неподтверждённый образ.";
     const privateSetup = "Первичная настройка Uptime Kuma открыта до создания первого администратора приложения. Сначала обеспечьте доступ только из доверенной закрытой сети или через отдельно настроенный HTTPS-прокси; затем немедленно создайте собственную учётную запись в приложении. Магазин не создаёт пароли, не настраивает TLS или ограничения доступа.";
     const kumaEndpoint = "/v1/catalog/uptime-kuma";
@@ -132,6 +158,7 @@
     }
 
     function reviewSummary(body) {
+        const profile = closedReadonlyProfile(body.runtime_profile);
         return el("dl", { className: "store-template-meta" },
             el("div", {}, el("dt", {}, "Имя"), el("dd", {}, body.name)),
             el("div", {}, el("dt", {}, "Образ"), el("dd", {}, el("code", {}, body.image))),
@@ -141,9 +168,8 @@
             el("div", {}, el("dt", {}, "Доп. capabilities"), el("dd", {}, body.cap_add.join(", ") || "Нет")),
             el("div", {}, el("dt", {}, "Данные"), el("dd", {}, body.volumes?.length ?
                 "Фиксированный локальный том гостя: " + body.volumes.join(", ") : "Без постоянных томов и подключений к хосту")),
-            el("div", {}, el("dt", {}, "Пользователь"), el("dd", {}, body.user || (body.runtime_profile === "nginx_readonly_v1" ? "UID 101 закреплённого образа" :
-                "USER образа (может быть UID 0 внутри контейнера)"))),
-            body.runtime_profile === "nginx_readonly_v1" ? el("div", {}, el("dt", {}, "Профиль"), el("dd", {}, "nginx_readonly_v1 · " + readonlyPolicy)) : null,
+            el("div", {}, el("dt", {}, "Пользователь"), el("dd", {}, profile?.userLabel || body.user || "USER образа (может быть UID 0 внутри контейнера)")),
+            profile ? el("div", {}, el("dt", {}, "Профиль"), el("dd", {}, profile.request.runtime_profile + " · " + profile.policy)) : null,
             body.volumes?.length ? el("div", {}, el("dt", {}, "Чувствительная нагрузка"), el("dd", {}, "Да; отдельная microVM")) : null);
     }
 
@@ -241,6 +267,8 @@
     }
 
     function templateForm(template, setCatalogBusy, isLive) {
+        const profile = closedReadonlyProfile(template.runtimeProfile);
+        if (template.runtimeProfile && !profile) throw new Error("Неизвестный фиксированный профиль шаблона.");
         const name = el("input", {
             id: "store-instance-name", name: "name", type: "text", required: true,
             maxlength: "48", autocomplete: "off", spellcheck: "false",
@@ -275,8 +303,8 @@
             el("p", { className: "muted" }, template.note),
             identityAck ? field("Подтверждаю использование USER образа", identityAck,
                 "Это исключение совместимости: USER может иметь UID 0 внутри контейнера. Только отдельная microVM; не remap. Не гарантируется фактическая идентичность процесса или совместимость образа.") : null,
-            template.runtimeProfile ? el("p", { className: "muted", id: "store-readonly-policy" }, readonlyPolicy) : null,
-            template.runtimeProfile ? el("p", { className: "error", id: "store-readonly-schema" }, readonlySchema) : null,
+            profile ? el("p", { className: "muted", id: "store-readonly-policy" }, profile.policy) : null,
+            profile ? el("p", { className: "error", id: "store-readonly-schema" }, profile.schema) : null,
             template.stateful ? el("p", { className: "muted", id: "store-stateful-retention" }, statefulRetention) : null,
             template.stateful ? el("p", { className: "error", id: "store-private-setup-warning" }, privateSetup +
                 " Без публикации порт приложения не открывается на узле; приватный доступ необходимо организовать отдельно.") : null,
@@ -310,7 +338,7 @@
             return {
                 name: name.value, image: template.image, placement: "isolated",
                 vcpus, memory_mib: memoryMib, ports, cap_add: [...template.caps],
-                ...(template.runtimeProfile ? { runtime_profile: template.runtimeProfile } : {}),
+                ...(profile ? { ...profile.request } : {}),
                 ...(identityAck ? { identity_policy: "image_user_acknowledged" } : {}),
                 ...(template.stateful ? { user: template.user, sensitive: template.sensitive, volumes: [...template.volumes] } : {}),
             };
@@ -386,7 +414,7 @@
             catch (_) { changed(); return; }
             const captured = ++generation;
             candidate = null;
-            output.replaceChildren(reviewSummary(body), ...(template.runtimeProfile ? [el("p", { className: "error" }, readonlySchema)] : []));
+            output.replaceChildren(reviewSummary(body), ...(profile ? [el("p", { className: "error" }, profile.schema)] : []));
             setBusy(true);
             state("checking", "Проверяем зарегистрированное состояние и логические лимиты узла…");
             try {
@@ -419,7 +447,7 @@
                 }
             } catch (error) {
                 if (!live() || captured !== generation || error?.name === "AbortError") return;
-                output.replaceChildren(reviewSummary(body), ...(template.runtimeProfile ? [el("p", { className: "error" }, readonlySchema)] : []));
+                output.replaceChildren(reviewSummary(body), ...(profile ? [el("p", { className: "error" }, profile.schema)] : []));
                 denied = error?.status === 403;
                 state(denied ? "denied" : "failed", errorMessage(error));
             } finally {
@@ -446,7 +474,7 @@
                     "Развернуть " + template.name + " как " + body.name + "?\n" +
                     body.image + "\nИзолированная microVM, " + body.vcpus + " vCPU, " + body.memory_mib + " МиБ.\n" +
                     "Публикация: " + requestedPorts(body) + ".\n" +
-                    (template.stateful ? "Фиксированный образ linux/amd64 с digest; пользователь 1000:1000, чувствительная нагрузка. " + statefulRetention + " " + privateSetup : template.runtimeProfile ? readonlyPolicy + " " + readonlySchema + " " + template.note :
+                    (template.stateful ? "Фиксированный образ linux/amd64 с digest; пользователь 1000:1000, чувствительная нагрузка. " + statefulRetention + " " + privateSetup : profile ? profile.policy + " " + profile.schema + " " + template.note :
                         "Образ не проверен IronCell, тег может измениться. Пользователь определяется OCI-образом и может иметь UID 0 внутри контейнера; это не подтверждение непривилегированного пользователя. Постоянные тома не поддерживаются.") +
                     " Сервер применит только точный проверенный план; существующие экземпляры не перезапускаются и не изменяются.");
                 if (!live()) return;
@@ -1515,7 +1543,7 @@
             el("h2", {}, "Локальный каталог шаблонов"),
             el("p", {}, "Шаблоны со стандартными образами и параметрами из документации проектов. IronCell не проверяет их подписи, происхождение и уязвимости; теги могут измениться. Совместимость с конкретной версией гостя не гарантируется: эти образы не проверены на вашем узле."),
             el("p", { id: "store-persistence-notice", className: "muted" },
-                "Постоянные тома не поддерживаются в шести обычных шаблонах и в отдельном NGINX Read-only. Uptime Kuma использует один фиксированный именованный том гостя; его удаление вместе с microVM уничтожает данные. Произвольные подключения к хосту, устройства и сокеты не поддерживаются. Для важных данных храните отдельную резервную копию. Каталог ничего не загружает и не запускает при просмотре. Создание требует точного проверенного плана, без переиспользования существующих ячеек."),
+                "Постоянные тома не поддерживаются в шести обычных шаблонах и в отдельных NGINX Read-only и Traefik whoami Read-only. Uptime Kuma использует один фиксированный именованный том гостя; его удаление вместе с microVM уничтожает данные. Произвольные подключения к хосту, устройства и сокеты не поддерживаются. Для важных данных храните отдельную резервную копию. Каталог ничего не загружает и не запускает при просмотре. Создание требует точного проверенного плана, без переиспользования существующих ячеек."),
             el("p", { className: "muted" }, "Все приложения запрашивают изолированную microVM. У обычных шаблонов пользователь определяется OCI-образом и может иметь UID 0 внутри контейнера; только явно указанные capabilities запрашиваются дополнительно. Для проверки и запуска нужны права оператора или администратора. Без публикации порт не открывается на узле.")),
             list, panel);
     });

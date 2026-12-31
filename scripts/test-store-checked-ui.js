@@ -111,6 +111,47 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
         assert.deepEqual(f.calls[1].opts.body.containers[0].ports,[{host_port:hostPort,container_port:port,protocol:"tcp"}]);
     }
 
+    // Closed readonly descriptors have fixed resource and feature-specific
+    // payloads. NGINX keeps its exact existing wire bytes and omitted user.
+    const readonlyCases = [
+        ["nginx-readonly", "docker.io/nginx/nginx-unprivileged@sha256:eacb615ec4fa54e6b5d0781606f43b015fcee40016a309be63f22b41464d0ec8", 8080, {runtime_profile:"nginx_readonly_v1"}, "схему v3", "16 МиБ"],
+        ["whoami-readonly", "ghcr.io/traefik/whoami@sha256:4f90b33ddca9c4d4f06527070d6e503b16d71016edea036842be2a84e60c91cb", 8085,
+            {runtime_profile:"whoami_readonly_v1",identity_policy:"non_root_numeric",user:"65534:65534",command:["--port=8080"]}, "схему v6", "псевдомонтирования"],
+    ];
+    for (const [id,image,hostPort,fields,fence,policy] of readonlyCases) {
+        const f=await fixture();f.select(id);
+        assert.equal(f.calls.length,0);assert.equal(f.byId("store-image-user-ack"),undefined);
+        assert.ok(f.byId("store-vcpus").disabled && f.byId("store-memory").disabled);
+        assert.equal(f.byId("store-vcpus").value,"1");assert.equal(f.byId("store-memory").value,"128");
+        assert.equal(f.byId("store-publish").checked,false);
+        assert.ok(visible(f.byId("store-readonly-policy")).includes(policy));
+        assert.ok(visible(f.byId("store-readonly-schema")).includes(fence));
+        await f.review();assert.equal(f.state(),"ready");
+        const exact={name:id,image,placement:"isolated",vcpus:1,memory_mib:128,ports:[],cap_add:[],...fields};
+        assert.deepEqual(f.calls[0].opts.body,{containers:[exact]});
+        f.confirms.push(false);await f.deploy();assert.equal(f.calls.length,1);assert.equal(f.state(),"ready");
+        assert.ok(f.confirmationText[0].includes(fence));
+        if(id==="whoami-readonly") {
+            assert.ok(f.confirmationText[0].includes("не отправляйте токены и пароли"));
+            assert.ok(f.confirmationText[0].includes("не EROFS"));
+        }
+        const publish=f.byId("store-publish");publish.checked=true;publish.handlers.change();
+        assert.equal(f.byAction("deploy-template").disabled,true);
+        await f.review();assert.deepEqual(f.calls[1].opts.body,{containers:[{...exact,ports:[{host_port:hostPort,container_port:8080,protocol:"tcp"}]}]});
+        f.byId("store-memory").value="256";await f.deploy();assert.equal(f.calls.length,2);
+        assert.equal(f.byAction("deploy-template").disabled,true);
+    }
+    {
+        const denied=await fixture(async()=>{throw Object.assign(Error("PRIVATE_ERROR"),{status:403})});
+        denied.select("whoami-readonly");await denied.review();assert.equal(denied.state(),"denied");
+        assert.ok(denied.byAction("deploy-template").disabled);assert.equal(denied.calls.length,1);
+        assert.ok(!visible(denied.host).includes("PRIVATE_ERROR"));
+        const stale=await fixture(plan,async()=>{throw Object.assign(Error("PRIVATE_ERROR"),{status:409})});
+        stale.select("whoami-readonly");await stale.review();await stale.deploy();
+        assert.equal(stale.state(),"stale");assert.equal(stale.calls.length,2);
+        assert.deepEqual(stale.calls[1].opts.body,{plan_digest:D,containers:stale.calls[0].opts.body.containers});
+    }
+
     // Removing USER acknowledgement invalidates the reviewed digest;
     // checking it again requires a fresh preview, not automatic apply.
     let f=await fixture(); f.select("nginx");f.acknowledgeImage(); await f.review();

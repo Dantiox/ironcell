@@ -428,3 +428,34 @@ runtime process identity or publisher authenticity. Existing workloads are
 neither recreated nor reclassified; exact legacy checked matches remain
 read-only and explicit lifecycle retains existing settings. New incompatible
 or unacknowledged requests are rejected rather than retried with more privileges.
+
+### Traefik whoami Read-only
+
+The distinct local catalogue card **Traefik whoami Read-only** selects the
+closed `whoami_readonly_v1` runtime profile and exact Linux/amd64 image
+`ghcr.io/traefik/whoami@sha256:4f90b33ddca9c4d4f06527070d6e503b16d71016edea036842be2a84e60c91cb`.
+It uses a new isolated cell with a fixed 1 vCPU / 128 MiB request,
+`identity_policy: non_root_numeric`, UID:GID 65534:65534, fixed argument
+`--port=8080`, no added capabilities or custom command, environment, user,
+volume, or host mount. The single optional TCP publication targets 8080
+(the suggested host port is 8085; publication is off by default).
+The ordinary mutable Whoami template, its port 80/capability exception,
+and the existing NGINX Read-only payload are unchanged.
+
+The actual disposable Whoami acceptance for exact 914a34a (run 52959123031,
+attempt 2) observed HTTP and the kernel runtime policy, including read-only root,
+fixed UID/GID, zero caps, no unapproved writable application mounts, and
+repeated observation after cell restart. Unlike NGINX Read-only, this profile
+does not add a writable /tmp tmpfs. Generated runtime files and kernel pseudo
+mounts may remain writable. This does not claim an EROFS filesystem, global
+read-only kernel state, publisher signature, rootless/remap, or compatibility
+on every installed node. No destructive write probe was performed.
+
+Whoami reflects HTTP request information, including headers; use it only
+inside a trusted laboratory network and never send secrets, tokens or passwords.
+First persisted admission fences state at schema v6 or later. Deleting the
+instance or cell does not lower the schema; managed OS stage/rollback
+remain blocked until trusted compatibility evidence exists. A pre-existing
+staged boot is not automatically cancelled. Verify compatibility before reboot.
+The UI requires a checked create-only preview, separate explicit confirmation,
+and current matching plan digest. No pull or workload is created by review.

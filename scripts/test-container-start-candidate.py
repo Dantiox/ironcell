@@ -49,10 +49,11 @@ class Contract(unittest.TestCase):
         min_only=("guest_kernel_min_performance",)
         secureblue_only=("guest_kernel_secureblue_performance",)
         cpu128_only=("guest_kernel_secureblue_cpu128_performance",)
+        direct_only=("guest_kernel_direct_app_probe",)
         inputs=workflow.split("    inputs:",1)[1].split("permissions:",1)[0]
-        self.assertEqual(set(re.findall(r"^      ([a-z][a-z0-9_]*):$",inputs,re.M)),set(names+kernel+compile_only+reuse_only+recheck_only+min_only+secureblue_only+cpu128_only))
-        self.assertEqual(len(re.findall(r"^        type: boolean$",inputs,re.M)),17)
-        self.assertEqual(len(re.findall(r"^        default: false$",inputs,re.M)),17)
+        self.assertEqual(set(re.findall(r"^      ([a-z][a-z0-9_]*):$",inputs,re.M)),set(names+kernel+compile_only+reuse_only+recheck_only+min_only+secureblue_only+cpu128_only+direct_only))
+        self.assertEqual(len(re.findall(r"^        type: boolean$",inputs,re.M)),18)
+        self.assertEqual(len(re.findall(r"^        default: false$",inputs,re.M)),18)
         # Execute only the workflow's small shell guard, not a workflow/job.
         gate=workflow.split("      - name: Require independent candidate dispatch",1)[1].split("      - name: Check hardware virtualization",1)[0]
         guard=textwrap.dedent(gate.split("        run: |",1)[1]).strip()
@@ -84,16 +85,17 @@ class Contract(unittest.TestCase):
             "kernel-secureblue-performance":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_secureblue_performance }}",
             "kernel-fixed-min-performance":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_min_performance }}",
             "kernel-fixed-readonly-recheck":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_readonly_recheck }}",
+            "kernel-direct-app-probe":"${{ github.event_name == 'workflow_dispatch' && inputs.guest_kernel_direct_app_probe }}",
         }
-        self.assertIn("integration:\n    if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance)) }}",workflow)
+        self.assertIn("integration:\n    if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_direct_app_probe)) }}",workflow)
         for job,selector in expected.items():
             block=workflow.split(f"  {job}:\n",1)[1]
             first=block.split("        run: |",1)[0]
             self.assertIn(f"    if: {selector}",first)
             expression=re.search(r"OTHER_CANDIDATE: \$\{\{ \(([^)]+)\) && 'selected' \|\| '' \}\}",first).group(1)
             actual=expression.split(" || ")
-            exclusive={"kernel-compile-check":compile_only,"kernel-pinned-reuse-performance":reuse_only,"kernel-fixed-readonly-recheck":recheck_only,"kernel-fixed-min-performance":min_only,"kernel-secureblue-build":secureblue_only,"kernel-secureblue-performance":secureblue_only,"kernel-secureblue-cpu128-build":cpu128_only,"kernel-secureblue-cpu128-performance":cpu128_only}
-            excluded=names+tuple(flag for flag in kernel+compile_only+reuse_only+recheck_only+min_only+secureblue_only+cpu128_only if flag not in exclusive.get(job,kernel))
+            exclusive={"kernel-compile-check":compile_only,"kernel-pinned-reuse-performance":reuse_only,"kernel-fixed-readonly-recheck":recheck_only,"kernel-fixed-min-performance":min_only,"kernel-secureblue-build":secureblue_only,"kernel-secureblue-performance":secureblue_only,"kernel-secureblue-cpu128-build":cpu128_only,"kernel-secureblue-cpu128-performance":cpu128_only,"kernel-direct-app-probe":direct_only}
+            excluded=names+tuple(flag for flag in kernel+compile_only+reuse_only+recheck_only+min_only+secureblue_only+cpu128_only+direct_only if flag not in exclusive.get(job,kernel))
             self.assertEqual(len(actual),len(excluded))
             self.assertEqual(set(actual),{"inputs."+name for name in excluded})
             before_checkout=block.split("      - uses:",1)[0]

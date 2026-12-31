@@ -34,6 +34,8 @@ def load(name, file):
 ev=load("direct_app_contract","kvm-paired-app-evidence.py")
 paired=load("direct_app_kernel_inputs","kvm-paired-kernel-benchmark.py")
 seq=load("direct_app_host_guard","kvm-paired-app-sequence.py")
+reuse=load("direct_app_historical_min","kvm-fixed-kernel-reuse.py")
+seed_proxy=load("direct_app_seed_egress","kvm-app-seed-proxy.py")
 
 HOST_IP="192.0.2.1"
 GUEST_IP="192.0.2.2"
@@ -48,7 +50,10 @@ SEED_PROFILE="paired_app_prefetch_v1"
 KIND="ironcell_direct_guest_paired_probe_v1"
 GUESTD="/usr/local/bin/ironcell-guestd"
 FIXED_FILES=(GUESTD,"/sbin/init","/usr/share/containers/seccomp.json")
-FIXED_ABSENT=("/root/.docker/config.json","/root/.config/containers/auth.json","/run/ironcell-guest/token.sha256")
+FIXED_ABSENT=("/root/.docker/config.json","/root/.dockercfg","/root/.config/containers/auth.json",
+              "/run/containers/0/auth.json","/run/user/0/containers/auth.json",
+              "/run/ironcell-guest/app-prefetch-v1","/run/ironcell-guest/app-prefetch-halt.ready",
+              "/run/ironcell-guest/token.sha256","/var/lib/containers/storage/auth.json")
 NS=1_000_000_000
 
 
@@ -169,10 +174,12 @@ def verify_seed(ci,temp,work,inputs):
     # Known auth/token paths must not exist in persistent seed storage.
     for path in FIXED_ABSENT:
         # Distinguish a known absent ext4 path from unexpected I/O failure.
-        info=run(["debugfs","-R","stat "+path,str(seed)],timeout=10,limit=8192,merge_stderr=True)
+        info=run(["debugfs","-R","stat "+path,str(seed)],timeout=10,limit=8192,merge_stderr=True,env=dict(os.environ,LC_ALL="C"))
         require(b"File not found by ext2_lookup" in info and b"Inode:" not in info,"seed-auth-file-present-or-unknown")
     meta=ev.read_json(directory/"seed.json")
     compare_seed_evidence(meta,ci,root_hash,seed_hash,seed_size,files)
+    egress=ev.read_json(directory/"seed-egress.json")
+    seed_proxy.validate_handoff_egress(egress,ci,seed_hash)
     fixture=directory/"prefetch-guestd"
     fixture_hash,fixture_size=digest(fixture,128<<20)
     require(fixture_hash==meta["seed_fixture_sha256"],"seed-fixture-digest")
@@ -180,10 +187,36 @@ def verify_seed(ci,temp,work,inputs):
     # workflow provenance. These checks do not prove physical seed work.
     with fixture.open("rb") as stream:
         raw=stream.read(fixture_size+1)
-    require(len(raw)==fixture_size and b"/guest/v1/kvm/app-prefetch" in raw
-            and b"paired_app_prefetch_v1" in raw,"seed-fixture-marker")
+    require(len(raw)==fixture_size and all(marker in raw for marker in
+            (b"/guest/v1/kvm/app-prefetch",b"paired_app_prefetch_v1",b"/guest/v1/kvm/app-prefetch-halt",b"paired_app_prefetch_halt_v1")),
+            "seed-fixture-marker")
     require(digest(seed)==(seed_hash,seed_size),"seed-drift")
-    return seed,(seed_hash,seed_size),files
+    return seed,(seed_hash,seed_size),files,meta,egress
+
+
+def historical_inputs(ci,work):
+    # The current ordinary guest bundle is verified independently. The
+    # min binary is the fixed historical signed-source artifact, never
+    # an unverified current build or mutable user-selected path.
+    result=paired.stock_inputs(ci["source_commit"])
+    require("IRONCELL_KVM_FIXED_REUSE" not in os.environ,"historical-inherited-flag")
+    reuse.validate_pins()
+    archive_work=work/"historical-min"
+    archive_work.mkdir(mode=0o700)
+    try:
+        os.environ["IRONCELL_KVM_FIXED_REUSE"]="v1"
+        reuse.current_source(ci["source_commit"])
+        min_path=reuse.local_archives(archive_work,min_only=True)["min"]
+    finally:
+        os.environ.pop("IRONCELL_KVM_FIXED_REUSE",None)
+    pin=reuse.PINNED["min"]
+    require(digest(min_path,128<<20)==(pin["kernel_sha256"],pin["kernel_bytes"]),"historical-min-pin")
+    result["hardened_kernel"]={"sha256":pin["kernel_sha256"],"bytes":pin["kernel_bytes"],"config_sha256":pin["config_sha256"]}
+    return result,min_path
+
+
+def metadata_digest(value):
+    return hashlib.sha256(json.dumps(value,sort_keys=True,separators=(",",":"),ensure_ascii=True,allow_nan=False).encode("ascii")).hexdigest()
 
 
 def interface_names():
@@ -447,19 +480,20 @@ def check_hwm(process):
 
 
 class Driver:
-    def __init__(self,work,seed,identity,inputs,affinity):
+    def __init__(self,work,seed,identity,inputs,affinity,min_path):
         self.work=work
         self.seed=seed
         self.seed_identity=identity
         self.inputs=inputs
         self.affinity=affinity
+        self.min_path=min_path
         self.children=[]
 
     def kernel(self,mode):
         require(mode in ("stock","min"),"kernel-mode")
         if mode=="stock":
             return ROOT/"dist/guest/vmlinux",self.inputs["stock_kernel"]
-        return ROOT/"dist/guest-kernel-hardened/bzImage",self.inputs["hardened_kernel"]
+        return self.min_path,self.inputs["hardened_kernel"]
 
     @contextlib.contextmanager
     def boot(self,mode,disk,directory):
@@ -631,6 +665,43 @@ def validate_pair(pair,seed,inputs):
     require(pair["stock"]["db_fresh_cluster_sha256"]!=pair["min"]["db_fresh_cluster_sha256"],"pair-reused-db")
 
 
+def expected_vmm_pin():
+    source=paired.bench.read_bounded(ROOT/"Containerfile",128*1024).decode("utf-8")
+    pins=re.findall(r"^ARG CH_SHA256=([0-9a-f]{64})$",source,re.M)
+    require(len(pins)==1,"report-vmm-pin")
+    return pins[0]
+
+
+def verify_report(report,seed_meta,egress,ci):
+    ev.validate_ci(ci)
+    ev.keys(report,("schema","kind","ci","complete","pair_order","scope","seed_sha256","guestd_sha256",
+                    "init_sha256","seccomp_file_sha256","images","stock_kernel_sha256","historical_min",
+                    "vmm_sha256","host_environment","seed_handoff_sha256","seed_egress_sha256","conditions","pair"),
+            "report-schema")
+    require(type(report["schema"]) is int and report["schema"]==1 and report["kind"]==KIND
+            and report["ci"]==ci and report["complete"] is True and report["pair_order"]==["stock","min"]
+            and report["scope"]=="single_direct_guest_runtime_pair_no_host_api_or_kernel_policy_observation","report-context")
+    require(report["stock_kernel_sha256"]==ev.STOCK_SHA and ev.canonical_equal(report["historical_min"],reuse.PINNED["min"])
+            and ev.canonical_equal(report["images"],ev.IMAGES) and report["vmm_sha256"]==expected_vmm_pin(),"report-pins")
+    for field in ("seed_sha256","guestd_sha256","init_sha256","seccomp_file_sha256","seed_handoff_sha256","seed_egress_sha256"):
+        require(ev.sha(report[field]),"report-digest")
+    files={GUESTD:report["guestd_sha256"],"/sbin/init":report["init_sha256"],"/usr/share/containers/seccomp.json":report["seccomp_file_sha256"]}
+    compare_seed_evidence(seed_meta,ci,seed_meta["stock_rootfs_sha256"],report["seed_sha256"],DISK_BYTES,files)
+    require(ev.sha(seed_meta["stock_rootfs_sha256"]) and report["seed_handoff_sha256"]==metadata_digest(seed_meta)
+            and report["seed_egress_sha256"]==metadata_digest(egress),"report-seed-digest")
+    seed_proxy.validate_handoff_egress(egress,ci,report["seed_sha256"])
+    paired.bench.validate_environment(report["host_environment"])
+    cond=report["conditions"]
+    ev.keys(cond,("vcpus","memory_mib","disk_gib","affinity","requests","no_uplink","egress_counter_probe","warmups","rest_seconds","scope"),"report-conditions")
+    cpus=cond["affinity"]
+    require(type(cpus) is list and len(cpus)==2 and all(ev.number(c,0,65535) for c in cpus) and cpus[0]<cpus[1],"report-affinity")
+    require(ev.canonical_equal(cond,{"vcpus":2,"memory_mib":1024,"disk_gib":8,"affinity":cpus,
+                     "requests":ev.HTTP_COUNT,"no_uplink":True,"egress_counter_probe":True,"warmups":0,
+                     "rest_seconds":1,"scope":"requested numeric identity, actual guest API/image policy and volume metadata; not observed kernel UID/GID/cap/NNP or host owner pin"}),"report-conditions")
+    validate_pair(report["pair"],report["seed_sha256"],{"stock_kernel":{"sha256":ev.STOCK_SHA},
+                                      "hardened_kernel":{"sha256":reuse.PINNED["min"]["kernel_sha256"]}})
+
+
 def main():
     work=None;driver=None
     try:
@@ -645,12 +716,12 @@ def main():
         require(Path("/usr/bin/psql").is_file(),"psql-unavailable")
         available=sorted(os.sched_getaffinity(0));require(len(available)>=2,"affinity")
         affinity=available[:2]
-        inputs=paired.inputs(ci["source_commit"])
         work=Path(tempfile.mkdtemp(prefix="ironcell-app-probe-",dir="/tmp"))
-        seed,seed_identity,files=verify_seed(ci,temp,work,inputs)
+        inputs,min_path=historical_inputs(ci,work)
+        seed,seed_identity,files,seed_meta,egress=verify_seed(ci,temp,work,inputs)
         run(["ip","link","set","lo","up"])
         verify_guard_probe()
-        driver=Driver(work,seed,seed_identity,inputs,affinity)
+        driver=Driver(work,seed,seed_identity,inputs,affinity,min_path)
         pair={}
         for mode in ("stock","min"):
             sample=driver.trial(mode)
@@ -665,11 +736,15 @@ def main():
                 "scope":"single_direct_guest_runtime_pair_no_host_api_or_kernel_policy_observation",
                 "seed_sha256":seed_identity[0],"guestd_sha256":files[GUESTD],"init_sha256":files["/sbin/init"],
                 "seccomp_file_sha256":files["/usr/share/containers/seccomp.json"],"images":ev.IMAGES,
+                "stock_kernel_sha256":inputs["stock_kernel"]["sha256"],"historical_min":reuse.PINNED["min"],
+                "vmm_sha256":inputs["vmm"]["sha256"],"host_environment":paired.bench.host_environment(),
+                "seed_handoff_sha256":metadata_digest(seed_meta),"seed_egress_sha256":metadata_digest(egress),
                 "conditions":{"vcpus":2,"memory_mib":1024,"disk_gib":8,"affinity":affinity,
                               "requests":ev.HTTP_COUNT,"no_uplink":True,"egress_counter_probe":True,
                               "warmups":0,"rest_seconds":1,
                               "scope":"requested numeric identity, actual guest API/image policy and volume metadata; not observed kernel UID/GID/cap/NNP or host owner pin"},
                 "pair":pair}
+        verify_report(report,seed_meta,egress,ci)
         output.mkdir(mode=0o700)
         seq.write_exclusive(output/"report.json",report)
     except (Exception,KeyboardInterrupt):

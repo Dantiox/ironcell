@@ -116,6 +116,72 @@ class Tests(unittest.TestCase):
             bad=copy.deepcopy(pair);mutate(bad)
             with self.assertRaises(ValueError):probe.validate_pair(bad,SEED,INPUTS)
 
+    def test_sanitized_artifact_exact_historical_min_and_seed_egress(self):
+        files={key:h(key) for key in probe.FIXED_FILES}
+        seed={"schema":1,"kind":"ironcell_app_seed_handoff_v1","ci":CI,
+              "stock_rootfs_sha256":h("base"),"seed_rootfs_sha256":SEED,"seed_bytes":probe.DISK_BYTES,
+              "release_guestd_sha256":files[probe.GUESTD],"init_sha256":files["/sbin/init"],
+              "seccomp_sha256":files["/usr/share/containers/seccomp.json"],"seed_fixture_sha256":h("fixture"),
+              "receipt":probe.seed_receipt(),"clean_shutdown":True,"empty_seed":True,"auth_files_absent":True}
+        px=probe.seed_proxy
+        egress={"schema":1,"kind":"ironcell_app_seed_egress_v1","ci":CI,"seed_sha256":SEED,
+                "allowed_hosts":list(px.HOSTS),"proxy":"fixed-connect-and-sni",
+                "public_ipv4_pinned":True,"no_uplink":True,"direct_denied":0,"egress_probe":True,
+                "rootfs_ro_marker":True,"vmm_exit":True,
+                "outer":{"active":0,"attempts":3,"denied":0,"tunnels":dict.fromkeys(px.HOSTS,1),
+                         "bytes_to_registry":1024,"bytes_from_registry":px.MIN_DOWNLOAD},
+                "relay":{"active":0,"attempts":3,"failures":0}}
+        pin=probe.reuse.PINNED["min"]
+        pair={"stock":sample("stock"),"min":sample("min")}
+        pair["stock"]["kernel_sha256"]=probe.ev.STOCK_SHA
+        pair["min"]["kernel_sha256"]=pin["kernel_sha256"]
+        report={"schema":1,"kind":probe.KIND,"ci":CI,"complete":True,"pair_order":["stock","min"],
+                "scope":"single_direct_guest_runtime_pair_no_host_api_or_kernel_policy_observation",
+                "seed_sha256":SEED,"guestd_sha256":files[probe.GUESTD],"init_sha256":files["/sbin/init"],
+                "seccomp_file_sha256":files["/usr/share/containers/seccomp.json"],"images":copy.deepcopy(probe.ev.IMAGES),
+                "stock_kernel_sha256":probe.ev.STOCK_SHA,"historical_min":copy.deepcopy(pin),"vmm_sha256":probe.expected_vmm_pin(),
+                "host_environment":{"os_id":"ubuntu","os_version":"24.04","architecture":"x86_64","kernel_release":"6.8.0",
+                    "logical_cpu_count":2,"available_cpu_count":2,"memory_total_bytes":4<<30,"cpu_model":"Synthetic CPU",
+                    "virtualization":"workflow KVM device probe; bare-metal versus nested depth not measured"},
+                "seed_handoff_sha256":probe.metadata_digest(seed),"seed_egress_sha256":probe.metadata_digest(egress),
+                "conditions":{"vcpus":2,"memory_mib":1024,"disk_gib":8,"affinity":[0,1],"requests":128,
+                     "no_uplink":True,"egress_counter_probe":True,"warmups":0,"rest_seconds":1,
+                     "scope":"requested numeric identity, actual guest API/image policy and volume metadata; not observed kernel UID/GID/cap/NNP or host owner pin"},
+                "pair":pair}
+        probe.verify_report(report,seed,egress,CI)
+        for modify in (
+            lambda r,s,e:r["historical_min"].update(artifact_id=1),
+            lambda r,s,e:r.update(seed_egress_sha256=h("wrong")),
+            lambda r,s,e:r.update(vmm_sha256=h("wrong")),
+            lambda r,s,e:e.update(direct_denied=1),
+            lambda r,s,e:e.update(seed_sha256=h("wrong")),
+            lambda r,s,e:s.update(empty_seed=False),
+            lambda r,s,e:r["conditions"].update(warmups=1),
+            lambda r,s,e:r.update(material_regression=True),
+            lambda r,s,e:r["pair"]["min"].update(kernel_sha256=probe.ev.STOCK_SHA),
+        ):
+            r,s,e=copy.deepcopy((report,seed,egress));modify(r,s,e)
+            with self.assertRaises(ValueError):probe.verify_report(r,s,e,CI)
+
+    def test_workflow_private_seed_and_only_sanitized_artifact(self):
+        workflow=(path.parent.parent/".github/workflows/kvm.yml").read_text()
+        block=workflow.split("  kernel-direct-app-probe:\n",1)[1]
+        import re
+        block=re.split(r"^  [a-z0-9_-]+:\s*$",block,maxsplit=1,flags=re.M)[0]
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.guest_kernel_direct_app_probe",block)
+        self.assertIn("cargo build --locked --release -p ironcell-guestd",block)
+        self.assertIn("cargo build --locked -p ironcell-guestd --features kvm-app-prefetch --target-dir",block)
+        self.assertIn("kvm-fixed-kernel-reuse.py download-min",block)
+        self.assertIn("IRONCELL_KVM_APP_SEED=v1 timeout 1700",block)
+        self.assertIn("IRONCELL_KVM_DIRECT_APP_PROBE=v1 timeout 1700 unshare --net",block)
+        self.assertEqual(block.count("GITHUB_TOKEN:"),1)
+        self.assertNotIn("always()",block)
+        self.assertNotIn("guest-kernel-hardened/bzImage",block)
+        upload=block.split("name: guest-direct-app-probe-attempt-",1)[1]
+        self.assertIn("/report.json",upload);self.assertIn("/seed.json",upload);self.assertIn("/seed-egress.json",upload)
+        for unavailable in ("prepared.ext4","prefetch-guestd","serial.log","diagnostics/"):
+            self.assertNotIn(unavailable,upload)
+
     def test_local_activation_denied_before_run(self):
         with mock.patch.object(probe,"run") as run:
             with self.assertRaises(ValueError):probe.hosted({})

@@ -207,6 +207,8 @@ class CPU128Benchmark(unittest.TestCase):
     def test_independent_gated_build_and_closed_historical_download(self):
         workflow=(ROOT/".github/workflows/kvm.yml").read_text()
         build,perf=workflow.split("  kernel-secureblue-cpu128-build:\n",1)[1].split("  kernel-secureblue-cpu128-performance:\n",1)
+        # Later independent lanes must not contaminate the CPU job assertions.
+        perf=perf.split("  # Single physical direct guest-runtime feasibility pair.",1)[0]
         for block in (build,perf):
             self.assertIn("inputs.guest_kernel_secureblue_cpu128_performance",block)
             self.assertIn("inputs.guest_kernel_secureblue_performance",block)

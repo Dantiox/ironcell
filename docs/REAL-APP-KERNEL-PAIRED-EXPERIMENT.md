@@ -379,3 +379,39 @@ Review the physical seed and one actual accepted probe before any
 six-repetition expansion or CI activation. If the measured ordinary
 guest lacks a resource/policy prerequisite, fail closed without
 changing mitigations or security defaults.
+
+### Held integration at 15f802a (not executed)
+
+The separate direct-guest iteration now wires a **single exclusive**
+`guest_kernel_direct_app_probe` flag into the existing KVM workflow.
+This is not the six-pair evidence/sequencer activation; it is one
+physical feasibility pair only. Normal push KVM and all previous
+application/kernel opt-ins remain separate; this job rejects every other
+flag before checkout or preparation. The default is false.
+
+The same job builds the ordinary release guestd/rootfs and distinct
+debug-only seed fixture, verifies actual build artifacts and exact
+Cloud Hypervisor binaries, downloads only the previously verified fixed
+historical min archive (artifact 18335965769, run 52977484571 attempt 1,
+source 3fcbea98b5cb5c94f53e7832c081f2b8223795e8, ZIP SHA
+07e9fc2dbf23945b9cf82496840d5e92babf723bd9545b6fc0b3154229e6d5ab),
+then executes the separately integrated seed orchestrator described in
+[KVM-APP-SEED-HANDOFF.md](KVM-APP-SEED-HANDOFF.md). It verifies
+historical ancestry and exact source-specific configuration using the
+existing fixed-reuse verifier; it never rebuilds min or silently chooses
+another artifact. Inside a second disconnected network namespace the
+direct probe independently re-verifies the archive, stock artifacts,
+the actual private seed/rootfs and exact seed-egress sidecar before
+the two actual app modes. The GITHUB_TOKEN is confined to the fixed
+historical artifact download step; it is never passed to seed or
+measurement. There is no upload of the private seed disk, prefetch
+binary, raw serial or diagnostics. On successful complete execution,
+a separate verifier checks the fixed report, historical pin, exact VMM
+pin, current CI identity, same-seed handoff/egress digests and complete
+stock/min pair before only three sanitized JSON artifacts are copied
+out. No partial/failure artifacts from this path.
+
+This integration is held pending actual hosted private seed and
+single-pair acceptance. No image layers, KVM or physical performance
+test was executed locally. Unit tests, guard matrix and package marker
+exclusion do not establish an accepted runtime or material statistic.

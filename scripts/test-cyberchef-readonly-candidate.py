@@ -117,17 +117,19 @@ class CyberChefCandidate(unittest.TestCase):
                 self.assertNotEqual(run(predicate,wrong),0,changes)
             wrong=copy.deepcopy(original);wrong["schema_version"]=7
             self.assertNotEqual(run(predicate,wrong),0)
-        proof_match=re.search(r"jq -e '(\. == \{verified:true,root_readonly:true,.*?write_probe_performed:false\})'",text,re.S)
-        self.assertIsNotNone(proof_match)
+        parser=ROOT/"scripts/verify-readonly-observer-receipt.py"
+        self.assertIn('verify-readonly-observer-receipt.py "$status" cyberchef',text)
         proof=dict(verified=True,root_readonly=True,tmpfs_rw_nosuid_nodev_noexec=True,tmpfs_bytes=16777216,
                    tmpfs_mode="1777",no_unapproved_writable_mounts=True,uid_gid_101=True,zero_capabilities=True,
                    no_new_privileges=True,seccomp_filter=True,cgroup_readonly=True,pids_limit=512,write_probe_performed=False)
-        self.assertEqual(run(proof_match.group(1),proof),0)
+        def verify(value):
+            return subprocess.run(["python3","-B",str(parser),"200","cyberchef"],input=json.dumps(value),text=True,capture_output=True,timeout=5).returncode
+        self.assertEqual(verify(proof),0)
         for key in proof:
             bad=dict(proof);bad.pop(key)
-            self.assertNotEqual(run(proof_match.group(1),bad),0,key)
-        self.assertNotEqual(run(proof_match.group(1),dict(proof,tmpfs_bytes=1)),0)
-        self.assertNotEqual(run(proof_match.group(1),dict(proof,write_probe_performed=True)),0)
+            self.assertNotEqual(verify(bad),0,key)
+        self.assertNotEqual(verify(dict(proof,tmpfs_bytes=1)),0)
+        self.assertNotEqual(verify(dict(proof,write_probe_performed=True)),0)
 
     def test_eighth_candidate_workflow_independent_and_redacted(self):
         workflow=(ROOT/".github/workflows/kvm.yml").read_text()

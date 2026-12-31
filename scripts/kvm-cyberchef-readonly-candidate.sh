@@ -4,9 +4,11 @@
 set -euo pipefail
 stage=preflight
 daemon=""
+receipt_tmp=""
 cleanup() {
   local result=$?
   if [[ -n "$daemon" ]]; then kill "$daemon" 2>/dev/null || true; wait "$daemon" 2>/dev/null || true; fi
+  if [[ -n "$receipt_tmp" ]]; then rm -f -- "$receipt_tmp"; fi
   if [[ "$result" != 0 ]]; then
     printf 'CyberChef readonly KVM acceptance failed at %s\n' "$stage"
   fi
@@ -107,39 +109,49 @@ assert_registry() {
 assert_registry
 incarnation=$(ctl cell list | jq -er '.[] | select(.name=="iso-cyberchef-ro" and .state=="running") | .created_at')
 guest_observe() {
-  local ip
+  local phase=$1 ip status
+  stage="$phase observer inventory"
   ip=$(ctl cell list | jq -er '.[] | select(.name=="iso-cyberchef-ro" and .state=="running") | .ip_address')
   [[ "$ip" =~ ^10\.77\.0\.[0-9]{1,3}$ ]]
   # The unauthenticated fixed route must deny before inspecting Podman.
+  stage="$phase unauthenticated observer denial"
   test "$(curl -q --noproxy '*' --max-time 5 -sS -o /dev/null -w '%{http_code}' \
     "http://$ip:9444/guest/v1/debug/cyberchef-readonly")" = 401
-  (
-    set +x
-    local token
-    token=$(jq -er '.guest_tokens["iso-cyberchef-ro"]' "$state_file")
-    [[ "$token" =~ ^ic_[0-9a-f]{64}$ ]] || exit 1
-    printf 'Authorization: Bearer %s\n' "$token"
-  ) | curl -q --noproxy '*' --header @- --max-time 15 --max-filesize 4096 -fsS \
-      "http://$ip:9444/guest/v1/debug/cyberchef-readonly" |
-    jq -e '. == {verified:true,root_readonly:true,tmpfs_rw_nosuid_nodev_noexec:true,tmpfs_bytes:16777216,
-      tmpfs_mode:"1777",no_unapproved_writable_mounts:true,uid_gid_101:true,zero_capabilities:true,
-      no_new_privileges:true,seccomp_filter:true,cgroup_readonly:true,pids_limit:512,write_probe_performed:false}' >/dev/null
+  stage="$phase authenticated observer transport"
+  receipt_tmp=$(mktemp /tmp/ironcell-cyberchef-receipt.XXXXXX)
+  status=$(
+    (
+      set +x
+      local token
+      token=$(jq -er '.guest_tokens["iso-cyberchef-ro"]' "$state_file")
+      [[ "$token" =~ ^ic_[0-9a-f]{64}$ ]] || exit 1
+      printf 'Authorization: Bearer %s\n' "$token"
+    ) | curl -q --noproxy '*' --header @- --max-time 15 --max-filesize 4096 -sS \
+      -o "$receipt_tmp" -w '%{http_code}' "http://$ip:9444/guest/v1/debug/cyberchef-readonly"
+  )
+  stage="$phase authenticated observer HTTP status"
+  [[ "$status" =~ ^[0-9]{3}$ ]]
+  if [[ "$status" = 200 ]]; then stage="$phase authenticated observer response contract"; fi
+  python3 -B scripts/verify-readonly-observer-receipt.py "$status" cyberchef <"$receipt_tmp"
+  rm -f -- "$receipt_tmp"
+  receipt_tmp=""
 }
 http_probe() {
   timeout 45 ip netns exec client /usr/bin/python3 -B scripts/kvm-cyberchef-http.py
 
 }
-stage='actual HTTP and kernel mount observation'
+stage='initial HTTP response'
 http_probe
-guest_observe
+guest_observe initial
 stage='real cell restart and repeated observation'
 ctl cell stop iso-cyberchef-ro | jq -e '.state=="stopped"' >/dev/null
 if ip netns exec client curl -q --noproxy '*' --connect-timeout 2 --max-time 3 \
   -fsS -o /dev/null http://192.0.2.1:23011/; then exit 1; fi
 ctl cell start iso-cyberchef-ro | jq -e --arg incarnation "$incarnation" '.state=="running" and .created_at==$incarnation' >/dev/null
 assert_registry
+stage='restart HTTP response'
 http_probe
-guest_observe
+guest_observe restart
 stage='schema eight mixed profile and named volume coexistence'
 # Keep CyberChef registered and running while admitting the previously accepted Whoami readonly
 # profile and legacy named volume. This is actual coexistence, not a reset.
@@ -177,8 +189,9 @@ jq -e '.schema_version==8 and (.cells|length==3) and (.containers|length==3)
       target_ip:.cells["iso-cyberchef-mixed-whoami"].ip_address,container_name:"cyberchef-mixed-whoami",active:true}
   ]' "$state_file" >/dev/null
 test "$(ctl ports | jq -Sce 'sort_by(.host_port)')" = "$(jq -Sce '.port_forwards | sort_by(.host_port)' "$state_file")"
+stage='mixed HTTP response'
 http_probe
-guest_observe
+guest_observe mixed
 stage='readonly cleanup and sticky schema'
 ctl container delete cyberchef-ro >/dev/null
 ctl cell delete iso-cyberchef-ro >/dev/null

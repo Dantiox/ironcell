@@ -246,53 +246,121 @@ fn root_readonly(path:&Path)->Result<()>{
     ensure!(info.f_flag & libc::ST_RDONLY!=0,"root filesystem is not read-only");Ok(())
 }
 
-fn process_observation(identity: &Identity) -> Result<u64> {
+// A closed stage code is the only diagnostic carried out of the disposable
+// observer. Never retain or serialize underlying inspect/proc/IO errors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ObservationStage {
+    InspectFirst,
+    ProcessStatBefore,
+    ProcessUid,
+    ProcessMountinfo,
+    MountContract,
+    TmpfsContract,
+    GeneratedFileIdentity,
+    MaskedDeviceIdentity,
+    ProcessStability,
+    InspectSecond,
+    IdentityStability,
+    Timeout,
+}
+
+impl ObservationStage {
+    #[cfg(feature="kvm-readonly-observer")]
+    fn code(self) -> &'static str {
+        match self {
+            Self::InspectFirst => "inspect_first",
+            Self::ProcessStatBefore => "process_stat_before",
+            Self::ProcessUid => "process_uid",
+            Self::ProcessMountinfo => "process_mountinfo",
+            Self::MountContract => "mount_contract",
+            Self::TmpfsContract => "tmpfs_contract",
+            Self::GeneratedFileIdentity => "generated_file_identity",
+            Self::MaskedDeviceIdentity => "masked_device_identity",
+            Self::ProcessStability => "process_stability",
+            Self::InspectSecond => "inspect_second",
+            Self::IdentityStability => "identity_stability",
+            Self::Timeout => "timeout",
+        }
+    }
+}
+
+type ObservationResult<T> = std::result::Result<T, ObservationStage>;
+
+fn at<T,E>(result: std::result::Result<T,E>, stage: ObservationStage) -> ObservationResult<T> {
+    result.map_err(|_| stage)
+}
+
+fn process_observation(identity: &Identity) -> ObservationResult<u64> {
+    use ObservationStage as Stage;
     let proc = PathBuf::from(format!("/proc/{}", identity.pid));
-    let before = start_time(identity.pid, &read_proc(&proc.join("stat"))?)?;
+    let before = at(start_time(identity.pid, &at(read_proc(&proc.join("stat")), Stage::ProcessStatBefore)?), Stage::ProcessStatBefore)?;
     #[cfg(not(feature="kvm-cyberchef-readonly-observer"))]
-    uid_101(&read_proc(&proc.join("status"))?)?;
+    at(uid_101(&at(read_proc(&proc.join("status")), Stage::ProcessUid)?), Stage::ProcessUid)?;
     #[cfg(feature="kvm-cyberchef-readonly-observer")]
-    cyberchef_security(&read_proc(&proc.join("status"))?)?;
+    at(cyberchef_security(&at(read_proc(&proc.join("status")), Stage::ProcessUid)?), Stage::ProcessUid)?;
     #[cfg(feature="kvm-cyberchef-readonly-observer")]
-    let cgroup=cyberchef_pids(&proc)?;
-    let mounts = read_proc(&proc.join("mountinfo"))?;
-    let extras = mount_contract(&mounts)?;
+    let cgroup = at(cyberchef_pids(&proc), Stage::ProcessMountinfo)?;
+    let mounts = at(read_proc(&proc.join("mountinfo")), Stage::ProcessMountinfo)?;
+    let extras = at(mount_contract(&mounts), Stage::MountContract)?;
     let root = proc.join("root");
-    tmp_contract(&root.join("tmp"))?;
+    at(tmp_contract(&root.join("tmp")), Stage::TmpfsContract)?;
     #[cfg(feature="kvm-cyberchef-readonly-observer")]
-    root_readonly(&root)?;
+    at(root_readonly(&root), Stage::MountContract)?;
     // Generated runtime files must really be regular files, never a writable
     // directory mounted over image data. Paths are fixed by the allowlist.
     for path in extras.generated_files {
-        ensure!(std::fs::symlink_metadata(root.join(path.trim_start_matches('/')))?.is_file(),
-            "generated runtime mount is not a regular file");
+        if !at(std::fs::symlink_metadata(root.join(path.trim_start_matches('/'))), Stage::GeneratedFileIdentity)?.is_file() {
+            return Err(Stage::GeneratedFileIdentity);
+        }
     }
-    let null = std::fs::symlink_metadata(root.join("dev/null"))?;
-    ensure!(null.file_type().is_char_device() && null.rdev() == libc::makedev(1, 3),
-        "null device identity mismatch");
+    let null = at(std::fs::symlink_metadata(root.join("dev/null")), Stage::MaskedDeviceIdentity)?;
+    if !null.file_type().is_char_device() || null.rdev() != libc::makedev(1, 3) {
+        return Err(Stage::MaskedDeviceIdentity);
+    }
     for path in extras.masked_devices {
-        let object = std::fs::symlink_metadata(root.join(path.trim_start_matches('/')))?;
-        ensure!(object.file_type().is_char_device() && object.rdev() == null.rdev(),
-            "unexpected writable pseudo mount");
+        let object = at(std::fs::symlink_metadata(root.join(path.trim_start_matches('/'))), Stage::MaskedDeviceIdentity)?;
+        if !object.file_type().is_char_device() || object.rdev() != null.rdev() {
+            return Err(Stage::MaskedDeviceIdentity);
+        }
     }
     #[cfg(feature="kvm-cyberchef-readonly-observer")]
     {
-        cyberchef_security(&read_proc(&proc.join("status"))?)?;
-        ensure!(cyberchef_pids(&proc)?==cgroup,"candidate cgroup changed");
+        at(cyberchef_security(&at(read_proc(&proc.join("status")), Stage::ProcessStability)?), Stage::ProcessStability)?;
+        if at(cyberchef_pids(&proc), Stage::ProcessStability)? != cgroup {
+            return Err(Stage::ProcessStability);
+        }
     }
-    ensure!(read_proc(&proc.join("mountinfo"))? == mounts &&
-        start_time(identity.pid, &read_proc(&proc.join("stat"))?)? == before,
-        "process mount observation changed");
+    if at(read_proc(&proc.join("mountinfo")), Stage::ProcessStability)? != mounts ||
+        at(start_time(identity.pid, &at(read_proc(&proc.join("stat")), Stage::ProcessStability)?), Stage::ProcessStability)? != before {
+        return Err(Stage::ProcessStability);
+    }
     Ok(before)
 }
 
-async fn verified() -> Result<()> {
-    let first = inspect().await?;
+async fn verified() -> ObservationResult<()> {
+    use ObservationStage as Stage;
+    let first = at(inspect().await, Stage::InspectFirst)?;
     let ticks = process_observation(&first)?;
-    let second = inspect().await?;
-    ensure!(first == second && ticks == start_time(second.pid, &read_proc(&PathBuf::from(
-        format!("/proc/{}/stat", second.pid)))?)?, "candidate identity changed");
+    let second = at(inspect().await, Stage::InspectSecond)?;
+    if first != second || ticks != at(start_time(second.pid, &at(read_proc(&PathBuf::from(
+        format!("/proc/{}/stat", second.pid))), Stage::IdentityStability)?), Stage::IdentityStability)? {
+        return Err(Stage::IdentityStability);
+    }
     Ok(())
+}
+
+fn observation_failure(stage: ObservationStage) -> Response {
+    #[cfg(feature="kvm-readonly-observer")]
+    {
+        (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({
+            "error": "readonly fixture observation not verified", "category": stage.code()
+        }))).into_response()
+    }
+    #[cfg(feature="kvm-cyberchef-readonly-observer")]
+    {
+        let _ = stage;
+        err_resp(StatusCode::SERVICE_UNAVAILABLE, "readonly fixture observation not verified".into())
+    }
 }
 
 pub(super) async fn observe(headers: HeaderMap, State(state): State<AppState>) -> Response {
@@ -300,8 +368,10 @@ pub(super) async fn observe(headers: HeaderMap, State(state): State<AppState>) -
     let Ok(_guard) = state.mutation_lock.try_lock() else {
         return err_resp(StatusCode::CONFLICT, "guest operation busy".into());
     };
-    if !matches!(tokio::time::timeout(std::time::Duration::from_secs(8), verified()).await, Ok(Ok(()))) {
-        return err_resp(StatusCode::SERVICE_UNAVAILABLE, "readonly fixture observation not verified".into());
+    match tokio::time::timeout(std::time::Duration::from_secs(8), verified()).await {
+        Ok(Ok(())) => (),
+        Ok(Err(stage)) => return observation_failure(stage),
+        Err(_) => return observation_failure(ObservationStage::Timeout),
     }
     #[cfg(feature="kvm-cyberchef-readonly-observer")]
     { Json(serde_json::json!({"verified":true,"root_readonly":true,
@@ -322,6 +392,25 @@ mod tests {
     const ROOT: &str = "1 0 0:1 / / ro - ext4 root rw\n";
     const TMP: &str = "2 1 0:2 / /tmp rw,nosuid,nodev,noexec - tmpfs tmpfs rw,size=16384k\n";
     const KERNEL: &str = "8 1 0:7 /sys /proc/sys ro - proc proc rw\n9 1 0:8 / /sys/fs/cgroup ro - cgroup2 cgroup rw\n";
+    #[cfg(feature="kvm-readonly-observer")]
+    #[tokio::test]
+    async fn diagnostic_shape_is_fixed_and_never_returns_raw_error() {
+        use ObservationStage as Stage;
+        for (stage, expected) in [(Stage::InspectFirst,"inspect_first"),(Stage::ProcessStatBefore,"process_stat_before"),
+            (Stage::ProcessUid,"process_uid"),(Stage::ProcessMountinfo,"process_mountinfo"),(Stage::MountContract,"mount_contract"),
+            (Stage::TmpfsContract,"tmpfs_contract"),(Stage::GeneratedFileIdentity,"generated_file_identity"),
+            (Stage::MaskedDeviceIdentity,"masked_device_identity"),(Stage::ProcessStability,"process_stability"),
+            (Stage::InspectSecond,"inspect_second"),(Stage::IdentityStability,"identity_stability"),(Stage::Timeout,"timeout")] {
+            let result: ObservationResult<()> = at(Err(anyhow::anyhow!("private path, token and proc text")), stage);
+            let response = observation_failure(result.unwrap_err());
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(), serde_json::json!({
+                "error":"readonly fixture observation not verified","category":expected
+            }));
+        }
+    }
+
     #[test]
     fn actual_mount_contract_rejects_writable_or_duplicate_image_paths() {
         assert!(mount_contract(&format!("{ROOT}{TMP}{KERNEL}")).is_ok());

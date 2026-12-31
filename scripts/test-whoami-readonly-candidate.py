@@ -19,6 +19,7 @@ FLAGS = {
     "READONLY": "nginx-readonly",
     "REMAP": "fixture-v1",
     "WHOAMI_READONLY": "whoami-readonly",
+    "PRODUCTION_REMAP": "production-v1",
 }
 MARKERS = ("/guest/v1/debug/whoami-readonly", "io.ironcell.kvm.whoami-readonly")
 
@@ -101,7 +102,7 @@ class CandidateContract(unittest.TestCase):
     def test_workflow_independent_and_redacted(self):
         text = (ROOT / ".github/workflows/kvm.yml").read_text()
         flags = ("stateful_candidate", "public_catalog_candidate", "provider_catalog_candidate",
-                 "readonly_nginx_candidate", "remap_candidate", "whoami_readonly_candidate")
+                 "readonly_nginx_candidate", "remap_candidate", "whoami_readonly_candidate", "production_remap_candidate")
         for line in (line for line in text.splitlines() if "always()" in line and "inputs." in line):
             self.assertTrue(all(f"inputs.{flag}" in line for flag in flags), line)
         self.assertEqual(sum("always()" in line and "inputs.whoami_readonly_candidate" in line for line in text.splitlines()), 2)

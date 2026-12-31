@@ -9,6 +9,19 @@ provider_candidate="${IRONCELL_KVM_PROVIDER_ACCEPTANCE:-}"
 readonly_candidate="${IRONCELL_KVM_READONLY_ACCEPTANCE:-}"
 remap_candidate="${IRONCELL_KVM_REMAP_ACCEPTANCE:-}"
 whoami_candidate="${IRONCELL_KVM_WHOAMI_READONLY_ACCEPTANCE:-}"
+production_remap_candidate="${IRONCELL_KVM_PRODUCTION_REMAP_ACCEPTANCE:-}"
+if [[ -n "$production_remap_candidate" ]]; then
+  test "$production_remap_candidate" = production-v1
+  test -z "$whoami_candidate"
+  test -z "$remap_candidate"
+  test -z "$readonly_candidate"
+  test -z "$provider_candidate"
+  test -z "$public_candidate"
+  test -z "$stateful_candidate"
+  test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+  test "${GITHUB_EVENT_NAME:-}" = workflow_dispatch
+fi
+
 if [[ -n "$whoami_candidate" ]]; then
   test "$whoami_candidate" = whoami-readonly
   test -z "$remap_candidate"
@@ -834,7 +847,7 @@ fi
 # The dedicated read-only observer runs in a later workflow step, using a
 # separate instrumented guest build and the preserved empty schema-5 state.
 # Finish the normal daemon shutdown before that opt-in step can start.
-if [[ "$readonly_candidate" == nginx-readonly || "$remap_candidate" == fixture-v1 || "$whoami_candidate" == whoami-readonly ]]; then
+if [[ "$readonly_candidate" == nginx-readonly || "$remap_candidate" == fixture-v1 || "$whoami_candidate" == whoami-readonly || "$production_remap_candidate" == production-v1 ]]; then
   ctl status | jq -e '.cells_total==0 and .containers_total==0 and .port_forwards_total==0' >/dev/null
   kill "$daemon"
   wait "$daemon" || true

@@ -372,7 +372,7 @@ mod tests {
     use chrono::Utc;
 
     fn sample_req(name: &str, image: &str) -> DeployContainerRequest {
-        DeployContainerRequest {
+        DeployContainerRequest { publication_scope:None,
             identity_policy: None,
             runtime_profile: None,
             name: name.to_string(),

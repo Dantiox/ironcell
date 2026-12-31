@@ -31,7 +31,7 @@ impl KumaCatalogRequest {
             validate_port_mapping(&port, crate::DEFAULT_API_PORT)?;
             vec![port]
         } else { vec![] };
-        Ok(DeployContainerRequest {
+        Ok(DeployContainerRequest { publication_scope:None,
             identity_policy: None,
             runtime_profile: None,
             name: self.name.clone(), image: KUMA_IMAGE.into(), placement: PlacementMode::Isolated,
@@ -139,7 +139,7 @@ impl PublicCatalogRequest {
             validate_port_mapping(&port, crate::DEFAULT_API_PORT)?;
             vec![port]
         } else { vec![] };
-        Ok(DeployContainerRequest {
+        Ok(DeployContainerRequest { publication_scope:None,
             identity_policy: match self.user_mode {
                 PublicUserMode::NonRootDefault => None,
                 PublicUserMode::ImageUserAcknowledged => Some(crate::IdentityPolicy::ImageUserAcknowledged),

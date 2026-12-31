@@ -45,11 +45,11 @@ async function testCheckedStack(source, assert, Encoder) {
     ] };
 
     async function fixture(planReply, applyReply) {
-        const calls = [], views = new Map(), confirmations = [];
+        const calls = [], views = new Map(), confirmations = [], confirmationText=[];
         const IC = {
             el: (tag, attrs, ...children) => new Element(tag, attrs, children),
             view: (id, _title, _description, render) => views.set(id, render),
-            confirm: async () => confirmations.length ? confirmations.shift() : true,
+            confirm: async message => {confirmationText.push(message);return confirmations.length ? confirmations.shift() : true;},
             api: async (path, opts) => {
                 calls.push({path, opts});
                 const result = path === "/v1/containers/plan" ? planReply :
@@ -68,7 +68,7 @@ async function testCheckedStack(source, assert, Encoder) {
         const enter = (value = JSON.stringify(manifest)) => { input.value = value; input.handlers.input(); };
         const doPreview = async () => { await preview.handlers.click(); };
         const doApply = async () => { await apply.handlers.click(); };
-        return { calls, confirmations, input, preview, apply, status, output, enter, doPreview, doApply };
+        return { calls, confirmations, confirmationText, input, preview, apply, status, output, enter, doPreview, doApply };
     }
 
     // Older daemons cannot accidentally enable unguarded batch apply.
@@ -150,6 +150,28 @@ async function testCheckedStack(source, assert, Encoder) {
         assert.equal(f.preview.disabled, true);
     }
     assert.equal(f.calls.length, 0);
+
+    // Explicit isolated guest-only scope is not a public node reservation.
+    const privateManifest={containers:[
+        {...manifest.containers[0],placement:"isolated",publication_scope:"guest_only",
+            ports:[{host_port:18080,container_port:8080,protocol:"tcp"}]},
+        {...manifest.containers[1],ports:[{host_port:18080,container_port:80,protocol:"tcp"}]},
+    ]};
+    f=await fixture(plan,complete);
+    f.enter(JSON.stringify(privateManifest));await f.doPreview();
+    assert.equal(f.status.attrs["data-state"],"planned-ready");
+    f.confirmations.push(false);await f.doApply();
+    assert.equal(f.calls.length,1);assert.ok(f.confirmationText.at(-1).includes("не публикуются через DNAT"));
+    await f.doApply();
+    assert.deepEqual(f.calls[1].opts.body,{plan_digest:digest,containers:privateManifest.containers});
+    f=await fixture(plan,complete);
+    for(const entry of [{...privateManifest.containers[0],placement:"auto"},
+        {...privateManifest.containers[0],publication_scope:"public"},
+        {...privateManifest.containers[0],ports:[]}]){
+        f.enter(JSON.stringify({containers:[entry]}));
+        assert.equal(f.status.attrs["data-state"],"invalid");
+    }
+    assert.equal(f.calls.length,0);
 
     // Rejected or malformed digest never enables apply.
     f = await fixture({...plan, plan_digest: digest+"\n"}, complete);

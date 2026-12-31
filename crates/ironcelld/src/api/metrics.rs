@@ -550,7 +550,7 @@ mod tests {
     }
 
     fn test_container(name: String, state: &str) -> ContainerInfo {
-        ContainerInfo {
+        ContainerInfo { publication_scope:None,
             colocation_verified: false,
             runtime_profile: None,
             name,

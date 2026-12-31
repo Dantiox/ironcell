@@ -193,7 +193,7 @@ async fn main() -> Result<()> {
                         confirm_demo = true;
                     }
                     KeyCode::Char('y') if confirmed && active_tab == CONTAINERS_TAB => {
-                        let req = DeployContainerRequest {
+                        let req = DeployContainerRequest { publication_scope:None,
                             identity_policy: None,
                             runtime_profile: None,
                             name: format!("demo-{}", chrono::Utc::now().timestamp() % 10000),
@@ -374,7 +374,7 @@ fn render_containers(f: &mut ratatui::Frame<'_>, area: ratatui::layout::Rect, sn
             Cell::from(c.cell_name.clone()),
             Cell::from(c.state.clone()),
             Cell::from(c.image.clone()),
-            Cell::from(c.placement.explanation.clone()),
+            Cell::from(if c.publication_scope.is_some(){format!("{}; guest-only (no node DNAT)",c.placement.explanation)}else{c.placement.explanation.clone()}),
         ])
     });
     let table = Table::new(

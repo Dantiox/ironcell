@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use std::{collections::BTreeSet, io::Read, os::unix::fs::OpenOptionsExt, path::Path};
 
 const CONTAINER_KEYS: &[&str] = &[
-    "name", "image", "command", "env", "ports", "volumes", "stack", "placement",
+    "name", "image", "command", "env", "ports", "volumes", "stack", "placement", "publication_scope",
     "memory_mib", "vcpus", "privileged", "cap_add", "user", "host_network", "sensitive",
     "devices", "identity_policy",
 ];
@@ -58,7 +58,7 @@ pub fn parse(content: &str) -> Result<BatchDeployRequest> {
             bail!("entry {} repeats a container name", i + 1);
         }
         for port in &entry.ports {
-            if !ports.insert((port.host_port, &port.protocol)) {
+            if entry.publication_scope.is_none() && !ports.insert((port.host_port, &port.protocol)) {
                 bail!("entry {} repeats a published host port/protocol", i + 1);
             }
         }
@@ -160,7 +160,7 @@ pub fn preflight(request: &BatchDeployRequest, config: &Config, policy: &str) ->
         // admission. Retain structural validity but expose the prospective
         // identity policy separately, without echoing user-supplied values.
         let identity_ready = ironcell_core::validate::validate_new_workload_identity(entry).is_ok();
-        entries.push(json!({
+        let mut row=json!({
             "name": entry.name,
             "identity_ready_for_new_admission": identity_ready,
             "identity_policy_note": if identity_ready { None } else {
@@ -172,8 +172,10 @@ pub fn preflight(request: &BatchDeployRequest, config: &Config, policy: &str) ->
             "risk_factors": factors,
             "memory_mib": memory,
             "vcpus": entry.vcpus.unwrap_or(1),
-            "published_ports": entry.ports,
-        }));
+            "published_ports": if entry.publication_scope.is_some(){Vec::new()}else{entry.ports.clone()},
+        });
+        if entry.publication_scope.is_some(){row["guest_only_ports"]=json!(entry.ports);}
+        entries.push(row);
     }
     Ok(json!({
         "valid": true,
@@ -263,5 +265,31 @@ mod tests {
         assert!(preflight(&request, &Config::default(), "defaults").is_err());
         let error = parse("[[containers]]\nname='one'\nimage='alpine'\nprivileged='secret-value'").unwrap_err();
         assert!(!error.to_string().contains("secret-value"));
+    }
+}
+
+#[cfg(test)]
+mod guest_only_tests{
+    use super::*;
+    #[test]
+    fn guest_only_toml_and_public_same_port_are_distinct(){
+        let text=r#"[[containers]]
+name='private'
+image='alpine'
+placement='isolated'
+publication_scope='guest_only'
+ports=[{host_port=18080,container_port=8080}]
+[[containers]]
+name='public'
+image='alpine'
+ports=[{host_port=18080,container_port=80}]
+"#;
+        let req=parse(text).unwrap();
+        assert_eq!(req.containers[0].publication_scope,Some(ironcell_core::PublicationScope::GuestOnly));
+        let out=preflight(&req,&Config::default(),"default").unwrap();
+        assert_eq!(out["containers"][0]["published_ports"],json!([]));
+        assert_eq!(out["containers"][0]["guest_only_ports"][0]["host_port"],18080);
+        assert!(out["containers"][1].get("guest_only_ports").is_none());
+        assert!(parse(&text.replace("guest_only","invalid")).is_err());
     }
 }

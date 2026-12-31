@@ -158,6 +158,10 @@ pub fn validate_deploy_request(
 ) -> Result<(), ValidationError> {
     validate_container_name(&req.name)?;
     validate_container_image(&req.image)?;
+    if req.publication_scope.is_some() && (req.placement != PlacementMode::Isolated
+        || req.runtime_profile.is_some() || req.ports.len()!=1 || req.ports[0].protocol!="tcp") {
+        return Err(ValidationError::InvalidWorkload("guest-only publication requires explicit isolated standard workload and exactly one TCP mapping"));
+    }
     validate_workload_identity(req.user.as_deref(), &req.cap_add)?;
     if let Some(profile)=req.runtime_profile {
         let spec=profile.spec();
@@ -324,6 +328,21 @@ fn validate_guest_fields(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guest_only_is_closed_isolated_standard_tcp_scope(){
+        let mut r=workload();
+        r.publication_scope=Some(crate::PublicationScope::GuestOnly);
+        r.placement=PlacementMode::Isolated;
+        r.ports=vec![PortMapping{host_port:18080,container_port:8080,protocol:"tcp".into()}];
+        let cfg=PlacementConfig::default();
+        assert!(validate_deploy_request(&r,&cfg,9443,9444).is_ok());
+        r.placement=PlacementMode::Auto;assert!(validate_deploy_request(&r,&cfg,9443,9444).is_err());
+        r.placement=PlacementMode::Isolated;r.ports[0].protocol="udp".into();
+        assert!(validate_deploy_request(&r,&cfg,9443,9444).is_err());
+        r.ports.clear();assert!(validate_deploy_request(&r,&cfg,9443,9444).is_err());
+        assert!(serde_json::from_str::<DeployContainerRequest>(r#"{"name":"a","image":"alpine","publication_scope":"oops"}"#).is_err());
+    }
 
     #[test]
     fn new_identity_policy_is_explicit_and_legacy_serialization_unchanged() {

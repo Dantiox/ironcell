@@ -56,7 +56,7 @@ function fixture(options = {}) {
             if (path === "/v1/ports") return [];
             if (path.endsWith("/snapshots") && path.startsWith("/v1/cells/")) return options.snapshots || [];
             if (path === "/v1/containers" && opts.method !== "POST") return records;
-            if (path === "/v1/containers" && opts.method === "POST") return {name:opts.body.name,state:"running",volumes:opts.body.volumes};
+            if (path === "/v1/containers" && opts.method === "POST") return {name:opts.body.name,state:"running",volumes:opts.body.volumes,publication_scope:opts.body.publication_scope};
             if (path.endsWith("/start") && path.startsWith("/v1/containers/")) {
                 if (options.startError) throw options.startError;
                 return options.startResult;
@@ -148,6 +148,28 @@ test("manual deployment requires isolated placement and retention confirmation; 
     const cellHost = await f.render("cells");
     assert.ok(nodes(cellHost).some(item=>item.attrs["data-volume-owner"]==="owner"));
     assert.ok(!visible(cellHost).includes("UNSAFE_OWNER"));
+});
+
+test("guest-only manual port requires explicit isolated TCP scope and confirmation; inspection shows no DNAT", async () => {
+    const f=fixture({records:[{name:"private",image:"alpine",cell_name:"plain-cell",state:"running",vcpus:1,memory_mib:128,
+        publication_scope:"guest_only",ports:[{host_port:18080,container_port:8080,protocol:"tcp"}],volumes:[]}]});
+    const host=await f.render("containers");
+    assert.ok(visible(host).includes("без DNAT узла"));
+    const form=byId(host,"container-deploy-form");
+    byName(form,"name").value="private-new";byName(form,"image").value="alpine";
+    byName(form,"user").value="101:101";byName(form,"guest_only").checked=true;
+    byName(form,"ports").value="18080:8080/tcp";
+    byName(form,"placement").value="auto";
+    await form.trigger("submit");
+    assert.ok(!f.calls.some(c=>c.opts.method==="POST"));
+    byName(form,"placement").value="isolated";
+    f.confirmations.push(false);await form.trigger("submit");
+    assert.ok(!f.calls.some(c=>c.opts.method==="POST"));
+    await form.trigger("submit");
+    const calls=f.calls.filter(c=>c.opts.method==="POST");
+    assert.equal(calls.length,1);assert.equal(calls[0].opts.body.publication_scope,"guest_only");
+    assert.deepEqual(calls[0].opts.body.ports,[{host_port:18080,container_port:8080,protocol:"tcp"}]);
+    assert.match(f.modalText.at(-1),/не публикует его через DNAT/);
 });
 
 test("checked stack accepts exact validated volume manifest, blocks invalid claims and applies only reviewed digest", async () => {

@@ -513,14 +513,17 @@ async fn stopped_identity(
     if bound_profile.is_some() {
         super::validate_runtime_profiles(&store).map_err(|_|(StatusCode::CONFLICT,"runtime profile snapshot identity uncertain".into()))?;
     }
-    let config_bytes = match (&cell.volume_owner,bound_profile) {
-        (Some(owner),None) => serde_json::to_vec(&(legacy_allocation, "named-volume-owner-v1", owner)),
-        (None,Some((item,profile))) => {
+    super::validate_guest_only(&store).map_err(|_|(StatusCode::CONFLICT,"guest-only snapshot ownership uncertain".into()))?;
+    let config_bytes = match (&cell.volume_owner,bound_profile,store.guest_only_owners.get(name)) {
+        (owner,None,Some(private_owner))=>serde_json::to_vec(&(legacy_allocation,"guest-only-owner-v1",private_owner,owner)),
+        (_,Some(_),Some(_))=>return Err((StatusCode::CONFLICT,"guest-only runtime profile snapshot unsupported".into())),
+        (Some(owner),None,None) => serde_json::to_vec(&(legacy_allocation, "named-volume-owner-v1", owner)),
+        (None,Some((item,profile)),None) => {
             let spec=profile.spec();
             serde_json::to_vec(&(legacy_allocation,"runtime-profile-snapshot-v1",&item.name,spec.name,spec.image,spec.config_digest))
         },
-        (None,None) => serde_json::to_vec(&legacy_allocation),
-        (Some(_),Some(_)) => return Err((StatusCode::CONFLICT,"runtime profile snapshot ownership uncertain".into())),
+        (None,None,None) => serde_json::to_vec(&legacy_allocation),
+        (Some(_),Some(_),None) => return Err((StatusCode::CONFLICT,"runtime profile snapshot ownership uncertain".into())),
     }
     .map_err(|_| {
         (
@@ -1437,7 +1440,7 @@ mod tests {
             cell.container_count=1;cell.reserved_memory_mib=128;
             let mut decision=ironcell_core::decide_placement(&req,&[],&state.cfg.placement);
             decision.cell_name="alpha".into();
-            store.containers.insert(req.name.clone(),ContainerInfo{
+            store.containers.insert(req.name.clone(),ContainerInfo{ publication_scope:None,
                 colocation_verified:false,runtime_profile:req.runtime_profile,name:req.name.clone(),image:req.image.clone(),
                 cell_name:"alpha".into(),state:"stopped".into(),ports:vec![],volumes:vec![],stack:None,
                 memory_mib:128,vcpus:Some(1),placement:decision,created_at:Utc::now(),last_error:None
@@ -1476,6 +1479,31 @@ mod tests {
         state.store.write().await.containers.get_mut("whoami-test").unwrap().runtime_profile=None;
         let ordinary=stopped_identity(&state,"alpha").await.unwrap();
         assert_eq!(ordinary.config_sha256,nginx.config_sha256);
+    }
+
+    #[tokio::test]
+    async fn guest_only_snapshot_cannot_cross_scope_or_owner_boundary(){
+        let f=Fixture::new();f.write_initial();let state=app_state(&f);
+        let before=stopped_identity(&state,"alpha").await.unwrap();
+        create_snapshot(&f.cfg,&before,"before-private").unwrap();
+        {
+            let mut store=state.store.write().await;
+            store.schema_version=super::super::GUEST_ONLY_STATE_SCHEMA_VERSION;
+            store.guest_only_owners.insert("alpha".into(),"private-owner".into());
+        }
+        let pinned=stopped_identity(&state,"alpha").await.unwrap();
+        assert_ne!(before.config_sha256,pinned.config_sha256);
+        let mut uncertain=false;
+        assert!(restore_snapshot(&f.cfg,&pinned,"before-private",&mut uncertain).is_err());
+        assert!(!uncertain);
+        create_snapshot(&f.cfg,&pinned,"private").unwrap();
+        assert!(restore_snapshot(&f.cfg,&pinned,"private",&mut uncertain).is_ok());
+        assert!(!uncertain);
+        state.store.write().await.guest_only_owners.insert("alpha".into(),"another-owner".into());
+        let other=stopped_identity(&state,"alpha").await.unwrap();
+        assert_ne!(other.config_sha256,pinned.config_sha256);
+        assert!(restore_snapshot(&f.cfg,&other,"private",&mut uncertain).is_err());
+        assert!(!uncertain);
     }
 
     #[tokio::test]

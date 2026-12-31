@@ -217,6 +217,7 @@ struct TestNetwork{
     delay_add:AtomicBool,
 }
 async fn publish(state:&AppState,rule:&PortForwardRule)->anyhow::Result<()>{
+    super::ensure_not_guest_only_port(state,rule).await?;
     anyhow::ensure!(!state.store.read().await.cells.get(&rule.cell_name)
         .is_some_and(|cell|cell.state==CellState::RecoveryRequired),
         "interrupted VM launch; operator reconciliation required");
@@ -451,7 +452,7 @@ mod tests{
             state:CellState::Running,vcpus:2,memory_mib:1024,reserved_memory_mib:128,disk_gib:8,ip_address:Some("127.0.0.1".into()),
             socket_path:"unused".into(),pid:Some(pid),process_identity:Some(ironcell_core::ProcessIdentity{boot_id,start_ticks}),
             container_count:1,pending_deployments:vec![],volume_owner:None,created_at:Utc::now(),last_error:None};
-        let item=ContainerInfo{runtime_profile:Some(profile),colocation_verified:false,name:name.into(),image:spec.image.into(),
+        let item=ContainerInfo{ publication_scope:None,runtime_profile:Some(profile),colocation_verified:false,name:name.into(),image:spec.image.into(),
             cell_name:cell_name.clone(),state:"stopped".into(),ports:req.ports.clone(),volumes:vec![],stack:None,memory_mib:128,vcpus:Some(1),
             placement:decision,created_at:Utc::now(),last_error:None};
         let mut store=PersistedState{schema_version:8,..Default::default()};
@@ -673,7 +674,7 @@ mod tests{
         f.state.store.write().await.desired_containers.remove("target");
         {
             let mut store=f.state.store.write().await;
-            store.pending_deployments.insert("foreign".into(),workload_admission::PendingDeployment{
+            store.pending_deployments.insert("foreign".into(),workload_admission::PendingDeployment{ publication_scope:None,
                 cell_name:"iso-target".into(),runtime_profile:Some(RuntimeProfile::WhoamiReadonlyV1),vmm_identity:None,named_volumes:false,port_intents:vec![]});
         }
         assert_eq!(start_route(&f).await.status(),StatusCode::CONFLICT);

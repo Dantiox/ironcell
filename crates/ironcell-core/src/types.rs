@@ -289,9 +289,16 @@ impl ContainerCapability {
     }
 }
 
+/// Host publication policy; absent is the historical node-wide DNAT policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PublicationScope { GuestOnly }
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeployContainerRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication_scope: Option<PublicationScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_policy: Option<IdentityPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -332,6 +339,8 @@ fn is_false(value:&bool)->bool{!*value}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContainerInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication_scope: Option<PublicationScope>,
     /// Proof only of the host request-level co-location admission policy.
     #[serde(default, skip_serializing_if = "is_false")]
     pub colocation_verified: bool,

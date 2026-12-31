@@ -502,7 +502,7 @@ mod tests {
             created_at: Utc::now(),
             last_error: None,
         };
-        let container = ContainerInfo {
+        let container = ContainerInfo { publication_scope:None,
             colocation_verified: false,
             runtime_profile: None,
             name: request.name.clone(),

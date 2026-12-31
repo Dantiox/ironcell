@@ -18,7 +18,7 @@
     const record = value => value !== null && typeof value === "object" && !Array.isArray(value);
     const whole = (value, min, max) => Number.isSafeInteger(value) && value >= min && value <= max;
     const fields = new Set(["name", "image", "command", "env", "ports", "volumes", "stack", "placement",
-        "memory_mib", "vcpus", "privileged", "cap_add", "user", "host_network", "sensitive", "devices", "identity_policy"]);
+        "memory_mib", "vcpus", "privileged", "cap_add", "user", "host_network", "sensitive", "devices", "identity_policy", "publication_scope"]);
     const actions = Object.freeze({ create: "Создание", match: "Уже зарегистрирован", conflict: "Конфликт", unknown: "Не определено" });
     const states = new Set(["running", "stopped", "configured", "exited", "created", "degraded", "unknown"]);
     const stateLabels = Object.freeze({ running: "Работает", stopped: "Остановлено", configured: "Настроено",
@@ -137,6 +137,9 @@
                         encoder.encode(key + "=" + value).length > 32 * 1024) invalid();
                 }
             }
+            if (item.publication_scope!=null &&
+                (item.publication_scope!=="guest_only" || item.placement!=="isolated" || !Array.isArray(item.ports) ||
+                 item.ports.length!==1 || (item.ports[0]?.protocol??"tcp")!=="tcp")) invalid();
             if (Object.hasOwn(item, "ports")) {
                 if (!Array.isArray(item.ports) || item.ports.length > 128) invalid();
                 for (const p of item.ports) {
@@ -144,8 +147,10 @@
                         !whole(p.host_port, 1, 65535) || p.host_port === 9443 || !whole(p.container_port, 1, 65535) ||
                         (Object.hasOwn(p, "protocol") && !["tcp", "udp"].includes(p.protocol))) invalid();
                     const key = p.host_port + "/" + (p.protocol ?? "tcp");
-                    if (ports.has(key)) throw new Error("Запись №" + (index + 1) + ": повтор публикации порта.");
-                    ports.add(key);
+                    if (item.publication_scope!=="guest_only") {
+                        if (ports.has(key)) throw new Error("Запись №" + (index + 1) + ": повтор публикации порта.");
+                        ports.add(key);
+                    }
                 }
             }
         }
@@ -340,7 +345,9 @@
                 setState("apply-confirm", "Подтвердите применение проверенного плана.");
                 const includesVolumes = body.containers.some(item => item.volumes?.length);
                 const confirmed = await IC.confirm("Применить проверенный план: создание " + creates + ", совпадение спецификации без изменений " + matches + "? Будет повторно отправлен весь манифест с env/command. Сервер отклонит устаревший план до развёртывания. Возможен частичный успех, автоматического повтора или отката нет." +
-                    (includesVolumes ? " " + window.ICVolumeClaims.retentionNotice : ""));
+                    (includesVolumes ? " " + window.ICVolumeClaims.retentionNotice : "") +
+                    (body.containers.some(item=>item.publication_scope==="guest_only") ?
+                        " Порты guest_only не публикуются через DNAT узла; нет туннеля доступа, закрепление до удаления микроВМ и ограничение отката ОС." : ""));
                 if (!live(captured, raw)) return;
                 if (!confirmed) { setState("planned-ready", "Применение отменено."); return; }
                 reviewed = null; // Every confirmed attempt consumes its preview.

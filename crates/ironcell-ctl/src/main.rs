@@ -192,6 +192,9 @@ enum ContainerCmd {
         /// Port forward `HOST:CONTAINER[/proto]`, repeatable.
         #[arg(long = "port")]
         ports: Vec<String>,
+        /// Bind one TCP port inside the isolated guest only; no node DNAT or automatic public promotion.
+        #[arg(long, requires="ports")]
+        guest_only: bool,
         /// Guest-only named volume NAME:/container/data (repeatable; requires explicit isolated placement).
         #[arg(long = "volume")]
         volumes: Vec<String>,
@@ -640,7 +643,7 @@ async fn main() -> Result<()> {
                     for c in items {
                         println!(
                             "{:<18} {:<16} {:<10} {:<24} {}",
-                            c.name, c.cell_name, c.state, c.image, c.placement.explanation
+                            c.name, c.cell_name, c.state, c.image, if c.publication_scope.is_some(){format!("{}; guest-only listener (no node DNAT)",c.placement.explanation)}else{c.placement.explanation}
                         );
                     }
                 }
@@ -651,6 +654,7 @@ async fn main() -> Result<()> {
                 stack,
                 placement,
                 ports,
+                guest_only,
                 volumes,
                 memory_mib,
                 sensitive,
@@ -667,7 +671,7 @@ async fn main() -> Result<()> {
                 let mode = parse_placement(&placement);
                 ironcell_core::volumes::parse_volume_claims(&volumes)?;
                 anyhow::ensure!(volumes.is_empty() || mode == PlacementMode::Isolated, "named volumes require --placement isolated");
-                let req = DeployContainerRequest {
+                let req = DeployContainerRequest { publication_scope:guest_only.then_some(ironcell_core::PublicationScope::GuestOnly),
                     identity_policy: if allow_image_user { Some(ironcell_core::IdentityPolicy::ImageUserAcknowledged) }
                     else if acknowledge_user_override { Some(ironcell_core::IdentityPolicy::ExplicitUserAcknowledged) } else { None },
                     runtime_profile: None,
@@ -691,6 +695,8 @@ async fn main() -> Result<()> {
                     devices: vec![],
                 };
                 ironcell_core::validate::validate_workload_identity(req.user.as_deref(), &req.cap_add)?;
+                anyhow::ensure!(!guest_only || (req.placement==PlacementMode::Isolated && req.ports.len()==1 && req.ports[0].protocol=="tcp"),"guest-only requires --placement isolated and exactly one TCP port");
+                if guest_only { eprintln!("Guest-only listener requested; no node DNAT or operator setup tunnel is provided."); }
                 if req.identity_policy.is_some() {
                     eprintln!("Acknowledged USER compatibility may run as UID 0 inside a dedicated microVM; no automatic privilege fallback.");
                 } else if req.user.as_deref().is_none_or(|u| !ironcell_core::validate::numeric_non_root(u)) {
@@ -965,6 +971,14 @@ mod audit_cli_tests {
 #[cfg(test)]
 mod volume_cli_tests {
     use super::*;
+    #[test]
+    fn guest_only_flag_requires_port(){
+        let base=["ironcellctl","container","deploy","--name","x","--image","alpine","--guest-only"];
+        assert!(Cli::try_parse_from(base).is_err());
+        let cli=Cli::try_parse_from(base.into_iter().chain(["--port","18080:8080","--placement","isolated"])).unwrap();
+        assert!(matches!(cli.cmd,Cmd::Container{action:ContainerCmd::Deploy{guest_only:true,..}}));
+    }
+
     #[test]
     fn repeatable_volume_claims_are_parsed_as_container_arguments() {
         let cli = Cli::try_parse_from([

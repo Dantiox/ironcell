@@ -20,6 +20,8 @@ pub(super) const MAX_PENDING_PORT_INTENTS: usize = 128;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub(super) struct PendingDeployment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) publication_scope:Option<ironcell_core::PublicationScope>,
     pub(super) cell_name: String,
     /// Needed to distinguish a verified new guest from the guest that may
     /// still be completing an ambiguous creation request.
@@ -265,6 +267,7 @@ pub(super) async fn reserve(
         let mut store = state.store.write().await;
         let current_cell = store.cells.get(&cell.name).ok_or((StatusCode::CONFLICT, "selected cell no longer exists".into()))?;
         check_volume_owner(current_cell, name)?;
+        super::check_guest_only_owner(&store,current_cell,name,request.publication_scope)?;
         if let Some(profile)=request.runtime_profile.filter(|_|current_cell.kind!=ironcell_core::CellKind::Isolated
             || current_cell.volume_owner.is_some() || !records.is_empty()
             || store.containers.values().any(|item|item.cell_name==cell.name)) {
@@ -342,9 +345,14 @@ pub(super) async fn reserve(
             };
             store.schema_version=store.schema_version.max(floor);
         }
+        if request.publication_scope.is_some(){
+            if !port_intents.is_empty(){return Err((StatusCode::CONFLICT,"guest-only publication cannot reserve host DNAT".into()));}
+            store.schema_version=store.schema_version.max(super::GUEST_ONLY_STATE_SCHEMA_VERSION);
+            store.guest_only_owners.insert(cell.name.clone(),name.into());
+        }
         store.pending_deployments.insert(
             name.into(),
-            PendingDeployment {
+            PendingDeployment { publication_scope:request.publication_scope,
                 cell_name: cell.name.clone(),
                 vmm_identity: cell.process_identity.clone(),
                 port_intents: port_intents.to_vec(),
@@ -575,6 +583,7 @@ mod tests {
         explicit_identity_version: Arc<AtomicU8>,
         observe_profile_fence: Arc<Mutex<Option<PathBuf>>>,
         observe_colocation_fence:Arc<Mutex<Option<PathBuf>>>,
+        observe_guest_only_fence:Arc<Mutex<Option<PathBuf>>>,
         volume_requests: Arc<Mutex<Vec<Vec<String>>>>,
         observe_volume_fence: Arc<Mutex<Option<PathBuf>>>,
     }
@@ -629,6 +638,19 @@ mod tests {
         Json(req): Json<GuestRunRequest>,
     ) -> Response {
         mock.runs.fetch_add(1, Ordering::SeqCst);
+        if let Some(path)=mock.observe_guest_only_fence.lock().await.as_ref(){
+            let durable=super::super::read_state(path).unwrap();
+            let pending=&durable.pending_deployments[&req.name];
+            assert_eq!(durable.schema_version,9);
+            assert_eq!(pending.publication_scope,Some(ironcell_core::PublicationScope::GuestOnly));
+            assert_eq!(durable.guest_only_owners[&pending.cell_name],req.name);
+            assert_eq!(durable.cells[&pending.cell_name].volume_owner.as_deref(),Some(req.name.as_str()));
+            assert!(pending.named_volumes);
+            assert!(pending.port_intents.is_empty());
+            assert!(durable.port_forwards.iter().all(|r|r.cell_name!=pending.cell_name));
+            assert_eq!(req.ports.len(),1);
+            assert_eq!((req.ports[0].host_port,req.ports[0].container_port),(18080,8080));
+        }
         if let Some(path)=mock.observe_colocation_fence.lock().await.as_ref(){
             let durable:serde_json::Value=serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
             assert_eq!(durable["schema_version"],5);
@@ -691,6 +713,14 @@ mod tests {
         }
         (StatusCode::CREATED, Json(summary)).into_response()
     }
+    async fn guest_lifecycle(State(mock):State<MockGuest>,
+        axum::extract::Path((name,action)):axum::extract::Path<(String,String)>)->Response{
+        let status=match action.as_str(){"start"=>"running","stop"=>"stopped",_=>return StatusCode::NOT_FOUND.into_response()};
+        let mut records=mock.records.lock().await;
+        let Some(record)=records.iter_mut().find(|r|r.name==name)else{return StatusCode::NOT_FOUND.into_response();};
+        record.status=status.into();
+        Json(serde_json::json!({"name":name,"status":status})).into_response()
+    }
     async fn guest_delete(
         State(mock): State<MockGuest>,
         axum::extract::Path(name): axum::extract::Path<String>,
@@ -721,6 +751,7 @@ mod tests {
             .route("/guest/v1/health", get(guest_health))
             .route("/guest/v1/containers", get(guest_list).post(guest_run))
             .route("/guest/v1/containers/{name}", delete(guest_delete))
+            .route("/guest/v1/containers/{name}/{action}", axum::routing::post(guest_lifecycle))
             .with_state(mock.clone());
         let task = tokio::spawn(async move {
             axum::serve(listener, server).await.unwrap();
@@ -1020,7 +1051,7 @@ mod tests {
         registered.pending_deployments.clear();
         let mut decision=ironcell_core::decide_placement(&req,&[],&state.cfg.placement);
         decision.cell_name=cell.name.clone();
-        registered.containers.insert(req.name.clone(),ironcell_core::ContainerInfo{
+        registered.containers.insert(req.name.clone(),ironcell_core::ContainerInfo{ publication_scope:None,
             colocation_verified:false,runtime_profile:req.runtime_profile,name:req.name.clone(),image:req.image.clone(),
             cell_name:cell.name.clone(),state:"running".into(),ports:vec![],volumes:vec![],stack:None,memory_mib:128,
             vcpus:Some(1),placement:decision,created_at:Utc::now(),last_error:None
@@ -1095,7 +1126,7 @@ mod tests {
         registered.pending_deployments.clear();
         let mut decision=ironcell_core::decide_placement(&req,&[],&state.cfg.placement);
         decision.cell_name=cell.name.clone();
-        registered.containers.insert(req.name.clone(),ironcell_core::ContainerInfo{
+        registered.containers.insert(req.name.clone(),ironcell_core::ContainerInfo{ publication_scope:None,
             colocation_verified:false,runtime_profile:req.runtime_profile,name:req.name.clone(),image:req.image.clone(),
             cell_name:cell.name.clone(),state:"running".into(),ports:vec![],volumes:vec![],stack:None,memory_mib:128,
             vcpus:Some(1),placement:decision,created_at:Utc::now(),last_error:None
@@ -1194,7 +1225,7 @@ mod tests {
         let mut registered: PersistedState=serde_json::from_value(serde_json::to_value(&durable).unwrap()).unwrap();
         registered.pending_deployments.clear();
         let decision=ironcell_core::decide_placement(&req,&[],&state.cfg.placement);
-        registered.containers.insert(req.name.clone(),ironcell_core::ContainerInfo {
+        registered.containers.insert(req.name.clone(),ironcell_core::ContainerInfo { publication_scope:None,
             colocation_verified: false,
             runtime_profile:req.runtime_profile,name:req.name.clone(),image:req.image.clone(),
             cell_name:cell.name.clone(),state:"running".into(),ports:vec![],volumes:vec![],stack:None,
@@ -1635,6 +1666,117 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(mock.runs.load(Ordering::SeqCst), 1);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn guest_only_scope_is_durable_before_post_and_cannot_promote(){
+        let _fixture_epoch=super::super::persistence_tests::CHECKED_PLAN_FIXTURE.lock().await;
+        let dir=TestDir::new();
+        let (mut state,mock,task)=fixture(&dir).await;
+        // Invalid nft table is a fail-safe: any accidental publication must fail
+        // before executing a real nft command on the laptop.
+        Arc::make_mut(&mut state.cfg).network.auto_port_forward=true;
+        Arc::make_mut(&mut state.cfg).network.nft_table="invalid;table".into();
+        {
+            let mut store=state.store.write().await;
+            let mut cell=store.cells.remove("test-cell").unwrap();
+            let token=store.guest_tokens.remove("test-cell").unwrap();
+            cell.name="iso-private-app".into();cell.kind=CellKind::Isolated;
+            let mut unrelated=cell.clone();
+            unrelated.name="iso-unrelated".into();unrelated.ip_address=Some("10.77.0.50".into());
+            unrelated.pid=None;unrelated.process_identity=None;unrelated.state=CellState::Stopped;
+            unrelated.container_count=1;unrelated.reserved_memory_mib=128;
+            let unrelated_request:DeployContainerRequest=serde_json::from_value(serde_json::json!({
+                "name":"unrelated","image":"alpine","placement":"isolated","user":"101:101",
+                "ports":[{"host_port":18080,"container_port":80}]})).unwrap();
+            let placement=ironcell_core::placement::decide_placement(&unrelated_request,&[],&state.cfg.placement);
+            store.containers.insert("unrelated".into(),ironcell_core::ContainerInfo{publication_scope:None,
+                colocation_verified:false,runtime_profile:None,name:"unrelated".into(),image:"alpine".into(),
+                cell_name:unrelated.name.clone(),state:"stopped".into(),ports:unrelated_request.ports,volumes:vec![],stack:None,
+                memory_mib:128,vcpus:Some(1),placement,created_at:Utc::now(),last_error:None});
+            store.cells.insert(unrelated.name.clone(),unrelated);
+            store.cells.insert(cell.name.clone(),cell);
+            store.guest_tokens.insert("iso-private-app".into(),token);
+            // An unrelated public node tuple must not reserve the isolated
+            // guest-local listener. No rule is applied in the fixture.
+            store.port_forwards.push(PortForwardRule{host_port:18080,container_port:80,protocol:"tcp".into(),
+                cell_name:"iso-unrelated".into(),target_ip:"10.77.0.50".into(),container_name:"unrelated".into(),active:false});
+        }
+        let app=build_router(state.clone(),true);
+        *mock.observe_guest_only_fence.lock().await=Some(state.cfg.state_dir.join("state.json"));
+        mock.named_volume_capability.store(1,Ordering::SeqCst);
+        let private=serde_json::json!({"name":"private-app","image":"alpine","placement":"isolated","user":"101:101",
+            "publication_scope":"guest_only","volumes":["data:/data"],"ports":[{"host_port":18080,"container_port":8080}]});
+        let body=private.to_string();
+        mock.mode.store(1,Ordering::SeqCst);
+        assert_eq!(request(app.clone(),"POST","/v1/containers",&body).await.status(),StatusCode::BAD_GATEWAY);
+        let pending=AppState::load_state(&state.cfg).unwrap();
+        assert_eq!(pending.schema_version,9);
+        assert_eq!(pending.pending_deployments["private-app"].publication_scope,Some(ironcell_core::PublicationScope::GuestOnly));
+        assert!(pending.pending_deployments["private-app"].port_intents.is_empty());
+        state.store.write().await.cells.get_mut("iso-private-app").unwrap().process_identity=Some(ProcessIdentity{boot_id:"fixture".into(),start_ticks:2});
+        assert_eq!(request(app.clone(),"DELETE","/v1/containers/private-app","").await.status(),StatusCode::OK);
+        let retained=AppState::load_state(&state.cfg).unwrap();
+        assert_eq!(retained.guest_only_owners["iso-private-app"],"private-app");
+        assert_eq!(retained.cells["iso-private-app"].volume_owner.as_deref(),Some("private-app"));
+        // Scope cannot be silently promoted after reconciliation.
+        let mut public=private.clone();public.as_object_mut().unwrap().remove("publication_scope");
+        assert_eq!(request(app.clone(),"POST","/v1/containers",&public.to_string()).await.status(),StatusCode::CONFLICT);
+        let other=serde_json::json!({"name":"other","image":"alpine","placement":{"named":"iso-private-app"},"user":"101:101"});
+        assert_eq!(request(app.clone(),"POST","/v1/containers",&other.to_string()).await.status(),StatusCode::CONFLICT);
+        mock.mode.store(0,Ordering::SeqCst);
+        let manifest=serde_json::json!({"containers":[private.clone()]});
+        let response=request(app.clone(),"POST","/v1/containers/plan",&manifest.to_string()).await;
+        assert_eq!(response.status(),StatusCode::OK);
+        let plan:serde_json::Value=serde_json::from_slice(&to_bytes(response.into_body(),8192).await.unwrap()).unwrap();
+        assert_eq!(plan["entries"][0]["action"],"create");
+        let bad_apply=serde_json::json!({"containers":[public],"plan_digest":plan["plan_digest"]});
+        assert_eq!(request(app.clone(),"POST","/v1/containers/apply",&bad_apply.to_string()).await.status(),StatusCode::CONFLICT);
+        assert_eq!(mock.runs.load(Ordering::SeqCst),1);
+        let apply=serde_json::json!({"containers":[private.clone()],"plan_digest":plan["plan_digest"]});
+        let response=request(app.clone(),"POST","/v1/containers/apply",&apply.to_string()).await;
+        assert_eq!(response.status(),StatusCode::OK);
+        let reply:serde_json::Value=serde_json::from_slice(&to_bytes(response.into_body(),8192).await.unwrap()).unwrap();
+        assert_eq!(reply["entries"][0]["action"],"created");
+        let response=request(app.clone(),"GET","/v1/containers","").await;
+        let reply:serde_json::Value=serde_json::from_slice(&to_bytes(response.into_body(),8192).await.unwrap()).unwrap();
+        assert_eq!(reply[0]["publication_scope"],"guest_only");
+        assert_eq!(request(app.clone(),"POST","/v1/containers/private-app/stop","").await.status(),StatusCode::OK);
+        let response=request(app.clone(),"POST","/v1/containers/plan",&manifest.to_string()).await;
+        let plan:serde_json::Value=serde_json::from_slice(&to_bytes(response.into_body(),8192).await.unwrap()).unwrap();
+        assert_eq!(plan["entries"][0]["action"],"match");
+        let apply=serde_json::json!({"containers":[private],"plan_digest":plan["plan_digest"]});
+        let response=request(app.clone(),"POST","/v1/containers/apply",&apply.to_string()).await;
+        let reply:serde_json::Value=serde_json::from_slice(&to_bytes(response.into_body(),8192).await.unwrap()).unwrap();
+        assert_eq!(reply["entries"][0]["action"],"matched");
+        assert_eq!(mock.records.lock().await[0].status,"stopped");
+        // Legacy direct identical reapply deliberately resumes existing
+        // workload, unlike checked match; no new pull/POST or host DNAT.
+        // The loopback mock is the existing guest, not a real VMM. A
+        // synthetic unreachable positive PID selects resume without boot.
+        state.store.write().await.cells.get_mut("iso-private-app").unwrap().pid=Some(1_000_000_000);
+        assert_eq!(request(app.clone(),"POST","/v1/containers",&body).await.status(),StatusCode::CREATED);
+        assert_eq!(mock.records.lock().await[0].status,"running");
+        assert_eq!(mock.runs.load(Ordering::SeqCst),2);
+        let durable=AppState::load_state(&state.cfg).unwrap();
+        assert_eq!(durable.port_forwards.len(),1);assert_eq!(durable.port_forwards[0].container_name,"unrelated");
+        assert!(durable.pending_deployments.is_empty());
+        // Explicit attempted publication must be rejected before the nft call.
+        let forged=PortForwardRule{host_port:18080,container_port:8080,protocol:"tcp".into(),cell_name:"iso-private-app".into(),
+            target_ip:"127.0.0.1".into(),container_name:"private-app".into(),active:false};
+        assert!(super::super::publish_workload_port(&state,&forged).await.unwrap_err().to_string().contains("guest-only"));
+        let mut malformed=serde_json::to_value(&durable).unwrap();malformed["schema_version"]=serde_json::json!(8);
+        let bad=dir.0.join("downgrade.json");std::fs::write(&bad,serde_json::to_vec(&malformed).unwrap()).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bad,std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(super::super::read_state(&bad).is_err());
+        let mut malformed=serde_json::to_value(&durable).unwrap();malformed["port_forwards"].as_array_mut().unwrap().push(serde_json::to_value(&forged).unwrap());
+        std::fs::write(&bad,serde_json::to_vec(&malformed).unwrap()).unwrap();
+        assert!(super::super::read_state(&bad).is_err());
+        assert_eq!(request(app.clone(),"DELETE","/v1/containers/private-app","").await.status(),StatusCode::OK);
+        assert_eq!(AppState::load_state(&state.cfg).unwrap().guest_only_owners["iso-private-app"],"private-app");
+        assert_eq!(mock.runs.load(Ordering::SeqCst),2);
         task.abort();
     }
 

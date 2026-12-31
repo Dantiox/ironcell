@@ -274,6 +274,7 @@ pub(super) async fn reapply(
             .cloned()
             .ok_or_else(|| (StatusCode::NOT_FOUND, "missing cell".into()))?;
         workload_admission::check_volume_owner(&cell, &info.name)?;
+        super::check_guest_only_owner(&store,&cell,&info.name,info.publication_scope)?;
         let token = store
             .guest_tokens
             .get(&info.cell_name)
@@ -448,7 +449,7 @@ mod tests {
             created_at: Utc::now(),
             last_error: None,
         };
-        let item = ContainerInfo {
+        let item = ContainerInfo { publication_scope:None,
             colocation_verified: false,
             runtime_profile: None,
             name: request.name.clone(),

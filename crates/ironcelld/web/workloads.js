@@ -545,6 +545,7 @@
         const name = slugInput("name", "web");
         const image = textInput("image", { placeholder: "docker.io/library/nginx:alpine", maxlength: "256" });
         image.required = true;
+        const guestOnly = el("input", {type:"checkbox",name:"guest_only"});
         const placement = select("placement", [
             ["auto", "Автоматически (отдельная микроВМ)"], ["shared", "Общий пул"], ["isolated", "Отдельная изолированная микроВМ"], ["named", "Существующая микроВМ по имени"],
         ]);
@@ -600,7 +601,8 @@
                 field("Стек", stack, "Необязательное логическое имя стека."),
                 field("vCPU", cpu), field("Память (МиБ)", memory),
                 field("Пользователь контейнера", user, "Для нового контейнера укажите ненулевые числовые UID:GID или явно подтвердите исключение совместимости. Это не remap."),
-                field("Опубликованные порты", ports, "По одной записи HOST:CONTAINER[/tcp|udp] на строку. Управляющие порты и конфликты отклоняются."),
+                field("Порты гостя", ports, "По одной записи HOST:CONTAINER[/tcp|udp] на строку. Обычный режим использует политику публикации узла."),
+                field("Порт гостя без DNAT узла", guestOnly, "Один TCP-порт, отдельная изолированная microVM. Это не авторизация приложения; доверенный хост может обращаться к гостю. Закрепляется за владельцем до удаления микроВМ; автоматической публикации, туннеля и настройки приложения нет."),
                 field("Именованные тома гостя", volumes, "Необязательно, до 8 записей NAME:/абсолютный/путь по одной на строку. Требуется явное размещение в отдельной изолированной микроВМ. Без путей хоста или опций."),
                 field("Переменные окружения", environment, "Необязательно: по одной записи KEY=VALUE на строку. Панель не хранит значения, но диски и журналы нагрузок могут содержать секреты."),
                 field("Аргументы команды", command, "Необязательный массив JSON, не строка shell-команды.")),
@@ -628,6 +630,11 @@
                 sensitive: sensitive.checked,
                 cap_add: capabilities.filter(([, input]) => input.checked).map(([cap]) => cap),
             };
+            if (guestOnly.checked) {
+                if (placement.value!=="isolated" || body.ports.length!==1 || body.ports[0].protocol!=="tcp") throw new Error("Режим без DNAT требует отдельную изолированную микроВМ и ровно один TCP-порт.");
+                body.publication_scope="guest_only";
+                if (!(await IC.confirm("Создать порт гостя без DNAT узла? Узел не публикует его через DNAT; туннель настройки не создаётся. Политика закрепляется за микроВМ до её удаления и ограничивает откат ОС."))) return;
+            }
             if (!imagePattern.test(body.image)) throw new Error("Введите допустимую ссылку на образ OCI (до 256 символов).");
             if (body.sensitive && ["shared", "named"].includes(placement.value)) {
                 throw new Error("Чувствительные нагрузки требуют автоматического или изолированного размещения.");
@@ -646,6 +653,9 @@
             if (body.volumes.length && !(await IC.confirm("Развернуть нагрузку с именованными томами? " + retentionNotice))) return;
             if (!form.isConnected) return;
             await mutate("/v1/containers", "POST", body, result => {
+                if (body.publication_scope==="guest_only" && result?.publication_scope!==body.publication_scope) {
+                    throw new Error("Узел не подтвердил режим без DNAT. Проверьте реестр; не повторяйте автоматически.");
+                }
                 if (body.volumes.length && JSON.stringify(declaredVolumes(result ?? {})) !== JSON.stringify(body.volumes)) {
                     throw new Error("Узел не подтвердил точный список заявленных томов. Проверьте обновлённый реестр перед повтором.");
                 }
@@ -660,7 +670,7 @@
     // with the mutating deployment form. The daemon remains authoritative.
     const PLAN_LIMIT = 256 * 1024;
     const planFields = new Set([
-        "name", "image", "command", "env", "ports", "volumes", "stack", "placement",
+        "name", "image", "command", "env", "ports", "volumes", "stack", "placement", "publication_scope",
         "memory_mib", "vcpus", "privileged", "cap_add", "user", "host_network", "sensitive", "devices", "identity_policy",
     ]);
     const planActions = new Set(["create", "match", "conflict", "unknown"]);
@@ -733,6 +743,9 @@
                         planEncoder.encode(key + "=" + value).length > 32 * 1024) invalid("недопустимая запись окружения.");
                 }
             }
+            if (item.publication_scope!==undefined && item.publication_scope!==null &&
+                (item.publication_scope!=="guest_only" || item.placement!=="isolated" || !Array.isArray(item.ports) ||
+                 item.ports.length!==1 || (item.ports[0]?.protocol??"tcp")!=="tcp")) invalid("режим без DNAT требует отдельную микроВМ и один TCP-порт.");
             if (Object.hasOwn(item, "ports")) {
                 if (!Array.isArray(item.ports) || item.ports.length > 128) invalid("недопустимый список портов (не более 128).");
                 for (const mapping of item.ports) {
@@ -743,8 +756,10 @@
                         invalid("недопустимый проброс порта.");
                     }
                     const key = mapping.host_port + "/" + (mapping.protocol ?? "tcp");
-                    if (ports.has(key)) invalid("повторяющийся опубликованный порт хоста и протокол.");
-                    ports.add(key);
+                    if (item.publication_scope!=="guest_only") {
+                        if (ports.has(key)) invalid("повторяющийся опубликованный порт хоста и протокол.");
+                        ports.add(key);
+                    }
                 }
             }
         }
@@ -1072,7 +1087,8 @@
             Number.isSafeInteger(workload.vcpus) && workload.vcpus > 0 ? String(workload.vcpus) : "Неизвестно (старая запись)",
             workload.memory_mib + " МиБ",
             (workload.ports || []).map(mapping =>
-                mapping.host_port + ":" + mapping.container_port + "/" + mapping.protocol).join(", ") || "—",
+                mapping.host_port + ":" + mapping.container_port + "/" + mapping.protocol +
+                (workload.publication_scope==="guest_only" ? " (только внутри гостя; без DNAT узла)" : "")).join(", ") || "—",
             volumeInventory(workload),
             workload.stack || "—",
             workload.placement?.reason ? placementLabel(workload.placement.reason) : "—",
@@ -1081,7 +1097,7 @@
         container.append(
             admissionPanel(p),
             card("Реестр контейнеров", "Состояние нагрузки и заявленные тома из реестра. Метаданные можно проверить явно для каждой нагрузки с заявками; автоматической проверки нет. Содержимое томов не проверяется. Запуск существующего контейнера доступен только для поддерживаемых типизированных профилей в уже работающей микроВМ; старые записи могут быть отклонены узлом. Проверка метаданных, журнал, запуск и остановка требуют прав оператора; удаление требует прав администратора и доступного гостя.",
-                table(["Имя", "Образ", "МикроВМ", "Состояние", "Зарезервированные vCPU", "Память", "Пробросы портов", "Заявленные тома", "Стек", "Причина размещения", "Действия"],
+                table(["Имя", "Образ", "МикроВМ", "Состояние", "Зарезервированные vCPU", "Память", "Порты (режим публикации)", "Заявленные тома", "Стек", "Причина размещения", "Действия"],
                     rows, "Нагрузки пока не развёрнуты.")),
             pendingPanel(cells, p),
             logPanel,

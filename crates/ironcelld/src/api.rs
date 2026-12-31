@@ -69,14 +69,15 @@ const COLOCATION_STATE_SCHEMA_VERSION:u32=5;
 const WHOAMI_PROFILE_STATE_SCHEMA_VERSION:u32=6;
 const REMAP_PROFILE_STATE_SCHEMA_VERSION:u32=7;
 const CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION:u32=8;
+const GUEST_ONLY_STATE_SCHEMA_VERSION:u32=9;
 fn schema_allows_active_remap(version:u32)->bool{
-    matches!(version,REMAP_PROFILE_STATE_SCHEMA_VERSION|CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION)
+    matches!(version,REMAP_PROFILE_STATE_SCHEMA_VERSION|CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION|GUEST_ONLY_STATE_SCHEMA_VERSION)
 }
 /// Exact supported schemas with the durable named-volume downgrade fence.
 /// Do not infer support from a numerically higher unknown version.
 fn schema_allows_named_volumes(version: u32) -> bool {
     matches!(version, VOLUME_STATE_SCHEMA_VERSION | RUNTIME_PROFILE_STATE_SCHEMA_VERSION
-        | REMAP_STATE_SCHEMA_VERSION | COLOCATION_STATE_SCHEMA_VERSION | WHOAMI_PROFILE_STATE_SCHEMA_VERSION | REMAP_PROFILE_STATE_SCHEMA_VERSION | CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION)
+        | REMAP_STATE_SCHEMA_VERSION | COLOCATION_STATE_SCHEMA_VERSION | WHOAMI_PROFILE_STATE_SCHEMA_VERSION | REMAP_PROFILE_STATE_SCHEMA_VERSION | CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION | GUEST_ONLY_STATE_SCHEMA_VERSION)
 }
 
 
@@ -91,6 +92,9 @@ pub struct PersistedState {
     pub cells: BTreeMap<String, CellInfo>,
     pub containers: BTreeMap<String, ContainerInfo>,
     pub port_forwards: Vec<PortForwardRule>,
+    /// Sticky owner fence survives workload deletion until cell deletion.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    guest_only_owners: BTreeMap<String,String>,
     /// Per-VM CSPRNG tokens kept strictly in daemon memory/root-only state (0600).
     pub guest_tokens: BTreeMap<String, String>,
     /// Intent survives a reboot, unlike observed process state. A cell stop
@@ -122,6 +126,7 @@ impl Default for PersistedState {
             cells: BTreeMap::new(),
             containers: BTreeMap::new(),
             port_forwards: Vec::new(),
+            guest_only_owners:BTreeMap::new(),
             guest_tokens: BTreeMap::new(),
             desired_cells: BTreeSet::new(),
             desired_containers: BTreeSet::new(),
@@ -295,8 +300,9 @@ fn read_state(path: &std::path::Path) -> anyhow::Result<PersistedState> {
         "persisted IronCell state changed while reading; operator recovery required");
     let state: PersistedState = serde_json::from_slice(&bytes)
         .context("invalid persisted IronCell state; refusing to initialize empty state")?;
-    anyhow::ensure!(matches!(state.schema_version, STATE_SCHEMA_VERSION | VOLUME_STATE_SCHEMA_VERSION | RUNTIME_PROFILE_STATE_SCHEMA_VERSION | REMAP_STATE_SCHEMA_VERSION | COLOCATION_STATE_SCHEMA_VERSION | WHOAMI_PROFILE_STATE_SCHEMA_VERSION | REMAP_PROFILE_STATE_SCHEMA_VERSION | CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION),
+    anyhow::ensure!(matches!(state.schema_version, STATE_SCHEMA_VERSION | VOLUME_STATE_SCHEMA_VERSION | RUNTIME_PROFILE_STATE_SCHEMA_VERSION | REMAP_STATE_SCHEMA_VERSION | COLOCATION_STATE_SCHEMA_VERSION | WHOAMI_PROFILE_STATE_SCHEMA_VERSION | REMAP_PROFILE_STATE_SCHEMA_VERSION | CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION | GUEST_ONLY_STATE_SCHEMA_VERSION),
         "unsupported persisted state schema {}", state.schema_version);
+    validate_guest_only(&state)?;
     validate_runtime_profiles(&state)?;
     validate_remap_reservations(&state)?;
     validate_colocation_markers(&state)?;
@@ -353,12 +359,55 @@ fn read_state(path: &std::path::Path) -> anyhow::Result<PersistedState> {
     Ok(state)
 }
 
+fn check_guest_only_owner(store:&PersistedState,cell:&CellInfo,name:&str,scope:Option<ironcell_core::PublicationScope>)->Result<(),(StatusCode,String)>{
+    if let Some(owner)=store.guest_only_owners.get(&cell.name){
+        if owner!=name || scope.is_none(){
+            return Err((StatusCode::CONFLICT,"guest-only cell retained by its owner; public promotion is unsupported".into()));
+        }
+    }
+    if scope.is_some() && (cell.kind!=ironcell_core::CellKind::Isolated || !cell.guest_variant.is_standard()
+        || store.port_forwards.iter().any(|r|r.cell_name==cell.name || r.container_name==name)
+        || store.pending_deployments.values().flat_map(|p|&p.port_intents).any(|r|r.cell_name==cell.name || r.container_name==name)){
+        return Err((StatusCode::CONFLICT,"guest-only publication requires exclusive cell without any host DNAT intent".into()));
+    }
+    Ok(())
+}
+
+fn validate_guest_only(state:&PersistedState)->anyhow::Result<()>{
+    let marked=state.containers.values().any(|i|i.publication_scope.is_some())
+        || state.pending_deployments.values().any(|p|p.publication_scope.is_some()) || !state.guest_only_owners.is_empty();
+    anyhow::ensure!(!marked || state.schema_version==GUEST_ONLY_STATE_SCHEMA_VERSION,"guest-only scope requires durable schema fence");
+    let mut owners=BTreeSet::new();
+    for (cell_name,owner) in &state.guest_only_owners{
+        let cell=state.cells.get(cell_name).ok_or_else(||anyhow::anyhow!("guest-only cell missing"))?;
+        anyhow::ensure!(owners.insert(owner) && validate_container_name(owner).is_ok() && cell.kind==ironcell_core::CellKind::Isolated
+            && cell.guest_variant.is_standard() && cell.volume_owner.as_ref().is_none_or(|v|v==owner)
+            && state.containers.get(owner).is_none_or(|i|&i.cell_name==cell_name)
+            && state.pending_deployments.get(owner).is_none_or(|p|&p.cell_name==cell_name)
+            && !state.port_forwards.iter().any(|r|&r.cell_name==cell_name || &r.container_name==owner)
+            && state.containers.values().filter(|i|&i.cell_name==cell_name).all(|i|&i.name==owner && i.publication_scope.is_some())
+            && state.pending_deployments.iter().filter(|(_,p)|&p.cell_name==cell_name).all(|(n,p)|n==owner && p.publication_scope.is_some())
+            && !state.pending_deployments.values().flat_map(|p|&p.port_intents).any(|r|&r.cell_name==cell_name || &r.container_name==owner),
+            "invalid guest-only owner or publication intent");
+    }
+    for i in state.containers.values().filter(|i|i.publication_scope.is_some()){
+        anyhow::ensure!(state.guest_only_owners.get(&i.cell_name)==Some(&i.name) && i.runtime_profile.is_none()
+            && i.ports.len()==1 && i.ports[0].protocol=="tcp" && ironcell_core::validate_port_mapping(&i.ports[0],ironcell_core::DEFAULT_API_PORT).is_ok(),
+            "invalid guest-only workload ownership");
+    }
+    for (name,p) in state.pending_deployments.iter().filter(|(_,p)|p.publication_scope.is_some()){
+        anyhow::ensure!(state.guest_only_owners.get(&p.cell_name)==Some(name) && p.port_intents.is_empty() && p.runtime_profile.is_none(),
+            "invalid pending guest-only ownership");
+    }
+    Ok(())
+}
+
 fn profile_schema_allowed(version:u32,profile:ironcell_core::RuntimeProfile)->bool {
     match profile {
-        ironcell_core::RuntimeProfile::NginxReadonlyV1=>matches!(version,RUNTIME_PROFILE_STATE_SCHEMA_VERSION|REMAP_STATE_SCHEMA_VERSION|COLOCATION_STATE_SCHEMA_VERSION|WHOAMI_PROFILE_STATE_SCHEMA_VERSION|REMAP_PROFILE_STATE_SCHEMA_VERSION|CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION),
-        ironcell_core::RuntimeProfile::WhoamiReadonlyV1=>matches!(version,WHOAMI_PROFILE_STATE_SCHEMA_VERSION|REMAP_PROFILE_STATE_SCHEMA_VERSION|CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION),
+        ironcell_core::RuntimeProfile::NginxReadonlyV1=>matches!(version,RUNTIME_PROFILE_STATE_SCHEMA_VERSION|REMAP_STATE_SCHEMA_VERSION|COLOCATION_STATE_SCHEMA_VERSION|WHOAMI_PROFILE_STATE_SCHEMA_VERSION|REMAP_PROFILE_STATE_SCHEMA_VERSION|CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION|GUEST_ONLY_STATE_SCHEMA_VERSION),
+        ironcell_core::RuntimeProfile::WhoamiReadonlyV1=>matches!(version,WHOAMI_PROFILE_STATE_SCHEMA_VERSION|REMAP_PROFILE_STATE_SCHEMA_VERSION|CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION|GUEST_ONLY_STATE_SCHEMA_VERSION),
         ironcell_core::RuntimeProfile::HttpEchoRemapV1=>schema_allows_active_remap(version),
-        ironcell_core::RuntimeProfile::CyberchefReadonlyV1=>version==CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION,
+        ironcell_core::RuntimeProfile::CyberchefReadonlyV1=>matches!(version,CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION|GUEST_ONLY_STATE_SCHEMA_VERSION),
     }
 }
 fn validate_runtime_profiles(state:&PersistedState)->anyhow::Result<()> {
@@ -409,7 +458,7 @@ fn validate_remap_reservations(state:&PersistedState)->anyhow::Result<()> {
         }
         let owner=cell.remap_owner.as_ref().filter(|owner|validate_container_name(owner).is_ok())
             .ok_or_else(||anyhow::anyhow!("invalid remap owner"))?;
-        anyhow::ensure!(matches!(state.schema_version,REMAP_STATE_SCHEMA_VERSION|COLOCATION_STATE_SCHEMA_VERSION|WHOAMI_PROFILE_STATE_SCHEMA_VERSION|REMAP_PROFILE_STATE_SCHEMA_VERSION|CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION)
+        anyhow::ensure!(matches!(state.schema_version,REMAP_STATE_SCHEMA_VERSION|COLOCATION_STATE_SCHEMA_VERSION|WHOAMI_PROFILE_STATE_SCHEMA_VERSION|REMAP_PROFILE_STATE_SCHEMA_VERSION|CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION|GUEST_ONLY_STATE_SCHEMA_VERSION)
             && cell.kind==ironcell_core::CellKind::Isolated
             && cell.guest_bundle_pin.as_ref().is_some_and(ironcell_core::GuestBundlePin::valid)
             && cell.volume_owner.is_none(),"invalid remap reservation");
@@ -450,7 +499,7 @@ fn validate_remap_reservations(state:&PersistedState)->anyhow::Result<()> {
 
 fn validate_colocation_markers(state:&PersistedState)->anyhow::Result<()>{
     for item in state.containers.values().filter(|item|item.colocation_verified){
-        anyhow::ensure!(matches!(state.schema_version,COLOCATION_STATE_SCHEMA_VERSION|WHOAMI_PROFILE_STATE_SCHEMA_VERSION|REMAP_PROFILE_STATE_SCHEMA_VERSION|CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION)
+        anyhow::ensure!(matches!(state.schema_version,COLOCATION_STATE_SCHEMA_VERSION|WHOAMI_PROFILE_STATE_SCHEMA_VERSION|REMAP_PROFILE_STATE_SCHEMA_VERSION|CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION|GUEST_ONLY_STATE_SCHEMA_VERSION)
             && item.runtime_profile.is_none() && item.volumes.is_empty()
             && state.cells.get(&item.cell_name).is_some_and(|cell|cell.guest_variant.is_standard()
                 && matches!(cell.kind,ironcell_core::CellKind::Shared|ironcell_core::CellKind::Stack)),
@@ -482,6 +531,7 @@ fn write_state_with_limit(path: &std::path::Path, state: &PersistedState, limit:
     validate_colocation_markers(state)?;
     anyhow::ensure!(!state.has_named_volume_state() || schema_allows_named_volumes(state.schema_version),
         "named volume state requires the durable v2 downgrade fence");
+    validate_guest_only(state)?;
     validate_runtime_profiles(state)?;
     let mut buffer = BoundedStateBuffer { bytes: Vec::new(), limit };
     serde_json::to_writer_pretty(&mut buffer, state)?;
@@ -1121,6 +1171,7 @@ async fn delete_cell(
     {
         let mut store = state.store.write().await;
         store.cells.remove(&name);
+        store.guest_only_owners.remove(&name);
         store.guest_tokens.remove(&name);
         store.desired_cells.remove(&name);
         let pending_names:Vec<_>=store.pending_deployments.iter().filter(|(_,p)|p.cell_name==name).map(|(n,_)|n.clone()).collect();
@@ -1229,12 +1280,16 @@ async fn deploy_checked(
         if store.pending_deployments.contains_key(&body.name) {
             return Err((StatusCode::CONFLICT, "workload has an unfinished deployment; explicitly reconcile before retrying".into()));
         }
+        if body.publication_scope.is_none() && store.guest_only_owners.values().any(|owner|owner==&body.name){
+            return Err((StatusCode::CONFLICT,"guest-only cell retained by its owner; public promotion is unsupported".into()));
+        }
         let mut ports = BTreeSet::new();
         for p in &body.ports {
             if !ports.insert((p.host_port, &p.protocol)) ||
                 (p.host_port == state.cfg.runtime.guest_agent_port && p.protocol == "tcp") {
                 return Err((StatusCode::BAD_REQUEST, "duplicate or reserved guest port".into()));
             }
+            if body.publication_scope.is_some(){continue;}
             if store.pending_deployments.values().flat_map(|pending| &pending.port_intents)
                 .any(|rule| rule.host_port == p.host_port && rule.protocol == p.protocol)
             {
@@ -1298,6 +1353,7 @@ async fn deploy_checked(
         let store = state.store.read().await;
         if let Some(cell) = store.cells.get(&decision.cell_name) {
             workload_admission::check_volume_owner(cell, &body.name)?;
+            check_guest_only_owner(&store,cell,&body.name,body.publication_scope)?;
             if cell.kind != decision.cell_kind || !matches!(cell.state, CellState::Running | CellState::Stopped) {
                 return Err((StatusCode::CONFLICT, "selected cell has incompatible type or is not ready".to_string()));
             }
@@ -1371,7 +1427,7 @@ async fn deploy_checked(
     // Durable reservation before the guest POST and any possible DNAT
     // publication. The exact rule identities remain recoverable on cancel.
     let mut new_rules: Vec<PortForwardRule> = body.ports.iter()
-        .filter(|_| state.cfg.network.auto_port_forward)
+        .filter(|_| state.cfg.network.auto_port_forward && body.publication_scope.is_none())
         .map(|p| PortForwardRule {
             host_port: p.host_port,
             container_port: p.container_port,
@@ -1406,7 +1462,7 @@ async fn deploy_checked(
     let last_error=confirm_and_publish_guest(state,&client,&body.name,&body.image,body.runtime_profile,&observed,&mut new_rules).await?;
 
     let req_mem = body.memory_mib.unwrap_or(128);
-    let info = ContainerInfo {
+    let info = ContainerInfo { publication_scope:body.publication_scope,
         colocation_verified: decision.cell_kind!=ironcell_core::CellKind::Isolated,
         runtime_profile: body.runtime_profile,
         name: body.name.clone(),
@@ -1499,7 +1555,17 @@ async fn confirm_and_publish_guest(
 tokio::task_local!{
     static TEST_WORKLOAD_PORT_CALLS: std::sync::Arc<(std::sync::atomic::AtomicUsize,std::sync::atomic::AtomicUsize)>;
 }
+async fn ensure_not_guest_only_port(state:&AppState,rule:&PortForwardRule)->anyhow::Result<()>{
+    let store=state.store.read().await;
+    anyhow::ensure!(!store.guest_only_owners.contains_key(&rule.cell_name)
+        && !store.guest_only_owners.values().any(|owner|owner==&rule.container_name)
+        && !store.containers.get(&rule.container_name).is_some_and(|c|c.publication_scope.is_some())
+        && !store.pending_deployments.get(&rule.container_name).is_some_and(|p|p.publication_scope.is_some()),
+        "guest-only publication refuses host DNAT");
+    Ok(())
+}
 async fn publish_workload_port(state:&AppState,rule:&PortForwardRule)->anyhow::Result<()>{
+    ensure_not_guest_only_port(state,rule).await?;
     anyhow::ensure!(!state.store.read().await.cells.get(&rule.cell_name)
         .is_some_and(|cell|cell.state==CellState::RecoveryRequired),
         "interrupted VM launch; operator reconciliation required");
@@ -1926,7 +1992,7 @@ mod persistence_tests {
     // epoch. Hold this fixture-only lock over preview/apply sequences, not
     // individual requests, so another test cannot invalidate the preview.
     // All checked-plan router tests must hold it; production is unchanged.
-    static CHECKED_PLAN_FIXTURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    pub(super) static CHECKED_PLAN_FIXTURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     struct TestDir(std::path::PathBuf);
     impl TestDir {
@@ -2006,7 +2072,7 @@ mod persistence_tests {
                 name:cell.clone(),kind:decision.cell_kind,state:CellState::Stopped,vcpus:2,memory_mib:1024,reserved_memory_mib:128,disk_gib:8,
                 ip_address:Some("10.77.0.10".into()),socket_path:"unused".into(),pid:None,process_identity:None,container_count:1,pending_deployments:vec![],volume_owner:None,
                 created_at:Utc::now(),last_error:None});
-            store.containers.insert(req.name.clone(),ContainerInfo{runtime_profile:None,colocation_verified:false,name:req.name.clone(),image:req.image.clone(),cell_name:cell,
+            store.containers.insert(req.name.clone(),ContainerInfo{ publication_scope:None,runtime_profile:None,colocation_verified:false,name:req.name.clone(),image:req.image.clone(),cell_name:cell,
                 state:"stopped".into(),ports:vec![],volumes:vec![],stack:None,memory_mib:128,vcpus:Some(1),placement:decision,created_at:Utc::now(),last_error:None});
             store.spec_hashes.insert(req.name.clone(),recovery::spec_hash(&req).unwrap());
         }
@@ -2051,7 +2117,7 @@ mod persistence_tests {
             let mut store=state.store.write().await;
             store.schema_version=REMAP_PROFILE_STATE_SCHEMA_VERSION;
             store.cells.insert(name.clone(),cell.clone());
-            store.pending_deployments.insert(req.name.clone(),workload_admission::PendingDeployment{
+            store.pending_deployments.insert(req.name.clone(),workload_admission::PendingDeployment{ publication_scope:None,
                 cell_name:name.clone(),vmm_identity:None,port_intents:vec![rule.clone()],named_volumes:false,
                 runtime_profile:req.runtime_profile,
             });
@@ -2106,7 +2172,7 @@ mod persistence_tests {
                 cell.container_count=1;cell.reserved_memory_mib=128;
                 store.cells.insert(name.clone(),cell.clone());
                 store.pending_deployments.remove("echo");
-                store.containers.insert(req.name.clone(),ContainerInfo{runtime_profile:Some(RuntimeProfile::HttpEchoRemapV1),
+                store.containers.insert(req.name.clone(),ContainerInfo{ publication_scope:None,runtime_profile:Some(RuntimeProfile::HttpEchoRemapV1),
                     colocation_verified:false,name:req.name.clone(),image:req.image.clone(),cell_name:name.clone(),state:"running".into(),
                     ports:req.ports.clone(),volumes:vec![],stack:None,memory_mib:128,vcpus:Some(1),placement:decision,created_at:Utc::now(),last_error:None});
                 store.desired_cells.insert(name.clone());
@@ -2192,7 +2258,7 @@ mod persistence_tests {
             vcpus:2,memory_mib:1024,reserved_memory_mib:128,disk_gib:8,ip_address:Some("10.77.0.10".into()),
             socket_path:"unused".into(),pid:None,process_identity:None,container_count:1,pending_deployments:vec![],volume_owner:None,
             created_at:Utc::now(),last_error:None};
-        let record=ContainerInfo{runtime_profile:Some(RuntimeProfile::HttpEchoRemapV1),colocation_verified:false,
+        let record=ContainerInfo{ publication_scope:None,runtime_profile:Some(RuntimeProfile::HttpEchoRemapV1),colocation_verified:false,
             name:req.name.clone(),image:req.image.clone(),cell_name:name.clone(),state:"stopped".into(),ports:vec![],volumes:vec![],stack:None,
             memory_mib:128,vcpus:Some(1),placement:decision,created_at:Utc::now(),last_error:None};
         state.cells.insert(name.clone(),cell);
@@ -2353,7 +2419,7 @@ mod persistence_tests {
                 });
                 store.guest_tokens.insert(name.into(), "fixture-guest-token".into());
                 if pending {
-                    store.pending_deployments.insert("owner".into(), workload_admission::PendingDeployment {
+                    store.pending_deployments.insert("owner".into(), workload_admission::PendingDeployment { publication_scope:None,
                         runtime_profile: None,
                         cell_name: name.into(), vmm_identity: None,
                         named_volumes, port_intents: vec![],
@@ -3207,7 +3273,7 @@ mod persistence_tests {
                 ip_address: Some("10.77.0.10".into()), socket_path: "unused".into(), pid: None, process_identity: None,
                 container_count: 1, pending_deployments: Vec::new(), volume_owner: None, created_at: Utc::now(), last_error: None,
             });
-            store.containers.insert(req.name.clone(), ContainerInfo {
+            store.containers.insert(req.name.clone(), ContainerInfo { publication_scope:None,
                 colocation_verified: false,
                 runtime_profile: None,
                 name: req.name.clone(), image: req.image.clone(), cell_name: "fixture-cell".into(),
@@ -3395,7 +3461,7 @@ mod persistence_tests {
             ip_address: Some("10.77.0.10".into()), socket_path: "unused".into(), pid: None, process_identity: None,
             container_count: 1, pending_deployments: Vec::new(), volume_owner: None, created_at: Utc::now(), last_error: None,
         });
-        store.containers.insert(req.name.clone(), ContainerInfo {
+        store.containers.insert(req.name.clone(), ContainerInfo { publication_scope:None,
             colocation_verified: false,
             runtime_profile: None,
             name: req.name.clone(), image: req.image.clone(), cell_name: "fixture-cell".into(),
@@ -3403,7 +3469,7 @@ mod persistence_tests {
             placement: decision, created_at: Utc::now(), last_error: None,
         });
         store.spec_hashes.insert(req.name.clone(), recovery::spec_hash(&req).unwrap());
-        store.pending_deployments.insert("pending".into(), workload_admission::PendingDeployment {
+        store.pending_deployments.insert("pending".into(), workload_admission::PendingDeployment { publication_scope:None,
             runtime_profile: None,
             cell_name: "other-cell".into(), vmm_identity: None,
             named_volumes: false,
@@ -3508,7 +3574,7 @@ mod persistence_tests {
                 pid: None, process_identity: None, container_count: 1, pending_deployments: vec![],
                 volume_owner: Some(req.name.clone()), created_at: Utc::now(), last_error: None,
             });
-            store.containers.insert(req.name.clone(), ContainerInfo {
+            store.containers.insert(req.name.clone(), ContainerInfo { publication_scope:None,
                 colocation_verified: false,
                 runtime_profile: None,
                 name: req.name.clone(), image: req.image.clone(), cell_name: cell_name.clone(),
@@ -3538,7 +3604,7 @@ mod persistence_tests {
             assert_eq!(read(app.clone()).await, observed);
             assert_eq!(before, serde_json::to_vec(&*state.store.read().await).unwrap());
         }
-        for version in [0, STATE_SCHEMA_VERSION, CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION + 1, u32::MAX] {
+        for version in [0, STATE_SCHEMA_VERSION, GUEST_ONLY_STATE_SCHEMA_VERSION + 1, u32::MAX] {
             state.store.write().await.schema_version = version;
             assert_eq!(read(app.clone()).await["reason"], "invalid_registry");
         }
@@ -3570,7 +3636,7 @@ mod persistence_tests {
         assert_eq!(read(app.clone()).await["reason"], "vmm_unverified");
         {
             let mut store = state.store.write().await;
-            store.pending_deployments.insert("owner".into(), workload_admission::PendingDeployment {
+            store.pending_deployments.insert("owner".into(), workload_admission::PendingDeployment { publication_scope:None,
                 runtime_profile: None,
                 cell_name:cell_name.clone(), vmm_identity: None, named_volumes:true, port_intents:vec![],
             });
@@ -3781,7 +3847,7 @@ mod persistence_tests {
             store.guest_tokens.insert("non-fenced".into(),"other-token".into());
             store.cells.insert(name.clone(),cell);
             store.guest_tokens.insert(name.clone(),"private-token".into());
-            store.containers.insert(req.name.clone(),ContainerInfo{colocation_verified:false,runtime_profile:None,
+            store.containers.insert(req.name.clone(),ContainerInfo{ publication_scope:None,colocation_verified:false,runtime_profile:None,
                 name:req.name.clone(),image:req.image.clone(),cell_name:name.clone(),state:"running".into(),
                 ports:req.ports.clone(),volumes:vec![],stack:None,memory_mib:128,vcpus:Some(1),placement:decision,
                 created_at:Utc::now(),last_error:None});

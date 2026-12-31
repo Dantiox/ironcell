@@ -166,10 +166,10 @@ fn valid_manifest(items: &[DeployContainerRequest]) -> bool {
     let mut ports = BTreeSet::new();
     items.iter().all(|req| {
         names.insert(&req.name)
-            && req
+            && (req.publication_scope.is_some() || req
                 .ports
                 .iter()
-                .all(|p| ports.insert((p.host_port, &p.protocol)))
+                .all(|p| ports.insert((p.host_port, &p.protocol))))
     })
 }
 
@@ -745,6 +745,7 @@ fn snapshot(store: &PersistedState) -> Option<PersistedState> {
         .len()
         .checked_add(store.containers.len())?
         .checked_add(store.port_forwards.len())?
+        .checked_add(store.guest_only_owners.len())?
         .checked_add(store.spec_hashes.len())?
         .checked_add(store.remap_container_ids.len())?
         .checked_add(store.pending_deployments.len())?
@@ -765,6 +766,7 @@ fn snapshot(store: &PersistedState) -> Option<PersistedState> {
         cells: store.cells.clone(),
         containers: store.containers.clone(),
         port_forwards: store.port_forwards.clone(),
+        guest_only_owners:store.guest_only_owners.clone(),
         spec_hashes: store.spec_hashes.clone(),
         remap_container_ids: store.remap_container_ids.clone(),
         pending_deployments: store.pending_deployments.clone(),
@@ -860,6 +862,9 @@ fn classify_checked(
             "unfinished deployment reserves this name; explicit reconciliation required",
         ));
     }
+    if req.publication_scope.is_none() && store.guest_only_owners.values().any(|owner|owner==&req.name){
+        return Err(conflict("guest-only cell retained by its owner; public promotion is unsupported"));
+    }
     let mut ports = BTreeSet::new();
     for p in &req.ports {
         if !ports.insert((p.host_port, &p.protocol))
@@ -867,6 +872,7 @@ fn classify_checked(
         {
             return Err(conflict("duplicate or reserved guest port"));
         }
+        if req.publication_scope.is_some(){continue;}
         if store
             .pending_deployments
             .values()
@@ -960,6 +966,7 @@ fn classify_checked(
 
     let usage = if let Some(cell) = store.cells.get(&decision.cell_name) {
         workload_admission::check_volume_owner(cell, &req.name).map_err(|(_, reason)| conflict(reason))?;
+        super::check_guest_only_owner(store,cell,&req.name,req.publication_scope).map_err(|(_,reason)|conflict(reason))?;
         if cell.kind != decision.cell_kind
             || !matches!(cell.state, CellState::Running | CellState::Stopped)
         {
@@ -1041,7 +1048,11 @@ fn classify_checked(
     }
     // Projection assumes admission/boot succeeded and never writes it.
     cell.state = CellState::Running;
-    if cfg.network.auto_port_forward {
+    if req.publication_scope.is_some(){
+        store.guest_only_owners.insert(decision.cell_name.clone(),req.name.clone());
+        store.schema_version=store.schema_version.max(super::GUEST_ONLY_STATE_SCHEMA_VERSION);
+    }
+    if cfg.network.auto_port_forward && req.publication_scope.is_none() {
         for p in &req.ports {
             store.port_forwards.push(PortForwardRule {
                 host_port: p.host_port,
@@ -1056,14 +1067,14 @@ fn classify_checked(
     }
     store.containers.insert(
         req.name.clone(),
-        ContainerInfo {
+        ContainerInfo { publication_scope:req.publication_scope,
             colocation_verified: decision.cell_kind!=ironcell_core::CellKind::Isolated,
             runtime_profile: req.runtime_profile,
             name: req.name.clone(),
             image: String::new(),
             cell_name: decision.cell_name.clone(),
             state: "running".into(),
-            ports: Vec::new(),
+            ports: if req.publication_scope.is_some(){req.ports.clone()}else{Vec::new()},
             volumes: req.volumes.clone(),
             stack: None,
             memory_mib: memory,

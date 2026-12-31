@@ -6,7 +6,7 @@ use anyhow::{ensure, Context, Result};
 use axum::{extract::{Path as ExtractPath, State}, http::{HeaderMap, StatusCode}, response::{IntoResponse, Response}, Json};
 use ironcell_core::{GuestContainerSummary,GuestRunRequest,RemapEvidence,RuntimeProfile};
 use serde::Deserialize;
-use std::{fs::File, io::Read, os::unix::fs::MetadataExt, path::{Path,PathBuf}, process::Stdio, time::Duration};
+use std::{ffi::CString,fs::File,io::Read,os::fd::{AsRawFd,FromRawFd},os::unix::fs::{MetadataExt,OpenOptionsExt},path::Path,process::Stdio,time::Duration};
 use tokio::{io::AsyncReadExt,process::Command};
 
 const VARIANT: &str = "workload_root_remap_v1";
@@ -28,7 +28,6 @@ fn read(path:&Path,limit:u64)->Result<Vec<u8>>{
     ensure!(bytes.len() as u64<=limit && bytes.last()==Some(&b'\n'),"invalid bounded kernel observation");
     Ok(bytes)
 }
-fn text(path:&Path)->Result<String>{Ok(String::from_utf8(read(path,65536)?)?)}
 fn read_exact(path:&Path)->Result<()> {
     ensure!(exact_outer_map(&read(path,MAX_MAP)?),"guest outer identity map mismatch");
     Ok(())
@@ -137,44 +136,114 @@ fn check_status(value:&str)->Result<()>{
     ensure!(field(value,"NoNewPrivs:")?=="1"&&field(value,"Seccomp:")?=="2"&&field(value,"Seccomp_filters:")?.parse::<u32>()?>0,"filter missing");
     Ok(())
 }
-fn cgroup_path(value:&str)->Result<PathBuf>{
-    let row=value.strip_suffix('\n').context("missing cgroup line")?;
-    let relative=row.strip_prefix("0::/").context("not unified cgroup")?;
-    ensure!(!relative.is_empty()&&relative.len()<=1024,"invalid workload cgroup path");
-    let mut path=PathBuf::from("/sys/fs/cgroup");
-    for part in relative.split('/'){
-        ensure!(!part.is_empty()&&part!="."&&part!=".."&&part.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.'|b':')),"invalid cgroup component");
-        path.push(part);
-    }
-    Ok(path)
+// Keep the already accepted ordinary observer unchanged. The production
+// remap proof uses the same fixed kernel binding, plus its existing map
+// and namespace checks. No alternative cgroup layout or PID-only proof.
+fn directory(path:&Path)->Result<File>{
+    Ok(std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY|libc::O_NOFOLLOW|libc::O_CLOEXEC).open(path)?)
 }
-fn check_pids(proc:&Path)->Result<PathBuf>{
-    let cgroup=cgroup_path(&text(&proc.join("cgroup"))?)?;
-    // Kernel cgroupfs, fixed base. Require actual exact workload limit,
-    // not the Podman setting or a limit on another/ancestor group.
-    ensure!(std::fs::symlink_metadata(&cgroup)?.is_dir(),"invalid cgroup directory");
-    ensure!(read(&cgroup.join("pids.max"),64)?==b"512\n","actual pids limit mismatch");
-    Ok(cgroup)
+fn relative(parent:&File,component:&str,flags:i32)->Result<File>{
+    ensure!(!component.is_empty()&&!matches!(component,"."|"..")&&!component.contains('/'),"invalid kernel component");
+    let component=CString::new(component)?;
+    // SAFETY: NUL terminated fixed component, live parent descriptor;
+    // successful openat returns an owned descriptor.
+    let fd=unsafe{libc::openat(parent.as_raw_fd(),component.as_ptr(),flags|libc::O_CLOEXEC)};
+    if fd<0{return Err(std::io::Error::last_os_error().into());}
+    Ok(unsafe{File::from_raw_fd(fd)})
+}
+fn kernel_fs(file:&File,expected:libc::c_long)->Result<()> {
+    let mut result=std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: live descriptor and writable statfs buffer.
+    ensure!(unsafe{libc::fstatfs(file.as_raw_fd(),result.as_mut_ptr())}==0,"kernel filesystem unavailable");
+    // SAFETY: successful fstatfs initialized the structure.
+    ensure!(unsafe{result.assume_init()}.f_type==expected,"wrong kernel filesystem");
+    Ok(())
+}
+fn kernel_read(parent:&File,name:&str,limit:u64)->Result<Vec<u8>>{
+    let mut bytes=Vec::new();
+    relative(parent,name,libc::O_RDONLY|libc::O_NOFOLLOW|libc::O_NONBLOCK)?.take(limit+1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64<=limit&&bytes.last()==Some(&b'\n'),"invalid bounded kernel observation");
+    Ok(bytes)
+}
+fn kernel_text(parent:&File,name:&str,limit:u64)->Result<String>{
+    Ok(String::from_utf8(kernel_read(parent,name,limit)?)?)
+}
+// Podman v6.2.1 cgroupfs default parent/leaf: libpod/container.go:31,
+// runtime_ctr.go:389-415, container_internal_linux.go:372-375.
+fn cgroup_leaf(value:&str,id:&str)->Result<String>{
+    ensure!(hex_id(id),"invalid container identity");
+    let leaf=format!("libpod-{id}");
+    ensure!(value==format!("0::/libpod_parent/{leaf}\n"),"cgroup owner unverified");
+    Ok(leaf)
+}
+fn exact_pid_membership(value:&str,pid:u32)->Result<()> {
+    ensure!(value.len()<=65536&&value.ends_with('\n'),"invalid cgroup membership");
+    let mut count=0;
+    for line in value.lines(){
+        ensure!(!line.is_empty()&&!line.starts_with('0')&&line.bytes().all(|b|b.is_ascii_digit()),"invalid member");
+        let member=line.parse::<u32>()?;
+        ensure!(member>0&&member<=i32::MAX as u32,"invalid member");
+        if member==pid{count+=1;}
+    }
+    ensure!(count==1,"selected process is not an exact cgroup member");
+    Ok(())
+}
+#[derive(Debug,PartialEq,Eq)]
+struct CgroupBinding{dev:u64,inode:u64}
+fn check_pids(proc:&File,identity:&Identity)->Result<CgroupBinding>{
+    let leaf=cgroup_leaf(&kernel_text(proc,"cgroup",4096)?,&identity.id)?;
+    let base=directory(Path::new("/sys/fs/cgroup"))?;
+    kernel_fs(&base,libc::CGROUP2_SUPER_MAGIC)?;
+    let parent=relative(&base,"libpod_parent",libc::O_RDONLY|libc::O_DIRECTORY|libc::O_NOFOLLOW)?;
+    let cgroup=relative(&parent,&leaf,libc::O_RDONLY|libc::O_DIRECTORY|libc::O_NOFOLLOW)?;
+    kernel_fs(&cgroup,libc::CGROUP2_SUPER_MAGIC)?;
+    let metadata=cgroup.metadata()?;
+    ensure!(kernel_read(&cgroup,"pids.max",64)?==b"512\n","actual pids limit mismatch");
+    exact_pid_membership(&kernel_text(&cgroup,"cgroup.procs",65536)?,identity.pid)?;
+    Ok(CgroupBinding{dev:metadata.dev(),inode:metadata.ino()})
+}
+fn user_namespace(proc:&File)->Result<File>{
+    let ns=relative(proc,"ns",libc::O_RDONLY|libc::O_DIRECTORY|libc::O_NOFOLLOW)?;
+    // This one fixed proc magic link is intentionally followed to pin the
+    // kernel namespace inode; verify NSFS rather than trusting its text.
+    let user=relative(&ns,"user",libc::O_RDONLY)?;
+    kernel_fs(&user,libc::NSFS_MAGIC)?;
+    Ok(user)
+}
+fn observed_group_and_filters(value:&str)->Result<(String,String)>{
+    check_status(value)?;
+    Ok((field(value,"Groups:")?.into(),field(value,"Seccomp_filters:")?.into()))
+}
+#[derive(Debug,PartialEq,Eq)]
+struct Sample{ticks:u64,namespace:(u64,u64),cgroup:CgroupBinding,groups_and_filters:(String,String)}
+fn sample(proc:&File,identity:&Identity)->Result<Sample>{
+    let ticks=start_ticks(identity.pid,&kernel_text(proc,"stat",65536)?)?;
+    let ns=user_namespace(proc)?.metadata()?;
+    for name in ["uid_map","gid_map"]{
+        ensure!(exact_map(&kernel_read(proc,name,MAX_MAP)?,"65536","65536"),"child map mismatch");
+    }
+    let groups_and_filters=observed_group_and_filters(&kernel_text(proc,"status",65536)?)?;
+    let cgroup=check_pids(proc,identity)?;
+    ensure!(ticks==start_ticks(identity.pid,&kernel_text(proc,"stat",65536)?)?,"process changed");
+    Ok(Sample{ticks,namespace:(ns.dev(),ns.ino()),cgroup,groups_and_filters})
+}
+fn stable_identity(first:&Identity,before:&Sample,after:&Identity,second:&Sample,own:(u64,u64))->Result<()>{
+    ensure!(first==after&&before==second&&before.namespace!=own,"container or process identity changed");
+    Ok(())
 }
 async fn evidence(first:&Identity)->Result<RemapEvidence>{
     outer_ready()?;
     ensure!(first.running,"workload not running");
-    let proc=PathBuf::from(format!("/proc/{}",first.pid));
-    let before=start_ticks(first.pid,&text(&proc.join("stat"))?)?;
-    let ns=File::open(proc.join("ns/user"))?.metadata()?;
-    let own=File::open("/proc/self/ns/user")?.metadata()?;
-    ensure!((ns.dev(),ns.ino())!=(own.dev(),own.ino()),"same user namespace");
-    for name in ["uid_map","gid_map"] {ensure!(exact_map(&read(&proc.join(name),MAX_MAP)?,"65536","65536"),"child map mismatch");}
-    check_status(&text(&proc.join("status"))?)?;
-    let cgroup=check_pids(&proc)?;
+    let proc=directory(Path::new("/proc").join(first.pid.to_string()).as_path())?;
+    kernel_fs(&proc,libc::PROC_SUPER_MAGIC)?;
+    let own=File::open("/proc/self/ns/user")?;
+    kernel_fs(&own,libc::NSFS_MAGIC)?;
+    let own=own.metadata()?;
+    let before=sample(&proc,first)?;
     let after=inspect(&first.name).await?;
-    let ns_after=File::open(proc.join("ns/user"))?.metadata()?;
-    ensure!(*first==after && before==start_ticks(first.pid,&text(&proc.join("stat"))?)?
-        && (ns.dev(),ns.ino())==(ns_after.dev(),ns_after.ino()),"process identity changed");
-    check_status(&text(&proc.join("status"))?)?;
-    ensure!(check_pids(&proc)?==cgroup,"cgroup changed");
-    for name in ["uid_map","gid_map"] {ensure!(exact_map(&read(&proc.join(name),MAX_MAP)?,"65536","65536"),"child map changed");}
-    ensure!(before==start_ticks(first.pid,&text(&proc.join("stat"))?)?,"process changed");
+    ensure!(*first==after,"container identity changed");
+    let second=sample(&proc,&after)?;
+    stable_identity(first,&before,&after,&second,(own.dev(),own.ino()))?;
     let proof=RemapEvidence{profile:PROFILE,version:1,container_id_sha256:ironcell_core::auth::hash_token(&first.id),
         manifest_digest:first.digest.clone(),config_digest:PROFILE.spec().config_digest.to_owned(),outer_uid_count:131072,outer_gid_count:131072,
         child_uid_base:65536,child_gid_base:65536,child_uid_count:65536,child_gid_count:65536,guest_uid:65536,guest_gid:65536,
@@ -285,10 +354,35 @@ mod tests{
         assert_eq!(start_ticks(42,&stat).unwrap(),4231);
         assert!(start_ticks(43,&stat).is_err());
     }
-    #[test] fn cgroup_path_is_bounded_and_no_traversal(){
-        assert_eq!(cgroup_path("0::/libpod/a.scope\n").unwrap(),Path::new("/sys/fs/cgroup/libpod/a.scope"));
-        for invalid in ["0::/\n","0::/../x\n","0::/x/..\n","0::/x//b\n","0::/x/./b\n","1:pids:/x\n","0::/x\n0::/y\n","0::/x\\y\n","0::/x"]{
-            assert!(cgroup_path(invalid).is_err(),"{invalid}");
+    #[test] fn exact_cgroup_path_and_pid_membership(){
+        let id="a".repeat(64);
+        assert_eq!(cgroup_leaf(&format!("0::/libpod_parent/libpod-{id}\n"),&id).unwrap(),format!("libpod-{id}"));
+        for invalid in [format!("0::/libpod_parent/libpod-{}\n","b".repeat(64)),format!("0::/wrong/libpod-{id}\n"),
+            format!("0::/libpod_parent/libpod-{id}/child\n"),format!("0::/libpod_parent/libpod-{id}.scope\n"),
+            format!("0::/libpod_parent/libpod-{id}"),format!("0::/../libpod-{id}\n"),
+            format!("0::/libpod_parent/libpod-{id}\n1:x:/other\n"),"0::/\n".into()]{
+            assert!(cgroup_leaf(&invalid,&id).is_err());
+        }
+        assert!(exact_pid_membership("42\n100\n",42).is_ok());
+        for invalid in ["142\n","42\n42\n","042\n","42","42\n0\n","42\ninvalid\n","42\n4294967295\n"]{
+            assert!(exact_pid_membership(invalid,42).is_err());
+        }
+    }
+    #[test] fn stable_binding_rejects_replaced_pid_object_namespace_or_cgroup(){
+        let make=||Sample{ticks:123,namespace:(9,9),cgroup:CgroupBinding{dev:1,inode:2},groups_and_filters:("65536".into(),"1".into())};
+        let identity=||Identity{id:"a".repeat(64),name:"demo".into(),digest:"d".into(),image_id:"i".into(),
+            pid:42,running:true,status:"running".into(),user:"0:0".into(),label:Some(LABEL.into()),mount_count:0};
+        let first=identity();let before=make();
+        assert!(stable_identity(&first,&before,&identity(),&make(),(1,1)).is_ok());
+        assert!(stable_identity(&first,&before,&identity(),&make(),(9,9)).is_err());
+        let mut changed=identity();changed.id="b".repeat(64);
+        assert!(stable_identity(&first,&before,&changed,&make(),(1,1)).is_err());
+        let mut changed=identity();changed.pid=43;
+        assert!(stable_identity(&first,&before,&changed,&make(),(1,1)).is_err());
+        for n in 0..4{
+            let mut changed=make();
+            match n{0=>changed.ticks+=1,1=>changed.namespace.1+=1,2=>changed.cgroup.inode+=1,_=>changed.groups_and_filters.0="65537".into()}
+            assert!(stable_identity(&first,&before,&identity(),&changed,(1,1)).is_err());
         }
     }
     #[test] fn only_pinned_profile_and_exact_args(){

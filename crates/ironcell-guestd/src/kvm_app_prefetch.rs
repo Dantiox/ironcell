@@ -31,6 +31,36 @@ static ATTEMPTED:AtomicBool=AtomicBool::new(false);
 static COMPLETED:AtomicBool=AtomicBool::new(false);
 static HALT_REQUESTED:AtomicBool=AtomicBool::new(false);
 
+// Closed authenticated diagnostic categories. Never retain or serialize
+// arbitrary anyhow chains, subprocess stdout/stderr, paths or values.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum SeedStage {
+    Namespace, Ambient, StorageInfo, StoragePath, PreContainers, PreMounts,
+    PreVolumes, PreImages, Authfile, NginxPull, NginxInspect, PostgresPull,
+    PostgresInspect, AuthCleanup, PostAmbient, PostStorageInfo, PostStoragePath,
+    PostContainers, PostMounts, PostVolumes, PostImages, Sync, Timeout,
+}
+impl SeedStage {
+    fn code(self)->&'static str {
+        match self {
+            Self::Namespace=>"namespace",Self::Ambient=>"ambient",
+            Self::StorageInfo=>"storage_info",Self::StoragePath=>"storage_path",
+            Self::PreContainers=>"pre_containers",Self::PreMounts=>"pre_mounts",
+            Self::PreVolumes=>"pre_volumes",Self::PreImages=>"pre_images",
+            Self::Authfile=>"authfile",Self::NginxPull=>"nginx_pull",Self::NginxInspect=>"nginx_inspect",
+            Self::PostgresPull=>"postgres_pull",Self::PostgresInspect=>"postgres_inspect",
+            Self::AuthCleanup=>"auth_cleanup",Self::PostAmbient=>"post_ambient",
+            Self::PostStorageInfo=>"post_storage_info",Self::PostStoragePath=>"post_storage_path",
+            Self::PostContainers=>"post_containers",Self::PostMounts=>"post_mounts",
+            Self::PostVolumes=>"post_volumes",Self::PostImages=>"post_images",
+            Self::Sync=>"sync",Self::Timeout=>"timeout",
+        }
+    }
+}
+type SeedResult<T>=std::result::Result<T,SeedStage>;
+fn at<T,E>(result:std::result::Result<T,E>,stage:SeedStage)->SeedResult<T>{
+    result.map_err(|_|stage)
+}
 fn exact_map(bytes:&[u8])->bool {
     std::str::from_utf8(bytes).is_ok_and(|s|s.ends_with('\n') && s.lines().count()==1
         && s.split_whitespace().eq(["0","0","65536"]))
@@ -134,13 +164,16 @@ fn storage_verified(bytes:&[u8])->Result<()> {
         && data.runroot=="/run/containers/storage","seed storage driver or root mismatch");
     Ok(())
 }
-async fn storage()->Result<()> {
+async fn storage(info_stage:SeedStage,path_stage:SeedStage)->SeedResult<()> {
     const FORMAT:&str=r#"{"driver":{{json .Store.GraphDriverName}},"graphroot":{{json .Store.GraphRoot}},"runroot":{{json .Store.RunRoot}}}"#;
-    storage_verified(&podman(&["info","--format",FORMAT]).await?)?;
+    let bytes=at(podman(&["info","--format",FORMAT]).await,info_stage)?;
+    at(storage_verified(&bytes),info_stage)?;
     for path in ["/var/lib/containers/storage","/run/containers/storage"]{
-        ensure!(fs::canonicalize(path)?==Path::new(path),"seed storage path mismatch");
+        if at(fs::canonicalize(path),path_stage)?!=Path::new(path) {
+            return Err(path_stage);
+        }
     }
-    run_is_tmpfs()?;
+    at(run_is_tmpfs(),path_stage)?;
     Ok(())
 }
 fn empty_array(bytes:&[u8])->Result<()> {
@@ -159,14 +192,15 @@ fn image_ids(bytes:&[u8])->Result<BTreeSet<String>> {
     }
     Ok(ids)
 }
-async fn inventory(expected:&BTreeSet<String>)->Result<()> {
-    empty_array(&podman(&["ps","--all","--external","--format","json"]).await?)?;
+async fn inventory(expected:&BTreeSet<String>,stages:[SeedStage;4])->SeedResult<()> {
+    let [containers,mounts,volumes,images]=stages;
+    at(empty_array(&at(podman(&["ps","--all","--external","--format","json"]).await,containers)?),containers)?;
     // Fixed no-argument image mount with JSON format only lists already
     // mounted images in Podman 6.2.1; no mounting command is issued.
-    empty_array(&podman(&["image","mount","--format","json"]).await?)?;
-    empty_array(&podman(&["volume","ls","--format","json"]).await?)?;
-    ensure!(&image_ids(&podman(&["image","list","--all","--no-trunc","--format","{{.ID}}"]).await?)?==expected,
-        "seed image inventory mismatch");
+    at(empty_array(&at(podman(&["image","mount","--format","json"]).await,mounts)?),mounts)?;
+    at(empty_array(&at(podman(&["volume","ls","--format","json"]).await,volumes)?),volumes)?;
+    let ids=at(image_ids(&at(podman(&["image","list","--all","--no-trunc","--format","{{.ID}}"]).await,images)?),images)?;
+    if &ids!=expected {return Err(images);}
     Ok(())
 }
 fn exact_images()->BTreeSet<String>{[NGINX_CONFIG.to_owned(),POSTGRES_CONFIG.to_owned()].into_iter().collect()}
@@ -179,25 +213,31 @@ fn receipt()->serde_json::Value {
             "postgres":{"manifest_digest":POSTGRES.rsplit_once('@').unwrap().1,"config_digest":POSTGRES_CONFIG,"declared_volumes":1}
         }})
 }
-async fn seed()->Result<()> {
-    outer_ready()?;
-    no_ambient_auth()?;
-    absent(Path::new(HALT_READY))?;
-    absent(Path::new(HALT_TEMP))?;
-    storage().await?;
-    inventory(&BTreeSet::new()).await?;
-    let auth=AnonymousFiles::create()?;
-    image_policy::prefetch_exact(NGINX,NGINX_CONFIG,&[],AUTH_FILE,REGISTRIES_FILE).await?;
-    let claim=ironcell_core::volumes::parse_volume_claims(&[POSTGRES_CLAIM.into()])?;
+async fn seed()->SeedResult<()> {
+    use SeedStage as Stage;
+    use image_policy::PrefetchImageFailure as Image;
+    at(outer_ready(),Stage::Namespace)?;
+    at(no_ambient_auth(),Stage::Ambient)?;
+    at(absent(Path::new(HALT_READY)),Stage::Ambient)?;
+    at(absent(Path::new(HALT_TEMP)),Stage::Ambient)?;
+    storage(Stage::StorageInfo,Stage::StoragePath).await?;
+    inventory(&BTreeSet::new(),[Stage::PreContainers,Stage::PreMounts,Stage::PreVolumes,Stage::PreImages]).await?;
+    let auth=at(AnonymousFiles::create(),Stage::Authfile)?;
+    image_policy::prefetch_exact(NGINX,NGINX_CONFIG,&[],AUTH_FILE,REGISTRIES_FILE).await
+        .map_err(|error|match error{Image::Pull=>Stage::NginxPull,Image::Inspect=>Stage::NginxInspect})?;
+    let claim=at(ironcell_core::volumes::parse_volume_claims(&[POSTGRES_CLAIM.into()]),Stage::PostgresInspect)?;
     // Semantic claim only: never prepare, create or mount a volume.
-    image_policy::prefetch_exact(POSTGRES,POSTGRES_CONFIG,&claim,AUTH_FILE,REGISTRIES_FILE).await?;
-    auth.finish()?;
-    no_ambient_auth()?;
-    absent(Path::new(AUTH_DIR))?;
-    outer_ready()?;
-    storage().await?;
-    inventory(&exact_images()).await?;
-    ensure!(command(Command::new("/usr/bin/sync")).await?.is_empty(),"seed sync unavailable");
+    image_policy::prefetch_exact(POSTGRES,POSTGRES_CONFIG,&claim,AUTH_FILE,REGISTRIES_FILE).await
+        .map_err(|error|match error{Image::Pull=>Stage::PostgresPull,Image::Inspect=>Stage::PostgresInspect})?;
+    at(auth.finish(),Stage::AuthCleanup)?;
+    at(no_ambient_auth(),Stage::PostAmbient)?;
+    at(absent(Path::new(AUTH_DIR)),Stage::PostAmbient)?;
+    at(outer_ready(),Stage::Namespace)?;
+    storage(Stage::PostStorageInfo,Stage::PostStoragePath).await?;
+    inventory(&exact_images(),[Stage::PostContainers,Stage::PostMounts,Stage::PostVolumes,Stage::PostImages]).await?;
+    if !at(command(Command::new("/usr/bin/sync")).await,Stage::Sync)?.is_empty() {
+        return Err(Stage::Sync);
+    }
     Ok(())
 }
 pub(super) async fn health(headers:HeaderMap,State(state):State<AppState>)->Response {
@@ -205,13 +245,18 @@ pub(super) async fn health(headers:HeaderMap,State(state):State<AppState>)->Resp
     if outer_ready().is_err(){return unavailable();}
     Json(serde_json::json!({"status":"ok","agent":"ironcell-guestd","fixture":PROFILE})).into_response()
 }
+fn prefetch_failure(stage:SeedStage)->Response {
+    (StatusCode::SERVICE_UNAVAILABLE,Json(serde_json::json!({
+        "error":"fixed app prefetch not verified; discard preparation VM","category":stage.code()
+    }))).into_response()
+}
 fn unavailable()->Response{err_resp(StatusCode::SERVICE_UNAVAILABLE,"fixed app prefetch not verified; discard preparation VM".into())}
 pub(super) async fn prefetch(State(state):State<AppState>,request:Request)->Response {
     if let Err(response)=check_auth(request.headers(),&state){return response;}
     if !empty_input(request).await {
         return err_resp(StatusCode::BAD_REQUEST,"fixed prefetch accepts no inputs".into());
     }
-    if outer_ready().is_err(){return unavailable();}
+    if outer_ready().is_err(){return prefetch_failure(SeedStage::Namespace);}
     let Ok(_guard)=state.mutation_lock.try_lock() else {
         return err_resp(StatusCode::CONFLICT,"seed operation busy".into());
     };
@@ -219,8 +264,10 @@ pub(super) async fn prefetch(State(state):State<AppState>,request:Request)->Resp
         return err_resp(StatusCode::CONFLICT,"seed preparation already attempted; discard VM".into());
     }
     // Individual child timeouts plus overall bound; no automatic API retry.
-    if !matches!(tokio::time::timeout(Duration::from_secs(360),seed()).await,Ok(Ok(()))){
-        return unavailable();
+    match tokio::time::timeout(Duration::from_secs(360),seed()).await {
+        Ok(Ok(()))=>(),
+        Ok(Err(stage))=>return prefetch_failure(stage),
+        Err(_)=>return prefetch_failure(SeedStage::Timeout),
     }
     COMPLETED.store(true,Ordering::SeqCst);
     Json(receipt()).into_response()
@@ -279,6 +326,28 @@ pub(super) async fn halt(State(state):State<AppState>,request:Request)->Response
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test] async fn only_closed_prefetch_categories_are_serialized() {
+        use SeedStage as Stage;
+        for (stage,code) in [(Stage::Namespace,"namespace"),(Stage::Ambient,"ambient"),
+            (Stage::StorageInfo,"storage_info"),(Stage::StoragePath,"storage_path"),
+            (Stage::PreContainers,"pre_containers"),(Stage::PreMounts,"pre_mounts"),
+            (Stage::PreVolumes,"pre_volumes"),(Stage::PreImages,"pre_images"),
+            (Stage::Authfile,"authfile"),(Stage::NginxPull,"nginx_pull"),(Stage::NginxInspect,"nginx_inspect"),
+            (Stage::PostgresPull,"postgres_pull"),(Stage::PostgresInspect,"postgres_inspect"),
+            (Stage::AuthCleanup,"auth_cleanup"),(Stage::PostAmbient,"post_ambient"),
+            (Stage::PostStorageInfo,"post_storage_info"),(Stage::PostStoragePath,"post_storage_path"),
+            (Stage::PostContainers,"post_containers"),(Stage::PostMounts,"post_mounts"),
+            (Stage::PostVolumes,"post_volumes"),(Stage::PostImages,"post_images"),
+            (Stage::Sync,"sync"),(Stage::Timeout,"timeout")] {
+            let raw:SeedResult<()> = at(Err(anyhow::anyhow!("private path, token, process stderr")),stage);
+            let response=prefetch_failure(raw.unwrap_err());
+            assert_eq!(response.status(),StatusCode::SERVICE_UNAVAILABLE);
+            let bytes=axum::body::to_bytes(response.into_body(),4096).await.unwrap();
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),serde_json::json!({
+                "error":"fixed app prefetch not verified; discard preparation VM","category":code
+            }));
+        }
+    }
     #[test] fn exact_identity_storage_empty_and_image_inventory() {
         assert!(exact_map(b"         0          0      65536\n"));
         for bad in [b"0 0 65536".as_slice(),b"0 0 131072\n",b"0 0 65536\n1 1 1\n",b"0 65536 65536\n"]{

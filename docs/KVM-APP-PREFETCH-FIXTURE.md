@@ -26,8 +26,13 @@ Successful POST returns the fixed profile/version, UID/GID range counts
 anonymous pull and sync flags, and fixed `images.nginx` / `images.postgres`
 objects with the full sha256-prefixed manifest and config digests and exact
 declared-volume counts 0 / 1. No raw image metadata, paths, auth data,
-process output or arbitrary strings are returned. Failure is a fixed
-503 response; unauthorized requests 401, malformed 400, repeated/busy 409.
+process output or arbitrary strings are returned. Authenticated prefetch
+failure is 503 with the fixed error message and one closed rejection
+category (namespace, ambient, storage/inventory preflight, authfile,
+image-specific pull/inspect, cleanup, postflight, sync or timeout).
+Only the prefetch endpoint returns these diagnostics; health/halt retain
+their fixed generic failure. Unauthorized requests 401, malformed 400,
+repeated/busy 409. The categories are not a retry or acceptance signal.
 
 The fixture verifies the real outer user namespace, effective UID/GID, vfs
 graphroot/runroot, volatile /run, known credential file absence, and empty

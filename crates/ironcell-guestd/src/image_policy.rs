@@ -140,14 +140,18 @@ fn seed_pull_command(requested:&str,authfile:&str,registries_file:&str)->Command
 // Disposable seed only: exact image selection, fixed anonymous registry
 // settings, and *equality* of declared volumes (never create a mount).
 #[cfg(feature="kvm-app-prefetch")]
+#[derive(Debug,Clone,Copy)]
+pub(super) enum PrefetchImageFailure { Pull, Inspect }
+#[cfg(feature="kvm-app-prefetch")]
 pub(super) async fn prefetch_exact(requested:&str,config:&str,claims:&[VolumeMount],
-    authfile:&str,registries_file:&str)->Result<()> {
+    authfile:&str,registries_file:&str)->std::result::Result<(),PrefetchImageFailure> {
     let pull=seed_pull_command(requested,authfile,registries_file);
-    let selected=pull_id(&bounded_command(pull,PULL_TIMEOUT,256).await?)?;
+    let output=bounded_command(pull,PULL_TIMEOUT,256).await.map_err(|_|PrefetchImageFailure::Pull)?;
+    let selected=pull_id(&output).map_err(|_|PrefetchImageFailure::Pull)?;
     let mut inspect=Command::new("/usr/bin/podman");
     inspect.args(["--remote=false","image","inspect","--format",IMAGE_FORMAT,&selected]);
-    let bytes=bounded_command(inspect,INSPECT_TIMEOUT,LIMIT).await?;
-    check_prefetch_metadata(&bytes,&selected,requested,config,claims)
+    let bytes=bounded_command(inspect,INSPECT_TIMEOUT,LIMIT).await.map_err(|_|PrefetchImageFailure::Inspect)?;
+    check_prefetch_metadata(&bytes,&selected,requested,config,claims).map_err(|_|PrefetchImageFailure::Inspect)
 }
 #[cfg(feature="kvm-app-prefetch")]
 fn check_prefetch_metadata(bytes:&[u8],selected:&str,requested:&str,config:&str,claims:&[VolumeMount])->Result<()> {

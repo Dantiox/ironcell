@@ -11,7 +11,7 @@ use std::{collections::BTreeSet, io::Read, os::unix::fs::OpenOptionsExt, path::P
 const CONTAINER_KEYS: &[&str] = &[
     "name", "image", "command", "env", "ports", "volumes", "stack", "placement",
     "memory_mib", "vcpus", "privileged", "cap_add", "user", "host_network", "sensitive",
-    "devices",
+    "devices", "identity_policy",
 ];
 
 /// Strict structure validation prevents typos in security-sensitive fields from
@@ -188,6 +188,33 @@ pub fn preflight(request: &BatchDeployRequest, config: &Config, policy: &str) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn identity_policy_toml_and_json_remain_strict_and_legacy_compatible() {
+        let config=Config::default();
+        for policy in ["image_user_acknowledged","explicit_user_acknowledged","non_root_numeric"] {
+            let suffix=match policy {
+                "image_user_acknowledged"=>"",
+                "explicit_user_acknowledged"=>"\nuser='postgres'",
+                _=>"\nuser='101:101'",
+            };
+            let toml=format!("[[containers]]\nname='app'\nimage='alpine'\nplacement='isolated'\nidentity_policy='{policy}'{suffix}");
+            let typed=parse(&toml).unwrap();
+            let wire=serde_json::to_value(&typed).unwrap();
+            assert_eq!(wire["containers"][0]["identity_policy"],policy);
+            let roundtrip:BatchDeployRequest=serde_json::from_value(wire).unwrap();
+            assert_eq!(preflight(&roundtrip,&config,"defaults").unwrap()["containers"][0]["identity_ready_for_new_admission"],true);
+        }
+        let legacy=parse("[[containers]]\nname='app'\nimage='alpine'").unwrap();
+        assert!(serde_json::to_value(&legacy).unwrap()["containers"][0].get("identity_policy").is_none());
+        for extra in ["identity_policy='unknown'","identity_policy=true","identity_polciy='image_user_acknowledged'"] {
+            assert!(parse(&format!("[[containers]]\nname='app'\nimage='alpine'\n{extra}")).is_err());
+        }
+        for item in [json!({"name":"app","image":"alpine","identity_policy":"unknown"}),
+                     json!({"name":"app","image":"alpine","identity_polciy":"image_user_acknowledged"})] {
+            assert!(serde_json::from_value::<BatchDeployRequest>(json!({"containers":[item]})).is_err());
+        }
+    }
+
     #[test]
     fn offline_identity_readiness_distinguishes_legacy_from_new_admission() {
         let request:BatchDeployRequest=serde_json::from_value(json!({"containers":[

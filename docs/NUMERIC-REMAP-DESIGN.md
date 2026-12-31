@@ -22,7 +22,9 @@ operational visibility but neither remaps a process nor proves the
 original request. It returns guest-visible identity/capability/cgroup
 facts only. Its exact full-Podman-ID cgroup and PID-membership binding
 should also be moved into the **existing** typed remap proof before
-expansion. In `crates/ironcell-guestd/src/remap_variant.rs`, the current
+expansion. Rebuilding the existing remap bundle changes its rootfs digest;
+do not overwrite or migrate the original pinned artifact on deployed
+cells. In `crates/ironcell-guestd/src/remap_variant.rs`, the current
 `evidence` repeats inspect, start ticks, UID/GID maps, user namespace
 inode, credentials and pids, but `check_pids` accepts a generic
 kernel cgroup path; a reused PID before the initial sample is not
@@ -44,10 +46,13 @@ than implicitly allocating a standard VM.
 - Only new, fresh, canonical dedicated isolated cells, one workload ever
   admitted per cell in the first slice, no co-location or reuse of an
   ordinary, existing HTTP Echo or formerly volume-bearing cell.
-- Exact independently reviewed linux/amd64 child image manifest reference
-  and expected config digest, both inspected/verified before run with
+- A **fixed closed allowlist of initially reviewed workload descriptors**,
+  each with an exact linux/amd64 child image manifest reference and expected
+  config digest, both inspected/verified before run with
   existing image policy and immutable selected local image ID. Do not
-  fall back to tags, generic registry resolution, root or other maps.
+  fall back to tags, arbitrary caller-supplied digests, generic registry
+  resolution, root or other maps. The namespace contract can generalize
+  later, but do not expose arbitrary images in this first accepted slice.
   No image-declared VOLUME (unknown/malformed refuses), no managed
   named volumes, env/secret input, caller command/entrypoint or
   capabilities, host devices/mounts, privileged flag, stack or custom
@@ -73,7 +78,12 @@ than implicitly allocating a standard VM.
   through the already separate guest-only scope is a **separate
   combination gate**: retain its full owner, same-IP DNAT deny and
   snapshot prohibitions and make no setup-tunnel/public reachability
-  claim. Default no port; no automatic public catalog install. Typed
+  claim. At 66dc46e, api.rs::check_guest_only_owner explicitly requires
+  a standard guest, and validate_guest_only requires exact schema 9,
+  the standard variant and no typed profile. Therefore this combination
+  is **currently refused**; introduce a narrowly exact-dispatched combined
+  policy with its own supported state floor and full packet/lifecycle
+  acceptance before allowing it, preserving old schema9 semantics. Default no port; no automatic public catalog install. Typed
   descriptor read-only plan/apply and old request replay behavior remain.
 
 Use a separately release-buildable **new** bundle identity/pin, e.g.
@@ -107,8 +117,11 @@ A separate nonsecret typed durable record is needed for the numeric mode,
 before creating the first variant VMM or storage and before guest POST:
 canonical cell/owner, variant and exact bundle pin, map version and fixed
 range, expected numeric UID/GID, manifest/config digests, exact
-request-hash binding and reserved scope; private stable object-ID
-fingerprint after actual creation. No raw Podman ID, credentials, env,
+request-hash binding and reserved scope; a durable ever-admitted/retired
+latch set before the first guest mutation (including unknown outcome),
+private stable object-ID fingerprint after actual creation. PID, ticks
+and namespace inode remain private **volatile** rechecks, not durable
+continuity keys across VM restart. No raw Podman ID, credentials, env,
 logs or guest filesystem paths in public inventory or receipts.
 Use a new explicitly supported sticky schema version (current maximum
 here is 9; assign next unused version at integration), old-reader
@@ -117,7 +130,12 @@ effect. A crash or uncertain request retains owner and mapping; no
 automatic retry, no proof by state edit and no fallback. Do not infer
 support from numerically higher unknown schemas. Update every exact
 schema predicate, updater downgrade gate, snapshot/backup and recovery
-validator, checked plan and placement matrix before activation.
+validator, checked plan and placement matrix before activation. In
+particular validate_remap_reservations currently assumes **every**
+nonstandard variant owns HttpEchoRemapV1; !is_standard() branches in
+vmm.rs, api/recovery.rs, api/checked_start.rs and other lifecycle/
+publication gates must switch to exact closed variant dispatch, never
+interpret the new variant as the old profile or broaden a binary test.
 
 Host must check authenticated guest variant/capability, private proof
 exactly binds registered immutable image/config and observed stable
@@ -140,7 +158,9 @@ Cell stop/start preserves intended workload identity, no pull/run/replace.
 Explicit stop clears intent; checked start only same exact existing
 object after static and kernel proof, not another same-name object.
 First slice does not redeploy into a retained numeric remap cell after
-container deletion, even same logical owner. Preserve its mapping/owner
+container deletion, even same logical owner. The durable ever-admitted/
+retired latch prevents accepting an apparently empty retained cell even
+after a failed/unknown creation or cleanup. Preserve its mapping/owner
 until confirmed cell deletion; no implicit remap-to-ordinary promotion.
 Snapshot/create/restore/export/import and portable recovery of the new
 variant remain refused, like existing remap cells. No named-volume

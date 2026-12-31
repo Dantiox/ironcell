@@ -47,7 +47,13 @@ fixed-identity kernel observation. Observer results are bounded and
 require mount root readonly, no writable application tmpfs or unapproved
 writable application mounts, exact UID/GID, zero caps, NoNewPrivs,
 Seccomp and readonly cgroup. Runtime pseudo-filesystems, generated files
-and device masks are not proof that all mounts are readonly.
+and device masks are not proof that all mounts are readonly. The held
+observer now shares the existing NGINX/CyberChef exact crun 1.32 device
+proof: only the six fixed standard character device binds are recognized,
+with exact type, flags, rdev and matching guest device/inode at both
+observations. Arbitrary writable device/application mounts remain denied.
+This is a source-backed correction with synthetic tests, not actual
+Whoami KVM acceptance.
 
 The next stage admits NGINX readonly and a legacy named-volume app while
 Whoami remains running, verifies the mixed registry at schema 6 and

@@ -41,6 +41,8 @@ mod kvm_app_prefetch;
 compile_error!("the disposable KVM readonly observer cannot be built in a release profile");
 #[cfg(any(feature = "kvm-readonly-observer", feature = "kvm-cyberchef-readonly-observer"))]
 mod kvm_readonly_observer;
+#[cfg(any(feature = "kvm-readonly-observer", feature = "kvm-whoami-readonly-observer", feature = "kvm-cyberchef-readonly-observer"))]
+mod kvm_readonly_devices;
 #[cfg(all(feature = "kvm-cyberchef-readonly-observer", not(debug_assertions)))]
 compile_error!("the disposable KVM CyberChef observer cannot be built in a release profile");
 #[cfg(all(feature = "kvm-cyberchef-readonly-observer", any(feature = "kvm-readonly-observer", feature = "kvm-remap-observer", feature = "kvm-whoami-readonly-observer", feature = "guest-remap-v1")))]

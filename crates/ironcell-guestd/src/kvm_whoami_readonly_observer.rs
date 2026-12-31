@@ -3,6 +3,9 @@
 //! KVM guest. This module and route are not compiled in ordinary releases.
 //! Never execute a workload command or read application contents.
 use super::{check_auth, err_resp, AppState};
+use super::kvm_readonly_devices::{standard_device,StandardDevice,flags_valid,verify_bound_device,DeviceContract};
+#[cfg(test)]
+use super::kvm_readonly_devices::{DeviceIdentity,exact_bound_device};
 use anyhow::{ensure, Context, Result};
 use axum::{extract::State, http::{HeaderMap, StatusCode}, response::{IntoResponse, Response}, Json};
 use serde::Deserialize;
@@ -113,6 +116,7 @@ fn process_security(text: &str) -> Result<()> {
 struct WritableExceptions {
     generated_files: Vec<String>,
     masked_devices: Vec<String>,
+    standard_devices: Vec<StandardDevice>,
 }
 
 fn mount_contract(text: &str) -> Result<WritableExceptions> {
@@ -158,6 +162,11 @@ fn mount_contract(text: &str) -> Result<WritableExceptions> {
                 ("/proc/kcore" | "/proc/keys" | "/proc/timer_list" | "/proc/sched_debug"
                     | "/proc/latency_stats" | "/proc/timer_stats" | "/proc/interrupts", _) =>
                     extras.masked_devices.push(target.to_owned()),
+                (path,_) if standard_device(path).is_some() => {
+                    let device=standard_device(path).ok_or(DeviceContract)?;
+                    ensure!(flags_valid(kind,&opts),DeviceContract);
+                    extras.standard_devices.push(device);
+                },
                 _ => anyhow::bail!("unexpected writable mount"),
             },
         }
@@ -205,6 +214,9 @@ fn process_observation(identity: &Identity) -> Result<u64> {
         ensure!(std::fs::symlink_metadata(root.join(path.trim_start_matches('/')))?.is_file(),
             "generated runtime mount is not a regular file");
     }
+    for device in &extras.standard_devices {
+        verify_bound_device(&root,*device)?;
+    }
     let null = std::fs::symlink_metadata(root.join("dev/null"))?;
     ensure!(null.file_type().is_char_device() && null.rdev() == libc::makedev(1, 3),
         "null device identity mismatch");
@@ -214,6 +226,9 @@ fn process_observation(identity: &Identity) -> Result<u64> {
             "unexpected writable pseudo mount");
     }
     process_security(&read_proc(&proc.join("status"))?)?;
+    for device in &extras.standard_devices {
+        verify_bound_device(&root,*device)?;
+    }
     ensure!(read_proc(&proc.join("mountinfo"))? == mounts &&
         start_time(identity.pid, &read_proc(&proc.join("stat"))?)? == before,
         "process mount observation changed");
@@ -259,6 +274,39 @@ mod tests {
             assert!(mount_contract(&format!("{ROOT}{KERNEL}{mount}")).is_err());
         }
         assert!(mount_contract(&format!("{ROOT}{}", KERNEL.replace("/proc/sys ro","/proc/sys rw"))).is_err());
+    }
+    #[test]
+    fn exact_crun_standard_device_bindings_only() {
+        let good=format!("{ROOT}{KERNEL}");
+        let mut mounted=good.clone();
+        let paths=["/dev/null","/dev/zero","/dev/full","/dev/tty","/dev/random","/dev/urandom"];
+        for (i,path) in paths.iter().enumerate() {
+            mounted.push_str(&format!("{} 1 0:9 /{} {path} rw,nosuid,noexec - devtmpfs udev rw\n", i+20, path.trim_start_matches("/dev/")));
+        }
+        let extras=mount_contract(&mounted).unwrap();
+        assert_eq!(extras.standard_devices.iter().map(|d|d.path).collect::<Vec<_>>(),paths);
+        for device in extras.standard_devices {
+            let identity=DeviceIdentity{character:true,rdev:libc::makedev(device.major,device.minor),dev:9,inode:123};
+            assert!(exact_bound_device(device,identity,identity));
+            for bad in [DeviceIdentity{character:false,..identity}, DeviceIdentity{rdev:libc::makedev(8,0),..identity},
+                DeviceIdentity{dev:10,..identity},DeviceIdentity{inode:124,..identity}] {
+                assert!(!exact_bound_device(device,identity,bad));
+                assert!(!exact_bound_device(device,bad,identity));
+            }
+        }
+        for (kind,flags) in [("ext4","rw,nosuid,noexec"),("devtmpfs","rw,nosuid"),
+            ("devtmpfs","rw,noexec"),("devtmpfs","rw,nosuid,noexec,suid"),("devtmpfs","rw,nosuid,noexec,exec")] {
+            let text=format!("{good}20 1 0:9 /null /dev/null {flags} - {kind} none rw\n");
+            let err=mount_contract(&text).unwrap_err();
+            assert!(err.downcast_ref::<DeviceContract>().is_some());
+        }
+        for path in ["/dev/sda","/dev/net/tun","/dev/null/child","/dev/kvm","/proc/acpi","/sys/kernel"] {
+            let text=format!("{good}20 1 0:9 /other {path} rw,nosuid,noexec - devtmpfs none rw\n");
+            assert!(mount_contract(&text).is_err());
+        }
+        let duplicate=format!("{mounted}30 1 0:9 /null /dev/null rw,nosuid,noexec - devtmpfs none rw\n");
+        assert!(mount_contract(&duplicate).is_err());
+        assert!(mount_contract(&mounted.replace(" - devtmpfs ", " - tmpfs ")).is_ok());
     }
     #[test]
     fn exact_process_security() {

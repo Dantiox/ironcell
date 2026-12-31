@@ -380,7 +380,7 @@
             catch (_) { changed(); return; }
             const captured = ++generation;
             candidate = null;
-            output.replaceChildren(reviewSummary(body), template.runtimeProfile ? el("p", { className: "error" }, readonlySchema) : null);
+            output.replaceChildren(reviewSummary(body), ...(template.runtimeProfile ? [el("p", { className: "error" }, readonlySchema)] : []));
             setBusy(true);
             state("checking", "Проверяем зарегистрированное состояние и логические лимиты узла…");
             try {
@@ -403,7 +403,7 @@
                     el("p", { className: "muted" }, planReason(entry)),
                     el("p", {}, "Предполагаемая ячейка: " + (entry.proposed_cell || "неизвестно") +
                         (entry.creates_cell === true ? " (новая)" : entry.creates_cell === false ? " (существующая)" : "")),
-                    notices.length ? el("p", { className: "error", role: "alert" }, notices.join(" ")) : null,
+                    ...(notices.length ? [el("p", { className: "error", role: "alert" }, notices.join(" "))] : []),
                     el("p", { className: "muted" }, "Это предварительная проверка по зарегистрированным данным. Доступность образа, гостя, реального порта и физические ресурсы не проверялись. Резервирования нет."));
                 if (plan.allowed) {
                     candidate = { body, generation: captured, digest: plan.digest, cell: expected };
@@ -413,7 +413,7 @@
                 }
             } catch (error) {
                 if (!live() || captured !== generation || error?.name === "AbortError") return;
-                output.replaceChildren(reviewSummary(body), template.runtimeProfile ? el("p", { className: "error" }, readonlySchema) : null);
+                output.replaceChildren(reviewSummary(body), ...(template.runtimeProfile ? [el("p", { className: "error" }, readonlySchema)] : []));
                 denied = error?.status === 403;
                 state(denied ? "denied" : "failed", errorMessage(error));
             } finally {
@@ -463,8 +463,8 @@
                 if (!receipt.complete) {
                     state("partial", "Создание не подтверждено полностью. Возможны сохранённые изменения или незавершённая операция. Проверьте инвентарь; автоматического повтора или отката нет.");
                     output.replaceChildren(reviewSummary(body),
-                        receipt.cell ? el("p", {}, "Ячейка в реестре: " + receipt.cell) : null,
-                        receipt.pending ? el("p", { className: "error" }, "Незавершённая операция в ячейке: " + receipt.pending) : null);
+                        ...(receipt.cell ? [el("p", {}, "Ячейка в реестре: " + receipt.cell)] : []),
+                        ...(receipt.pending ? [el("p", { className: "error" }, "Незавершённая операция в ячейке: " + receipt.pending)] : []));
                     return;
                 }
                 state("complete", "Узел подтвердил создание нового запущенного контейнера. Доступность приложения по сети не проверена.");
@@ -473,7 +473,7 @@
                     el("p", { className: "muted" }, body.ports.length ?
                         "Порт запрошен. Проверьте активное правило в разделе портов; не открывайте приложение в Интернет без настройки безопасности." :
                         "Публикация порта не запрашивалась."),
-                    template.stateful ? el("p", { className: "error" }, privateSetup) : null);
+                    ...(template.stateful ? [el("p", { className: "error" }, privateSetup)] : []));
             } catch (error) {
                 if (!live() || selected.generation !== generation || error?.name === "AbortError") return;
                 candidate = null;

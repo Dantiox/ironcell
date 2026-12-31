@@ -321,6 +321,8 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
         expected = "denied" if viewer else "ready"
         cdp.wait(exists(f'#store-deploy-form[data-state="{expected}"]'), "store review settled")
         localized("#store-status", "localized catalog review")
+        assert cdp.evaluate("!Array.from(document.querySelector('#store-review').childNodes).some("
+                            "n=>n.nodeType===Node.TEXT_NODE && n.textContent.trim()==='null')"), "ordinary review contains a null placeholder"
         writes = writes_since(start)
         assert len(writes) == 1 and writes[0]["path"] == "/v1/containers/plan", writes
         assert store_inventory() == baseline, "catalog review changed inventory"

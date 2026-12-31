@@ -48,6 +48,8 @@ This does not retroactively recognize ambiguous records an older daemon has
 already mislabeled stopped, and a forced downgrade before the first durable
 fence write remains outside the managed update boundary.
 
+A source-audited held [API-only launch barrier design](VMM-API-ONLY-LAUNCH-DESIGN.md) explores the pinned VMM's existing control API as a simpler barrier. No implementation or KVM result yet.
+
 A complete follow-up needs a durable pre-spawn launch ledger (generation,
 host boot ID, fixed cell and asset identity) and a launch barrier: a bounded,
 trusted launcher whose child cannot exec/open guest backing until the owned

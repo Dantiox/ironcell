@@ -55,6 +55,7 @@ mod kvm_whoami_readonly_observer;
 mod remap_variant;
 mod volumes;
 mod image_policy;
+mod checked_start;
 
 #[derive(Parser, Debug)]
 #[command(name = "ironcell-guestd", about = "IronCell microVM guest container agent")]
@@ -146,6 +147,7 @@ fn guest_router(state: AppState) -> Router {
         .route("/guest/v1/health", get(health))
         .route("/guest/v1/containers", get(list_containers).post(run_container))
         .route("/guest/v1/containers/{name}/start", post(start_container))
+        .route("/guest/v1/containers/{name}/start-checked", post(checked_start::start).layer(RequestBodyLimitLayer::new(4096)))
         .route("/guest/v1/containers/{name}/stop", post(stop_container))
         .route("/guest/v1/containers/{name}", delete(remove_container))
         .route("/guest/v1/containers/{name}/logs", get(container_logs))
@@ -256,6 +258,7 @@ async fn health(headers: HeaderMap, State(state): State<AppState>) -> Response {
         report["nginx_readonly_profile"] = serde_json::json!(ironcell_core::NGINX_READONLY_PROFILE_VERSION);
         report["whoami_readonly_profile"] = serde_json::json!(ironcell_core::WHOAMI_READONLY_PROFILE_VERSION);
         report["cyberchef_readonly_profile"] = serde_json::json!(ironcell_core::CYBERCHEF_READONLY_PROFILE_VERSION);
+        report["checked_profile_start"] = serde_json::json!(1);
     }
 
     Json(report).into_response()
@@ -421,6 +424,11 @@ fn podman_run_command(
     // These are application containers, not privileged system containers.
     cmd.arg("--systemd=false");
     cmd.arg("--pull=never").arg("--image-volume=ignore");
+    // Only future exact readonly profile creates get the production marker;
+    // never relabel a historical or ordinary object during start/recovery.
+    if let Some(profile)=req.runtime_profile.filter(|p|checked_start::supported(*p)) {
+        cmd.arg(format!("--label=io.ironcell.runtime-profile={}",profile.spec().name));
+    }
     if matches!(req.runtime_profile, Some(ironcell_core::RuntimeProfile::NginxReadonlyV1 | ironcell_core::RuntimeProfile::CyberchefReadonlyV1)) {
         cmd.arg("--read-only");
         cmd.arg("--read-only-tmpfs=false");
@@ -524,7 +532,7 @@ async fn run_container(
     }
     let selected = image_policy::select(&req.image, &claims).await
         .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "image selection or declared volume policy not verified; no workload created".into()))?;
-    if let Some(profile)=req.runtime_profile.filter(|profile|matches!(profile,ironcell_core::RuntimeProfile::WhoamiReadonlyV1|ironcell_core::RuntimeProfile::CyberchefReadonlyV1)) {
+    if let Some(profile)=req.runtime_profile.filter(|profile|checked_start::supported(*profile)) {
         let spec=profile.spec();
         selected.verify_exact(spec.image,spec.config_digest)
             .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "fixed runtime profile image identity not verified; no workload created".into()))?;
@@ -811,6 +819,7 @@ mod tests {
         assert_eq!(report["fixed_pids_limit"], ironcell_core::FIXED_WORKLOAD_PIDS_LIMIT);
         assert_eq!(report["whoami_readonly_profile"], ironcell_core::WHOAMI_READONLY_PROFILE_VERSION);
         assert_eq!(report["cyberchef_readonly_profile"],ironcell_core::CYBERCHEF_READONLY_PROFILE_VERSION);
+        assert_eq!(report["checked_profile_start"],1);
         state.pids_controller_ready = false;
         let response = health(headers.clone(), State(state.clone())).await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -819,6 +828,7 @@ mod tests {
         assert!(report.get("fixed_pids_limit").is_none());
         assert!(report.get("whoami_readonly_profile").is_none());
         assert!(report.get("cyberchef_readonly_profile").is_none());
+        assert!(report.get("checked_profile_start").is_none());
         assert_eq!(report["admission_inventory"], 1); // existing recovery still available
         let request: GuestRunRequest = serde_json::from_value(serde_json::json!({
             "name":"fixed-limit", "image":"alpine", "user":"101:101"
@@ -873,12 +883,13 @@ mod tests {
         assert!(args[image+1..].is_empty());
         let marker="--label=io.ironcell.kvm.cyberchef-readonly=cyberchef_readonly_v1";
         assert_eq!(options.contains(&marker),cfg!(feature="kvm-cyberchef-readonly-observer"));
+        assert!(options.contains(&"--label=io.ironcell.runtime-profile=cyberchef_readonly_v1"));
         let mut other=request.clone();
         other.name="other".into();
         assert!(!podman_run_command(&other,&image_policy::SelectedImage::fixture(),None,&[]).as_std().get_args().any(|arg|arg==marker));
         other.name=request.name;
         other.runtime_profile=None;
-        assert!(!podman_run_command(&other,&image_policy::SelectedImage::fixture(),None,&[]).as_std().get_args().any(|arg|arg==marker));
+        assert!(!podman_run_command(&other,&image_policy::SelectedImage::fixture(),None,&[]).as_std().get_args().any(|arg|arg==marker || arg.to_string_lossy().starts_with("--label=io.ironcell.runtime-profile=")));
         other.runtime_profile=Some(ironcell_core::RuntimeProfile::NginxReadonlyV1);
         assert!(!podman_run_command(&other,&image_policy::SelectedImage::fixture(),None,&[]).as_std().get_args().any(|arg|arg==marker));
     }

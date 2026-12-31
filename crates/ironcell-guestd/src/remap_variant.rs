@@ -353,6 +353,7 @@ mod tests{
             if outer_ready().is_err(){assert!(request(addr,method,path,true).await.starts_with("HTTP/1.1 503 "));}
         }
         for (method,path) in [("GET","/guest/v1/containers/name/logs"),("POST","/guest/v1/containers/name/volumes/observe"),
+            ("POST","/guest/v1/containers/name/start-checked"),
             ("GET","/guest/v1/kvm/readonly-observe"),("GET","/guest/v1/kvm/remap-observe"),("GET","/guest/v1/debug/whoami-readonly")]{
             assert!(request(addr,method,path,true).await.starts_with("HTTP/1.1 404 "));
         }

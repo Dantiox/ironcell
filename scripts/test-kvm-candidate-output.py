@@ -43,6 +43,7 @@ class Gate(unittest.TestCase):
                   "interrupted-launch":"Interrupted launch KVM acceptance failed at preflight",
                   "guest-only":"Guest-only KVM acceptance failed at preflight",
                   "kuma":"HOLD: Uptime Kuma acceptance failed at preflight",
+                  "memos-phase2":"Memos private phase-two KVM acceptance failed at preflight",
                   "memos-phase1":"Memos private phase-one KVM acceptance failed at preflight",
                   "public-catalog":"Public catalog KVM acceptance failed at preflight",
                   "provider-catalog":"Provider catalog dual KVM acceptance failed at preflight"}
@@ -112,7 +113,7 @@ class Gate(unittest.TestCase):
         wf=(ROOT/".github/workflows/kvm.yml").read_text()
         sh=(ROOT/"scripts/kvm-test.sh").read_text()
         self.assertNotIn("grep -Ex",wf+sh)
-        self.assertEqual(wf.count("scripts/kvm-candidate-output.py "),13)
+        self.assertEqual(wf.count("scripts/kvm-candidate-output.py "),14)
         self.assertEqual(sh.count("scripts/kvm-candidate-output.py "),3)
         self.assertIn("set -euo pipefail",sh)
         # Each standalone hosted workflow run block that invokes the gate

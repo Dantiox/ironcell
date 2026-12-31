@@ -156,7 +156,7 @@ class KernelTrial(unittest.TestCase):
         self.assertIn("fixture: [readonly, remap]", block)
         for flag in ("stateful_candidate","public_catalog_candidate","provider_catalog_candidate",
                      "readonly_nginx_candidate","remap_candidate","whoami_readonly_candidate",
-                     "production_remap_candidate","cyberchef_readonly_candidate","container_start_candidate","egress_internet_only_candidate","interrupted_launch_candidate","guest_only_candidate","memos_phase1_candidate"):
+                     "production_remap_candidate","cyberchef_readonly_candidate","container_start_candidate","egress_internet_only_candidate","interrupted_launch_candidate","guest_only_candidate","memos_phase1_candidate","memos_phase2_candidate"):
             self.assertIn("inputs."+flag, block.split("run: |",1)[0])
         self.assertIn('test -z "$OTHER_CANDIDATE"', block)
         self.assertIn("git worktree add --detach", block)

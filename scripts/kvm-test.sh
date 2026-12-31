@@ -14,6 +14,7 @@ if [[ -n "${IRONCELL_KVM_KERNEL_TRIAL:-}" ]]; then
   fi
 fi
 stateful_candidate="${IRONCELL_KVM_STATEFUL_ACCEPTANCE:-}"
+memos_phase2_candidate="${IRONCELL_KVM_MEMOS_PHASE_TWO_ACCEPTANCE:-}"
 memos_phase1_candidate="${IRONCELL_KVM_MEMOS_PHASE_ONE_ACCEPTANCE:-}"
 guest_only_candidate="${IRONCELL_KVM_GUEST_ONLY_ACCEPTANCE:-}"
 interrupted_candidate="${IRONCELL_KVM_INTERRUPTED_LAUNCH_ACCEPTANCE:-}"
@@ -26,6 +27,14 @@ whoami_candidate="${IRONCELL_KVM_WHOAMI_READONLY_ACCEPTANCE:-}"
 production_remap_candidate="${IRONCELL_KVM_PRODUCTION_REMAP_ACCEPTANCE:-}"
 cyberchef_candidate="${IRONCELL_KVM_CYBERCHEF_READONLY_ACCEPTANCE:-}"
 container_start_candidate="${IRONCELL_KVM_CONTAINER_START_ACCEPTANCE:-}"
+if [[ -n "$memos_phase2_candidate" ]]; then
+  test "$memos_phase2_candidate" = memos-phase2-v1
+  test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+  test "${GITHUB_EVENT_NAME:-}" = workflow_dispatch
+  test -z "${IRONCELL_KVM_KERNEL_TRIAL:-}"
+  for other in "$memos_phase1_candidate" "$guest_only_candidate" "$interrupted_candidate" "$egress_candidate" "$container_start_candidate" "$cyberchef_candidate" "$production_remap_candidate" "$whoami_candidate" "$remap_candidate" "$readonly_candidate" "$provider_candidate" "$public_candidate" "$stateful_candidate"; do test -z "$other"; done
+fi
+
 if [[ -n "$memos_phase1_candidate" ]]; then
   test "$memos_phase1_candidate" = memos-phase1-v1
   test "${RUNNER_ENVIRONMENT:-}" = github-hosted
@@ -978,7 +987,7 @@ fi
 # The dedicated read-only observer runs in a later workflow step, using a
 # separate instrumented guest build and the preserved empty schema-5 state.
 # Finish the normal daemon shutdown before that opt-in step can start.
-if [[ "$memos_phase1_candidate" == memos-phase1-v1 || "$guest_only_candidate" == guest-only-v1 || "$interrupted_candidate" == fixture-v1 || "$egress_candidate" == internet-only-v1 || "$readonly_candidate" == nginx-readonly || "$remap_candidate" == fixture-v1 || "$whoami_candidate" == whoami-readonly || "$production_remap_candidate" == production-v1 || "$cyberchef_candidate" == cyberchef-readonly ]]; then
+if [[ "$memos_phase2_candidate" == memos-phase2-v1 || "$memos_phase1_candidate" == memos-phase1-v1 || "$guest_only_candidate" == guest-only-v1 || "$interrupted_candidate" == fixture-v1 || "$egress_candidate" == internet-only-v1 || "$readonly_candidate" == nginx-readonly || "$remap_candidate" == fixture-v1 || "$whoami_candidate" == whoami-readonly || "$production_remap_candidate" == production-v1 || "$cyberchef_candidate" == cyberchef-readonly ]]; then
   ctl status | jq -e '.cells_total==0 and .containers_total==0 and .port_forwards_total==0' >/dev/null
   kill "$daemon"
   wait "$daemon" || true

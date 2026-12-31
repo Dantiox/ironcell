@@ -4,6 +4,11 @@ on:
     branches: [fix/alpha-first-boot, beta, feat/ironcell-roadmap]
   workflow_dispatch:
     inputs:
+      memos_phase2_candidate:
+        description: "Opt in to held private Memos app persistence acceptance (disposable runner)"
+        required: false
+        type: boolean
+        default: false
       memos_phase1_candidate:
         description: "Opt in to held private Memos nonroot volume feasibility (disposable runner)"
         required: false
@@ -130,8 +135,9 @@ jobs:
   integration:
     if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic || inputs.ch_v55_config_oracle)) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate) && 45 || 25 }}
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate || inputs.memos_phase2_candidate) && 45 || 25 }}
     env:
+      IRONCELL_KVM_MEMOS_PHASE_TWO_ACCEPTANCE: ${{ github.event_name == 'workflow_dispatch' && inputs.memos_phase2_candidate && 'memos-phase2-v1' || '' }}
       IRONCELL_KVM_MEMOS_PHASE_ONE_ACCEPTANCE: ${{ github.event_name == 'workflow_dispatch' && inputs.memos_phase1_candidate && 'memos-phase1-v1' || '' }}
       IRONCELL_KVM_GUEST_ONLY_ACCEPTANCE: ${{ github.event_name == 'workflow_dispatch' && inputs.guest_only_candidate && 'guest-only-v1' || '' }}
       IRONCELL_KVM_INTERRUPTED_LAUNCH_ACCEPTANCE: ${{ github.event_name == 'workflow_dispatch' && inputs.interrupted_launch_candidate && 'fixture-v1' || '' }}
@@ -165,6 +171,7 @@ jobs:
           test -z "$IRONCELL_KVM_INTERRUPTED_LAUNCH_ACCEPTANCE" || { test -z "$IRONCELL_KVM_EGRESS_ACCEPTANCE" && test -z "$IRONCELL_KVM_CONTAINER_START_ACCEPTANCE" && test -z "$IRONCELL_KVM_CYBERCHEF_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_PRODUCTION_REMAP_ACCEPTANCE" && test -z "$IRONCELL_KVM_WHOAMI_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_REMAP_ACCEPTANCE" && test -z "$IRONCELL_KVM_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_PROVIDER_ACCEPTANCE" && test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE" && test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE"; } || exit 1
           test -z "$IRONCELL_KVM_GUEST_ONLY_ACCEPTANCE" || { test -z "$IRONCELL_KVM_INTERRUPTED_LAUNCH_ACCEPTANCE" && test -z "$IRONCELL_KVM_EGRESS_ACCEPTANCE" && test -z "$IRONCELL_KVM_CONTAINER_START_ACCEPTANCE" && test -z "$IRONCELL_KVM_CYBERCHEF_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_PRODUCTION_REMAP_ACCEPTANCE" && test -z "$IRONCELL_KVM_WHOAMI_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_REMAP_ACCEPTANCE" && test -z "$IRONCELL_KVM_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_PROVIDER_ACCEPTANCE" && test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE" && test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE"; } || exit 1
           test -z "$IRONCELL_KVM_MEMOS_PHASE_ONE_ACCEPTANCE" || { test -z "$IRONCELL_KVM_GUEST_ONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_INTERRUPTED_LAUNCH_ACCEPTANCE" && test -z "$IRONCELL_KVM_EGRESS_ACCEPTANCE" && test -z "$IRONCELL_KVM_CONTAINER_START_ACCEPTANCE" && test -z "$IRONCELL_KVM_CYBERCHEF_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_PRODUCTION_REMAP_ACCEPTANCE" && test -z "$IRONCELL_KVM_WHOAMI_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_REMAP_ACCEPTANCE" && test -z "$IRONCELL_KVM_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_PROVIDER_ACCEPTANCE" && test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE" && test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE"; } || exit 1
+          test -z "$IRONCELL_KVM_MEMOS_PHASE_TWO_ACCEPTANCE" || { test -z "$IRONCELL_KVM_MEMOS_PHASE_ONE_ACCEPTANCE" && test -z "$IRONCELL_KVM_GUEST_ONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_INTERRUPTED_LAUNCH_ACCEPTANCE" && test -z "$IRONCELL_KVM_EGRESS_ACCEPTANCE" && test -z "$IRONCELL_KVM_CONTAINER_START_ACCEPTANCE" && test -z "$IRONCELL_KVM_CYBERCHEF_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_PRODUCTION_REMAP_ACCEPTANCE" && test -z "$IRONCELL_KVM_WHOAMI_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_REMAP_ACCEPTANCE" && test -z "$IRONCELL_KVM_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_PROVIDER_ACCEPTANCE" && test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE" && test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE"; } || exit 1
       - name: Check hardware virtualization
         run: |
           ls -l /dev/kvm /dev/net/tun
@@ -209,6 +216,7 @@ jobs:
           sudo apt-get install -y nftables iproute2 openssl e2fsprogs
           python3 -B scripts/test-kvm-candidate-output.py
           python3 -B scripts/test-kvm-memos-phase1-candidate.py
+          python3 -B scripts/test-kvm-memos-phase2-candidate.py
           python3 -B scripts/test-kvm-guest-only-candidate.py
           python3 -B scripts/test-kvm-interrupted-launch.py
           python3 -B scripts/test-kvm-egress-internet-only.py
@@ -698,8 +706,27 @@ jobs:
       - name: Report opted-in Memos phase-one failure without raw logs
         if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.memos_phase1_candidate && steps.memos_phase1_fixture.outcome != 'success' }}
         run: echo 'Held Memos phase-one acceptance did not complete; no runtime claim.' >>"$GITHUB_STEP_SUMMARY"
+      - name: Run dedicated held Memos private phase-two app persistence
+        id: memos_phase2_fixture
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.memos_phase2_candidate && steps.kvm.outcome == 'success' && steps.timing_evidence.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          if ! (
+            ulimit -c 0
+            python3 -B scripts/kvm-candidate-output.py memos-phase2 -- sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" IRONCELL_BUILD_COMMIT="$GITHUB_SHA" IRONCELL_KVM_MEMOS_PHASE_TWO_ACCEPTANCE=memos-phase2-v1 timeout --foreground --kill-after=90 1500 bash scripts/kvm-memos-phase2-candidate.sh
+          ) 2>/dev/null; then
+            echo "Held Memos phase-two fixture failed (raw diagnostics withheld)" >&2
+            exit 1
+          fi
+      - name: Summarize opted-in Memos private phase-two app persistence
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.memos_phase2_candidate && steps.memos_phase2_fixture.outcome == 'success' }}
+        run: |
+          echo 'Held Memos phase-two KVM acceptance passed: first app admin, registration disabled/read-back and anonymous denial, private memo plus LOCAL attachment exact bytes after fresh authentication, cell restart and same-owner workload recreation, private routed ingress denial and teardown. No SSH/setup transport, kernel UID, unrelated-user or catalog activation claim.' >>"$GITHUB_STEP_SUMMARY"
+      - name: Report opted-in Memos phase-two failure without raw logs
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.memos_phase2_candidate && steps.memos_phase2_fixture.outcome != 'success' }}
+        run: echo 'Held Memos phase-two acceptance did not complete; no runtime claim.' >>"$GITHUB_STEP_SUMMARY"
       - name: Collect diagnostic logs
-        if: ${{ always() && !(github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate)) }}
+        if: ${{ always() && !(github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate || inputs.memos_phase2_candidate)) }}
         run: |
           mkdir -p diagnostics
           sudo bash -c '
@@ -714,7 +741,7 @@ jobs:
             tail -30 "$f"
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: ${{ always() && !(github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate)) }}
+        if: ${{ always() && !(github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate || inputs.memos_phase2_candidate)) }}
         with:
           name: kvm-diagnostics
           path: diagnostics/
@@ -728,7 +755,7 @@ jobs:
     steps:
       - name: Require exclusive hosted manual kernel build
         env:
-          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic || inputs.ch_v55_config_oracle) && 'selected' || '' }}
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate || inputs.memos_phase2_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic || inputs.ch_v55_config_oracle) && 'selected' || '' }}
         run: |
           test "$GITHUB_ACTIONS" = true
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -786,7 +813,7 @@ jobs:
     steps:
       - name: Require exclusive hosted manual kernel trial
         env:
-          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic || inputs.ch_v55_config_oracle) && 'selected' || '' }}
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate || inputs.memos_phase2_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic || inputs.ch_v55_config_oracle) && 'selected' || '' }}
         run: |
           test "$GITHUB_ACTIONS" = true
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -1040,7 +1067,7 @@ jobs:
     steps:
       - name: Require independent hosted kernel performance dispatch
         env:
-          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic || inputs.ch_v55_config_oracle) && 'selected' || '' }}
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate || inputs.memos_phase2_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic || inputs.ch_v55_config_oracle) && 'selected' || '' }}
         run: |
           test "$GITHUB_ACTIONS" = true
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -1114,7 +1141,7 @@ jobs:
     steps:
       - name: Require exclusive hosted compile-only preflight
         env:
-          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic || inputs.ch_v55_config_oracle) && 'selected' || '' }}
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate || inputs.memos_phase2_candidate || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic || inputs.ch_v55_config_oracle) && 'selected' || '' }}
         run: |
           test "$GITHUB_ACTIONS" = true
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -1149,7 +1176,7 @@ jobs:
     steps:
       - name: Require exclusive hosted fixed readonly recheck
         env:
-          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic || inputs.ch_v55_config_oracle) && 'selected' || '' }}
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate || inputs.memos_phase2_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic || inputs.ch_v55_config_oracle) && 'selected' || '' }}
         run: |
           test "$GITHUB_ACTIONS" = true
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -1333,7 +1360,7 @@ jobs:
     steps:
       - name: Require exclusive hosted fixed historical reuse
         env:
-          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_compile_check || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic || inputs.ch_v55_config_oracle) && 'selected' || '' }}
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate || inputs.memos_phase2_candidate || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_compile_check || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic || inputs.ch_v55_config_oracle) && 'selected' || '' }}
         run: |
           test "$GITHUB_ACTIONS" = true
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -1414,7 +1441,7 @@ jobs:
     steps:
       - name: Require exclusive hosted fixed historical min performance
         env:
-          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_compile_check || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic || inputs.ch_v55_config_oracle) && 'selected' || '' }}
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate || inputs.memos_phase2_candidate || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_compile_check || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic || inputs.ch_v55_config_oracle) && 'selected' || '' }}
         run: |
           test "$GITHUB_ACTIONS" = true
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -1490,7 +1517,7 @@ jobs:
     steps:
       - name: Require exclusive hosted manual Secureblue kernel build
         env:
-          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic || inputs.ch_v55_config_oracle) && 'selected' || '' }}
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate || inputs.memos_phase2_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic || inputs.ch_v55_config_oracle) && 'selected' || '' }}
         run: |
           test "$GITHUB_ACTIONS" = true
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -1539,7 +1566,7 @@ jobs:
     steps:
       - name: Require exclusive hosted Secureblue performance dispatch
         env:
-          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic || inputs.ch_v55_config_oracle) && 'selected' || '' }}
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate || inputs.memos_phase2_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic || inputs.ch_v55_config_oracle) && 'selected' || '' }}
         run: |
           test "$GITHUB_ACTIONS" = true
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -1615,7 +1642,7 @@ jobs:
     steps:
       - name: Require exclusive hosted manual Secureblue CPU128 kernel build
         env:
-          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic || inputs.ch_v55_config_oracle) && 'selected' || '' }}
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate || inputs.memos_phase2_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic || inputs.ch_v55_config_oracle) && 'selected' || '' }}
         run: |
           test "$GITHUB_ACTIONS" = true
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -1674,7 +1701,7 @@ jobs:
     steps:
       - name: Require exclusive hosted Secureblue CPU128 performance dispatch
         env:
-          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic || inputs.ch_v55_config_oracle) && 'selected' || '' }}
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate || inputs.memos_phase2_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic || inputs.ch_v55_config_oracle) && 'selected' || '' }}
         run: |
           test "$GITHUB_ACTIONS" = true
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -1762,7 +1789,7 @@ jobs:
     steps:
       - name: Require exclusive hosted manual direct application probe
         env:
-          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_stock_init_free_diagnostic || inputs.ch_v55_config_oracle) && 'selected' || '' }}
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate || inputs.memos_phase2_candidate || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_stock_init_free_diagnostic || inputs.ch_v55_config_oracle) && 'selected' || '' }}
         run: |
           test "$GITHUB_ACTIONS" = true
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -1876,7 +1903,7 @@ jobs:
     steps:
       - name: Require exclusive hosted stock allocator diagnostic
         env:
-          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_secureblue_performance || inputs.ch_v55_config_oracle) && 'selected' || '' }}
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate || inputs.memos_phase2_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_secureblue_performance || inputs.ch_v55_config_oracle) && 'selected' || '' }}
         run: |
           test "$GITHUB_ACTIONS" = true
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -1946,7 +1973,7 @@ jobs:
     timeout-minutes: 45
     env:
       IRONCELL_CH_V55_CONFIG_ORACLE: 'parser-v1'
-      OTHER_CANDIDATE: ${{ (inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate || inputs.egress_internet_only_candidate || inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.whoami_readonly_candidate || inputs.cyberchef_readonly_candidate || inputs.production_remap_candidate || inputs.container_start_candidate || inputs.remap_candidate || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic) && 'selected' || '' }}
+      OTHER_CANDIDATE: ${{ (inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate || inputs.memos_phase2_candidate || inputs.egress_internet_only_candidate || inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.whoami_readonly_candidate || inputs.cyberchef_readonly_candidate || inputs.production_remap_candidate || inputs.container_start_candidate || inputs.remap_candidate || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic) && 'selected' || '' }}
     steps:
       - name: Require exclusive hosted manual parser oracle
         run: |

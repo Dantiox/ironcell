@@ -298,3 +298,58 @@ authenticated setup transport. Those remain separate acceptance
 requirements and the catalog stays held. Only fixed stage diagnostics
 and the exact singleton success marker can appear in the hosted logs;
 a nonzero command exit is always failure.
+
+### Held phase-two application-specific acceptance fixture
+
+This is a distinct, default-false hosted `memos_phase2_candidate`
+mode, contingent on actual phase-one acceptance. The phase-one fixture
+itself remains unchanged. It repeats the same pinned image, explicit
+numeric nonroot request, private guest-only one-TCP placement, managed
+local volume, bounded peer SYN denial and no publication receipt.
+The host-only application fixture is not a new IronCell route or proxy.
+
+The [26.11.3 user and auth protobufs](https://raw.githubusercontent.com/usememos/memos/26.11.3/proto/api/user_service.proto)
+and [auth protobuf](https://raw.githubusercontent.com/usememos/memos/26.11.3/proto/api/auth_service.proto)
+define direct first-user creation and password signin. The fixed client
+generates disposable synthetic credentials, verifies the first returned
+role `ADMIN` and canonical `users/<username>`, signs in and independently
+checks the current user. The
+[instance service](https://raw.githubusercontent.com/usememos/memos/26.11.3/server/api/instance_service.go)
+currently ignores update masks: GET the complete GENERAL setting,
+change only `generalSetting.disallowUserRegistration`, PATCH that complete
+object, and compare the read-back. Fresh anonymous valid account creation
+must return 403; the admin user list must still contain exactly one account.
+The STORAGE setting must already identify the local default, without any
+S3 or storage modification.
+
+The client uses the tagged
+[memo](https://raw.githubusercontent.com/usememos/memos/26.11.3/proto/api/memo_service.proto)
+and [attachment](https://raw.githubusercontent.com/usememos/memos/26.11.3/proto/api/attachment_service.proto)
+REST resource bodies to create a synthetic PRIVATE memo and 48-byte
+binary attachment with a fixed benign name. The exact memo link may be
+omitted in the immediate SQLite insert response (the create object lacks
+the joined memo UID); both subsequent authenticated GETs and the nested
+memo attachment receipt must prove that link and creator. The fixed
+[attachment file route](https://raw.githubusercontent.com/usememos/memos/26.11.3/server/fileserver/fileserver.go)
+must return the exact bytes with bearer auth; both anonymous memo and file
+requests must return 401. No cross-admin isolation is claimed.
+
+The fixture repeats all readback and registration denial after a cell
+stop/start, and again after checked same-owner workload recreation on
+the existing retained dedicated cell. Both repetitions use fresh
+password signin, never a retained access token. The app helper uses
+only the exact numeric guest address and port, bounded HTTP bodies,
+no proxy, redirect, cookies or arbitrary target. The test-only credentials,
+resource identities and synthetic content live only in a private mode-0600
+file inside the fixture's mode-0700 disposable temp directory; tokens are
+in memory only. Neither request nor response content is printed; the
+fixed gate requires clean exit and one exact success marker. Cleanup
+deletes the fixture workload, owner-pinned cell/disk, snapshot, temporary
+files, routes and witness rules. These tests are not run against installed
+nodes or local developer machines.
+
+The phase-two source and offline synthetic tests do not imply actual
+application acceptance. Actual hosted success would not establish a
+production setup-access transport, scoped IronCell Operator/Viewer
+authorization, process UID/capability evidence, arbitrary app support,
+or tested restoration from a backup. Catalog activation stays held.

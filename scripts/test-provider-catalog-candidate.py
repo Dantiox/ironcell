@@ -157,7 +157,7 @@ class ProviderCandidate(unittest.TestCase):
             "always() && !(github.event_name == 'workflow_dispatch' && "
             "(inputs.stateful_candidate || inputs.public_catalog_candidate || "
             "inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || "
-            "inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate))"), 2)
+            "inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate || inputs.memos_phase2_candidate))"), 2)
         # The independent readonly fixture must also suppress raw diagnostics
         # and cannot select a second candidate or replace ordinary guest evidence.
         self.assertIn('test -z "$IRONCELL_KVM_READONLY_ACCEPTANCE" || { '

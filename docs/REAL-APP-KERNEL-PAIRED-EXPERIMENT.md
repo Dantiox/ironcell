@@ -219,3 +219,43 @@ Future invocation against actual separately gathered artifacts:
 
 This is validation only. It never writes a report and cannot start
 a real workload on a user's machine.
+
+### Held hosted sequencing skeleton
+
+`scripts/kvm-paired-app-sequence.py` now enforces the exact 14-call
+one-at-a-time sequence (two excluded warmups and six balanced pairs),
+one-second rest, immediate per-trial validation, unique fresh cluster,
+final teardown gate and exclusive output only after success. No retry
+or partial success. On any failure driver abort is required, and no
+complete marker is written. Future workflow artifact upload must
+require the successful process exit and complete marker, then run the
+independent verifier; never upload private runtime workdir or raw output.
+
+This skeleton has **no provided physical driver**. It refuses to run
+without hosted manual CI, exact source/run/attempt, clean matching source
+workspace, root/KVM, absent production state, unused output target and
+the single source-fixed tracked `scripts/kvm-paired-app-host-driver.py`.
+That file does not exist in this commit. No arbitrary executable, image,
+argument, path or registry input; the only supported source-fixed
+driver API is `prepare(ci)`, `trial(mode,pair)`, `finish()`, `abort()`.
+The driver must implement the physical, safe preparation and measurement
+above; the skeleton does not certify claimed evidence or grant authority
+to arbitrary callback implementation. No active workflow or local
+execution path is added.
+
+An important runner design blocker left explicit: production
+`vmm::start_microvm` combines rootfs copy/resize with spawn and
+authenticated readiness, so timing public cell-create alone cannot claim
+VMM spawn→ready or independently verify the clone immediately before
+spawn. Either introduce a separately reviewed compile-time hosted-only
+observation seam at clone/spawn boundaries without changing production
+behavior, or explicitly scope a direct Cloud Hypervisor/ordinary guestd
+experiment to guest runtime rather than pretend it measures full host
+admission. Do not circumvent the owner-pin/guarded deploy path or alter
+compiled production kernel trust. The fixture-only prefetch design is
+being independently reviewed; no seed, driver or real timing has been
+created here.
+
+Pure synthetic sequencing tests:
+
+    python3 -B scripts/test-kvm-paired-app-sequence.py

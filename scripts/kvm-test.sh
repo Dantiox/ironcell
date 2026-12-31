@@ -642,7 +642,59 @@ unclaimed_token=$(jq -er '.guest_tokens["iso-volume-unclaimed"]' /var/lib/ironce
 curl -fsS --max-time 10 -H "Authorization: Bearer $unclaimed_token" \
   "http://$unclaimed_ip:9444/guest/v1/containers" | jq -e 'length == 0'
 unset unclaimed_token
-ctl container delete volume-unclaimed
+# An empty original guest is not enough to clear an ambiguous POST. The
+# durable reservation must survive the first DELETE; only a verified new
+# VM incarnation may prove the original guest request cannot still finish.
+unclaimed_state=/var/lib/ironcell/state.json
+unclaimed_before=$(sha256sum "$unclaimed_state")
+unclaimed_pending=$(jq -ce '.pending_deployments["volume-unclaimed"]
+  | select(.cell_name == "iso-volume-unclaimed" and .vmm_identity != null)' "$unclaimed_state")
+unclaimed_identity=$(jq -ce '.vmm_identity' <<<"$unclaimed_pending")
+unclaimed_created=$(ctl cell list | jq -er '.[0].created_at')
+unclaimed_disk_identity=$(stat -c '%d:%i' /var/lib/ironcell/vms/iso-volume-unclaimed/rootfs.ext4)
+jq -e --argjson identity "$unclaimed_identity" '.cells["iso-volume-unclaimed"].process_identity == $identity
+  and (.pending_deployments | length == 1)' "$unclaimed_state" >/dev/null
+if ctl container delete volume-unclaimed >/tmp/ironcell-unclaimed-delete.json 2>/tmp/ironcell-unclaimed-delete.err; then
+  echo "Original empty guest unexpectedly cleared its pending reservation" >&2
+  exit 1
+fi
+test ! -s /tmp/ironcell-unclaimed-delete.json
+grep -Fq '409' /tmp/ironcell-unclaimed-delete.err
+grep -Fq 'pending workload absent but original guest may still have an unfinished request; stop/start the cell then retry cleanup' \
+  /tmp/ironcell-unclaimed-delete.err
+test "$(sha256sum "$unclaimed_state")" = "$unclaimed_before"
+unclaimed_no_forward() {
+  ctl container list | jq -e 'length == 0' >/dev/null
+  ctl ports | jq -e 'length == 0' >/dev/null
+  if nft list chain inet ironcell prerouting | grep -Eq 'dport 18102 '; then
+    echo "Unclaimed image volume fixture left a stale DNAT rule" >&2
+    return 1
+  fi
+}
+unclaimed_no_forward
+ctl cell stop iso-volume-unclaimed |
+  jq -e --arg created "$unclaimed_created" '.state == "stopped" and .created_at == $created
+    and .pid == null and .process_identity == null and .volume_owner == null'
+test ! -e /run/ironcell/vms/iso-volume-unclaimed.sock
+test "$(jq -ce '.pending_deployments["volume-unclaimed"]' "$unclaimed_state")" = "$unclaimed_pending"
+unclaimed_no_forward
+ctl cell start iso-volume-unclaimed |
+  jq -e --arg created "$unclaimed_created" --argjson old "$unclaimed_identity" '
+    .state == "running" and .created_at == $created and .pid != null
+    and .process_identity != null and .process_identity != $old and .volume_owner == null'
+test "$(stat -c '%d:%i' /var/lib/ironcell/vms/iso-volume-unclaimed/rootfs.ext4)" = "$unclaimed_disk_identity"
+test "$(jq -ce '.pending_deployments["volume-unclaimed"]' "$unclaimed_state")" = "$unclaimed_pending"
+unclaimed_ip=$(ctl cell list | jq -er '.[0].ip_address')
+unclaimed_token=$(jq -er '.guest_tokens["iso-volume-unclaimed"]' "$unclaimed_state")
+curl -fsS --max-time 10 -H "Authorization: Bearer $unclaimed_token" \
+  "http://$unclaimed_ip:9444/guest/v1/containers" | jq -e 'length == 0'
+unset unclaimed_token
+unclaimed_no_forward
+ctl container delete volume-unclaimed |
+  jq -e '.status == "deleted" and .name == "volume-unclaimed" and .pending == true'
+jq -e '(.pending_deployments | length == 0) and (.containers | length == 0)
+  and (.port_forwards | length == 0)' "$unclaimed_state" >/dev/null
+unclaimed_no_forward
 ctl cell delete iso-volume-unclaimed
 ctl status | jq -e '.cells_total == 0 and .containers_total == 0 and .port_forwards_total == 0'
 test ! -e /var/lib/ironcell/vms/iso-volume-unclaimed
@@ -651,7 +703,7 @@ if nft list chain inet ironcell prerouting | grep -Eq 'dport 18102 '; then
   echo "Unclaimed image volume fixture left a stale DNAT rule" >&2
   exit 1
 fi
-echo "Ordinary Redis declared volume denied without a matched owner-scoped claim; guest inventory empty and cleanup verified"
+echo "Ordinary Redis declared volume denied without a matched owner-scoped claim; original guest cleanup refused, new same-cell VMM inventory empty and pending cleanup verified"
 
 if [[ -n "$benchmark_log" ]]; then
   python3 -B scripts/kvm-benchmark.py write --acceptance-passed \

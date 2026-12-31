@@ -41,6 +41,24 @@ elif grep -aq 'workload_root_remap_v1' "$GUESTD_BIN"; then
   echo "ERROR: remap release binary requires the distinct production bundle" >&2; exit 1
 fi
 
+# CyberChef observer is only allowed in its distinct disposable fixture.
+if [[ -n "${IRONCELL_KVM_CYBERCHEF_READONLY_BUILD:-}" ]]; then
+  test "$IRONCELL_KVM_CYBERCHEF_READONLY_BUILD" = fixture-v1
+  test "$PRODUCTION_VARIANT" = standard
+  test -z "${IRONCELL_KVM_WHOAMI_READONLY_BUILD:-}"
+  test -z "${IRONCELL_KVM_REMAP_BUILD:-}"
+  test "${GITHUB_ACTIONS:-}" = true
+  test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+  test "${GITHUB_EVENT_NAME:-}" = workflow_dispatch
+  test "$OUT_DIR" = dist/guest-cyberchef-readonly-fixture
+  grep -aq '/guest/v1/debug/cyberchef-readonly' "$GUESTD_BIN"
+  grep -aq 'io.ironcell.kvm.cyberchef-readonly' "$GUESTD_BIN"
+  if grep -aqE '/guest/v1/kvm/(remap|readonly)-observe|/guest/v1/debug/whoami-readonly|io.ironcell.kvm.whoami-readonly' "$GUESTD_BIN"; then exit 1; fi
+elif grep -aqE '/guest/v1/debug/cyberchef-readonly|io.ironcell.kvm.cyberchef-readonly' "$GUESTD_BIN"; then
+  echo "ERROR: CyberChef observer binary requires the isolated CI fixture build" >&2
+  exit 1
+fi
+
 # Dedicated Whoami observer is never part of ordinary or remap production.
 if [[ -n "${IRONCELL_KVM_WHOAMI_READONLY_BUILD:-}" ]]; then
   test "$IRONCELL_KVM_WHOAMI_READONLY_BUILD" = fixture-v1

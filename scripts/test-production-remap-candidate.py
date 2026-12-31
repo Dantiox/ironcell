@@ -62,7 +62,7 @@ class ProductionRemapContract(unittest.TestCase):
     def test_release_only_and_no_config_override(self):
         workflow = (ROOT / ".github/workflows/kvm.yml").read_text()
         start = workflow.index("      - name: Build exact opt-in production remap-v1 release guest")
-        end = workflow.index("      - name: Summarize opted-in candidate acceptance", start)
+        end = workflow.index("      - name: Build separate opt-in CyberChef", start)
         block = workflow[start:end]
         for marker in ('steps.kvm.outcome == \'success\' && steps.timing_evidence.outcome == \'success\'',
             "--release -p ironcell-guestd --features guest-remap-v1",

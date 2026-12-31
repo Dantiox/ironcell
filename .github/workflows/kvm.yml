@@ -29,6 +29,11 @@ on:
         required: false
         type: boolean
         default: false
+      cyberchef_readonly_candidate:
+        description: "Opt in to held exact read-only CyberChef static HTTP/kernel acceptance (disposable runner only)"
+        required: false
+        type: boolean
+        default: false
       production_remap_candidate:
         description: "Opt in to exact production workload-root remap-v1 acceptance (disposable runner only)"
         required: false
@@ -44,8 +49,9 @@ permissions:
 jobs:
   integration:
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate) && 45 || 25 }}
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate) && 45 || 25 }}
     env:
+      IRONCELL_KVM_CYBERCHEF_READONLY_ACCEPTANCE: ${{ github.event_name == 'workflow_dispatch' && inputs.cyberchef_readonly_candidate && 'cyberchef-readonly' || '' }}
       IRONCELL_KVM_PRODUCTION_REMAP_ACCEPTANCE: ${{ github.event_name == 'workflow_dispatch' && inputs.production_remap_candidate && 'production-v1' || '' }}
       IRONCELL_KVM_WHOAMI_READONLY_ACCEPTANCE: ${{ github.event_name == 'workflow_dispatch' && inputs.whoami_readonly_candidate && 'whoami-readonly' || '' }}
       IRONCELL_KVM_REMAP_ACCEPTANCE: ${{ github.event_name == 'workflow_dispatch' && inputs.remap_candidate && 'fixture-v1' || '' }}
@@ -66,6 +72,8 @@ jobs:
           test -z "$IRONCELL_KVM_REMAP_ACCEPTANCE" || { test -z "$IRONCELL_KVM_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_PROVIDER_ACCEPTANCE" && test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE" && test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE"; }
           test -z "$IRONCELL_KVM_WHOAMI_READONLY_ACCEPTANCE" || { test -z "$IRONCELL_KVM_REMAP_ACCEPTANCE" && test -z "$IRONCELL_KVM_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_PROVIDER_ACCEPTANCE" && test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE" && test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE"; }
           test -z "$IRONCELL_KVM_PRODUCTION_REMAP_ACCEPTANCE" || { test -z "$IRONCELL_KVM_WHOAMI_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_REMAP_ACCEPTANCE" && test -z "$IRONCELL_KVM_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_PROVIDER_ACCEPTANCE" && test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE" && test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE"; }
+          test -z "$IRONCELL_KVM_CYBERCHEF_READONLY_ACCEPTANCE" || { test -z "$IRONCELL_KVM_PRODUCTION_REMAP_ACCEPTANCE" && test -z "$IRONCELL_KVM_WHOAMI_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_REMAP_ACCEPTANCE" && test -z "$IRONCELL_KVM_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_PROVIDER_ACCEPTANCE" && test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE" && test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE"; }
+
 
 
       - name: Check hardware virtualization
@@ -101,6 +109,7 @@ jobs:
           python3 -B scripts/test-web-browser-startup.py
           python3 -B scripts/test-whoami-readonly-candidate.py
           python3 -B scripts/test-production-remap-candidate.py
+          python3 -B scripts/test-cyberchef-readonly-candidate.py
           cargo build --locked --workspace
           cargo test --locked --workspace
           # GitHub's Ubuntu runners can restrict unprivileged user namespaces.
@@ -192,6 +201,7 @@ jobs:
             IRONCELL_KVM_REMAP_ACCEPTANCE="$IRONCELL_KVM_REMAP_ACCEPTANCE" \
             IRONCELL_KVM_WHOAMI_READONLY_ACCEPTANCE="$IRONCELL_KVM_WHOAMI_READONLY_ACCEPTANCE" \
             IRONCELL_KVM_PRODUCTION_REMAP_ACCEPTANCE="$IRONCELL_KVM_PRODUCTION_REMAP_ACCEPTANCE" \
+            IRONCELL_KVM_CYBERCHEF_READONLY_ACCEPTANCE="$IRONCELL_KVM_CYBERCHEF_READONLY_ACCEPTANCE" \
             IRONCELL_KVM_CANDIDATE_PYTHON="$RUNNER_TEMP/ironcell-kuma-venv/bin/python" \
             IRONCELL_KVM_CANDIDATE_BROWSER=/usr/bin/google-chrome \
             IRONCELL_KVM_BENCHMARK_PATH="$benchmark_dir/report.json" \
@@ -400,6 +410,45 @@ jobs:
       - name: Report opted-in production remap failure without raw logs
         if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.production_remap_candidate && steps.production_remap_fixture.outcome != 'success' }}
         run: echo 'Dedicated production remap acceptance did not complete; no runtime claim.' >>"$GITHUB_STEP_SUMMARY"
+      - name: Build separate opt-in CyberChef readonly guest instrumentation
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.cyberchef_readonly_candidate && steps.kvm.outcome == 'success' && steps.timing_evidence.outcome == 'success' }}
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          cargo test --locked -p ironcell-guestd --features kvm-cyberchef-readonly-observer --target-dir "$RUNNER_TEMP/ironcell-cyberchef-readonly-fixture-build"
+          cargo build --locked -p ironcell-guestd --features kvm-cyberchef-readonly-observer --target-dir "$RUNNER_TEMP/ironcell-cyberchef-readonly-fixture-build"
+          test "$(sha256sum target/debug/ironcell-guestd | cut -d' ' -f1)" != "$(sha256sum "$RUNNER_TEMP/ironcell-cyberchef-readonly-fixture-build/debug/ironcell-guestd" | cut -d' ' -f1)"
+          sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" IRONCELL_KVM_CYBERCHEF_READONLY_BUILD=fixture-v1 IRONCELL_BUILD_COMMIT="$GITHUB_SHA" bash scripts/build-guest.sh dist/guest-cyberchef-readonly-fixture "$RUNNER_TEMP/ironcell-cyberchef-readonly-fixture-build/debug/ironcell-guestd"
+          sudo chown -R "$(id -u):$(id -g)" dist/guest-cyberchef-readonly-fixture
+          python3 scripts/verify-guest-assets.py dist/guest-cyberchef-readonly-fixture
+      - name: Upload distinct CyberChef fixture guest evidence
+        if: github.event_name == 'workflow_dispatch' && inputs.cyberchef_readonly_candidate
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: kvm-cyberchef-readonly-instrumented-guest-build-evidence
+          path: |
+            dist/guest-cyberchef-readonly-fixture/GUEST-BUILD.txt
+            dist/guest-cyberchef-readonly-fixture/GUEST-RPMS.txt
+            dist/guest-cyberchef-readonly-fixture/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
+      - name: Run dedicated CyberChef readonly candidate with kernel observation
+        id: cyberchef_fixture
+        if: github.event_name == 'workflow_dispatch' && inputs.cyberchef_readonly_candidate
+        run: |
+          if ! (
+            ulimit -c 0
+            sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" IRONCELL_KVM_CYBERCHEF_READONLY_ACCEPTANCE=cyberchef-readonly timeout 900 bash scripts/kvm-cyberchef-readonly-candidate.sh
+          ) 2>/dev/null | grep -Ex 'CyberChef readonly dedicated KVM acceptance completed \(no write probe\)|CyberChef readonly KVM acceptance failed at (preflight|checked fresh typed deployment|actual HTTP and kernel mount observation|real cell restart and repeated observation|schema eight mixed profile and named volume coexistence|readonly cleanup and sticky schema)'; then
+            echo "Dedicated CyberChef readonly fixture failed (raw diagnostics withheld)" >&2
+            exit 1
+          fi
+      - name: Summarize opted-in CyberChef readonly acceptance
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.cyberchef_readonly_candidate && steps.cyberchef_fixture.outcome == 'success' }}
+        run: echo 'Dedicated CyberChef read-only KVM fixture verified HTTP index and same-origin referenced JavaScript asset, restart, exact nonroot identity, readonly image root and constrained private 16 MiB /tmp and no unapproved writable application mounts, and mixed profiles/volumes under sticky schema 8. No EROFS/write probe, universal readonly, or installed-host claim.' >>"$GITHUB_STEP_SUMMARY"
+      - name: Report opted-in CyberChef readonly failure without raw logs
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.cyberchef_readonly_candidate && steps.cyberchef_fixture.outcome != 'success' }}
+        run: echo 'Dedicated CyberChef readonly acceptance did not complete; no runtime claim.' >>"$GITHUB_STEP_SUMMARY"
       - name: Summarize opted-in candidate acceptance
         if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.stateful_candidate && steps.kvm.outcome == 'success' }}
         run: |
@@ -436,7 +485,7 @@ jobs:
         if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.provider_catalog_candidate && steps.kvm.outcome != 'success' }}
         run: echo 'Dedicated dual-provider catalog acceptance did not complete; no runtime claim.' >>"$GITHUB_STEP_SUMMARY"
       - name: Collect diagnostic logs
-        if: ${{ always() && !(github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate)) }}
+        if: ${{ always() && !(github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate)) }}
         run: |
           mkdir -p diagnostics
           sudo bash -c '
@@ -451,7 +500,7 @@ jobs:
             tail -30 "$f"
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: ${{ always() && !(github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate)) }}
+        if: ${{ always() && !(github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate)) }}
         with:
           name: kvm-diagnostics
           path: diagnostics/

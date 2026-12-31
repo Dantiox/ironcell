@@ -84,6 +84,10 @@ FIXED_CAUSES={
     "guest readiness timeout":"ready-timeout",
     "guest result timeout":"result-timeout",
     "guest boot exceeded bound":"ready-timeout",
+    "required allocator status row missing":"allocator-status-missing",
+    "duplicate allocator status row":"allocator-status-duplicate",
+    "unexpected allocator status or override":"allocator-status-override",
+    "allocator READY memory observation unavailable":"allocator-ready-memory-unavailable",
     "invalid guest readiness marker":"ready-marker-invalid",
     "guest version mismatch":"guest-release-mismatch",
     "invalid fixed guest result":"result-marker-invalid",
@@ -119,7 +123,7 @@ class PhaseFailure(ValueError):
         self.trial_mode=None;self.block=None
         super().__init__("fixed benchmark phase failed")
     def attach(self,mode,block):
-        if mode in ("stock","hardened","broad","min","secureblue","full","cpu128") and type(block) is int and 0<=block<=6:
+        if mode in ("stock","hardened","broad","min","secureblue","full","cpu128","stock-default","stock-wipe") and type(block) is int and 0<=block<=6:
             self.trial_mode=mode;self.block=block
         return self
     def diagnostic(self):
@@ -391,10 +395,18 @@ def run_trial(work,base,base_identity,mode,kernel_identity,affinity):
     kernel=ROOT/("dist/guest/vmlinux" if mode=="stock" else "dist/guest-kernel-hardened/bzImage")
     return _run_verified_trial(work,base,base_identity,mode,kernel_identity,affinity,kernel)
 
-def _run_verified_trial(work,base,base_identity,mode,kernel_identity,affinity,kernel,exact_release=None,boot_projection=None):
+def _run_verified_trial(work,base,base_identity,mode,kernel_identity,affinity,kernel,exact_release=None,boot_projection=None,stock_init_on_free=False):
     # Private helper shared with the separately verified fixed historic
     # artifact experiment; never accepts a caller-selected CLI path.
     with diagnostic_phase("trial-identity"):
+        require(type(stock_init_on_free) is bool,"invalid fixed stock diagnostic mode")
+        if stock_init_on_free:
+            require(mode=="stock" and exact_release is None and boot_projection is not None
+                    and kernel==ROOT/"dist/guest/vmlinux" and kernel_identity["sha256"]==live.STOCK_SHA
+                    and os.environ.get("GITHUB_ACTIONS")=="true" and os.environ.get("RUNNER_ENVIRONMENT")=="github-hosted"
+                    and os.environ.get("GITHUB_EVENT_NAME")=="workflow_dispatch"
+                    and os.environ.get("IRONCELL_KVM_STOCK_INIT_FREE")=="v1",
+                    "invalid fixed stock diagnostic mode")
         require(digest(kernel,128<<20)==(kernel_identity["sha256"],kernel_identity["bytes"]),"kernel changed")
         require_running()
         trial=Path(tempfile.mkdtemp(prefix="vm-",dir=work))
@@ -405,9 +417,10 @@ def _run_verified_trial(work,base,base_identity,mode,kernel_identity,affinity,ke
         with diagnostic_phase("trial-identity"):
             checked(["cp","--reflink=auto","--",str(base),str(disk)],timeout=120)
             require(digest(disk,8<<30)==base_identity,"trial rootfs differs")
+        cmdline="console=ttyS0 root=/dev/vda rw panic=1 rootwait init=/ironcell-kernel-bench"
+        if stock_init_on_free:cmdline+=" init_on_free=1"
         args=["taskset","-c",",".join(map(str,affinity)),str(ROOT/"dist/bin/cloud-hypervisor"),
-              "--api-socket",str(sock),"--kernel",str(kernel),
-              "--cmdline","console=ttyS0 root=/dev/vda rw panic=1 rootwait init=/ironcell-kernel-bench",
+              "--api-socket",str(sock),"--kernel",str(kernel),"--cmdline",cmdline,
               "--disk",f"path={disk},image_type=raw","--cpus","boot=1","--memory","size=512M",
               "--serial",f"file={serial}","--console","off"]
         with diagnostic_phase("trial-spawn"):
@@ -435,7 +448,8 @@ def _run_verified_trial(work,base,base_identity,mode,kernel_identity,affinity,ke
                     lines=pending.split(b"\n");pending=lines.pop()
                     for line in lines:
                         line=line.rstrip(b"\r")
-                        if boot_projection is not None and ready is None:boot_projection.observe(line)
+                        if boot_projection is not None and (ready is None or getattr(boot_projection,"observe_through_result",False)):
+                            boot_projection.observe(line)
                         marker=parse_serial(line,mode,exact_release)
                         if marker is None:continue
                         if marker[0]=="ready":

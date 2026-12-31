@@ -14,6 +14,7 @@ if [[ -n "${IRONCELL_KVM_KERNEL_TRIAL:-}" ]]; then
   fi
 fi
 stateful_candidate="${IRONCELL_KVM_STATEFUL_ACCEPTANCE:-}"
+egress_candidate="${IRONCELL_KVM_EGRESS_ACCEPTANCE:-}"
 public_candidate="${IRONCELL_KVM_PUBLIC_ACCEPTANCE:-}"
 provider_candidate="${IRONCELL_KVM_PROVIDER_ACCEPTANCE:-}"
 readonly_candidate="${IRONCELL_KVM_READONLY_ACCEPTANCE:-}"
@@ -22,6 +23,13 @@ whoami_candidate="${IRONCELL_KVM_WHOAMI_READONLY_ACCEPTANCE:-}"
 production_remap_candidate="${IRONCELL_KVM_PRODUCTION_REMAP_ACCEPTANCE:-}"
 cyberchef_candidate="${IRONCELL_KVM_CYBERCHEF_READONLY_ACCEPTANCE:-}"
 container_start_candidate="${IRONCELL_KVM_CONTAINER_START_ACCEPTANCE:-}"
+if [[ -n "$egress_candidate" ]]; then
+  test "$egress_candidate" = internet-only-v1
+  test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+  test "${GITHUB_EVENT_NAME:-}" = workflow_dispatch
+  test -z "${IRONCELL_KVM_KERNEL_TRIAL:-}"
+  for other in "$container_start_candidate" "$cyberchef_candidate" "$production_remap_candidate" "$whoami_candidate" "$remap_candidate" "$readonly_candidate" "$provider_candidate" "$public_candidate" "$stateful_candidate"; do test -z "$other"; done
+fi
 if [[ -n "$container_start_candidate" ]]; then
   test "$container_start_candidate" = typed-start-v1
   test -z "${IRONCELL_KVM_KERNEL_TRIAL:-}"
@@ -908,7 +916,7 @@ fi
 # The dedicated read-only observer runs in a later workflow step, using a
 # separate instrumented guest build and the preserved empty schema-5 state.
 # Finish the normal daemon shutdown before that opt-in step can start.
-if [[ "$readonly_candidate" == nginx-readonly || "$remap_candidate" == fixture-v1 || "$whoami_candidate" == whoami-readonly || "$production_remap_candidate" == production-v1 || "$cyberchef_candidate" == cyberchef-readonly ]]; then
+if [[ "$egress_candidate" == internet-only-v1 || "$readonly_candidate" == nginx-readonly || "$remap_candidate" == fixture-v1 || "$whoami_candidate" == whoami-readonly || "$production_remap_candidate" == production-v1 || "$cyberchef_candidate" == cyberchef-readonly ]]; then
   ctl status | jq -e '.cells_total==0 and .containers_total==0 and .port_forwards_total==0' >/dev/null
   kill "$daemon"
   wait "$daemon" || true

@@ -4,6 +4,11 @@ on:
     branches: [fix/alpha-first-boot, beta, feat/ironcell-roadmap]
   workflow_dispatch:
     inputs:
+      egress_internet_only_candidate:
+        description: "Opt in to InternetOnly fresh immutable pull and private published reply on disposable KVM"
+        required: false
+        type: boolean
+        default: false
       stateful_candidate:
         description: "Opt in to held Uptime Kuma KVM acceptance (disposable runner only)"
         required: false
@@ -105,8 +110,9 @@ jobs:
   integration:
     if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic)) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate) && 45 || 25 }}
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate) && 45 || 25 }}
     env:
+      IRONCELL_KVM_EGRESS_ACCEPTANCE: ${{ github.event_name == 'workflow_dispatch' && inputs.egress_internet_only_candidate && 'internet-only-v1' || '' }}
       IRONCELL_KVM_CONTAINER_START_ACCEPTANCE: ${{ github.event_name == 'workflow_dispatch' && inputs.container_start_candidate && 'typed-start-v1' || '' }}
       IRONCELL_KVM_CYBERCHEF_READONLY_ACCEPTANCE: ${{ github.event_name == 'workflow_dispatch' && inputs.cyberchef_readonly_candidate && 'cyberchef-readonly' || '' }}
       IRONCELL_KVM_PRODUCTION_REMAP_ACCEPTANCE: ${{ github.event_name == 'workflow_dispatch' && inputs.production_remap_candidate && 'production-v1' || '' }}
@@ -132,6 +138,7 @@ jobs:
           test -z "$IRONCELL_KVM_CYBERCHEF_READONLY_ACCEPTANCE" || { test -z "$IRONCELL_KVM_PRODUCTION_REMAP_ACCEPTANCE" && test -z "$IRONCELL_KVM_WHOAMI_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_REMAP_ACCEPTANCE" && test -z "$IRONCELL_KVM_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_PROVIDER_ACCEPTANCE" && test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE" && test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE"; } || exit 1
 
           test -z "$IRONCELL_KVM_CONTAINER_START_ACCEPTANCE" || { test -z "$IRONCELL_KVM_CYBERCHEF_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_PRODUCTION_REMAP_ACCEPTANCE" && test -z "$IRONCELL_KVM_WHOAMI_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_REMAP_ACCEPTANCE" && test -z "$IRONCELL_KVM_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_PROVIDER_ACCEPTANCE" && test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE" && test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE"; } || exit 1
+          test -z "$IRONCELL_KVM_EGRESS_ACCEPTANCE" || { test -z "$IRONCELL_KVM_CONTAINER_START_ACCEPTANCE" && test -z "$IRONCELL_KVM_CYBERCHEF_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_PRODUCTION_REMAP_ACCEPTANCE" && test -z "$IRONCELL_KVM_WHOAMI_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_REMAP_ACCEPTANCE" && test -z "$IRONCELL_KVM_READONLY_ACCEPTANCE" && test -z "$IRONCELL_KVM_PROVIDER_ACCEPTANCE" && test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE" && test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE"; } || exit 1
       - name: Check hardware virtualization
         run: |
           ls -l /dev/kvm /dev/net/tun
@@ -174,6 +181,7 @@ jobs:
           # Keep the actual daemon/firewall smoke test in a disposable netns.
           sudo apt-get update -qq
           sudo apt-get install -y nftables iproute2 openssl e2fsprogs
+          python3 -B scripts/test-kvm-egress-internet-only.py
           python3 -B scripts/test-network-packet-fixture.py
           bash scripts/test-network-namespace.sh
           # Entrypoint/failure-path and real read-only ext4 fixtures only;
@@ -261,6 +269,7 @@ jobs:
             IRONCELL_KVM_REMAP_ACCEPTANCE="$IRONCELL_KVM_REMAP_ACCEPTANCE" \
             IRONCELL_KVM_WHOAMI_READONLY_ACCEPTANCE="$IRONCELL_KVM_WHOAMI_READONLY_ACCEPTANCE" \
             IRONCELL_KVM_PRODUCTION_REMAP_ACCEPTANCE="$IRONCELL_KVM_PRODUCTION_REMAP_ACCEPTANCE" \
+            IRONCELL_KVM_EGRESS_ACCEPTANCE="$IRONCELL_KVM_EGRESS_ACCEPTANCE" \
             IRONCELL_KVM_CONTAINER_START_ACCEPTANCE="$IRONCELL_KVM_CONTAINER_START_ACCEPTANCE" \
             IRONCELL_KVM_CYBERCHEF_READONLY_ACCEPTANCE="$IRONCELL_KVM_CYBERCHEF_READONLY_ACCEPTANCE" \
             IRONCELL_KVM_CANDIDATE_PYTHON="$RUNNER_TEMP/ironcell-kuma-venv/bin/python" \
@@ -575,8 +584,25 @@ jobs:
       - name: Report opted-in dual-provider catalog failure without raw logs
         if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.provider_catalog_candidate && steps.kvm.outcome != 'success' }}
         run: echo 'Dedicated dual-provider catalog acceptance did not complete; no runtime claim.' >>"$GITHUB_STEP_SUMMARY"
+      - name: Run dedicated InternetOnly acceptance
+        id: egress_fixture
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.egress_internet_only_candidate && steps.kvm.outcome == 'success' && steps.timing_evidence.outcome == 'success' }}
+        run: |
+          if ! (
+            ulimit -c 0
+            sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" IRONCELL_BUILD_COMMIT="$GITHUB_SHA" IRONCELL_KVM_EGRESS_ACCEPTANCE=internet-only-v1 timeout 900 bash scripts/kvm-egress-internet-only-candidate.sh
+          ) 2>/dev/null | grep -Ex 'InternetOnly dedicated KVM acceptance completed|InternetOnly KVM acceptance failed at (preflight|restrictive restart|fresh immutable deploy|public forwarded DNS and TLS|private published HTTP reply|teardown)'; then
+            echo "Dedicated InternetOnly fixture failed (raw diagnostics withheld)" >&2
+            exit 1
+          fi
+      - name: Summarize opted-in InternetOnly acceptance
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.egress_internet_only_candidate && steps.egress_fixture.outcome == 'success' }}
+        run: echo 'Dedicated InternetOnly fresh immutable image KVM pull and RFC1918 client published HTTP reply passed with post-filter DNS/TLS and reply counters. No proxy or private DNS exception, no universal Internet compatibility claim.' >>"$GITHUB_STEP_SUMMARY"
+      - name: Report opted-in InternetOnly failure without raw logs
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.egress_internet_only_candidate && steps.egress_fixture.outcome != 'success' }}
+        run: echo 'Dedicated InternetOnly acceptance did not complete; no runtime claim.' >>"$GITHUB_STEP_SUMMARY"
       - name: Collect diagnostic logs
-        if: ${{ always() && !(github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate)) }}
+        if: ${{ always() && !(github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate)) }}
         run: |
           mkdir -p diagnostics
           sudo bash -c '
@@ -591,7 +617,7 @@ jobs:
             tail -30 "$f"
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: ${{ always() && !(github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate)) }}
+        if: ${{ always() && !(github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate)) }}
         with:
           name: kvm-diagnostics
           path: diagnostics/
@@ -605,7 +631,7 @@ jobs:
     steps:
       - name: Require exclusive hosted manual kernel build
         env:
-          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic) && 'selected' || '' }}
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic) && 'selected' || '' }}
         run: |
           test "$GITHUB_ACTIONS" = true
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -663,7 +689,7 @@ jobs:
     steps:
       - name: Require exclusive hosted manual kernel trial
         env:
-          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic) && 'selected' || '' }}
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic) && 'selected' || '' }}
         run: |
           test "$GITHUB_ACTIONS" = true
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -919,7 +945,7 @@ jobs:
     steps:
       - name: Require independent hosted kernel performance dispatch
         env:
-          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic) && 'selected' || '' }}
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic) && 'selected' || '' }}
         run: |
           test "$GITHUB_ACTIONS" = true
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -993,7 +1019,7 @@ jobs:
     steps:
       - name: Require exclusive hosted compile-only preflight
         env:
-          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic) && 'selected' || '' }}
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic) && 'selected' || '' }}
         run: |
           test "$GITHUB_ACTIONS" = true
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -1028,7 +1054,7 @@ jobs:
     steps:
       - name: Require exclusive hosted fixed readonly recheck
         env:
-          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic) && 'selected' || '' }}
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic) && 'selected' || '' }}
         run: |
           test "$GITHUB_ACTIONS" = true
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -1213,7 +1239,7 @@ jobs:
     steps:
       - name: Require exclusive hosted fixed historical reuse
         env:
-          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_compile_check || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic) && 'selected' || '' }}
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_compile_check || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic) && 'selected' || '' }}
         run: |
           test "$GITHUB_ACTIONS" = true
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -1294,7 +1320,7 @@ jobs:
     steps:
       - name: Require exclusive hosted fixed historical min performance
         env:
-          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_compile_check || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic) && 'selected' || '' }}
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_compile_check || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic) && 'selected' || '' }}
         run: |
           test "$GITHUB_ACTIONS" = true
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -1370,7 +1396,7 @@ jobs:
     steps:
       - name: Require exclusive hosted manual Secureblue kernel build
         env:
-          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic) && 'selected' || '' }}
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic) && 'selected' || '' }}
         run: |
           test "$GITHUB_ACTIONS" = true
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -1419,7 +1445,7 @@ jobs:
     steps:
       - name: Require exclusive hosted Secureblue performance dispatch
         env:
-          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic) && 'selected' || '' }}
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic) && 'selected' || '' }}
         run: |
           test "$GITHUB_ACTIONS" = true
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -1495,7 +1521,7 @@ jobs:
     steps:
       - name: Require exclusive hosted manual Secureblue CPU128 kernel build
         env:
-          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic) && 'selected' || '' }}
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic) && 'selected' || '' }}
         run: |
           test "$GITHUB_ACTIONS" = true
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -1554,7 +1580,7 @@ jobs:
     steps:
       - name: Require exclusive hosted Secureblue CPU128 performance dispatch
         env:
-          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic) && 'selected' || '' }}
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic) && 'selected' || '' }}
         run: |
           test "$GITHUB_ACTIONS" = true
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -1642,7 +1668,7 @@ jobs:
     steps:
       - name: Require exclusive hosted manual direct application probe
         env:
-          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_stock_init_free_diagnostic) && 'selected' || '' }}
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_stock_init_free_diagnostic) && 'selected' || '' }}
         run: |
           test "$GITHUB_ACTIONS" = true
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -1756,7 +1782,7 @@ jobs:
     steps:
       - name: Require exclusive hosted stock allocator diagnostic
         env:
-          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_secureblue_performance) && 'selected' || '' }}
+          OTHER_CANDIDATE: ${{ (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_secureblue_performance) && 'selected' || '' }}
         run: |
           test "$GITHUB_ACTIONS" = true
           test "$RUNNER_ENVIRONMENT" = github-hosted

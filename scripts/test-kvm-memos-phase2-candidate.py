@@ -168,6 +168,61 @@ class Contract(unittest.TestCase):
                 with self.assertRaises((ValueError,TypeError)):client.request("GET","/api/auth/me",auth=True)
             with self.assertRaises(ValueError):client.request("GET","/api/../../host?token=x",auth=True)
 
+    def test_actual_catalog_only_fresh_deployment_and_retained_denial_oracles(self):
+        import json
+        source=SCRIPT.read_text()
+        self.assertNotIn('plan_apply "$request" true',source)
+        self.assertEqual(source.count('plan_apply "$request" false'),1)
+        self.assertIn('catalog_body=\'{"name":"memos-phase2","trusted_host_access_acknowledged":true}\'',source)
+        self.assertIn('catalog_unacknowledged=\'{"name":"memos-phase2","trusted_host_access_acknowledged":false}\'',source)
+        self.assertEqual(source.count('api POST /v1/catalog/memos/plan '),3)
+        self.assertEqual(source.count('api POST /v1/catalog/memos/apply '),4)
+        self.assertEqual(source.count('= 409'),2)
+        self.assertGreaterEqual(source.count('assert_fresh_catalog_state'),5)
+        self.assertLess(source.index("stage='fresh catalog preview and acknowledgement'"),source.index("stage='checked catalog nonroot volume deployment'"))
+        self.assertLess(source.index("stage='retained owner catalog denial'"),source.index('plan_apply "$request" false'))
+        # Exercise the actual inline jq strict receipt predicates, not a
+        # duplicated Python approximation. Wrong identity/port/plan must fail.
+        def predicate(file, cell_arg):
+            prefix = 'jq -e --arg cell "$private_cell" ' if cell_arg else 'jq -e '
+            suffix = ' "$work/' + file + '" >/dev/null'
+            block = source.split(suffix, 1)[0].rsplit(prefix, 1)[1]
+            return block.strip("'")
+        def run(file, cell_arg, value):
+            args=["jq","-e"]
+            if cell_arg: args.extend(["--arg","cell","iso-memos-phase2"])
+            args.append(predicate(file,cell_arg))
+            return subprocess.run(args,input=json.dumps(value),text=True,capture_output=True,timeout=5).returncode
+        entry=dict(entry=1,name="memos-phase2",action="create",creates_cell=True,proposed_cell="iso-memos-phase2",
+                   registered_cell=None,registered_state=None,pending_cell=None)
+        plan=dict(mode="live_registered_preview",maintenance_enabled=False,persistence_healthy=True,live_guest_checked=False,
+                  entries=[entry],plan_digest="a"*64)
+        self.assertEqual(run("catalog-plan.json",True,plan),0)
+        for key,bad in (("action","match"),("creates_cell",False),("proposed_cell","iso-other"),("registered_cell","other"),("name","other")):
+            wrong=copy.deepcopy(plan);wrong["entries"][0][key]=bad
+            self.assertNotEqual(run("catalog-plan.json",True,wrong),0)
+        wrong=copy.deepcopy(plan);wrong["plan_digest"]="invalid"
+        self.assertNotEqual(run("catalog-plan.json",True,wrong),0)
+        apply=dict(mode="checked_registered_apply",complete=True,live_guest_checked=False,
+                   entries=[dict(entry=1,name="memos-phase2",action="created",registered_cell="iso-memos-phase2",
+                                 registered_state="running",pending_cell=None,failure_status=None)])
+        self.assertEqual(run("catalog-apply.json",True,apply),0)
+        for key,bad in (("action","matched"),("registered_cell","iso-other"),("registered_state","stopped"),("failure_status",409)):
+            wrong=copy.deepcopy(apply);wrong["entries"][0][key]=bad
+            self.assertNotEqual(run("catalog-apply.json",True,wrong),0)
+        descriptor=dict(mode="live_registered_preview",maintenance_enabled=False,persistence_healthy=True,live_guest_checked=False,
+                        entries=[dict(name="memos-phase2",action="match",registered_cell="iso-memos-phase2",registered_state="running",
+                                      reason="recorded request digest matches; runtime not checked")])
+        self.assertEqual(run("catalog-descriptor.json",True,descriptor),0)
+        wrong=copy.deepcopy(descriptor);wrong["entries"][0]["action"]="conflict"
+        self.assertNotEqual(run("catalog-descriptor.json",True,wrong),0)
+        retained=dict(mode="live_registered_preview",maintenance_enabled=False,persistence_healthy=True,live_guest_checked=False,
+                      entries=[dict(name="memos-phase2",action="conflict",reason="catalog requires a fresh isolated cell; retained data recovery is manual")])
+        self.assertEqual(run("catalog-retained.json",False,retained),0)
+        self.assertNotEqual(run("catalog-retained.json",False,dict(retained,plan_digest="a"*64)),0)
+        wrong=copy.deepcopy(retained);wrong["entries"][0]["reason"]="unrelated conflict"
+        self.assertNotEqual(run("catalog-retained.json",False,wrong),0)
+
     def test_shell_lifecycle_and_closed_workflow(self):
         s=SCRIPT.read_text()
         self.assertEqual(s.count('scripts/kvm-memos-phase2-app.py verify'),2)

@@ -721,7 +721,7 @@ jobs:
       - name: Summarize opted-in Memos private phase-two app persistence
         if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.memos_phase2_candidate && steps.memos_phase2_fixture.outcome == 'success' }}
         run: |
-          echo 'Held Memos phase-two KVM acceptance passed: first app admin, registration disabled/read-back and anonymous denial, private memo plus LOCAL attachment exact bytes after fresh authentication, cell restart and same-owner workload recreation, private routed ingress denial and teardown. No SSH/setup transport, kernel UID, unrelated-user or catalog activation claim.' >>"$GITHUB_STEP_SUMMARY"
+          echo 'Held Memos phase-two KVM acceptance passed: fresh Admin-only private Memos catalog checked plan/apply, acknowledgement/replay/retained catalog denial without durable mutation, first app admin, registration disabled/read-back and anonymous denial, private memo plus LOCAL attachment exact bytes after fresh authentication, cell restart and same-owner workload recreation, private routed ingress denial and teardown. No SSH/setup transport, kernel UID, unrelated-user or catalog activation claim.' >>"$GITHUB_STEP_SUMMARY"
       - name: Report opted-in Memos phase-two failure without raw logs
         if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.memos_phase2_candidate && steps.memos_phase2_fixture.outcome != 'success' }}
         run: echo 'Held Memos phase-two acceptance did not complete; no runtime claim.' >>"$GITHUB_STEP_SUMMARY"

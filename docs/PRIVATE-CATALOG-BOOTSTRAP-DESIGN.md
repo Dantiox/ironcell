@@ -353,3 +353,39 @@ application acceptance. Actual hosted success would not establish a
 production setup-access transport, scoped IronCell Operator/Viewer
 authorization, process UID/capability evidence, arbitrary app support,
 or tested restoration from a backup. Catalog activation stays held.
+
+### Production catalog-route acceptance extension (held)
+
+The earlier phase-two hosted evidence on exact `b7c9e121` (run
+[53044311317](https://github.com/Dantiox/ironcell/actions/runs/53044311317))
+used the generic checked stack lifecycle. It established actual app
+persistence and private scope, not the subsequently added dedicated
+catalog endpoints or card. This extension retains the same exclusive
+phase-two flag (25 workflow inputs total), fixed app and network gates,
+stopped DB-inode proof and retained same-owner recovery.
+
+On the new exact commit the initial fresh deployment must instead use
+the actual Admin-only `POST /v1/catalog/memos/plan` and
+`POST /v1/catalog/memos/apply` routes, submitting only the fixed workload
+name, explicit trusted-host-access acknowledgement, and the reviewed
+digest on apply. No image, resources, port, privileges or other fields
+are accepted from the fixture's catalog descriptor. False acknowledgement
+is rejected on both routes; fresh preview and denial preserve the exact
+durable state bytes, absence of prospective cell disk/snapshot/socket
+paths, and absence of managed publication. The actual checked apply
+must create the expected dedicated running cell and workload.
+
+A separate **read-only** generic preview of the exact fixed typed request
+must then match the persisted request digest, independently confirming
+the requested numeric identity, image, fixed arguments, privileges,
+resources, volume and guest-only port without claiming live kernel
+identity. Replaying the catalog apply must return the exact 409 stale
+rejection with no state or publication changes. After workload deletion,
+the retained owner must produce a catalog conflict with no digest;
+catalog replay remains denied, with the retained state unchanged.
+Only the existing generic checked manual same-owner recovery path is
+then used to verify unchanged app bytes and private lifecycle.
+
+No phase-two catalog-route run, actual card apply, installed-host
+SSH/proxy or full production acceptance is established by this held
+test-only source change. Those claims require corresponding real evidence.

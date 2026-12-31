@@ -200,18 +200,72 @@ add rule inet ic_memos_phase2_witness node iifname "ic-host" ip saddr 10.66.0.2 
 NFT
 table_added=true
 node_denied
-stage='checked explicit nonroot volume deployment'
-# Pinned image entrypoint already invokes /usr/local/memos/memos; append
-# fixed flags only. The root/chown branch must never be attempted.
+stage='fresh catalog preview and acknowledgement'
+# The catalog accepts only name+ack, never client-specified image,
+# resources, placement or privileges. Prove rejected and read-only
+# requests leave even the durable bytes and fresh paths unchanged.
+catalog_body='{"name":"memos-phase2","trusted_host_access_acknowledged":true}'
+catalog_unacknowledged='{"name":"memos-phase2","trusted_host_access_acknowledged":false}'
+assert_fresh_catalog_state() {
+  test "$(sha256sum "$state")" = "$catalog_before"
+  test ! -e "/var/lib/ironcell/vms/$private_cell"; test ! -L "/var/lib/ironcell/vms/$private_cell"
+  test ! -e "/var/lib/ironcell/snapshots/$private_cell"; test ! -L "/var/lib/ironcell/snapshots/$private_cell"
+  test ! -e "/run/ironcell/vms/$private_cell.sock"; test ! -L "/run/ironcell/vms/$private_cell.sock"
+  no_publication
+}
+catalog_before=$(sha256sum "$state")
+assert_fresh_catalog_state
+test "$(api POST /v1/catalog/memos/plan "$catalog_unacknowledged" "$work/catalog-invalid.json" 30)" = 400
+jq -e '.error=="invalid catalog name or missing trusted-host access acknowledgement"' "$work/catalog-invalid.json" >/dev/null
+assert_fresh_catalog_state
+test "$(api POST /v1/catalog/memos/plan "$catalog_body" "$work/catalog-plan.json" 30)" = 200
+jq -e --arg cell "$private_cell" '.mode=="live_registered_preview" and .maintenance_enabled==false and .persistence_healthy==true and
+  .live_guest_checked==false and (.entries|length==1 and .[0].entry==1 and .[0].name=="memos-phase2" and .[0].action=="create"
+    and .[0].creates_cell==true and .[0].proposed_cell==$cell and .[0].registered_cell==null and .[0].registered_state==null and .[0].pending_cell==null)
+  and (.plan_digest|type=="string" and test("^[0-9a-f]{64}$"))' "$work/catalog-plan.json" >/dev/null
+catalog_digest=$(jq -er .plan_digest "$work/catalog-plan.json")
+assert_fresh_catalog_state
+catalog_apply=$(jq -c --arg digest "$catalog_digest" '.+{plan_digest:$digest}' <<<"$catalog_body")
+catalog_bad_apply=$(jq -c '.trusted_host_access_acknowledged=false' <<<"$catalog_apply")
+test "$(api POST /v1/catalog/memos/apply "$catalog_bad_apply" "$work/catalog-invalid.json" 30)" = 400
+jq -e '.error=="invalid catalog name or missing trusted-host access acknowledgement"' "$work/catalog-invalid.json" >/dev/null
+assert_fresh_catalog_state
+node_denied
+stage='checked catalog nonroot volume deployment'
+test "$(api POST /v1/catalog/memos/apply "$catalog_apply" "$work/catalog-apply.json" 300)" = 200
+jq -e --arg cell "$private_cell" '.mode=="checked_registered_apply" and .complete==true and .live_guest_checked==false and
+  (.entries|length==1 and .[0].entry==1 and .[0].name=="memos-phase2" and .[0].action=="created"
+    and .[0].registered_cell==$cell and .[0].registered_state=="running" and .[0].pending_cell==null and .[0].failure_status==null)' "$work/catalog-apply.json" >/dev/null
+# Exact generic descriptor is used only for explicit retained-owner
+# recovery below; catalog fresh deployment is server-generated.
 request=$(jq -cn --arg image "$image" --argjson port "$port" '
   {name:"memos-phase2",image:$image,user:"10001:10001",identity_policy:"non_root_numeric",placement:"isolated",
    publication_scope:"guest_only",sensitive:true,privileged:false,cap_add:[],vcpus:1,memory_mib:512,
    command:["--data=/var/opt/memos","--driver=sqlite","--port=5230","--trusted-proxies=none","--config-apply=off"],
    volumes:["data:/var/opt/memos"],ports:[{host_port:$port,container_port:$port,protocol:"tcp"}]}')
-plan_apply "$request" true
 private_ip=$(cell_ip "$private_cell")
 [[ "$private_ip" =~ ^10\.77\.0\.([1-9][0-9]{0,2})$ ]]
 (( BASH_REMATCH[1] >= 2 && BASH_REMATCH[1] <= 254 ))
+assert_scope
+stage='catalog descriptor receipt'
+# The generic preview compares its typed request digest against the
+# persisted request hash. This independently proves the exact requested
+# image/user/command/resources/security/volume/port descriptor; it is
+# read-only and does not infer a live guest process identity.
+catalog_before=$(sha256sum "$state")
+descriptor_manifest=$(jq -cn --argjson body "$request" '{containers:[$body]}')
+test "$(api POST /v1/containers/plan "$descriptor_manifest" "$work/catalog-descriptor.json" 30)" = 200
+jq -e --arg cell "$private_cell" '.mode=="live_registered_preview" and .maintenance_enabled==false and .persistence_healthy==true
+  and .live_guest_checked==false and (.entries|length==1 and .[0].name=="memos-phase2" and .[0].action=="match"
+    and .[0].registered_cell==$cell and .[0].registered_state=="running"
+    and .[0].reason=="recorded request digest matches; runtime not checked")' "$work/catalog-descriptor.json" >/dev/null
+test "$(sha256sum "$state")" = "$catalog_before"
+assert_scope
+stage='catalog replay denial'
+catalog_before=$(sha256sum "$state")
+test "$(api POST /v1/catalog/memos/apply "$catalog_apply" "$work/catalog-replay.json" 30)" = 409
+jq -e '.error=="plan stale or not applicable; obtain a new preview; no entry attempted"' "$work/catalog-replay.json" >/dev/null
+test "$(sha256sum "$state")" = "$catalog_before"
 assert_scope
 stage='fresh database health and volume metadata'
 host_health
@@ -268,6 +322,19 @@ ctl container delete memos-phase2 >/dev/null
 jq -e --arg cell "$private_cell" '.schema_version==9 and .guest_only_owners=={($cell):"memos-phase2"} and .cells[$cell].volume_owner=="memos-phase2" and (.containers|length==0)' "$state" >/dev/null
 no_publication
 node_denied
+stage='retained owner catalog denial'
+catalog_before=$(sha256sum "$state")
+test "$(api POST /v1/catalog/memos/plan "$catalog_body" "$work/catalog-retained.json" 30)" = 200
+jq -e '.mode=="live_registered_preview" and .maintenance_enabled==false and .persistence_healthy==true
+  and .live_guest_checked==false and (has("plan_digest")|not)
+  and (.entries|length==1 and .[0].name=="memos-phase2" and .[0].action=="conflict"
+    and .[0].reason=="catalog requires a fresh isolated cell; retained data recovery is manual")' "$work/catalog-retained.json" >/dev/null
+test "$(sha256sum "$state")" = "$catalog_before"
+test "$(api POST /v1/catalog/memos/apply "$catalog_apply" "$work/catalog-replay.json" 30)" = 409
+jq -e '.error=="plan stale or not applicable; obtain a new preview; no entry attempted"' "$work/catalog-replay.json" >/dev/null
+test "$(sha256sum "$state")" = "$catalog_before"
+no_publication
+stage='same owner recreation'
 plan_apply "$request" false
 test "$(cell_ip "$private_cell")" = "$private_ip"
 host_health

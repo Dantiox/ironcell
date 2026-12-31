@@ -41,6 +41,7 @@ use credentials::{authenticate_bearer, required_role, Identity, IdentityKind, Ro
 mod maintenance;
 mod os_update;
 mod metrics;
+mod cell_metrics;
 mod request_metrics;
 pub use request_metrics::RequestMetrics;
 mod host_telemetry;
@@ -547,6 +548,7 @@ pub fn build_router(state: AppState, is_unix: bool) -> Router {
     let protected = Router::new()
         .route("/v1/status", get(get_status))
         .route("/v1/metrics", get(metrics::json))
+        .route("/v1/cell-metrics", get(cell_metrics::get))
         .route("/v1/metrics/prometheus", get(metrics::prometheus))
         .route("/v1/diagnostics", get(diagnostics::get))
         .route("/v1/maintenance", get(maintenance::status).post(maintenance::change))

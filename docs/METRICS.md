@@ -1,6 +1,6 @@
 # Authenticated node metrics
 
-The management API exposes a read-only aggregate snapshot. Both endpoints
+The management API exposes a read-only aggregate snapshot. All metrics endpoints
 require normal authentication and at least the viewer role; neither is an
 unauthenticated health route. The configured HTTPS/TLS and optional
 [mTLS](MTLS.md) requirements continue to apply. Use the existing Unix socket
@@ -217,3 +217,52 @@ response caching via `Cache-Control: no-store`.
 
 See [optional Prometheus alerts](PROMETHEUS-ALERTS.md) for a TLS-authenticated
 scrape configuration and tested example conditions.
+
+## Per-cell host VMM observations: `GET /v1/cell-metrics`
+
+This separate authenticated Viewer endpoint and the command
+ironcellctl cell metrics (global --json for machine-readable output)
+report a bounded on-demand observation of the host Cloud Hypervisor
+process recorded for each durable cell. The aggregate JSON, Prometheus
+labels and support bundle remain unchanged. For example:
+
+```json
+[
+  {"name":"demo-running","vmm":{"rss_bytes":167772160,"cpu_time_ms":2350}},
+  {"name":"demo-stopped","vmm":null}
+]
+```
+
+The optional pair means process RSS (approximate resident host pages
+converted to bytes, not unique/private memory) and cumulative process
+user+system CPU time since that VMM process started, converted to
+milliseconds from kernel clock ticks; not a CPU utilization percentage,
+guest allocated/used memory, or individual container measurements.
+A new process starts its own CPU-time counter. There is no background
+sampling, history, performance/SLO claim, memory controller access,
+or aggregate across the process's descendants.
+
+The server snapshots at most 256 registered names; a larger or invalid
+inventory returns HTTP 503 rather than partial output. Only a recorded
+Running cell with a valid persisted process identity can be observed.
+A single detached sampler takes bounded numeric procfs stat reads twice
+through the same opened PID directory, checking persisted start ticks
+and the host boot ID before/after, rejecting exited/zombie, malformed,
+recycled or uncertain process identities. Durable cell name, creation time,
+state, PID and identity are checked again after the sample. No command line, raw
+process ID, boot ID or filesystem path is returned. Busy sampler, a
+250ms caller deadline, missing/unavailable procfs, nonrunning or changed
+cells yield null, not zero. The singleton remains occupied until an
+actual probe exits even when the caller times out; no probe queue builds
+up. The endpoint does not change daemon state, guest state, network,
+process or host configuration.
+
+The Russian web admin MikroVM view displays a separate VMM process
+resource table, with explicit Неизвестно for unavailable values or an
+unavailable observation message. Synthetic procfs and authenticated
+API/CLI/browser fixtures test shape and refusal. The ordinary hosted KVM
+fixture additionally requires authenticated positive RSS and nonnegative
+cumulative CPU for its three real running cells, and null after stopping
+one while its siblings remain observable; anonymous requests must fail.
+These checks live outside timing windows and do not publish measured
+values. Physical runtime acceptance is pending an actual hosted run.

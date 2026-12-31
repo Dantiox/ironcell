@@ -225,6 +225,8 @@ with tempfile.TemporaryDirectory() as tmp:
         # Viewer may read logical quotas and health, never change storage or
         # bypass authentication. These are actual Unix and HTTPS listeners.
         for url in (local, remote):
+            assert json.loads(cli(url, "cell", "metrics", secret=viewer)) == []
+            assert "401" in cli(url, "cell", "metrics", secret="invalid", success=False)
             metrics = json.loads(cli(url, "metrics", secret=viewer))
             assert metrics["allocation"]["cells"] == {"used": 0, "limit": 32}
             assert metrics["cells"]["total"] == 0 and metrics["ports"]["active"] == 0
@@ -262,6 +264,9 @@ with tempfile.TemporaryDirectory() as tmp:
         assert code == 200 and b"ironcell_" in payload and viewer.encode() not in payload
         assert "no-store" in headers["cache-control"]
         assert https_request("GET", "/v1/metrics/prometheus")[0] == 401
+        code, headers, payload = https_request("GET", "/v1/cell-metrics", viewer)
+        assert code == 200 and json.loads(payload) == [] and "no-store" in headers["cache-control"]
+        assert https_request("GET", "/v1/cell-metrics")[0] == 401
         assert "--confirm" in cli(local, "snapshot", "delete", "nonexistent", "snapshot", success=False)
         print("Authenticated metrics, diagnostics and snapshot role checks passed")
         assert not json.loads(cli(remote, "maintenance", "status", secret=viewer))["enabled"]
@@ -379,6 +384,8 @@ with tempfile.TemporaryDirectory() as tmp:
         assert metrics["allocation"]["cells"]["used"] == len(json.loads(cli(local, "cell", "list")))
         assert metrics["allocation"]["cells"]["used"] > 0
         assert metrics["containers"]["total"] == 0
+        cell_metrics = json.loads(cli(local, "cell", "metrics"))
+        assert cell_metrics == [{"name": first_cell, "vmm": None}]
         assert "400" in cli(local, "container", "deploy", "--name", "web",
                             "--image", "nginx", "--user", "1000:1000", "--placement", "named:invalid_name", success=False)
         assert "HTTPS" in cli(f"http://127.0.0.1:{port}", "status", success=False)

@@ -761,6 +761,9 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
              "!document.querySelector('#maintenance-toggle')?.disabled", "viewer mutation denied")
     assert cdp.evaluate("IC.api('/v1/maintenance').then(m=>m.enabled===false)")
     navigate("cells", "#cell-create-form")
+    cdp.wait(exists('#cell-vmm-metrics'), "viewer host VMM process metrics rendered")
+    assert cdp.evaluate("document.querySelector('#cell-vmm-metrics').textContent.includes('RSS процесса VMM')")
+    assert cdp.evaluate("IC.api('/v1/cell-metrics').then(rows=>Array.isArray(rows) && rows.every(r=>Object.keys(r).sort().join(',')==='name,vmm'))")
     cdp.evaluate("document.querySelector('#cell-create-form input[name=name]').value='web-denied'")
     start = mark()
     click("#cell-create-form button[type=submit]")
@@ -884,6 +887,8 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     # a reviewed plan. No actual guest disk/workload exists. Stop the
     # fixture via the real UI if that change left it degraded.
     assert cdp.evaluate("IC.api('/v1/cells').then(cells=>cells.length===1 && cells[0].name==='stack-frontend')")
+    cdp.wait("document.querySelector('#cell-vmm-metrics [data-vmm-cell=stack-frontend]')?.closest('tr')?.textContent.includes('Неизвестно')",
+             "unobserved VMM values shown as unknown, not zero")
     if cdp.evaluate("IC.api('/v1/cells').then(cells=>cells[0].state!=='stopped')"):
         stop = '#cell-list [data-cell-name="stack-frontend"] button[data-action=stop]'
         start = mark()

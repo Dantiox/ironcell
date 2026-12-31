@@ -8,7 +8,7 @@ use anyhow::{bail, Context, Result};
 use ironcell_core::auth::normalize_fingerprint;
 use ironcell_core::credentials::{CredentialId, CredentialMetadata, IssueCredentialRequest, IssuedCredential};
 use ironcell_core::management::{MaintenanceStatus, MaintenanceRequest, SnapshotMetadata, SnapshotRestore};
-use ironcell_core::metrics::NodeMetrics;
+use ironcell_core::metrics::{CellVmmMetrics, NodeMetrics};
 use ironcell_core::diagnostics::NodeDiagnostics;
 use ironcell_core::{
     AuditEvent, AuditPage, BatchDeployRequest, BatchDeployResponse, CellInfo, ContainerInfo,
@@ -256,6 +256,10 @@ impl ApiClient {
 
     pub async fn metrics(&self) -> Result<NodeMetrics> {
         self.request("GET", "/v1/metrics", Option::<&()>::None).await
+    }
+
+    pub async fn cell_metrics(&self) -> Result<Vec<CellVmmMetrics>> {
+        self.request("GET", "/v1/cell-metrics", Option::<&()>::None).await
     }
 
     pub async fn diagnostics(&self) -> Result<NodeDiagnostics> {

@@ -513,3 +513,9 @@ inspection of inventory and ports; the CLI/UI never retries automatically,
 substitutes deploy, or silently restores missing proof. Existing stop,
 generic exact reapply, cell lifecycle, and historical volume recovery are
 unchanged.
+
+### Наблюдение процессов VMM
+В разделе «МикроВМ» отдельная таблица показывает RSS процесса Cloud
+Hypervisor на хосте и его накопленное время CPU (не процент загрузки).
+Неизвестные/неподтверждённые значения не равны нулю. Это не использование
+ОЗУ внутри гостя и не метрики отдельных контейнеров. См. [METRICS.md](METRICS.md).

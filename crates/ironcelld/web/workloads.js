@@ -434,8 +434,31 @@
             }));
     }
 
+    function cellVmmPanel(cells, observations) {
+        const metrics = new Map();
+        if (Array.isArray(observations)) {
+            for (const row of observations) {
+                if (typeof row?.name !== "string" || metrics.has(row.name)) continue;
+                metrics.set(row.name, row.vmm);
+            }
+        }
+        const numeric = value => Number.isSafeInteger(value) && value >= 0;
+        const rows = cells.map(cell => {
+            const vmm = metrics.get(cell.name);
+            const observed = numeric(vmm?.rss_bytes) && numeric(vmm?.cpu_time_ms);
+            return [el("span", { "data-vmm-cell": cell.name }, cell.name),
+                observed ? (vmm.rss_bytes / 1048576).toFixed(1) + " МиБ" : "Неизвестно",
+                observed ? (vmm.cpu_time_ms / 1000).toFixed(3) + " с" : "Неизвестно"];
+        });
+        return card("Ресурсы процессов VMM на хосте",
+            "Разовый снимок резидентной памяти процесса Cloud Hypervisor (RSS) и накопленного процессорного времени с момента его запуска. Это не использование памяти внутри гостя, не загрузка CPU в процентах и не ресурсы отдельных контейнеров. Неизвестные значения не равны нулю.",
+            observations === null ? el("p", { className: "muted" }, "Наблюдение процессов VMM недоступно.") : null,
+            el("div", { id: "cell-vmm-metrics" }, table(["МикроВМ", "RSS процесса VMM", "Время CPU процесса VMM (накоплено)"], rows, "МикроВМ пока нет.")));
+    }
+
     view("cells", "МикроВМ", "Создание, просмотр и управление микроВМ Cloud Hypervisor.", async container => {
-        const [cells, p] = await Promise.all([api("/v1/cells"), readPolicy()]);
+        const [cells, p, observations] = await Promise.all([api("/v1/cells"), readPolicy(),
+            api("/v1/cell-metrics").catch(error => { if (error?.status === 401) throw error; return null; })]);
         const rows = cells.map(cell => [
             el("div", {}, el("strong", {}, cell.name),
                 cell.last_error ? el("p", { className: "error" }, "Узел сообщает об ошибке. Проверьте диагностику или защищённый журнал аудита.") : null,
@@ -452,6 +475,7 @@
             card("Реестр микроВМ", "Состояние из реестра, а не проверка живого процесса. Запуск и остановка требуют прав оператора. Панель предлагает удаление только полностью остановленной микроВМ; нужны права администратора. Закрепление владельца томов сохраняется даже без зарегистрированной нагрузки.",
                 el("div", { id: "cell-list" }, table(["Имя", "Тип", "Состояние", "IP гостя", "vCPU", "Зарезервировано / всего ОЗУ", "Диск", "Нагрузки", "Владелец сохранённых томов", "Действия"],
                       rows, "МикроВМ пока нет."))),
+            cellVmmPanel(cells, observations),
             pendingPanel(cells, p),
             card("Создать микроВМ", "Создание и запуск микроВМ. Сервер проверяет лимиты узла, KVM и гостевые диски.",
                 cellCreateForm(p)));

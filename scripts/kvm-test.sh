@@ -277,6 +277,42 @@ done
 ip netns exec client pg_isready -h 192.0.2.1 -p 5432
 ip netns exec client env PGPASSWORD=change-me-in-lab psql -h 192.0.2.1 -U postgres -Atc "SELECT 42" | grep -x 42
 benchmark_finish stack_fresh_verified "$stack_fresh_started"
+# Independent mandatory host VMM process observation, outside timing windows.
+# Viewer bearer is private, ephemeral and passed through stdin, not argv or logs.
+assert_cell_vmm_metrics() (
+  set +x
+  local expected=$1 issued viewer_secret viewer_id before response anonymous
+  issued=$(ctl token issue --label kvm-vmm-metrics --role viewer --ttl-seconds 120)
+  viewer_secret=$(jq -er '.token | select(type == "string" and test("^ic_[0-9a-f]{64}$"))' <<<"$issued" 2>/dev/null)
+  viewer_id=$(jq -er '.credential.id' <<<"$issued" 2>/dev/null)
+  unset issued
+  trap 'ctl token revoke "$viewer_id" >/dev/null 2>&1 || true' EXIT
+  before=$(sha256sum /var/lib/ironcell/state.json)
+  anonymous=$(curl -q --noproxy '*' --unix-socket /run/ironcell/api.sock \
+    --max-time 10 --max-filesize 65536 --silent --show-error \
+    -o /dev/null -w '%{http_code}' http://localhost/v1/cell-metrics)
+  test "$anonymous" = 401
+  response=$(printf 'Authorization: Bearer %s\n' "$viewer_secret" |
+    curl -q --noproxy '*' --header @- --unix-socket /run/ironcell/api.sock \
+      --max-time 10 --max-filesize 65536 -fsS http://localhost/v1/cell-metrics)
+  unset viewer_secret
+  jq -e --arg expected "$expected" '
+    type == "array" and length == 3
+    and (map(.name) | sort) == ["iso-cache","iso-db","stack-frontend"]
+    and all(.[]; (keys == ["name","vmm"]) and
+      (if .name == "iso-db" and $expected == "stopped" then .vmm == null
+       else (.vmm | type == "object" and keys == ["cpu_time_ms","rss_bytes"]
+         and (.rss_bytes | type == "number" and . > 0 and floor == .)
+         and (.cpu_time_ms | type == "number" and . >= 0 and floor == .))
+       end))
+  ' <<<"$response" >/dev/null 2>&1
+  unset response
+  test "$(sha256sum /var/lib/ironcell/state.json)" = "$before"
+  ctl token revoke "$viewer_id" >/dev/null
+  trap - EXIT
+)
+assert_cell_vmm_metrics running
+echo "Verified authenticated VMM RSS and cumulative CPU time on real running cells"
 if [[ -n "${IRONCELL_KVM_KERNEL_TRIAL:-}" ]]; then
   python3 -B scripts/kvm-kernel-live-evidence.py record --mode "$IRONCELL_KVM_KERNEL_TRIAL" --stage ordinary
 fi
@@ -287,6 +323,8 @@ db_query() {
 }
 db_query 'CREATE TABLE recovery_test AS SELECT 42 AS value'
 ctl cell stop iso-db
+assert_cell_vmm_metrics stopped
+echo "Verified stopped VMM observation is unknown, not zero"
 # The local offline snapshot must preserve the stopped VM's disk and workload identity.
 ctl snapshot create iso-db data-test | jq -e '.snapshot_id == "data-test" and (.sha256 | length == 64)'
 ctl snapshot list iso-db | jq -e 'length == 1 and .[0].snapshot_id == "data-test"'

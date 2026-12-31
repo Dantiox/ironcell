@@ -137,6 +137,8 @@ enum Cmd {
 #[derive(Subcommand, Debug)]
 enum CellCmd {
     List,
+    /// Observe host VMM process RSS and cumulative CPU time (not guest usage).
+    Metrics,
     Create {
         name: String,
         #[arg(long, default_value = "isolated")]
@@ -577,6 +579,22 @@ async fn main() -> Result<()> {
                             c.memory_mib,
                             c.container_count
                         );
+                    }
+                }
+            }
+            CellCmd::Metrics => {
+                let rows = client.cell_metrics().await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&rows)?);
+                } else {
+                    println!("Host VMM process observations; not guest memory or application utilization.");
+                    println!("{:<48} {:<20} CPU TIME (ms, cumulative)", "CELL", "VMM RSS (bytes)");
+                    for row in rows {
+                        if let Some(vmm) = row.vmm {
+                            println!("{:<48} {:<20} {}", row.name, vmm.rss_bytes, vmm.cpu_time_ms);
+                        } else {
+                            println!("{:<48} {:<20} unknown", row.name, "unknown");
+                        }
                     }
                 }
             }

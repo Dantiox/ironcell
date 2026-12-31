@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Node-wide aggregate metrics wire types. These intentionally contain no
-//! per-resource names, guest addresses, tokens, or host filesystem paths.
+//! Node-wide aggregate metrics and separate authenticated cell VMM wire types.
+//! Aggregate metrics contain no per-resource names, and neither projection
+//! contains guest addresses, tokens, or host filesystem paths.
 use crate::capacity::AllocationUsage;
 use crate::config::CapacityConfig;
 use serde::{Deserialize, Serialize};
@@ -68,6 +69,24 @@ pub struct ContainerMetrics {
 pub struct PortMetrics {
     pub total: u64,
     pub active: u64,
+}
+
+/// One on-demand host VMM process observation, not guest or workload usage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VmmProcessMetrics {
+    pub rss_bytes: u64,
+    /// Cumulative process user+system CPU time since VMM process start.
+    pub cpu_time_ms: u64,
+}
+
+/// Separate authorized logical cell projection, intentionally not Prometheus
+/// labels. Null is unknown/unobserved, never substituted with zero.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CellVmmMetrics {
+    pub name: String,
+    pub vmm: Option<VmmProcessMetrics>,
 }
 
 /// Optional measured values from the daemon-visible Linux procfs and state

@@ -578,6 +578,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn real_router_cell_metrics_viewer_unknown_and_bounded_inventory() {
+        let dir = TestDir::new();
+        let state = fixture(&dir, CapacityConfig::default());
+        let mut running = test_cell("fixture-running".into(), CellState::Running);
+        running.pid = Some(u32::MAX); // Invalid PID is rejected before procfs access.
+        running.process_identity = Some(ironcell_core::ProcessIdentity {
+            boot_id: "private-boot-id".into(), start_ticks: 123,
+        });
+        {
+            let mut store = state.store.write().await;
+            store.cells.insert(running.name.clone(), running);
+            let stopped = test_cell("fixture-stopped".into(), CellState::Stopped);
+            store.cells.insert(stopped.name.clone(), stopped);
+        }
+        let app = super::super::build_router(state.clone(), true);
+        let token = viewer(app.clone()).await;
+        assert_eq!(call(app.clone(), "GET", "/v1/cell-metrics", None, "").await.status(), StatusCode::UNAUTHORIZED);
+        let reply = call(app.clone(), "GET", "/v1/cell-metrics", Some(&token), "").await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert_eq!(reply.headers()[header::CACHE_CONTROL], "no-store");
+        let body = bytes(reply).await;
+        let rows: Vec<ironcell_core::metrics::CellVmmMetrics> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.vmm.is_none()));
+        assert!(rows.iter().any(|row| row.name == "fixture-running"));
+        assert!(rows.iter().any(|row| row.name == "fixture-stopped"));
+        let text = std::str::from_utf8(&body).unwrap();
+        for secret in ["private-boot-id", "4294967295", "start_ticks", "socket_path", "private-cell-error"] {
+            assert!(!text.contains(secret));
+        }
+        {
+            let mut store = state.store.write().await;
+            for index in 0..257 {
+                let name = format!("fixture-{index}");
+                store.cells.insert(name.clone(),test_cell(name,CellState::Stopped));
+            }
+        }
+        assert_eq!(call(app, "GET", "/v1/cell-metrics", Some(&token), "").await.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
     async fn real_router_viewer_metrics_report_all_reservations_over_limits_without_leaking_names()
     {
         let dir = TestDir::new();

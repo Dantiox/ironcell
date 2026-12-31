@@ -274,18 +274,57 @@ async fn list_containers(
 
 // Caller holds the guest mutation lock. For the typed profile, an empty
 // inventory must still be true at the actual guest admission boundary.
+// Keep the guest-side deadline below the host's 10 s inventory request
+// timeout, and bound bytes to its existing 1 MiB response limit.
+const GUEST_INVENTORY_LIMIT: usize = 1024 * 1024;
+const GUEST_INVENTORY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(8);
+
 async fn guest_inventory() -> std::result::Result<Vec<GuestContainerSummary>, Response> {
-    let output = Command::new("podman")
-        .args(["ps", "-a", "--format", "json"])
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("podman ps failed: {e}")))?;
-    if !output.status.success() {
-        return Err(command_failed(StatusCode::INTERNAL_SERVER_ERROR, "podman ps", output.status));
+    let mut command = Command::new("podman");
+    command.args(["ps", "-a", "--format", "json"]);
+    guest_inventory_command(command, GUEST_INVENTORY_DEADLINE).await
+}
+
+async fn guest_inventory_command(mut command: Command, deadline: std::time::Duration)
+    -> std::result::Result<Vec<GuestContainerSummary>, Response>
+{
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+    let bounded = async {
+        let mut child = command.stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped())
+            .kill_on_drop(true).spawn()
+            .map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "podman inventory unavailable".into()))?;
+        let mut bytes = Vec::new();
+        let stdout = child.stdout.take()
+            .ok_or_else(|| err_resp(StatusCode::BAD_GATEWAY, "podman inventory output unavailable".into()))?;
+        stdout.take((GUEST_INVENTORY_LIMIT + 1) as u64).read_to_end(&mut bytes).await
+            .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "podman inventory read failed".into()))?;
+        if bytes.len() > GUEST_INVENTORY_LIMIT {
+            // Dropping the child guard kills the exact subprocess, not another PID.
+            return Err(err_resp(StatusCode::BAD_GATEWAY, "podman inventory exceeds response limit".into()));
+        }
+        let status = child.wait().await
+            .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "podman inventory wait failed".into()))?;
+        if !status.success() {
+            return Err(command_failed(StatusCode::INTERNAL_SERVER_ERROR, "podman ps", status));
+        }
+        parse_container_inventory(&bytes)
+            .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "invalid guest container inventory".to_string()))
+    };
+    tokio::time::timeout(deadline, bounded).await
+        .map_err(|_| err_resp(StatusCode::SERVICE_UNAVAILABLE, "podman inventory timed out".into()))?
+}
+
+async fn require_compatibility_empty<F, Fut>(policy: Option<ironcell_core::IdentityPolicy>, inspect: F)
+    -> std::result::Result<(), Response>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<Vec<GuestContainerSummary>, Response>>,
+{
+    if ironcell_core::validate::compatibility_identity(policy) && !inspect().await?.is_empty() {
+        return Err(err_resp(StatusCode::CONFLICT, "acknowledged USER compatibility requires empty guest inventory".into()));
     }
-    parse_container_inventory(&output.stdout)
-        .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "invalid guest container inventory".to_string()))
+    Ok(())
 }
 
 fn parse_container_inventory(bytes: &[u8]) -> std::result::Result<Vec<GuestContainerSummary>, ()> {
@@ -435,9 +474,7 @@ async fn run_container(
     if req.runtime_profile.is_some() && !guest_inventory().await?.is_empty() {
         return Err(err_resp(StatusCode::CONFLICT, "nginx_readonly_v1 requires an empty fresh isolated guest".into()));
     }
-    if ironcell_core::validate::compatibility_identity(req.identity_policy) && !guest_inventory().await?.is_empty() {
-        return Err(err_resp(StatusCode::CONFLICT, "acknowledged USER compatibility requires empty guest inventory".into()));
-    }
+    require_compatibility_empty(req.identity_policy, guest_inventory).await?;
     #[cfg(feature = "kvm-remap-observer")]
     {
         if !kvm_remap_observer::allowed(&req) || kvm_remap_observer::outer_ready().is_err() || !guest_inventory().await?.is_empty() {
@@ -900,4 +937,39 @@ mod tests {
         let result = run_container(headers, State(state), Ok(Json(request))).await;
         assert!(matches!(result, Err(response) if response.status() == StatusCode::BAD_REQUEST));
     }
+    #[tokio::test]
+    async fn bounded_inventory_subprocess_and_compatibility_orphan_gate() {
+        use ironcell_core::IdentityPolicy;
+        fn fake(script: &str) -> Command {
+            let mut command=Command::new("/bin/sh");
+            command.args(["-c",script]);command
+        }
+        // The helper being tested is the actual production compatibility
+        // gate, called while the guest mutation lock is held, before
+        // image selection/volume preparation/run. No Podman or PATH override.
+        let compatibility=Some(IdentityPolicy::ImageUserAcknowledged);
+        let orphan=r#"printf '%s' '[{"Names":["orphan"],"Image":"alpine","State":"exited","Command":"PRIVATE_FIXTURE"}]'"#;
+        let result=require_compatibility_empty(compatibility,
+            ||guest_inventory_command(fake(orphan),GUEST_INVENTORY_DEADLINE)).await;
+        assert!(matches!(result,Err(response) if response.status()==StatusCode::CONFLICT));
+        assert!(require_compatibility_empty(compatibility,
+            ||guest_inventory_command(fake("printf '[]'"),GUEST_INVENTORY_DEADLINE)).await.is_ok());
+        // Ordinary numeric mode does not unnecessarily query the gate.
+        assert!(require_compatibility_empty(Some(IdentityPolicy::NonRootNumeric),||async {
+            panic!("numeric mode must not run compatibility inventory");
+            #[allow(unreachable_code)] Ok(Vec::new())
+        }).await.is_ok());
+        let malformed=guest_inventory_command(fake("printf PRIVATE_FIXTURE"),GUEST_INVENTORY_DEADLINE).await.unwrap_err();
+        assert_eq!(malformed.status(),StatusCode::BAD_GATEWAY);
+        let body=axum::body::to_bytes(malformed.into_body(),1024).await.unwrap();
+        assert!(!String::from_utf8_lossy(&body).contains("PRIVATE_FIXTURE"));
+        let oversized=guest_inventory_command(fake("exec head -c 1048577 /dev/zero"),GUEST_INVENTORY_DEADLINE).await.unwrap_err();
+        assert_eq!(oversized.status(),StatusCode::BAD_GATEWAY);
+        let timed=guest_inventory_command(fake("exec sleep 3"),std::time::Duration::from_millis(40)).await.unwrap_err();
+        assert_eq!(timed.status(),StatusCode::SERVICE_UNAVAILABLE);
+        let failed=guest_inventory_command(fake("printf PRIVATE_FIXTURE >&2; exit 42"),GUEST_INVENTORY_DEADLINE).await.unwrap_err();
+        let body=axum::body::to_bytes(failed.into_body(),1024).await.unwrap();
+        assert!(!String::from_utf8_lossy(&body).contains("PRIVATE_FIXTURE"));
+    }
+
 }

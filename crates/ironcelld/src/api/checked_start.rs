@@ -47,7 +47,7 @@ fn select(state:&AppState,store:&PersistedState,name:&str)->Result<Target,Failur
     let info=store.containers.get(name).ok_or((StatusCode::NOT_FOUND,"container not found".into()))?;
     if info.name!=name{return Err(conflict("registered workload identity uncertain"));}
     let profile=info.runtime_profile.ok_or(conflict("explicit start currently requires a typed workload profile"))?;
-    if !matches!(info.state.as_str(),"stopped"|"exited") || fenced(info){
+    if !matches!(info.state.as_str(),"stopped"|"exited") || fenced(info) || store.desired_containers.contains(name){
         return Err(conflict("workload must be explicitly stopped and reconciled before start"));
     }
     let cell=store.cells.get(&info.cell_name).ok_or(conflict("registered cell missing"))?;
@@ -662,6 +662,12 @@ mod tests{
         let before=std::fs::read(f.state.cfg.state_dir.join("state.json")).unwrap();
         assert_eq!(request(f.app.clone(),"/v1/containers/sibling/start",Some("fixture"),"").await.status(),StatusCode::CONFLICT);
         assert_eq!(request(f.app.clone(),"/v1/containers/missing/start",Some("fixture"),"").await.status(),StatusCode::NOT_FOUND);
+        // Observed stopped while still desired is not an explicit user stop.
+        // Leave the earlier recovery intent unchanged and do not contact guest.
+        f.state.store.write().await.desired_containers.insert("target".into());
+        assert_eq!(start_route(&f).await.status(),StatusCode::CONFLICT);
+        assert!(f.state.store.read().await.desired_containers.contains("target"));
+        f.state.store.write().await.desired_containers.remove("target");
         {
             let mut store=f.state.store.write().await;
             store.pending_deployments.insert("foreign".into(),workload_admission::PendingDeployment{

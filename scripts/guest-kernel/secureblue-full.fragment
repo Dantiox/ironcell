@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Additional, held Secureblue-patched guest candidate policy.
+# Merge only AFTER the unchanged minimized fragment and the five exact
+# digest-pinned Secureblue patches have been applied. Not a host config.
+# Match the pinned OpenPaX feature set. Softmode support defaults to hard
+# mode (pax_softmode=0); never set the opt-out. Per-executable user.pax.flags
+# may override W^X: this is compatibility support, not universal W^X proof.
+CONFIG_OPENPAX=y
+CONFIG_OPENPAX_SOFTMODE=y
+CONFIG_OPENPAX_XATTR_PAX_FLAGS=y
+CONFIG_OPENPAX_MPROTECT=y
+CONFIG_OPENPAX_EMUTRAMP=y
+CONFIG_OPENPAX_EMUTRAMP_DEFAULT=y
+# The exact perf patch names this symbol SECURITY_PERF_EVENTS_RESTRICT.
+CONFIG_PERF_EVENTS=y
+CONFIG_SECURITY_PERF_EVENTS_RESTRICT=y
+# userns_restricted is a runtime sysctl (default 0 in the pinned patch),
+# not a Kconfig symbol. Runtime enablement/compatibility requires a separate
+# disposable guest test; root-owned namespace chains are explicitly exempt.

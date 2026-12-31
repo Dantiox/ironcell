@@ -277,6 +277,37 @@ fn cgroup_components(value: &str) -> Result<Vec<String>> {
     );
     Ok(parts)
 }
+// Podman v6.2.1 ordinary cgroupfs, rootful no pod/explicit parent:
+// libpod/container.go:31, runtime_ctr.go:389-415 and
+// container_internal_linux.go:372-375. Never match a prefix or descendant.
+fn exact_cgroup_owner(components: &[String], id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|v| v.is_ascii_digit() || (b'a'..=b'f').contains(&v))
+        && components.len() == 2
+        && components[0] == "libpod_parent"
+        && components[1] == format!("libpod-{id}")
+}
+fn exact_pid_membership(value: &str, pid: u32) -> Result<()> {
+    ensure!(
+        value.len() <= PROC_LIMIT && value.ends_with('\n'),
+        "invalid cgroup membership"
+    );
+    let mut count = 0;
+    for line in value.lines() {
+        let member = decimal(line)?;
+        ensure!(
+            member > 0 && member <= i32::MAX as u32,
+            "invalid cgroup member"
+        );
+        if member == pid {
+            count += 1;
+        }
+    }
+    ensure!(count == 1, "selected process is not an exact cgroup member");
+    Ok(())
+}
 fn pids_value(value: &str) -> Result<Option<u64>> {
     let value = value.strip_suffix('\n').context("invalid pids limit")?;
     if value == "max" {
@@ -297,8 +328,12 @@ struct Cgroup {
     inode: u64,
     pids: Option<u64>,
 }
-fn cgroup(proc: &File) -> Result<Cgroup> {
+fn cgroup(proc: &File, identity: &Identity) -> Result<Cgroup> {
     let components = cgroup_components(&kernel_read(proc, "cgroup", 4096)?)?;
+    ensure!(
+        exact_cgroup_owner(&components, &identity.id),
+        "cgroup owner unverified"
+    );
     let mut current = directory(Path::new("/sys/fs/cgroup"))?;
     verify_filesystem(&current, libc::CGROUP2_SUPER_MAGIC)?;
     for component in &components {
@@ -307,6 +342,10 @@ fn cgroup(proc: &File) -> Result<Cgroup> {
     verify_filesystem(&current, libc::CGROUP2_SUPER_MAGIC)?;
     let metadata = current.metadata()?;
     let pids = pids_value(&kernel_read(&current, "pids.max", 64)?)?;
+    exact_pid_membership(
+        &kernel_read(&current, "cgroup.procs", PROC_LIMIT)?,
+        identity.pid,
+    )?;
     Ok(Cgroup {
         components,
         dev: metadata.dev(),
@@ -351,10 +390,11 @@ struct Sample {
     status: KernelStatus,
     group: Cgroup,
 }
-fn sample(proc: &File, pid: u32) -> Result<Sample> {
+fn sample(proc: &File, identity: &Identity) -> Result<Sample> {
+    let pid = identity.pid;
     let ticks = start_ticks(pid, &kernel_read(proc, "stat", PROC_LIMIT)?)?;
     let status = status(&kernel_read(proc, "status", PROC_LIMIT)?)?;
-    let group = cgroup(proc)?;
+    let group = cgroup(proc, identity)?;
     ensure!(
         ticks == start_ticks(pid, &kernel_read(proc, "stat", PROC_LIMIT)?)?,
         "process changed"
@@ -372,7 +412,10 @@ fn stable_receipt(
     after: &Sample,
 ) -> Result<InitSecurityObservation> {
     ensure!(
-        first == second && before == after,
+        first == second
+            && before == after
+            && exact_cgroup_owner(&before.group.components, &first.id)
+            && exact_cgroup_owner(&after.group.components, &second.id),
         "container or process changed"
     );
     Ok(receipt(first, &before.status, &before.group))
@@ -381,10 +424,10 @@ async fn observe_live(name: &str) -> Result<InitSecurityObservation> {
     let first = inspect(name).await?;
     let proc = directory(Path::new("/proc").join(first.pid.to_string()).as_path())?;
     verify_filesystem(&proc, libc::PROC_SUPER_MAGIC)?;
-    let before = sample(&proc, first.pid)?;
+    let before = sample(&proc, &first)?;
     let second = inspect(name).await?;
     ensure!(first == second, "container changed");
-    let after = sample(&proc, first.pid)?;
+    let after = sample(&proc, &second)?;
     stable_receipt(&first, &before, &second, &after)
 }
 
@@ -437,7 +480,7 @@ mod tests {
     }
     fn group(pids: Option<u64>) -> Cgroup {
         Cgroup {
-            components: vec!["libpod".into(), "known.scope".into()],
+            components: vec!["libpod_parent".into(), format!("libpod-{}", "a".repeat(64))],
             dev: 1,
             inode: 2,
             pids,
@@ -510,6 +553,38 @@ mod tests {
             assert!(status(&SECURE.replace(old, new)).is_err());
         }
         assert!(status(&format!("{SECURE}CapEff: 0000000000000000\n")).is_err());
+    }
+    #[test]
+    fn exact_cgroup_binding_refuses_stale_pid_and_alternate_layouts() {
+        let id = "a".repeat(64);
+        let exact = vec!["libpod_parent".into(), format!("libpod-{id}")];
+        assert!(exact_cgroup_owner(&exact, &id));
+        for wrong in [
+            vec!["other_parent".into(), format!("libpod-{id}")],
+            vec!["libpod_parent".into(), format!("libpod-{}", "b".repeat(64))],
+            vec!["libpod_parent".into(), format!("libpod-{id}.scope")],
+            vec![
+                "libpod_parent".into(),
+                format!("libpod-{id}"),
+                "child".into(),
+            ],
+            vec!["libpod_parent".into(), format!("libpod-{}", "a".repeat(63))],
+        ] {
+            assert!(!exact_cgroup_owner(&wrong, &id));
+        }
+        assert!(!exact_cgroup_owner(&exact, &"b".repeat(64)));
+        assert!(exact_pid_membership("88\n100\n", 88).is_ok());
+        for wrong in [
+            "188\n",
+            "88\n88\n",
+            "088\n",
+            "88",
+            "88\n0\n",
+            "88\nnot-a-pid\n",
+            "88\n4294967295\n",
+        ] {
+            assert!(exact_pid_membership(wrong, 88).is_err());
+        }
     }
     #[test]
     fn fixed_kernel_paths_and_pids_values_refuse_ambiguity() {

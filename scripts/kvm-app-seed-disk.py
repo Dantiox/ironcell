@@ -157,20 +157,25 @@ def fixture_identity(path):
 def fsck(image):
     run(["e2fsck","-fn",str(image)],timeout=120,limit=32768,merge_stderr=True)
 
-def prepare(stock,fixture,work,expected_root):
+def prepare(stock,fixture,work,expected_root,progress=lambda _:None):
     disk=work/"prepared.ext4"
     require(not disk.exists() and digest(stock)==expected_root,"seed-stock-identity")
     fixture_sha=fixture_identity(fixture)
     originals=work/"originals";originals.mkdir(mode=0o700)
+    progress("outer-disk-init")
     original_init=capture(stock,INIT,originals,"init")
+    progress("outer-disk-agent")
     original_agent=capture(stock,AGENT,originals,"guestd")
     require(original_agent["sha"]!=fixture_sha,"seed-fixture-not-distinct")
     with original_agent["file"].open("rb") as f:
         raw=f.read(LIMITS[AGENT]+1)
     require(len(raw)<=LIMITS[AGENT] and not any(marker in raw for marker in FIXTURE_MARKERS),"stock-fixture-marker")
+    progress("outer-disk-auth")
     for path in AUTH_ABSENT:absent(stock,path)
+    progress("outer-disk-seccomp")
     sec=originals/"seccomp.json";extract(stock,SECCOMP,sec,LIMITS[SECCOMP])
     sec_sha=digest(sec,LIMITS[SECCOMP])[0]
+    progress("outer-disk-clone")
     run(["cp","--reflink=auto","--sparse=always","--",str(stock),str(disk)],120)
     os.chmod(disk,0o600)
     require(not os.path.samefile(stock,disk) and digest(disk)==expected_root,"seed-private-clone")
@@ -180,6 +185,7 @@ def prepare(stock,fixture,work,expected_root):
         os.truncate(disk,direct.DISK_BYTES)
         run(["resize2fs",str(disk)],timeout=120,merge_stderr=True)
     fsck(disk)
+    progress("outer-disk-inject")
     wrapper=work/"seed-init";wrapper.write_bytes(transform_init(original_init["file"].read_bytes()))
     wrapper.chmod(0o755)
     verify=work/"injected";verify.mkdir(mode=0o700)

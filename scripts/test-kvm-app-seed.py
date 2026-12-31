@@ -141,6 +141,36 @@ class SeedGuard(unittest.TestCase):
                               env={"PATH":os.environ["PATH"]},capture_output=True,timeout=5)
         self.assertNotEqual(result.returncode,0)
         self.assertEqual(result.stdout,b"")
-        self.assertEqual(result.stderr.strip(),b"held app seed: preparation, egress, clean halt or restoration failed")
+        self.assertEqual(result.stderr.strip(),b"held app seed: phase=host-preflight cause=explicit-seed-only")
+
+
+class SeedDiagnostic(unittest.TestCase):
+    def test_fixed_codes_and_no_raw_data(self):
+        seed.stage("outer-disk")
+        d=seed.diagnostic(ValueError("seed-file-metadata"))
+        self.assertEqual((d.phase,d.cause),("outer-disk","seed-file-metadata"))
+        for e in (ValueError("private-token /path"),RuntimeError("secret"),OSError("private-file")):
+            d=seed.diagnostic(e)
+            self.assertEqual(d.phase,"outer-disk")
+            self.assertNotIn("private",d.cause)
+            self.assertNotIn("secret",d.cause)
+        d=seed.diagnostic(seed.paired.PhaseFailure("stock-vmm-pins","stock-pin-mismatch"))
+        self.assertEqual((d.phase,d.cause),("stock-vmm-pins","stock-pin-mismatch"))
+    def test_inner_record_is_strict(self):
+        with tempfile.TemporaryDirectory() as work:
+            root=Path(work);path=root/"inner-failure.json"
+            for data in ({"phase":"inner-halt","cause":"secret-token"},
+                         {"phase":"outer-disk","cause":"seed-file-metadata"},
+                         {"phase":"inner-halt","cause":"seed-halt-receipt","extra":"secret"},
+                         {"phase":[],"cause":"seed-halt-receipt"}):
+                self.assertIsNone(seed.decode_inner_failure(data))
+                path.write_text(json.dumps(data));path.chmod(0o600)
+                self.assertIsNone(seed.inner_failure(root))
+            valid=seed.decode_inner_failure({"phase":"inner-halt","cause":"seed-halt-receipt"})
+            self.assertEqual((valid.phase,valid.cause),("inner-halt","seed-halt-receipt"))
+            path.unlink()
+            target=root/"other";target.write_text('{"phase":"inner-halt","cause":"seed-halt-receipt"}')
+            path.symlink_to(target)
+            self.assertIsNone(seed.inner_failure(root))
 
 if __name__=="__main__":unittest.main()

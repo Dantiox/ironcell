@@ -32,6 +32,94 @@ TABLE="ic_app_seed"
 FIXTURE_BUILD="ironcell-app-prefetch-build"
 WORK_PREFIX="ironcell-app-seed-work-"
 PROFILE="paired_app_prefetch_v1"
+# Only compile-time stage and cause enums are ever printed. In particular
+# exception text, guest replies, socket/registry addresses and argv are not
+# diagnostics. The isolated child writes a private fixed record instead of
+# forwarding its stderr (which could contain raw tool/guest information).
+STAGES=frozenset((
+    "host-preflight","outer-stock","outer-fixture","outer-disk","outer-proxy",
+    "outer-disk-init","outer-disk-agent","outer-disk-auth","outer-disk-seccomp",
+    "outer-disk-clone","outer-disk-inject",
+    "outer-inner","outer-egress","outer-restore","outer-handoff","outer-cleanup",
+    "stock-guest-evidence","stock-vmm-pins","stock-compiler-provenance",
+    "inner-preflight","inner-stock","inner-net-guard","inner-vmm-pin",
+    "inner-tap-relay","inner-vmm-ready","inner-prefetch","inner-halt",
+    "inner-ro-shutdown","inner-teardown","inner-evidence"))
+CONTRACT_CAUSES=frozenset((
+    "explicit-seed-only","hosted-manual-only","workspace-identity","disposable-host-required",
+    "seed-network-namespace","source-identity","seed-work-identity","seed-no-arguments",
+    "seed-caller-work","seed-output-exists","seed-fixture-unavailable","seed-stock-identity",
+    "seed-fixture-identity","seed-root-owned-executable","seed-file-metadata","seed-dump-metadata",
+    "seed-unknown-xattr","seed-xattr-size","seed-fixture-not-distinct","stock-fixture-marker",
+    "seed-path-not-absent","seed-path-unknown","debugfs-path","stock-init-tail",
+    "seed-private-clone","seed-stock-size","seed-replace-verification","seed-stock-mutated",
+    "dns-result-bound","dns-result","dns-address","dns-address-count","dns-nonpublic",
+    "seed-inner-failed","seed-owned-group-remains","seed-owned-group-residue","seed-inner-schema",
+    "seed-inner-evidence","seed-boot-disk","seed-netns-nft-not-empty","seed-counter",
+    "seed-counter-initial","seed-denial-probe","seed-vmm-kernel-pin","seed-stale-vmm-files",
+    "seed-initial-egress","seed-direct-egress-attempt","seed-vmm-exited","seed-health-identity",
+    "seed-health-auth","seed-ready-timeout","seed-receipt-mismatch","seed-halt-receipt",
+    "seed-vmm-exited-before-ro","seed-serial-bound","seed-ro-marker-duplicate",
+    "seed-ro-marker-timeout","seed-vmm-socket","seed-vmm-exit","seed-relay-unreaped",
+    "seed-vmm-not-reaped","seed-store-directory","seed-store-entry","seed-container-store-nonempty",
+    "seed-container-records","seed-volume-store-nonempty","seed-image-store-count",
+    "seed-image-store-identity","seed-image-store-digest","seed-fixture-drift",
+    "seed-release-restore","seed-fixture-remains","seed-seccomp-drift","seed-final-stock-or-size",
+    "seed-fixture-copy","seed-final-handoff","command-timeout","command-failed",
+    "command-output-bound","command-input-bound","stock-pin-mismatch","tool-version-shape",
+    "io-failure","schema-rejected","contract-rejected","interrupted"))
+CURRENT_STAGE="host-preflight"
+def stage(name):
+    global CURRENT_STAGE
+    if name not in STAGES:raise ValueError("invalid diagnostic stage")
+    CURRENT_STAGE=name
+
+class SeedFailure(Exception):
+    def __init__(self,phase,cause):
+        self.phase=phase if phase in STAGES else "outer-inner"
+        self.cause=cause if cause in CONTRACT_CAUSES else "contract-rejected"
+        super().__init__("fixed seed failure")
+
+def diagnostic(error):
+    if isinstance(error,SeedFailure):return error
+    if isinstance(error,paired.PhaseFailure):
+        # The paired module already classifies its own errors. Retain only
+        # specifically allowed stock-input phases and fixed cause enums.
+        phase=error.phase if error.phase in ("stock-guest-evidence","stock-vmm-pins",
+                                             "stock-compiler-provenance") else CURRENT_STAGE
+        return SeedFailure(phase,error.cause)
+    if isinstance(error,KeyboardInterrupt):cause="interrupted"
+    elif isinstance(error,subprocess.TimeoutExpired):cause="command-timeout"
+    elif isinstance(error,subprocess.CalledProcessError):cause="command-failed"
+    elif isinstance(error,OSError):cause="io-failure"
+    elif isinstance(error,(TypeError,KeyError,UnicodeError,RecursionError)):cause="schema-rejected"
+    elif isinstance(error,ValueError) and len(error.args)==1 and type(error.args[0]) is str and error.args[0] in CONTRACT_CAUSES:
+        cause=error.args[0]
+    else:cause="contract-rejected"
+    return SeedFailure(CURRENT_STAGE,cause)
+
+def decode_inner_failure(obj):
+    if (type(obj) is dict and obj.keys()=={"phase","cause"}
+            and type(obj["phase"]) is str and type(obj["cause"]) is str
+            and (obj["phase"].startswith("inner-") or obj["phase"].startswith("stock-"))
+            and obj["phase"] in STAGES and obj["cause"] in CONTRACT_CAUSES):
+        return SeedFailure(obj["phase"],obj["cause"])
+    return None
+
+def inner_failure(work):
+    # This file is written only by the owned child in our private work
+    # directory after its own hosted and work identity checks. Treat even
+    # that data as untrusted and allow only bounded exact enums.
+    path=work/"inner-failure.json"
+    try:
+        info=path.lstat()
+        if not (stat.S_ISREG(info.st_mode) and info.st_uid==0 and
+                stat.S_IMODE(info.st_mode)==0o600 and 0<info.st_size<=256):
+            return None
+        return decode_inner_failure(ev.read_json(path))
+    except (OSError,ValueError,TypeError,KeyError):pass
+    return None
+
 
 def hosted(env,inner):
     require(env.get("IRONCELL_KVM_APP_SEED")=="v1" and env.get("IRONCELL_KVM_APP_PAIRED") is None
@@ -141,16 +229,19 @@ def serial_ro(serial,process):
 
 def inner(ci,temp,work):
     # Reverify stock input pins in the disconnected process before boot.
+    stage("inner-stock")
     inputs=paired.stock_inputs(ci["source_commit"])
     root=work/"prepared.ext4"
     require(root.is_file() and not root.is_symlink() and root.stat().st_uid==0
             and stat.S_IMODE(root.stat().st_mode)==0o600 and root.stat().st_size==direct.DISK_BYTES,
             "seed-boot-disk")
+    stage("inner-net-guard")
     direct.no_uplink({"lo"})
     tables=direct.fixed_json(["nft","-j","list","tables"])
     require(type(tables.get("nftables")) is list and len(tables["nftables"])==1
             and "metainfo" in tables["nftables"][0],"seed-netns-nft-not-empty")
     run(["ip","link","set","lo","up"]);guard_probe()
+    stage("inner-vmm-pin")
     token=secrets.token_hex(32);token_hash=hashlib.sha256(token.encode("ascii")).hexdigest()
     vmm=ROOT/"dist/bin/cloud-hypervisor";remote=ROOT/"dist/bin/ch-remote";kernel=ROOT/"dist/guest/vmlinux"
     require(direct.digest(vmm,128<<20)[0]==inputs["vmm"]["sha256"]
@@ -164,18 +255,23 @@ def inner(ci,temp,work):
     args=[str(vmm),"--api-socket",str(sock),"--kernel",str(kernel),"--cmdline",cmdline,
           "--disk",f"path={root},image_type=raw","--cpus","boot=2","--memory","size=1024M",
           "--net",f"tap={direct.TAP},mac={direct.GUEST_MAC}","--serial",f"file={serial}","--console","off"]
+    stage("inner-tap-relay")
     with tap():
         relay=proxy.Inner(work/"proxy.sock");thread=proxy.start(relay)
         process=None
         try:
+            stage("inner-vmm-ready")
             process=subprocess.Popen(args,cwd=work,stdin=subprocess.DEVNULL,
                                      stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             ready(process,token)
             # Exact no-input one-shot seed fixture, not a general pull API.
+            stage("inner-prefetch")
             receipt=direct.api(token,"/kvm/app-prefetch","POST",timeout=365)
             require(ev.canonical_equal(receipt,direct.seed_receipt()),"seed-receipt-mismatch")
+            stage("inner-halt")
             halt=direct.api(token,"/kvm/app-prefetch-halt","POST",timeout=8)
             require(ev.canonical_equal(halt,{"halt_ready":True}),"seed-halt-receipt")
+            stage("inner-ro-shutdown")
             serial_ro(serial,process)
             require(sock.is_socket(),"seed-vmm-socket")
             run([str(remote),"--api-socket",str(sock),"shutdown-vmm"],10)
@@ -184,11 +280,13 @@ def inner(ci,temp,work):
         finally:
             if process is not None:paired.reap_owned(process)
             proxy.stop(relay,thread)
+        stage("inner-teardown")
         relay_stats=relay.stats.evidence()
         require(relay_stats["active"]==0 and relay_stats["failures"]==0,"seed-relay-unreaped")
     require(process is not None and process.poll() is not None,"seed-vmm-not-reaped")
     sock.unlink(missing_ok=True);serial.unlink(missing_ok=True)
     direct.no_uplink({"lo"})
+    stage("inner-evidence")
     seq.write_exclusive(work/"inner.json",{"ci":ci,"receipt":receipt,"rootfs_ro_marker":True,
                                            "vmm_exit":True,"no_uplink":True,"egress_probe":True,
                                            "direct_denied":0,"relay":relay_stats})
@@ -205,7 +303,8 @@ def run_inner(work,env):
                            stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
                            start_new_session=True)
     try:
-        require(child.wait(timeout=520)==0,"seed-inner-failed")
+        if child.wait(timeout=520)!=0:
+            raise inner_failure(work) or ValueError("seed-inner-failed")
         require(group_gone(child.pid),"seed-owned-group-remains")
     finally:
         if child.poll() is None:
@@ -227,18 +326,24 @@ def run_inner(work,env):
 def outer(ci,temp,work):
     output=temp/direct.SEED_DIR
     require(not output.exists() and not output.is_symlink(),"seed-output-exists")
+    stage("outer-stock")
     inputs=paired.stock_inputs(ci["source_commit"])
+    stage("outer-fixture")
     source=ROOT/"dist/guest/rootfs.ext4"
     fixture=temp/FIXTURE_BUILD/"debug/ironcell-guestd"
     require(fixture.is_file() and not fixture.is_symlink() and fixture.resolve(strict=True)==fixture,
             "seed-fixture-unavailable")
     identity=(inputs["stock_rootfs"]["sha256"],inputs["stock_rootfs"]["bytes"])
-    image,original_init,original_agent,sec_sha,fixture_sha=disk.prepare(source,fixture,work,identity)
+    stage("outer-disk")
+    image,original_init,original_agent,sec_sha,fixture_sha=disk.prepare(source,fixture,work,identity,progress=stage)
     # Outer endpoint exists only in this hosted runner's original network;
     # the seed VMM namespace has no uplink, DNS path or forwarding interface.
+    stage("outer-proxy")
     server=proxy.Outer(work/"proxy.sock",proxy.resolve_fixed());thread=proxy.start(server)
     try:
+        stage("outer-inner")
         run_inner(work,os.environ)
+        stage("outer-egress")
         result=ev.read_json(work/"inner.json")
         ev.keys(result,("ci","receipt","rootfs_ro_marker","vmm_exit","no_uplink","egress_probe","direct_denied","relay"),"seed-inner-schema")
         require(result["ci"]==ci and ev.canonical_equal(result["receipt"],direct.seed_receipt())
@@ -250,7 +355,9 @@ def outer(ci,temp,work):
         proxy.validate_evidence(outer_stats,result["relay"])
     finally:proxy.stop(server,thread)
     # Only after the actual RO marker, owned VMM exit and no tunnel residue.
+    stage("outer-restore")
     files=disk.restore(source,image,work,original_init,original_agent,sec_sha,fixture_sha,identity)
+    stage("outer-handoff")
     seed_sha,seed_size=direct.digest(image)
     meta={"schema":1,"kind":"ironcell_app_seed_handoff_v1","ci":ci,
           "stock_rootfs_sha256":identity[0],"seed_rootfs_sha256":seed_sha,"seed_bytes":seed_size,
@@ -274,21 +381,29 @@ def outer(ci,temp,work):
     staging.rename(output)
 
 def main():
-    work=None
+    work=None;inner_work=None
     try:
+        stage("host-preflight")
         if sys.argv[1:]==["--inner"]:
-            ci,temp=hosted(os.environ,True);inner(ci,temp,private_work(temp,os.environ));return 0
+            stage("inner-preflight")
+            ci,temp=hosted(os.environ,True);inner_work=private_work(temp,os.environ)
+            inner(ci,temp,inner_work);return 0
         require(len(sys.argv)==1,"seed-no-arguments")
         ci,temp=hosted(os.environ,False)
         require("IRONCELL_KVM_APP_SEED_WORK" not in os.environ,"seed-caller-work")
         work=Path(tempfile.mkdtemp(prefix=WORK_PREFIX,dir=temp));work.chmod(0o700)
         outer(ci,temp,work)
+        stage("outer-cleanup")
         shutil.rmtree(work);work=None
-    except (Exception,KeyboardInterrupt):
+    except (Exception,KeyboardInterrupt) as error:
         # No partial seed is published. If an owned child cannot be reaped,
         # leave private runner scratch for disposable teardown rather than
         # deleting a possibly in-use image.
-        print("held app seed: preparation, egress, clean halt or restoration failed",file=sys.stderr)
+        failure=diagnostic(error)
+        if inner_work is not None:
+            try:seq.write_exclusive(inner_work/"inner-failure.json",{"phase":failure.phase,"cause":failure.cause})
+            except (OSError,ValueError):pass
+        print("held app seed: phase="+failure.phase+" cause="+failure.cause,file=sys.stderr)
         return 1
     finally:
         if work is not None:

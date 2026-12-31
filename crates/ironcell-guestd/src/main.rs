@@ -44,6 +44,7 @@ compile_error!("production remap guest cannot contain disposable KVM observers")
 #[cfg(feature = "guest-remap-v1")]
 mod remap_variant;
 mod volumes;
+mod image_policy;
 
 #[derive(Parser, Debug)]
 #[command(name = "ironcell-guestd", about = "IronCell microVM guest container agent")]
@@ -220,6 +221,7 @@ fn pids_controller_ready() -> bool {
 async fn health(headers: HeaderMap, State(state): State<AppState>) -> Response {
     if let Err(response) = check_auth(&headers, &state) { return response; }
     let mut report = serde_json::json!({"status": "ok", "agent": "ironcell-guestd", "admission_inventory": 1, "minimal_capabilities": ironcell_core::MINIMAL_CAPABILITIES_VERSION, "named_volume_mounts": ironcell_core::volumes::NAMED_VOLUME_CAPABILITY, "volume_observation": VOLUME_OBSERVATION_CAPABILITY});
+    report["managed_image_volume_policy"] = serde_json::json!(1);
     // A code/initial-controller capability for prospective new runs, not
     // evidence about the kernel cgroup of an already-created container.
     if state.pids_controller_ready {
@@ -343,6 +345,7 @@ fn command_failed(status: StatusCode, operation: &str, exit: std::process::ExitS
 
 fn podman_run_command(
     req: &GuestRunRequest,
+    selected: &image_policy::SelectedImage,
     env_file: Option<&EnvironmentFile>,
     mounts: &[volumes::ManagedMount],
 ) -> Command {
@@ -355,11 +358,11 @@ fn podman_run_command(
     // Podman auto-systemd mode can mount the cgroup-v2 hierarchy writable.
     // These are application containers, not privileged system containers.
     cmd.arg("--systemd=false");
+    cmd.arg("--pull=never").arg("--image-volume=ignore");
     if req.runtime_profile == Some(ironcell_core::RuntimeProfile::NginxReadonlyV1) {
         cmd.arg("--read-only");
         cmd.arg("--read-only-tmpfs=false");
         cmd.arg("--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777,notmpcopyup");
-        cmd.arg("--image-volume=ignore");
         // The separately built disposable observer needs a persistent typed
         // identity across a cell reboot. The inert marker is absent from
         // ordinary builds and never changes the fixed production policy.
@@ -388,7 +391,7 @@ fn podman_run_command(
             .arg(format!("{}:{}/{}", p.host_port, p.container_port, p.protocol));
     }
     for mount in mounts { cmd.arg("--volume").arg(mount.arg()); }
-    cmd.arg(&req.image);
+    cmd.arg(selected.reference());
     for arg in &req.command {
         cmd.arg(arg);
     }
@@ -435,6 +438,8 @@ async fn run_container(
             return Err(err_resp(StatusCode::CONFLICT, "remap fixture requires exact fresh isolated request and map".into()));
         }
     }
+    let selected = image_policy::select(&req.image, &claims).await
+        .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "image selection or declared volume policy not verified; no workload created".into()))?;
     let mounts = volumes::prepare(&req.name, &claims).await
         .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "managed named volume preparation failed; local volume state requires reconciliation".into()))?;
 
@@ -445,7 +450,7 @@ async fn run_container(
             err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("secure environment transport failed: {e}"))
         })?)
     };
-    let mut cmd = podman_run_command(&req, env_file.as_ref(), &mounts);
+    let mut cmd = podman_run_command(&req, &selected, env_file.as_ref(), &mounts);
 
     let output = cmd
         .kill_on_drop(true)
@@ -458,6 +463,8 @@ async fn run_container(
         return Err(command_failed(StatusCode::INTERNAL_SERVER_ERROR, "podman run", output.status));
     }
     verify_running(&req.name).await?;
+    image_policy::verify_container(&req.name, &selected).await
+        .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "guest did not confirm immutable image identity".into()))?;
     volumes::verify_container(&req.name, &mounts).await
         .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "guest did not confirm the requested named volume mounts".into()))?;
     Ok((
@@ -674,9 +681,9 @@ mod tests {
             "name":"fixed-limit", "image":"alpine", "command":["echo", "--pids-limit=-1"],
             "cap_add":["NET_BIND_SERVICE"], "memory_mib":128, "vcpus":1
         })).unwrap();
-        let cmd = podman_run_command(&request, None, &[]);
+        let cmd = podman_run_command(&request, &image_policy::SelectedImage::fixture(), None, &[]);
         let args: Vec<_> = cmd.as_std().get_args().map(|arg| arg.to_str().unwrap()).collect();
-        let image = args.iter().position(|arg| *arg == "alpine").unwrap();
+        let image = args.iter().position(|arg| *arg == image_policy::SelectedImage::fixture().reference()).unwrap();
         assert_eq!(args[..image].iter().filter(|arg| arg.starts_with("--pids-limit=")).count(), 1);
         assert!(args[..image].contains(&"--pids-limit=512"));
         assert_eq!(&args[image + 1..], &["echo", "--pids-limit=-1"]);
@@ -719,15 +726,17 @@ mod tests {
             "--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777,notmpcopyup",
             "--image-volume=ignore",
         ];
-        let command=podman_run_command(&request,None,&[]);
+        let command=podman_run_command(&request, &image_policy::SelectedImage::fixture(), None, &[]);
         let args: Vec<_>=command.as_std().get_args().map(|arg| arg.to_str().unwrap()).collect();
-        let image=args.iter().position(|arg| *arg==ironcell_core::NGINX_READONLY_IMAGE).unwrap();
+        let image=args.iter().position(|arg| *arg==image_policy::SelectedImage::fixture().reference()).unwrap();
         assert!(fixed.iter().all(|flag| args[..image].iter().filter(|arg| *arg==flag).count()==1));
         assert_eq!(&args[image+1..],&[] as &[&str]);
         request.runtime_profile=None;
-        let command=podman_run_command(&request,None,&[]);
+        let command=podman_run_command(&request, &image_policy::SelectedImage::fixture(), None, &[]);
         let args: Vec<_>=command.as_std().get_args().map(|arg|arg.to_str().unwrap()).collect();
-        assert!(fixed.iter().all(|flag|!args.contains(flag)));
+        assert!(fixed[..3].iter().all(|flag|!args.contains(flag)));
+        assert_eq!(args.iter().filter(|arg| **arg=="--image-volume=ignore").count(),1);
+        assert!(args.contains(&"--pull=never"));
     }
 
     #[test]
@@ -737,14 +746,14 @@ mod tests {
             "runtime_profile":"nginx_readonly_v1"
         })).unwrap();
         let marker = "--label=io.ironcell.kvm.readonly=nginx_readonly_v1";
-        let command = podman_run_command(&request, None, &[]);
+        let command = podman_run_command(&request, &image_policy::SelectedImage::fixture(), None, &[]);
         assert_eq!(command.as_std().get_args().any(|arg| arg == marker),
             cfg!(feature = "kvm-readonly-observer"));
         request.name = "different".into();
-        assert!(!podman_run_command(&request, None, &[]).as_std().get_args().any(|arg| arg == marker));
+        assert!(!podman_run_command(&request, &image_policy::SelectedImage::fixture(), None, &[]).as_std().get_args().any(|arg| arg == marker));
         request.name = "readonly-demo".into();
         request.runtime_profile = None;
-        assert!(!podman_run_command(&request, None, &[]).as_std().get_args().any(|arg| arg == marker));
+        assert!(!podman_run_command(&request, &image_policy::SelectedImage::fixture(), None, &[]).as_std().get_args().any(|arg| arg == marker));
     }
 
     #[test]
@@ -754,9 +763,9 @@ mod tests {
             "command":["echo", "--security-opt=seccomp=unconfined", "--systemd=always"],
             "cap_add":[], "memory_mib":128, "vcpus":1
         })).unwrap();
-        let cmd = podman_run_command(&request, None, &[]);
+        let cmd = podman_run_command(&request, &image_policy::SelectedImage::fixture(), None, &[]);
         let args: Vec<_> = cmd.as_std().get_args().map(|arg| arg.to_str().unwrap()).collect();
-        let image = args.iter().position(|arg| *arg == "alpine").unwrap();
+        let image = args.iter().position(|arg| *arg == image_policy::SelectedImage::fixture().reference()).unwrap();
         let options = &args[..image];
         assert_eq!(options.iter().filter(|arg| arg.starts_with("--security-opt=seccomp=")).count(), 1);
         assert!(options.contains(&"--security-opt=seccomp=/usr/share/containers/seccomp.json"));

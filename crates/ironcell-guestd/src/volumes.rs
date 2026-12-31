@@ -146,6 +146,10 @@ pub(super) async fn prepare(workload: &str, mounts: &[VolumeMount]) -> Result<Ve
 }
 
 fn verify_mounts(bytes: &[u8], expected: &[ManagedMount]) -> Result<()> {
+    verify_mounts_policy(bytes, expected, false)
+}
+
+fn verify_mounts_policy(bytes: &[u8], expected: &[ManagedMount], deny_extra_volumes: bool) -> Result<()> {
     #[derive(Deserialize)]
     #[serde(rename_all = "PascalCase")]
     struct ActualMount {
@@ -157,8 +161,13 @@ fn verify_mounts(bytes: &[u8], expected: &[ManagedMount]) -> Result<()> {
         #[serde(rename = "RW")]
         writable: bool,
     }
-    let records: Vec<ActualMount> = serde_json::from_slice(bytes)
+    let records: Option<Vec<ActualMount>> = serde_json::from_slice(bytes)
         .map_err(|_| anyhow::anyhow!("invalid container mount inspection"))?;
+    let records = records.unwrap_or_default();
+    if deny_extra_volumes {
+        ensure!(records.iter().filter(|actual| actual.kind == "volume").count() == expected.len(),
+            "unexpected container volume mount");
+    }
     for mount in expected {
         let mut at_target = records
             .iter()
@@ -178,9 +187,6 @@ fn verify_mounts(bytes: &[u8], expected: &[ManagedMount]) -> Result<()> {
 }
 
 pub(super) async fn verify_container(workload: &str, mounts: &[ManagedMount]) -> Result<()> {
-    if mounts.is_empty() {
-        return Ok(());
-    }
     // Ask only for mount metadata: the ordinary inspect JSON includes
     // process environment and application secrets.
     let bytes = inspect(&[
@@ -191,7 +197,7 @@ pub(super) async fn verify_container(workload: &str, mounts: &[ManagedMount]) ->
         workload,
     ])
     .await?;
-    verify_mounts(&bytes, mounts)
+    verify_mounts_policy(&bytes, mounts, true)
 }
 
 /// Observe only metadata; never create, mount, list unrelated volumes or read data.
@@ -308,4 +314,19 @@ mod tests {
         }
         assert!(verify_mounts(b"[]", &[mount]).is_err());
     }
+    #[test]
+    fn new_mount_verification_refuses_anonymous_or_extra_volume() {
+        let mount=fixture();
+        assert!(verify_mounts_policy(b"[]",&[],true).is_ok());
+        assert!(verify_mounts_policy(b"null",&[],true).is_ok());
+        let unnamed=serde_json::json!([{"Type":"volume","Name":"unmanaged","Destination":"/data","RW":true}]);
+        assert!(verify_mounts_policy(unnamed.to_string().as_bytes(),&[],true).is_err());
+        let extra=serde_json::json!([
+            {"Type":"volume","Name":mount.storage,"Destination":"/data","RW":true},
+            {"Type":"volume","Name":"anonymous","Destination":"/other","RW":true}
+        ]);
+        assert!(verify_mounts_policy(extra.to_string().as_bytes(),std::slice::from_ref(&mount),true).is_err());
+        assert!(verify_mounts_policy(extra.to_string().as_bytes(),&[mount],false).is_ok());
+    }
+
 }

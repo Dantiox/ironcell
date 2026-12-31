@@ -261,14 +261,14 @@ mod tests {
             "env": {"DEMO": "  private-fixture=with spaces  ", "LD_PRELOAD": "#workload-only"}
         })).unwrap();
         let file = EnvironmentFile::new(&request.env).unwrap();
-        let generated = podman_run_command(&request, Some(&file), &[]);
+        let generated = podman_run_command(&request, &super::super::image_policy::SelectedImage::fixture(), Some(&file), &[]);
         // Use the real argv builder but no Podman, PATH override or host
         // proc/sys/cgroup mutation. The fake child validates flags and
         // reads the real sealed procfd, then returns a synthetic failure.
         let fake = r#"
           set -eu
           [ "$1" = run ]
-          sec=0; sys=0; cap=0; add=0; user=0; nn=0; pid=0; port=0; envfile=0; image=0
+          sec=0; sys=0; cap=0; add=0; user=0; nn=0; pid=0; port=0; envfile=0; image=0; pull=0; vol=0
           while [ "$#" -gt 0 ]; do
             case "$1" in
               --security-opt=seccomp=/usr/share/containers/seccomp.json) sec=$((sec+1));;
@@ -283,13 +283,15 @@ mod tests {
                 shift
                 [ "$(cat "$1")" = "$(printf 'DEMO=  private-fixture=with spaces  \nLD_PRELOAD=#workload-only')" ]
                 envfile=$((envfile+1));;
-              alpine) image=$((image+1)); [ "$#" = 1 ];;
+              --pull=never) pull=$((pull+1));;
+              --image-volume=ignore) vol=$((vol+1));;
+              sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa) image=$((image+1)); [ "$#" = 1 ];;
               --cap-add=*|--systemd=*|--security-opt=*|--pids-limit=*) exit 12;;
               *private-fixture*|*LD_PRELOAD*) exit 13;;
             esac
             shift
           done
-          [ "$sec:$sys:$cap:$add:$user:$nn:$pid:$port:$envfile:$image" = 1:1:1:1:1:1:1:1:1:1 ]
+          [ "$sec:$sys:$cap:$add:$user:$nn:$pid:$port:$envfile:$image:$pull:$vol" = 1:1:1:1:1:1:1:1:1:1:1:1 ]
           printf 'private-fixture' >&2
           exit 42
         "#;

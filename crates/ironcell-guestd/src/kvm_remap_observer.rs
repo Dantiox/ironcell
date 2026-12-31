@@ -11,7 +11,7 @@ pub(super) const NAME: &str = "remap-demo";
 const IMAGE: &str = "docker.io/hashicorp/http-echo@sha256:2c213d6c05a0f68adfe9c7fe1a78a314e5c4fee783e2ee8592d49f10d0c4513f";
 const MANIFEST: &str = "sha256:2c213d6c05a0f68adfe9c7fe1a78a314e5c4fee783e2ee8592d49f10d0c4513f";
 const CONFIG: &str = "04fa556e62bddac2a783622a3cccc35d6d5c599199eecf75b6b4f2bc76c8c825";
-pub(super) const ARGS: &[&str] = &["--uidmap=0:65536:65536","--gidmap=0:65536:65536","--image-volume=ignore","--label=io.ironcell.kvm.remap=fixture-v1"];
+pub(super) const ARGS: &[&str] = &["--uidmap=0:65536:65536","--gidmap=0:65536:65536","--label=io.ironcell.kvm.remap=fixture-v1"];
 
 pub(super) fn allowed(req: &ironcell_core::GuestRunRequest) -> bool {
     req.name == NAME && req.image == IMAGE && req.user.as_deref() == Some("0:0")

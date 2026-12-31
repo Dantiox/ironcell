@@ -460,6 +460,35 @@ staged boot is not automatically cancelled. Verify compatibility before reboot.
 The UI requires a checked create-only preview, separate explicit confirmation,
 and current matching plan digest. No pull or workload is created by review.
 
+### CyberChef Read-only
+
+A separate curated CyberChef 11.7.0 card uses the closed
+`cyberchef_readonly_v1` profile and pinned Linux/amd64 image
+`ghcr.io/gchq/cyberchef@sha256:5b13e8c8bd766da40d9905987a6dc84059975535aa1f313bc82fe668ce3b9947`.
+The ordinary mutable CyberChef template and the NGINX/Whoami cards
+are unchanged. Fixed isolated placement, one workload vCPU, 128 MiB,
+`non_root_numeric` and UID:GID 101:101 are required. The exact stock
+entrypoint and command are retained; user-supplied argv, environment,
+extra capabilities, volumes and host mounts are forbidden. Optional TCP
+publication targets port 8080 (suggested host port 8086; off by default).
+The only application tmpfs exception is /tmp (16 MiB, rw,nosuid,nodev,noexec);
+there is no persistent application storage.
+
+Dedicated disposable KVM acceptance at e1fcab2, run 52966141591 attempt 1,
+observed actual HTTP/static assets and kernel security/mount evidence.
+The profile requires guest capability `cyberchef_readonly_profile:1`;
+the checked plan alone does not establish guest compatibility.
+Generated runtime files and pseudo mount points may remain writable.
+This is not EROFS, a publisher signature, rootless/remap, or a blanket
+security or confidentiality guarantee. Do not use an unverified image
+for sensitive data. First persisted admission irreversibly fences the
+registry at schema v8 or later; deletion does not undo this. OS stage and
+rollback through IronCell remain blocked pending compatibility evidence;
+previously staged boots are not automatically cancelled. Verify boot
+compatibility first. Like the other readonly cards, browsing, selection,
+and plan preview do not deploy, and a separate explicit confirmation of
+a current checked plan is required.
+
 ### Explicit start of an existing typed container (held integration)
 
 The container inventory offers **Запустить** only as a candidate control

@@ -305,15 +305,18 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
                         const body = JSON.parse(options.body);
                         const want = window.__smokeReadonlyExpected;
                         const whoami = want.profile === 'whoami_readonly_v1';
+                        const cyberchef = want.profile === 'cyberchef_readonly_v1';
                         const expectedKeys = ['name','image','placement','vcpus','memory_mib','ports','cap_add','runtime_profile',
-                            ...(whoami ? ['identity_policy','user','command'] : [])].sort();
+                            ...(whoami ? ['identity_policy','user','command'] : cyberchef ? ['identity_policy','user'] : [])].sort();
                         const item = body.containers?.[0];
                         matched = body.containers?.length === 1 &&
                             JSON.stringify(Object.keys(item).sort()) === JSON.stringify(expectedKeys) &&
                             item.name === want.name &&
                             item.image === (whoami ? 'ghcr.io/traefik/whoami@sha256:4f90b33ddca9c4d4f06527070d6e503b16d71016edea036842be2a84e60c91cb' :
+                                cyberchef ? 'ghcr.io/gchq/cyberchef@sha256:5b13e8c8bd766da40d9905987a6dc84059975535aa1f313bc82fe668ce3b9947' :
                                 'docker.io/nginx/nginx-unprivileged@sha256:eacb615ec4fa54e6b5d0781606f43b015fcee40016a309be63f22b41464d0ec8') &&
-                            item.runtime_profile === (whoami ? 'whoami_readonly_v1' : 'nginx_readonly_v1') && item.placement === 'isolated' &&
+                            item.runtime_profile === want.profile && item.placement === 'isolated' &&
+                            (!cyberchef || (item.identity_policy === 'non_root_numeric' && item.user === '101:101')) &&
                             (!whoami || (item.identity_policy === 'non_root_numeric' && item.user === '65534:65534' &&
                                 JSON.stringify(item.command) === '["--port=8080"]')) &&
                             item.vcpus === 1 && item.memory_mib === 128 &&
@@ -443,13 +446,14 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
                      "mobile store fits viewport")
             cdp.call("Emulation.clearDeviceMetricsOverride")
 
-    def exercise_readonly_store(viewer, whoami=False):
-        card = "whoami-readonly" if whoami else "nginx-readonly"
-        profile = "whoami_readonly_v1" if whoami else "nginx_readonly_v1"
-        fence = "схему v6" if whoami else "схему v3"
-        policy = "псевдомонтирования" if whoami else "16 МиБ"
-        instance = "web-whoami-preview" if whoami else "web-readonly-preview"
-        host_port = 8085 if whoami else 8080
+    def exercise_readonly_store(viewer, template="nginx"):
+        card = template + "-readonly"
+        profile = template + "_readonly_v1"
+        fence, policy, instance, host_port = {
+            "nginx": ("схему v3", "16 МиБ", "web-readonly-preview", 8080),
+            "whoami": ("схему v6", "псевдомонтирования", "web-whoami-preview", 8085),
+            "cyberchef": ("схему v8", "cyberchef_readonly_profile:1", "web-cyberchef-preview", 8086),
+        }[template]
         baseline = store_inventory()
         start = mark()
         navigate("store", "#store-catalog")
@@ -489,9 +493,13 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
             click("[data-action=deploy-template]")
             cdp.wait("document.querySelector('#confirm-dialog')?.open === true", "readonly explicit confirmation")
             assert cdp.evaluate(f"document.querySelector('#confirm-dialog').innerText.includes({json.dumps(fence)})")
-            if whoami:
+            if template == "whoami":
                 assert cdp.evaluate("document.querySelector('#confirm-dialog').innerText.includes('не отправляйте токены и пароли') && "
                                     "document.querySelector('#confirm-dialog').innerText.includes('не EROFS')")
+            if template == "cyberchef":
+                assert cdp.evaluate("document.querySelector('#confirm-dialog').innerText.includes('чувствительных данных') && "
+                                    "document.querySelector('#confirm-dialog').innerText.includes('не EROFS') && "
+                                    "document.querySelector('#confirm-dialog').innerText.includes('cyberchef_readonly_profile:1')")
             click("#confirm-cancel")
             cdp.wait(exists('#store-deploy-form[data-state="ready"]'), "readonly cancel")
             assert writes_since(start) == [] and store_inventory() == baseline
@@ -779,7 +787,8 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     exercise_individual_start(cdp,navigate,click,mark,writes_since,wait_http,viewer=True)
     exercise_store(viewer=True)
     exercise_readonly_store(viewer=True)
-    exercise_readonly_store(viewer=True, whoami=True)
+    exercise_readonly_store(viewer=True, template="whoami")
+    exercise_readonly_store(viewer=True, template="cyberchef")
     exercise_kuma_store(viewer=True)
     exercise_stacks(viewer=True)
     exercise_host_update(viewer=True)
@@ -827,7 +836,8 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     exercise_individual_start(cdp,navigate,click,mark,writes_since,wait_http,viewer=False)
     exercise_store(viewer=False)
     exercise_readonly_store(viewer=False)
-    exercise_readonly_store(viewer=False, whoami=True)
+    exercise_readonly_store(viewer=False, template="whoami")
+    exercise_readonly_store(viewer=False, template="cyberchef")
     exercise_kuma_store(viewer=False)
     from web_public_oci_browser_smoke import exercise_public_oci
     exercise_public_oci(cdp, navigate, click, mark, writes_since, wait_http)

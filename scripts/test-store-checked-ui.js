@@ -117,6 +117,8 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
         ["nginx-readonly", "docker.io/nginx/nginx-unprivileged@sha256:eacb615ec4fa54e6b5d0781606f43b015fcee40016a309be63f22b41464d0ec8", 8080, {runtime_profile:"nginx_readonly_v1"}, "схему v3", "16 МиБ"],
         ["whoami-readonly", "ghcr.io/traefik/whoami@sha256:4f90b33ddca9c4d4f06527070d6e503b16d71016edea036842be2a84e60c91cb", 8085,
             {runtime_profile:"whoami_readonly_v1",identity_policy:"non_root_numeric",user:"65534:65534",command:["--port=8080"]}, "схему v6", "псевдомонтирования"],
+        ["cyberchef-readonly", "ghcr.io/gchq/cyberchef@sha256:5b13e8c8bd766da40d9905987a6dc84059975535aa1f313bc82fe668ce3b9947", 8086,
+            {runtime_profile:"cyberchef_readonly_v1",identity_policy:"non_root_numeric",user:"101:101"}, "схему v8", "cyberchef_readonly_profile:1"],
     ];
     for (const [id,image,hostPort,fields,fence,policy] of readonlyCases) {
         const f=await fixture();f.select(id);
@@ -135,19 +137,28 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
             assert.ok(f.confirmationText[0].includes("не отправляйте токены и пароли"));
             assert.ok(f.confirmationText[0].includes("не EROFS"));
         }
+        if(id==="cyberchef-readonly") {
+            assert.ok(f.confirmationText[0].includes("не EROFS"));
+            assert.ok(f.confirmationText[0].includes("чувствительных данных"));
+            assert.ok(f.confirmationText[0].includes("16 МиБ"));
+            assert.ok(f.confirmationText[0].includes("cyberchef_readonly_profile:1"));
+            // Actual IC.confirmAction truncates at 1500 characters. Leave
+            // room for the longest instance name and five-digit publication.
+            assert.ok(f.confirmationText[0].length + 64 <= 1500);
+        }
         const publish=f.byId("store-publish");publish.checked=true;publish.handlers.change();
         assert.equal(f.byAction("deploy-template").disabled,true);
         await f.review();assert.deepEqual(f.calls[1].opts.body,{containers:[{...exact,ports:[{host_port:hostPort,container_port:8080,protocol:"tcp"}]}]});
         f.byId("store-memory").value="256";await f.deploy();assert.equal(f.calls.length,2);
         assert.equal(f.byAction("deploy-template").disabled,true);
     }
-    {
+    for (const id of ["whoami-readonly","cyberchef-readonly"]) {
         const denied=await fixture(async()=>{throw Object.assign(Error("PRIVATE_ERROR"),{status:403})});
-        denied.select("whoami-readonly");await denied.review();assert.equal(denied.state(),"denied");
+        denied.select(id);await denied.review();assert.equal(denied.state(),"denied");
         assert.ok(denied.byAction("deploy-template").disabled);assert.equal(denied.calls.length,1);
         assert.ok(!visible(denied.host).includes("PRIVATE_ERROR"));
         const stale=await fixture(plan,async()=>{throw Object.assign(Error("PRIVATE_ERROR"),{status:409})});
-        stale.select("whoami-readonly");await stale.review();await stale.deploy();
+        stale.select(id);await stale.review();await stale.deploy();
         assert.equal(stale.state(),"stale");assert.equal(stale.calls.length,2);
         assert.deepEqual(stale.calls[1].opts.body,{plan_digest:D,containers:stale.calls[0].opts.body.containers});
     }

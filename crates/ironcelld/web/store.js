@@ -91,6 +91,13 @@
             note: "Не используйте неподтверждённый образ для чувствительных данных или как гарантию криптографической защиты.",
         },
         {
+            id: "cyberchef-readonly", name: "CyberChef Read-only", category: "Инструменты · корень только для чтения", mark: "RO",
+            image: "ghcr.io/gchq/cyberchef@sha256:5b13e8c8bd766da40d9905987a6dc84059975535aa1f313bc82fe668ce3b9947",
+            port: 8080, hostPort: 8086, cpu: 1, memory: 128, caps: [], runtimeProfile: "cyberchef_readonly_v1",
+            description: "Закреплённый CyberChef 11.7.0 linux/amd64 для преобразований в браузере с отдельным профилем корня только для чтения.",
+            note: "Не используйте для чувствительных данных. KVM подтвердил HTTP, ресурсы, UID:GID и ограничения монтирования после перезапуска microVM. Подпись издателя и совместимость вашего узла не подтверждены.",
+        },
+        {
             id: "uptime-kuma", name: "Uptime Kuma", category: "Мониторинг · постоянные данные", mark: "UK",
             image: "docker.io/louislam/uptime-kuma:2.5.13-slim-rootless@sha256:095cd15bbd8cb5dee65bdfa52456eabbe0e6b8985341250d6632769b08ba30b2",
             port: 3001, hostPort: 3001, cpu: 1, memory: 1024, caps: [], stateful: true,
@@ -117,6 +124,12 @@
             userLabel: "Фиксированный UID:GID 65534:65534",
             policy: "Корневая файловая система контейнера только для чтения. Фиксированный UID:GID 65534:65534, аргумент --port=8080, ноль дополнительных capabilities. Пользовательские writable tmpfs, постоянные тома, подключения к хосту, изменения пользователя, argv и окружения запрещены. Сгенерированные файлы и системные псевдомонтирования (/dev, /proc) могут оставаться доступными для записи: это не доступ ко всей файловой системе только для чтения, не EROFS и не rootless/remap. Не гарантия безопасности произвольных приложений.",
             schema: readonlySchemaNotice(6),
+        }),
+        cyberchef_readonly_v1: Object.freeze({
+            request: Object.freeze({ runtime_profile: "cyberchef_readonly_v1", identity_policy: "non_root_numeric", user: "101:101" }),
+            userLabel: "Фиксированный UID:GID 101:101",
+            policy: "Корень контейнера только для чтения. UID:GID 101:101, штатные entrypoint и команда, ноль дополнительных capabilities. Только временный /tmp (16 МиБ, rw,nosuid,nodev,noexec). Постоянные тома, host mounts, изменения пользователя, argv и окружения запрещены. Сгенерированные файлы и псевдомонтирования (/dev, /proc) могут быть writable: это не EROFS, не rootless/remap и не гарантия безопасности. Требуется guestd с cyberchef_readonly_profile:1; менее ограниченного fallback нет.",
+            schema: readonlySchemaNotice(8),
         }),
     });
     function closedReadonlyProfile(id) {

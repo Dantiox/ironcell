@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Offline synthetic fixtures exercise actual verifier entrypoint and parser."""
+import importlib.util
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = pathlib.Path(__file__).parent
+EXE = HERE / "verify-config.py"
+spec = importlib.util.spec_from_file_location("verify_config", EXE)
+ver = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ver)
+
+POLICY = ver.parse(ver.FRAGMENT.read_bytes(), generated=False)
+HEADER = "#\n# Automatically generated file; DO NOT EDIT.\n# Linux/x86 test configuration\n#\n"
+
+def fixture(overrides=None, *, omit=()):
+    values = dict(POLICY)
+    values["CONFIG_LSM"] = '"lockdown,yama,selinux,landlock,bpf"'
+    values["CONFIG_FONT_8x8"] = "y"  # legitimate mixed-case Linux symbol
+    values.update(overrides or {})
+    return (
+        HEADER + "".join(
+            f"# {k} is not set\n" if v == "n" else f"{k}={v}\n"
+            for k, v in values.items() if k not in omit
+        )
+    ).encode()
+
+class Contract(unittest.TestCase):
+    def assert_invalid(self, data, message=None):
+        with self.assertRaises(ver.InvalidConfig, msg=message):
+            ver.verify(data, POLICY)
+
+    def test_exact_contract_and_dependent_disabled_absence(self):
+        digest, enabled, disabled = ver.verify(fixture(), POLICY)
+        self.assertEqual(len(digest), 64)
+        self.assertGreaterEqual(enabled, 80)
+        self.assertGreaterEqual(disabled, 15)
+        ver.verify(fixture(omit=("CONFIG_WLAN", "CONFIG_BLK_DEV_NVME")), POLICY)
+        # Explicit independent critical requirements guard policy regressions.
+        for symbol in (
+            "CONFIG_X86_64", "CONFIG_PCI", "CONFIG_VIRTIO_BLK", "CONFIG_VIRTIO_NET",
+            "CONFIG_VIRTIO_CONSOLE", "CONFIG_HW_RANDOM_VIRTIO", "CONFIG_SERIAL_8250_CONSOLE",
+            "CONFIG_EXT4_FS", "CONFIG_OVERLAY_FS", "CONFIG_FUSE_FS", "CONFIG_TMPFS",
+            "CONFIG_USER_NS", "CONFIG_NET_NS", "CONFIG_CGROUP_PIDS", "CONFIG_MEMCG",
+            "CONFIG_CGROUP_BPF", "CONFIG_SECCOMP_FILTER", "CONFIG_TUN", "CONFIG_INET",
+            "CONFIG_SECURITY_SELINUX", "CONFIG_HARDENED_USERCOPY", "CONFIG_IKCONFIG",
+            "CONFIG_IKCONFIG_PROC", "CONFIG_KERNEL_GZIP",
+        ):
+            self.assertEqual(POLICY[symbol], "y")
+            self.assert_invalid(fixture(omit=(symbol,)), symbol)
+            self.assert_invalid(fixture({symbol: "m"}), symbol)
+        for symbol in ("CONFIG_MODULES","CONFIG_NETFILTER","CONFIG_IPV6","CONFIG_DEVMEM",
+                       "CONFIG_KVM","CONFIG_DEBUG_FS","CONFIG_USB_SUPPORT"):
+            self.assertEqual(POLICY[symbol], "n")
+            self.assert_invalid(fixture({symbol: "y"}), symbol)
+
+    def test_malformed_duplicate_modules_lsm_and_cmdline(self):
+        good = fixture()
+        for bad in (
+            good + b"CONFIG_USER_NS=y\n",
+            good + b"# CONFIG_USER_NS is not set\n",
+            good + b"CONFIG_UNUSED=m\n",
+            good + b"CONFIG_UNKNOWN=maybe\n",
+            good + b"# CONFIG_MALFORMED is set\n",
+            good + b"CONFIG_UNKNOWN=\"unterminated\n",
+            good[:-1], good + b"\x00\n", good + b"\xff\n",
+            good.replace(b"Automatically generated file", b"unmerged fragment"),
+            fixture({"CONFIG_LSM": '"yama,landlock,lockdown"'}),
+            fixture({"CONFIG_LSM": '"yama,landlock,lockdown,selinux,selinux"'}),
+            fixture({"CONFIG_CMDLINE_OVERRIDE": "y"}),
+            fixture({"CONFIG_LOCALVERSION": '"-wrong"'}),
+            fixture({"CONFIG_SYSTEM_TRUSTED_KEYS": '"foreign.pem"'}),
+        ):
+            self.assert_invalid(bad)
+
+    def test_cli_regular_bound_no_symlink_or_fifo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = pathlib.Path(tmp)
+            config = directory / "config"
+            config.write_bytes(fixture())
+            def run(path):
+                return subprocess.run([sys.executable, "-B", str(EXE), str(path)],
+                                      capture_output=True, timeout=5, check=False)
+            result = run(config)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(b"guest kernel config verified: sha256=", result.stdout)
+            config.write_bytes(fixture({"CONFIG_USER_NS": "n"}))
+            result = run(config)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(b"CONFIG_USER_NS", result.stderr)
+            config.write_bytes(b"x" * (ver.MAX_BYTES + 1))
+            self.assertEqual(run(config).returncode, 2)
+            symlink = directory / "symlink"
+            symlink.symlink_to(config)
+            self.assertEqual(run(symlink).returncode, 2)
+            fifo = directory / "fifo"
+            os.mkfifo(fifo)
+            self.assertEqual(run(fifo).returncode, 2)
+
+if __name__ == "__main__":
+    unittest.main()

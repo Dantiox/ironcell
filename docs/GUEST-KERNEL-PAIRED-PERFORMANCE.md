@@ -11,7 +11,7 @@ a meaningful performance percentage.
 ## Compile-only portability preflight
 
 If the hosted benchmark's static fixture fails to compile, first dispatch
-`guest_kernel_compile_check=true` alone (all other eleven inputs false).
+`guest_kernel_compile_check=true` alone (all other twelve inputs false).
 This runs the exact Ubuntu 24.04 hosted compiler/static libc prerequisite,
 explicit `_FORTIFY_SOURCE=3` strict object compilation, the static ELF
 and tiny checksum selftest, and synthetic report/teardown fixtures.

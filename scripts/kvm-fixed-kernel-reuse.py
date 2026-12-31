@@ -88,7 +88,7 @@ def current_source(commit):
 
 def historical_verifier(pin,directory):
     commit=pin["source_commit"]
-    resolved=subprocess.check_output(["git","rev-parse",commit+"^{commit}"],cwd=ROOT,text=True,timeout=10).strip()
+    resolved=subprocess.check_output(["git","rev-parse",commit+"^{commit}"],cwd=ROOT,text=True,timeout=10,stderr=subprocess.DEVNULL).strip()
     require(resolved==commit and subprocess.run(["git","merge-base","--is-ancestor",commit,"HEAD"],cwd=ROOT,
             stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10).returncode==0,
             "historical source is not an exact ancestor")
@@ -171,8 +171,10 @@ def download_zip(pin,token):
         opener.open(urllib.request.Request(API+"artifacts/"+str(pin["artifact_id"])+"/zip",headers=headers),timeout=20)
         raise ValueError("expected historical archive redirect")
     except urllib.error.HTTPError as error:
-        require(error.code in (301,302,303,307,308),"historical archive download denied")
-        location=error.headers["Location"]
+        try:
+            require(error.code in (301,302,303,307,308),"historical archive download denied")
+            location=error.headers["Location"]
+        finally:error.close()
     target=urllib.parse.urlsplit(location)
     require(target.scheme=="https" and target.hostname and not target.username and not target.password,
             "invalid historical artifact storage redirect")
@@ -185,9 +187,11 @@ def download_zip(pin,token):
 
 def download():
     require(hosted(),"requires exclusive hosted manual fixed reuse")
-    current_source(os.environ.get("GITHUB_SHA",""))
-    token=os.environ.get("GITHUB_TOKEN","")
+    # Keep the read token only in this process; historical verifiers/git
+    # children and later benchmark steps do not inherit it.
+    token=os.environ.pop("GITHUB_TOKEN","")
     require(bool(token),"repository artifact read authorization unavailable")
+    current_source(os.environ.get("GITHUB_SHA",""))
     require(not ARCHIVES.exists() and not ARCHIVES.is_symlink(),"fixed archive output already exists")
     ARCHIVES.parent.mkdir(exist_ok=True)
     require(ARCHIVES.parent.is_dir() and not ARCHIVES.parent.is_symlink(),"invalid fixed archive parent")
@@ -213,9 +217,17 @@ def summarize(blocks):
                 and type(block["block"]) is int and block["block"]==i+1 and block["order"]==list(ORDERS[i]),
                 "fixed triple order mismatch")
         for mode in WARMUP:validate_trial(block[mode],mode)
-    return {name:paired.summarize_metrics([(block[a],block[b]) for block in blocks])
-            for name,a,b in (("broad_vs_stock","stock","broad"),("min_vs_stock","stock","min"),
-                             ("min_vs_broad","broad","min"))}
+    result={}
+    for name,a,b in (("broad_vs_stock","stock","broad"),("min_vs_stock","stock","min"),("min_vs_broad","broad","min")):
+        values=paired.summarize_metrics([(block[a],block[b]) for block in blocks])
+        for item in values.values():
+            item["reference_median"]=item.pop("stock_median")
+            item["trial_median"]=item.pop("hardened_median")
+            if "stock_median_throughput" in item:
+                item["reference_median_throughput"]=item.pop("stock_median_throughput")
+                item["trial_median_throughput"]=item.pop("hardened_median_throughput")
+        result[name]={"reference_mode":a,"trial_mode":b,"metrics":values}
+    return result
 
 def validate_report(report,ci,expected):
     require(type(report) is dict and set(report)=={"schema","kind","complete","ci","inputs","historical_artifacts","host_environment",

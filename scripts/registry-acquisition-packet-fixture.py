@@ -37,11 +37,11 @@ OTHER="44.192.1.4"
 PRIVATE="192.168.10.2"
 DNS1="1.1.1.1"
 DNS2="8.8.8.8"
-BRIDGE_MAC="02:49:43:99:00:01"
+BRIDGE_MAC="02:4a:43:99:00:01"
 PORT=443
 FILES=("base.nft","identities.nft","closed.nft","physical.nft","open.nft","revoke.nft")
 TEST="network::registry_acquisition::tests::real_registry_acquisition_packet_planner"
-STAGES=("preflight","topology","renderer","closed","open","tuple-mark-dnat","physical-ipv6",
+STAGES=("preflight","topology","renderer","closed","open","tuple-mark-dnat","physical-spoof","physical-ipv6",
         "established","revoke","expiry","same-name-index","sibling","cleanup")
 STAGE=STAGES[0]
 PROCS=[]
@@ -185,18 +185,31 @@ def witness(mark):
     return ("\n".join(lines)+"\n").encode()
 def counters():
     return tuple(counter(x) for x in ("pre_orig","pre_reply","post_orig","post_reply"))
-def physical_drop_count():
-    rules=fixed_json(["nft","-j","list","chain","bridge",TABLE,"cell_ingress"])["nftables"]
-    rows=[]
+def parse_physical_counts(rules):
+    result={}
+    selectors={("meta","iif"):"index",("ether","saddr"):"mac",("ip","saddr"):"source",("ether","type"):"family"}
     for item in rules:
         rule=item.get("rule",{});expr=rule.get("expr",[])
         if not expr or expr[-1]!={"drop":None}:continue
         matched=any(x.get("match",{}).get("left")=={"meta":{"key":"iifname"}} and x["match"].get("right")==TAP for x in expr)
-        if matched:
-            values=[x["counter"]["packets"] for x in expr if "counter" in x]
-            require(len(values)==1 and type(values[0]) is int);rows.append(values[0])
-    require(len(rows)==4,"physical fence rules")
-    return sum(rows)
+        if not matched:continue
+        keys=[]
+        for x in expr:
+            match=x.get("match",{})
+            if match.get("op")!="!=":continue
+            left=match.get("left",{})
+            if "meta" in left:selector=("meta",left["meta"].get("key"))
+            elif "payload" in left:selector=(left["payload"].get("protocol"),left["payload"].get("field"))
+            else:continue
+            if selector in selectors:keys.append(selectors[selector])
+        values=[x["counter"]["packets"] for x in expr if "counter" in x]
+        require(len(keys)==1 and keys[0] not in result and len(values)==1 and type(values[0]) is int and values[0]>=0,"physical counter selector")
+        result[keys[0]]=values[0]
+    require(set(result)==set(selectors.values()),"physical fence rules")
+    return result
+def physical_drop_counts():
+    rules=fixed_json(["nft","-j","list","chain","bridge",TABLE,"cell_ingress"])["nftables"]
+    return parse_physical_counts(rules)
 def snapshots():
     return [run(["nft","-j","list","table",family,"acq_unrelated"]) for family in ("inet","bridge")]
 
@@ -328,12 +341,13 @@ def checksum(data):
     while value>>16:value=(value&65535)+(value>>16)
     return ~value&65535
 def raw_frame(kind):
-    ether=bytes.fromhex(BRIDGE_MAC.replace(":","")+MAC.replace(":",""))
+    source_mac="02:49:43:ff:ff:ff" if kind=="wrong-mac" else MAC
+    ether=bytes.fromhex(BRIDGE_MAC.replace(":","")+source_mac.replace(":",""))
     if kind=="ipv6":
         ip6=struct.pack("!IHBB16s16s",6<<28,0,59,64,ipaddress.IPv6Address("fd00::100").packed,ipaddress.IPv6Address("2001:4860:4860::8888").packed)
         return ether+b"\x86\xdd"+ip6
-    require(kind=="ipv4")
-    src=ipaddress.IPv4Address(TARGET).packed;dst=ipaddress.IPv4Address(ALLOWED).packed
+    require(kind in ("ipv4","wrong-mac","wrong-source"))
+    src=ipaddress.IPv4Address(SIBLING if kind=="wrong-source" else TARGET).packed;dst=ipaddress.IPv4Address(ALLOWED).packed
     ip=struct.pack("!BBHHHBBH4s4s",0x45,0,40,1,0,64,6,0,src,dst)
     ip=ip[:10]+struct.pack("!H",checksum(ip))+ip[12:]
     tcp=struct.pack("!HHIIHHHH",35555,443,1,0,0x5002,4096,0,0)
@@ -344,11 +358,13 @@ def raw_probe(kind):
     with socket.socket(socket.AF_PACKET,socket.SOCK_RAW,socket.htons(3)) as sock:
         sock.bind(("icg1",0));sock.send(raw_frame(kind))
 def physical_probe(guest,kind):
-    before=physical_drop_count()
+    expected_kind={"ipv6":"family","ipv4":"index","wrong-mac":"mac","wrong-source":"source"}[kind]
+    before=physical_drop_counts()
+    expected=dict(before);expected[expected_kind]+=1
     run(inside(guest,sys.executable,"-B",str(Path(__file__).resolve()),"--raw",kind))
     until=time.monotonic()+1
-    while physical_drop_count()==before and time.monotonic()<until:time.sleep(.02)
-    require(physical_drop_count()==before+1,"physical counter")
+    while physical_drop_counts()==before and time.monotonic()<until:time.sleep(.02)
+    require(physical_drop_counts()==expected,"exact physical counter")
 
 def fixture(binary,phase):
     fresh()
@@ -394,6 +410,7 @@ def fixture(binary,phase):
             run(["nft","-f","-"],input_data=rules.encode())
             probe(guest,"dnat-out",False);require(counter("dnat_out")>0)
             probe(external,"inbound-dnat",False);require(counter("dnat_in")>0)
+            stage("physical-spoof");physical_probe(guest,"wrong-mac");physical_probe(guest,"wrong-source")
             stage("physical-ipv6");physical_probe(guest,"ipv6")
         stage("established")
         pair=session_open(guest,external)

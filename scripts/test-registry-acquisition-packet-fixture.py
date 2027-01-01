@@ -22,6 +22,7 @@ class PacketFixtureTest(unittest.TestCase):
             self.assertEqual(mac,"02:49:43:"+":".join(digest[i:i+2] for i in range(0,6,2)))
         self.assertNotEqual(m.TAP,m.SIBTAP)
         self.assertNotEqual(m.MAC,m.SIBMAC)
+        self.assertFalse(m.BRIDGE_MAC.startswith("02:49:43:"))
         self.assertEqual(m.TAG,"ra_"+hashlib.sha256(b"iso-echo").hexdigest()[:16])
         self.assertEqual(m.FILES,("base.nft","identities.nft","closed.nft","physical.nft","open.nft","revoke.nft"))
     def test_exact_ipv4_and_ipv6_raw_frames(self):
@@ -33,7 +34,22 @@ class PacketFixtureTest(unittest.TestCase):
         self.assertEqual(m.checksum(ipv4[14:34]),0)
         self.assertEqual(m.checksum(ipv4[26:34]+b"\x00\x06\x00\x14"+ipv4[34:]),0)
         self.assertEqual(struct.unpack("!H",ipv4[36:38])[0],443)
+        wrong_mac=m.raw_frame("wrong-mac");wrong_source=m.raw_frame("wrong-source")
+        self.assertNotEqual(wrong_mac[6:12],ipv4[6:12]);self.assertEqual(wrong_mac[14:],ipv4[14:])
+        self.assertEqual(wrong_source[6:12],ipv4[6:12]);self.assertNotEqual(wrong_source[26:30],ipv4[26:30])
+        self.assertEqual(m.checksum(wrong_source[14:34]),0)
+        self.assertEqual(m.checksum(wrong_source[26:34]+b"\x00\x06\x00\x14"+wrong_source[34:]),0)
         with self.assertRaises(ValueError):m.raw_frame("arbitrary")
+    def test_exact_physical_rule_counter_selector(self):
+        def row(left,n):
+            return {"rule":{"expr":[{"match":{"left":{"meta":{"key":"iifname"}},"op":"==","right":m.TAP}},
+                                    {"match":{"left":left,"op":"!=","right":1}},{"counter":{"packets":n}},{"drop":None}]}}
+        rows=[row({"meta":{"key":"iif"}},1),row({"payload":{"protocol":"ether","field":"saddr"}},2),
+              row({"payload":{"protocol":"ip","field":"saddr"}},3),row({"payload":{"protocol":"ether","field":"type"}},4)]
+        self.assertEqual(m.parse_physical_counts(rows),{"index":1,"mac":2,"source":3,"family":4})
+        with self.assertRaises(ValueError):m.parse_physical_counts(rows[:-1])
+        with self.assertRaises(ValueError):m.parse_physical_counts(rows+[rows[0]])
+
     def test_witness_rules_no_policy_widening(self):
         for mark in (91,92):
             raw=m.witness(mark).decode()

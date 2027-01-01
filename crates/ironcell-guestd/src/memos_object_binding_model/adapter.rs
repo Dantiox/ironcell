@@ -385,3 +385,21 @@ fn closed_spent_generation_and_fixture_receipt() {
     assert!(parse_receipt(&spent, duplicate.as_bytes()).is_none());
     assert!(parse_receipt(&spent, &vec![b' '; MAX_RECORD + 1]).is_none());
 }
+
+#[test]
+fn fixed_memos_descriptor_sha256_known_vector() {
+    // Independent compact JSON reconstructed from the core field order
+    // and exact catalog constructor; no trailing newline.
+    let wire = r#"{"publication_scope":"guest_only","identity_policy":"non_root_numeric","name":"memos-binding-fixture","image":"docker.io/neosmemo/memos@sha256:5466b9cc0b652b7f93bba3a3e5f4d77fd8552420c6e98ea07508a04d4bcef86a","command":["--data=/var/opt/memos","--driver=sqlite","--port=5230","--trusted-proxies=none","--config-apply=off"],"env":{},"ports":[{"host_port":5230,"container_port":5230,"protocol":"tcp"}],"volumes":["data:/var/opt/memos"],"stack":null,"placement":"isolated","memory_mib":512,"vcpus":1,"privileged":false,"cap_add":[],"user":"10001:10001","host_network":false,"sensitive":true,"devices":[]}"#;
+    let descriptor = ironcell_core::catalog::MemosCatalogRequest {
+        name: NAME.into(),
+        trusted_host_access_acknowledged: true,
+    }
+    .workload()
+    .unwrap();
+    assert_eq!(serde_json::to_string(&descriptor).unwrap(), wire);
+    assert_eq!(
+        descriptor_sha(),
+        "1211fb8f5734e8160edb7f6ec25ce5a68e40cf0e58ff01afa9fc8b83a7d4b281"
+    );
+}

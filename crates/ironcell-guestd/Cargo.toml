@@ -19,6 +19,7 @@ guest-remap-numeric-v1 = []
 guest-remap-numeric-echo-v1 = []
 guest-remap-numeric-echo-sealed-v1 = []
 kvm-numeric-echo-proof = ["dep:sha2"]
+kvm-memos-object-binding = ["dep:sha2"]
 
 [dependencies]
 anyhow.workspace = true

@@ -87,7 +87,7 @@ struct OfflineEvidence {
     declared_volumes: Vec<String>,
 }
 
-fn verified_content_id(bytes: &[u8]) -> Option<OfflineImage> {
+pub(super) fn verified_content_id(bytes: &[u8]) -> Option<OfflineImage> {
     if bytes.len() > MAX_IMAGE_EVIDENCE {
         return None;
     }
@@ -97,8 +97,7 @@ fn verified_content_id(bytes: &[u8]) -> Option<OfflineImage> {
         || evidence.source_config_digest != CONFIG
         || evidence.local_config_digest != CONFIG
         || evidence.local_content_id != CONFIG
-        || !(evidence.declared_volumes.is_empty()
-            || evidence.declared_volumes.as_slice() == ["/var/opt/memos"])
+        || evidence.declared_volumes.as_slice() != ["/var/opt/memos"]
     {
         return None;
     }
@@ -106,9 +105,9 @@ fn verified_content_id(bytes: &[u8]) -> Option<OfflineImage> {
 }
 
 // No string-backed alternate image selector or arbitrary argv input.
-struct OfflineImage;
+pub(super) struct OfflineImage;
 
-fn local_podman() -> Command {
+pub(super) fn local_podman() -> Command {
     let mut command = Command::new("/usr/bin/podman");
     command
         .env_clear()
@@ -127,7 +126,7 @@ fn local_podman() -> Command {
     command
 }
 
-fn run_command(_image: OfflineImage) -> Command {
+pub(super) fn run_command(_image: OfflineImage) -> Command {
     let mut command = local_podman();
     command
         .args([
@@ -160,7 +159,7 @@ fn run_command(_image: OfflineImage) -> Command {
     command
 }
 
-fn inspect_command(id: &str) -> Option<Command> {
+pub(super) fn inspect_command(id: &str) -> Option<Command> {
     let args = inspect_args(id)?;
     let mut command = local_podman();
     // local_podman already supplies the only --remote=false flag.
@@ -211,10 +210,11 @@ fn parse_receipt(spent: &SpentRecord, raw: &[u8]) -> Option<FixtureReceipt> {
     Some(r)
 }
 
+#[cfg(test)]
 fn offline_fixture() -> serde_json::Value {
     serde_json::json!({"source_manifest_digest":MANIFEST,"source_config_digest":CONFIG,
         "local_manifest_digest":MANIFEST,"local_config_digest":CONFIG,
-        "local_content_id":CONFIG,"declared_volumes":[]})
+        "local_content_id":CONFIG,"declared_volumes":["/var/opt/memos"]})
 }
 
 #[test]
@@ -301,6 +301,7 @@ fn offline_pin_contract_rejects_mismatch_and_registry_association_claim() {
         ("local_manifest_digest", serde_json::json!("")),
         ("local_config_digest", serde_json::json!(MANIFEST)),
         ("local_content_id", serde_json::json!("memos:latest")),
+        ("declared_volumes", serde_json::json!([])),
         ("declared_volumes", serde_json::json!(["/other"])),
         (
             "declared_volumes",

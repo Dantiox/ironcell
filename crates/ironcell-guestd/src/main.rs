@@ -31,7 +31,16 @@ use tower_http::limit::RequestBodyLimitLayer;
 use tracing::{info, warn};
 
 mod security;
-#[cfg(test)]
+// Dormant fixture only: the separate feature cannot expose ordinary
+// lifecycle or a debug listener before host one-use guard integration.
+#[cfg(all(feature="kvm-memos-object-binding", not(debug_assertions)))]
+compile_error!("Memos object binding fixture must not be built for release");
+#[cfg(all(feature="kvm-memos-object-binding", any(feature="guest-remap-v1",feature="guest-remap-numeric-v1",feature="guest-remap-numeric-echo-v1",feature="guest-remap-numeric-echo-sealed-v1",feature="kvm-readonly-observer",feature="kvm-remap-observer",feature="kvm-whoami-readonly-observer",feature="kvm-cyberchef-readonly-observer",feature="kvm-app-prefetch",feature="kvm-numeric-echo-proof")))]
+compile_error!("Memos object binding fixture must be built independently");
+#[cfg(any(test,feature="kvm-memos-object-binding"))]
+// The fixture-private primitives are deliberately uncalled until the
+// hosted launch-generation/journal guard is connected.
+#[cfg_attr(not(test),allow(dead_code))]
 mod memos_object_binding_model;
 #[cfg(all(feature = "kvm-app-prefetch", not(debug_assertions)))]
 compile_error!("the disposable KVM app prefetch cannot be built in a release profile");
@@ -117,6 +126,8 @@ struct AppState {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    #[cfg(feature="kvm-memos-object-binding")]
+    memos_object_binding_model::startup_disabled()?;
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

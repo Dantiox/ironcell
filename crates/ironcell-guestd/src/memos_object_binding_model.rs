@@ -6,6 +6,15 @@ use serde::{Deserialize, Serialize};
 
 mod adapter;
 mod journal;
+#[cfg(feature="kvm-memos-object-binding")]
+// Intentionally uncalled until the external hosted launch guard is connected.
+#[allow(dead_code)]
+mod runtime;
+
+#[cfg(feature="kvm-memos-object-binding")]
+pub(super) fn startup_disabled() -> anyhow::Result<()> {
+    anyhow::bail!("Memos object binding fixture unavailable: hosted guard not connected")
+}
 
 const NAME: &str = "memos-binding-fixture";
 const MANIFEST: &str = "sha256:5466b9cc0b652b7f93bba3a3e5f4d77fd8552420c6e98ea07508a04d4bcef86a";
@@ -63,6 +72,7 @@ async fn capture_child(
     result
 }
 
+#[cfg(test)]
 fn spawn_capture_fixture(script: &str) -> tokio::process::Child {
     use std::process::Stdio;
     // Fixed test snippets only. No shell, external command, user data or
@@ -177,12 +187,19 @@ struct InspectIdentity {
 }
 
 fn parse_full_id_inspection(id: &str, bytes: &[u8]) -> Option<InspectIdentity> {
+    parse_inspection(id, bytes, false)
+}
+
+// An offline import need not carry a registry association. Only the
+// fixture runtime, which holds a verified raw local image token, can use
+// this parser mode; the manifest must be empty or the exact expected pin.
+fn parse_inspection(id: &str, bytes: &[u8], offline: bool) -> Option<InspectIdentity> {
     if inspect_args(id).is_none() || bytes.len() > MAX_SAMPLE {
         return None;
     }
     let i: InspectIdentity = serde_json::from_slice(bytes).ok()?;
     let image_id = i.image_id.strip_prefix("sha256:").unwrap_or(&i.image_id);
-    if i.id != id || i.id == image_id || i.name != NAME || i.digest != MANIFEST
+    if i.id != id || i.id == image_id || i.name != NAME || (i.digest != MANIFEST && !(offline && i.digest.is_empty()))
         || image_id != CONFIG.strip_prefix("sha256:")?
         || i.pid <= 1 || i.pid > i32::MAX as u32 || !i.running || i.status != "running"
         || i.user != "10001:10001" || i.path != "/usr/local/memos/memos"
@@ -202,6 +219,7 @@ fn same_full_id_inspection(id: &str, first: &[u8], second: &[u8]) -> bool {
         .is_some_and(|(first, second)| first == second)
 }
 
+#[cfg(test)]
 fn inspect_fixture(id: &str) -> serde_json::Value {
     serde_json::json!({
         "id":id, "name":NAME, "digest":MANIFEST, "image_id":CONFIG.strip_prefix("sha256:").unwrap(),
@@ -454,6 +472,7 @@ impl Attempt {
     }
 }
 
+#[cfg(test)]
 fn sample(id: &str) -> Sample {
     Sample {
         object: ObjectSample {
@@ -476,6 +495,7 @@ fn sample(id: &str) -> Sample {
         },
     }
 }
+#[cfg(test)]
 fn encode(value: &Sample) -> Vec<u8> { serde_json::to_vec(value).unwrap() }
 
 #[test]

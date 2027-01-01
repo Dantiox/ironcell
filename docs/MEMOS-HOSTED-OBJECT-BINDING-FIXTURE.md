@@ -241,3 +241,35 @@ guard, generation consumption and actual receipt collection are reviewed.
 Writing a feature that silently falls through to ordinary lifecycle routes
 would be unsafe; no Cargo feature/route/production marker changes in this
 slice.
+
+### Dormant executable primitive feature
+
+The new separate dev-only `kvm-memos-object-binding` feature compiles the
+actual private process/raw-image/inspect primitives, is mutually exclusive
+with all existing variants and observers, and refuses startup before any
+listener because the hosted launch guard is not connected. No endpoint is
+mounted or fixture invoked. Ordinary builds omit the whole module. A
+non-cloneable PostedIntent can only be obtained from the successful
+exclusive synced journal claim; there is still no non-test fresh permit
+constructor or generation-consumption implementation. The actual run
+primitive consumes the intent, but a future entry must additionally
+establish complete empty pre-inventory, storage/UID/security readiness,
+exact fixed seed import and managed volume creation under that intent.
+Do not connect it before those conditions and the actual hosted guard
+are implemented.
+
+The fixed exact raw Skopeo source/local commands are absolute, environment
+clean, individually deadline/output bounded, stderr discarded; hashes come
+from actual bytes if invoked, not caller-proposed receipts. The exact local
+content ID is inspected separately, and the now source-reviewed Memos
+image must declare exactly one VOLUME `/var/opt/memos` (empty or extra
+declarations refuse). No RepoDigest field is read or fabricated. After
+bounded successful full-ID capture, the exact selected object is inspected
+twice by full ID with raw local/source identity and fixed volume metadata
+rechecks; its reported ImageDigest may be empty only in the independently
+raw-verified offline mode. Owner verification uses the ordinary fixed
+local driver/scope/owner-label/claim/options checker. This is not a
+complete fresh/post inventory or selected-init/kernel proof, no actual
+image import, volume creation, launch decision, host guard, network,
+route/receipt publication or teardown implemented here. No actual
+Podman/Skopeo invocation is used by tests.

@@ -91,6 +91,14 @@ impl ManagedMount {
     }
 }
 
+// Dormant Memos debug fixture only; preserve normal volume creation and
+// inspection behavior. The caller bounds actual Podman output separately.
+#[cfg(feature="kvm-memos-object-binding")]
+pub(super) fn verify_memos_fixture_volume(bytes: &[u8]) -> Result<()> {
+    let claims = ironcell_core::volumes::parse_volume_claims(&["data:/var/opt/memos".into()])?;
+    ManagedMount::new("memos-binding-fixture", &claims[0])?.verify_volume(bytes)
+}
+
 async fn inspect(args: &[&str]) -> Result<Vec<u8>> {
     tokio::time::timeout(COMMAND_TIMEOUT, async {
         let mut child = Command::new("podman")

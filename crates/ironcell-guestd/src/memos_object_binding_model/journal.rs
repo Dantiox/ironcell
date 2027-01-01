@@ -115,11 +115,16 @@ fn verify_posting(dir: &File, expected: &[u8]) -> Result<Metadata> {
 // it is neither serialized nor recreated by reopening a guest disk. The
 // caller must independently verify a new disk/generation, not infer this
 // from missing files. Burn it before any attempted filesystem operation.
+// Non-cloneable capability, created only after the actual durable claim.
+// The feature runtime cannot create a FreshFixturePermit; host guard and
+// consumed generation integration are still required.
+pub(super) struct PostedIntent(());
+
 struct FreshFixturePermit {
     unused: bool,
 }
 impl FreshFixturePermit {
-    fn claim(&mut self, parent: &File) -> Result<()> {
+    fn claim(&mut self, parent: &File) -> Result<PostedIntent> {
         self.claim_with_sync(parent, |file| Ok(file.sync_all()?))
     }
 
@@ -127,7 +132,7 @@ impl FreshFixturePermit {
         &mut self,
         parent: &File,
         mut sync: impl FnMut(&File) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<PostedIntent> {
         ensure!(
             std::mem::replace(&mut self.unused, false),
             "fixture attempt consumed"
@@ -161,7 +166,7 @@ impl FreshFixturePermit {
             same_inode(&dir_stat, &private_directory(&directory(parent)?)?),
             "journal directory replaced"
         );
-        Ok(())
+        Ok(PostedIntent(()))
     }
 }
 
@@ -192,10 +197,12 @@ fn reopen(parent: &File) -> Reopened {
     }
 }
 
+#[cfg(test)]
 struct Fixture {
     path: std::path::PathBuf,
     parent: File,
 }
+#[cfg(test)]
 impl Fixture {
     fn new() -> Self {
         use std::{
@@ -226,6 +233,7 @@ impl Fixture {
         self.journal().join(RECORD.to_str().unwrap())
     }
 }
+#[cfg(test)]
 impl Drop for Fixture {
     fn drop(&mut self) {
         // Only this uniquely created, disposable fixture tree.

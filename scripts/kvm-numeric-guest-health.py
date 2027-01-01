@@ -391,7 +391,8 @@ def main():
         stage("receipt")
         write_receipt(BUNDLE/OUTPUT,expected)
     except (Exception,KeyboardInterrupt):
-        print(f"Numeric guest health-only KVM acceptance failed at {STAGE}",file=sys.stderr)
+        # The central singleton gate consumes only stdout and suppresses raw stderr.
+        print(f"Numeric guest health-only KVM acceptance failed at {STAGE}")
         raise SystemExit(1) from None
     print("Numeric guest health-only KVM acceptance completed")
 

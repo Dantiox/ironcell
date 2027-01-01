@@ -125,6 +125,26 @@ class Contract(unittest.TestCase):
                 (bins/"ch-remote").write_bytes(b"tampered")
                 with self.assertRaises(ValueError): probe.vmm_pins()
 
+    def test_actual_off_host_failure_survives_closed_output_gate(self):
+        import subprocess
+        import sys
+        import os
+        gate = probe.ROOT / "scripts/kvm-candidate-output.py"
+        script = probe.ROOT / "scripts/kvm-numeric-guest-health.py"
+        result = subprocess.run([sys.executable, "-B", str(gate), "numeric-health", "--",
+                                 sys.executable, "-B", str(script)],
+                                env={"PATH": os.environ["PATH"]}, capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(result.stdout, "Numeric guest health-only KVM acceptance failed at preflight\n"
+                                         "Dedicated KVM acceptance did not produce one verified success marker\n")
+        forged = subprocess.run([sys.executable, "-B", str(gate), "numeric-health", "--", sys.executable, "-c",
+                                 "import sys; print('Numeric guest health-only KVM acceptance completed'); sys.exit(1)"],
+                                capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(forged.returncode, 0)
+        self.assertEqual(forged.stderr, "")
+        self.assertEqual(forged.stdout, "Dedicated KVM acceptance did not produce one verified success marker\n")
+
     def test_hosted_manual_gate_checks_before_paths(self):
         with self.assertRaises(ValueError):
             probe.hosted({})

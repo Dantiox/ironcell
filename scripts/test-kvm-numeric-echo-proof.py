@@ -25,6 +25,16 @@ class EchoTest(unittest.TestCase):
         value=dict(echo.EXPECTED,version=True)
         self.assertFalse(echo.health.canonical_equal(value,echo.EXPECTED))
 
+    def test_exact_authenticated_replay_refusal(self):
+        raw=b'{"error":"numeric echo fixture proof unavailable"}'
+        echo.exact_replay((503,["no-store"],raw))
+        for bad in ((200,["no-store"],raw),(409,["no-store"],raw),(503,[],raw),
+                    (503,["no-store","no-store"],raw),(503,["no-store"],b'{}'),
+                    (503,["no-store"],b'{"error":"numeric echo fixture proof unavailable","extra":false}'),
+                    (503,["no-store"],b'{"error":"wrong","error":"numeric echo fixture proof unavailable"}')):
+            with self.subTest(bad=bad), self.assertRaises((ValueError,RuntimeError)):
+                echo.exact_replay(bad)
+
     @unittest.skipUnless(shutil.which("mkfs.ext4") and shutil.which("debugfs"),"requires e2fsprogs")
     def test_exact_injection_preserves_fixed_metadata_and_does_not_replace(self):
         with tempfile.TemporaryDirectory() as work:

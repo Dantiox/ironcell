@@ -38,7 +38,7 @@ EXPECTED={"profile":PROFILE,"version":1,"manifest_digest":seed.MANIFEST,"config_
           "containers_empty_after":True,"volumes_empty_after":True}
 OUTPUT="NUMERIC-ECHO-CI.json"
 STAGES=("preflight","bundle","seed","fixture-binary","clone","inject","network","boot","health","route-denial",
-        "selected-init-proof","shutdown","cleanup","receipt")
+        "selected-init-proof","replay-denial","shutdown","cleanup","receipt")
 STAGE=STAGES[0]
 MAX_DISK=2<<30
 
@@ -170,6 +170,11 @@ def exact_health(reply):
     status,cache,raw=reply
     require(status==200 and cache==["no-store"] and health.canonical_equal(health.decode(raw),HEALTH),"fixture health")
 
+def exact_replay(reply):
+    status,cache,raw=reply
+    require(status==503 and cache==["no-store"] and health.canonical_equal(
+        health.decode(raw),{"error":"numeric echo fixture proof unavailable"}),"fixture replay mismatch")
+
 def actual(temp,build,vmm,agent,agent_sha,source,image,skopeo_sha):
     require(os.geteuid()==0 and Path("/dev/kvm").is_char_device() and
             os.stat("/proc/self/ns/net").st_ino!=os.stat("/proc/1/ns/net").st_ino and
@@ -217,6 +222,10 @@ def actual(temp,build,vmm,agent,agent_sha,source,image,skopeo_sha):
                 stage("selected-init-proof")
                 status,cache,raw=call("POST",ROUTE,token,timeout=250)
                 require(status==200 and cache==["no-store"] and health.canonical_equal(health.decode(raw),EXPECTED),"proof mismatch")
+                # The guest's create_new attempt marker is already committed.
+                # This second empty POST must refuse before any mutation.
+                stage("replay-denial")
+                exact_replay(call("POST",ROUTE,token,timeout=3))
                 exact_health(call("GET",health.HEALTH_PATH,token))
                 require(process.poll() is None and direct.denied_count()==0,"unexpected egress")
                 stage("shutdown")
@@ -246,7 +255,7 @@ def main():
         expected={"schema":1,"kind":"ironcell_numeric_echo_selected_init_ci_v1","build":build,"vmm":vmm,
                   "image_seed":image,"seed_provenance":provenance,"fixture_agent_sha256":agent_sha,
                   "checks":{"guest":EXPECTED,"no_uplink":True,"egress_guard_probe":True,"vmm_reaped":True,
-                            "source_disk_unchanged":True,"no_workload_http_claim":True}}
+                            "source_disk_unchanged":True,"authenticated_replay_denied_no_store":True,"no_workload_http_claim":True}}
         if verify_only:
             stage("receipt");observed=json.loads(health.bounded(path,8192).decode("ascii"),
                 object_pairs_hook=health.unique_pairs,parse_constant=health.invalid_constant)

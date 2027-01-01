@@ -604,3 +604,691 @@ fn cross_record_stable_object_cannot_reappear() {
         assert!(serde_json::from_slice::<Ledger>(&serde_json::to_vec(&ledger).unwrap()).is_err());
     }
 }
+
+// A projected, TEST-ONLY cross-registry consistency oracle. It does not
+// deserialize the actual PersistedState, modify its schema gates, or perform
+// disk/runtime verification. Future projection must use the exact registries
+// and fail closed rather than fill missing evidence with synthetic defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ProjectedVariant {
+    Standard,
+    WorkloadRootRemapV1,
+    NumericRemapV1,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CellProjection {
+    name: String,
+    ip: String,
+    kind: ironcell_core::CellKind,
+    variant: ProjectedVariant,
+    source: Option<SourcePin>,
+    numeric_owner: Option<String>,
+    old_remap_owner: Option<String>,
+    volume_owner: Option<String>,
+    registered_count: usize,
+    reserved_memory_mib: u64,
+    vcpus: u32,
+    memory_mib: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkloadProjection {
+    name: String,
+    cell: String,
+    candidate: Option<Candidate>,
+    image: String,
+    descriptor_sha256: String,
+    memory_mib: u64,
+    vcpus: u32,
+    legacy_profile: Option<ironcell_core::RuntimeProfile>,
+    guest_only: bool,
+    colocated: bool,
+    port_count: usize,
+    volume_count: usize,
+    stack: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingProjection {
+    cell: String,
+    candidate: Option<Candidate>,
+    descriptor_sha256: String,
+    old_profile: Option<ironcell_core::RuntimeProfile>,
+    guest_only: bool,
+    named_volumes: bool,
+    intents: Vec<RuleProjection>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuleProjection {
+    cell: String,
+    owner: String,
+    target_ip: String,
+    active: bool,
+}
+
+fn unique_map<'de, D, V>(d: D) -> Result<BTreeMap<String, V>, D::Error>
+where
+    D: Deserializer<'de>,
+    V: Deserialize<'de>,
+{
+    struct Unique<V>(std::marker::PhantomData<V>);
+    impl<'de, V: Deserialize<'de>> Visitor<'de> for Unique<V> {
+        type Value = BTreeMap<String, V>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("map with no repeated keys")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Self::Value, A::Error> {
+            let mut out = BTreeMap::new();
+            while let Some((key, value)) = a.next_entry()? {
+                if out.insert(key, value).is_some() {
+                    return Err(A::Error::custom("duplicate registry key"));
+                }
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_map(Unique(std::marker::PhantomData))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegistryProjection {
+    schema: u32,
+    // Missing is the only acceptable pre-10 representation. An explicit
+    // empty/null numeric field must not make a manually downgraded file valid.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_ledger"
+    )]
+    numeric: Option<Ledger>,
+    #[serde(deserialize_with = "unique_map")]
+    cells: BTreeMap<String, CellProjection>,
+    #[serde(deserialize_with = "unique_map")]
+    workloads: BTreeMap<String, WorkloadProjection>,
+    #[serde(deserialize_with = "unique_map")]
+    pending: BTreeMap<String, PendingProjection>,
+    #[serde(deserialize_with = "unique_map")]
+    guest_only: BTreeMap<String, String>,
+    #[serde(deserialize_with = "unique_map")]
+    old_remap_ids: BTreeMap<String, String>,
+    #[serde(deserialize_with = "unique_map")]
+    spec_hashes: BTreeMap<String, String>,
+    desired_cells: BTreeSet<String>,
+    desired_workloads: BTreeSet<String>,
+    rules: Vec<RuleProjection>,
+}
+fn present_ledger<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Ledger>, D::Error> {
+    // A present null must not be indistinguishable from an absent field.
+    Ledger::deserialize(d).map(Some)
+}
+fn supported_schema(v: u32) -> bool {
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].contains(&v)
+}
+fn guest_only_schema(v: u32) -> bool {
+    matches!(v, 9 | 10)
+}
+fn ip(raw: &str) -> Option<std::net::Ipv4Addr> {
+    let parsed = raw.parse::<std::net::Ipv4Addr>().ok()?;
+    (parsed.to_string() == raw).then_some(parsed)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DiskProjection {
+    VerifiedNoSnapshots,
+    SnapshotAlias,
+    Unknown,
+}
+impl RegistryProjection {
+    // All legacy predicates are still independently necessary. This oracle
+    // only checks the new cross-record fence and guest-only coexistence.
+    fn validate(&self) -> Checked<()> {
+        if !supported_schema(self.schema)
+            || (self.schema == 10) != self.numeric.is_some()
+            || (!self.guest_only.is_empty() && !guest_only_schema(self.schema))
+        {
+            return Err("unsupported or inconsistent schema");
+        }
+        let empty = Ledger(BTreeMap::new());
+        let ledger = self.numeric.as_ref().unwrap_or(&empty);
+        ledger.validate()?;
+        for (key, cell) in &self.cells {
+            // No numeric-looking cell or owner field outside the exact ledger.
+            if (cell.variant == ProjectedVariant::NumericRemapV1) != ledger.0.contains_key(key)
+                || (cell.numeric_owner.is_some() && !ledger.0.contains_key(key))
+            {
+                return Err("unbound numeric variant");
+            }
+        }
+        for (key, item) in &self.workloads {
+            if item.candidate.is_some()
+                && !ledger.0.get(&item.cell).is_some_and(|r| &r.owner == key)
+            {
+                return Err("unbound numeric workload");
+            }
+        }
+        for (key, pending) in &self.pending {
+            if pending.candidate.is_some()
+                && !ledger.0.get(&pending.cell).is_some_and(|r| &r.owner == key)
+            {
+                return Err("unbound numeric pending");
+            }
+        }
+
+        for (key, record) in &ledger.0 {
+            let cell = self.cells.get(key).ok_or("missing numeric cell")?;
+            let address = ip(&cell.ip).ok_or("invalid numeric IP")?;
+            if cell.name != *key
+                || cell.kind != ironcell_core::CellKind::Isolated
+                || cell.variant != ProjectedVariant::NumericRemapV1
+                || cell.numeric_owner.as_ref() != Some(&record.owner)
+                || cell.source.as_ref() != Some(&record.source)
+                || cell.old_remap_owner.is_some()
+                || cell.volume_owner.is_some()
+                || cell.memory_mib != 128
+                || cell.vcpus != 1
+                || self.cells.iter().any(|(other, c)| {
+                    other != key
+                        && (c.name == *key
+                            || ip(&c.ip) == Some(address)
+                            || c.old_remap_owner.as_ref() == Some(&record.owner)
+                            || c.volume_owner.as_ref() == Some(&record.owner)
+                            || c.numeric_owner.as_ref() == Some(&record.owner))
+                })
+                || self.guest_only.contains_key(key)
+                || self.guest_only.values().any(|owner| owner == &record.owner)
+                || self.old_remap_ids.contains_key(&record.owner)
+                || self
+                    .rules
+                    .iter()
+                    .chain(self.pending.values().flat_map(|p| &p.intents))
+                    .any(|rule| {
+                        rule.cell == *key
+                            || rule.owner == record.owner
+                            || rule.target_ip.parse::<std::net::Ipv4Addr>().ok() == Some(address)
+                    })
+            {
+                return Err("numeric cell binding or publication overlap");
+            }
+
+            // Check every row that references either side, not just the
+            // canonical map entry. This catches mismatched labels and aliases.
+            if self.workloads.iter().any(|(name, item)| {
+                (name == &record.owner || item.name == record.owner || item.cell == *key)
+                    && !(name == &record.owner && item.name == record.owner && item.cell == *key)
+            }) || self.pending.iter().any(|(name, p)| {
+                (name == &record.owner || p.cell == *key)
+                    && !(name == &record.owner && p.cell == *key)
+            }) {
+                return Err("numeric owner alias");
+            }
+            let workload = self.workloads.get(&record.owner);
+            let pending = self.pending.get(&record.owner);
+            let spec = self.spec_hashes.get(&record.owner);
+            let desired = self.desired_workloads.contains(&record.owner);
+            let wanted_cell = self.desired_cells.contains(key);
+            match &record.state {
+                Phase::Reserved {} | Phase::Retired { .. } => {
+                    if workload.is_some()
+                        || pending.is_some()
+                        || spec.is_some()
+                        || desired
+                        || wanted_cell
+                        || cell.registered_count != 0
+                        || cell.reserved_memory_mib != 0
+                    {
+                        return Err("inactive phase has live registry intent");
+                    }
+                }
+                Phase::Posting {} => {
+                    let p = pending.ok_or("missing exact pending reservation")?;
+                    if workload.is_some()
+                        || spec.is_some()
+                        || desired
+                        || wanted_cell
+                        || cell.registered_count != 0
+                        || cell.reserved_memory_mib != 0
+                        || p.candidate != Some(record.candidate)
+                        || p.descriptor_sha256 != record.descriptor_sha256
+                        || p.old_profile.is_some()
+                        || p.guest_only
+                        || p.named_volumes
+                        || !p.intents.is_empty()
+                    {
+                        return Err("inconsistent posting fence");
+                    }
+                }
+                Phase::Registered { .. } => {
+                    let item = workload.ok_or("registered workload missing")?;
+                    if pending.is_some()
+                        || spec != Some(&record.descriptor_sha256)
+                        || cell.registered_count != 1
+                        || cell.reserved_memory_mib != 128
+                        || item.candidate != Some(record.candidate)
+                        || item.image != record.candidate.spec().0
+                        || item.descriptor_sha256 != record.descriptor_sha256
+                        || item.memory_mib != 128
+                        || item.vcpus != 1
+                        || item.legacy_profile.is_some()
+                        || item.guest_only
+                        || item.colocated
+                        || item.port_count != 0
+                        || item.volume_count != 0
+                        || item.stack
+                    {
+                        return Err("registered descriptor mismatch");
+                    }
+                    // Desired flags are permitted only on Registered records;
+                    // a stopped cell may retain workload intent. Neither
+                    // flag establishes actual runtime state.
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // The prospective inert reader is narrower than the structural model:
+    // until lifecycle/recovery is reviewed, do not allow any numeric variant
+    // records into the actual daemon registry. Only empty schema10 can be
+    // round-tripped, preserving the floor, no migration or implicit selection.
+    fn validate_inert(&self) -> Checked<()> {
+        self.validate()?;
+        if self.numeric.as_ref().is_some_and(|l| !l.0.is_empty()) {
+            return Err("numeric registry needs unsupported lifecycle");
+        }
+        Ok(())
+    }
+
+    // Prospective admission check: no existing cell, owner, or prospective
+    // IP may alias existing metadata, even if a rule is labelled elsewhere.
+    // Disk absence is an independent caller-supplied verified fact, not JSON.
+    fn check_fresh(
+        &self,
+        record: &Record,
+        prospective_ip: &str,
+        disk: DiskProjection,
+    ) -> Checked<()> {
+        self.validate()?;
+        record.validate()?;
+        let address = ip(prospective_ip).ok_or("invalid prospective IP")?;
+        if self.schema != 10
+            || record.state != (Phase::Reserved {})
+            || disk != DiskProjection::VerifiedNoSnapshots
+            || self
+                .numeric
+                .as_ref()
+                .is_some_and(|l| l.0.contains_key(&record.cell))
+            || self.cells.iter().any(|(name, c)| {
+                name == &record.cell
+                    || c.name == record.cell
+                    || ip(&c.ip) == Some(address)
+                    || c.numeric_owner.as_ref() == Some(&record.owner)
+                    || c.old_remap_owner.as_ref() == Some(&record.owner)
+                    || c.volume_owner.as_ref() == Some(&record.owner)
+            })
+            || self.guest_only.contains_key(&record.cell)
+            || self.guest_only.values().any(|o| o == &record.owner)
+            || self.old_remap_ids.contains_key(&record.owner)
+            || self.spec_hashes.contains_key(&record.owner)
+            || self.desired_cells.contains(&record.cell)
+            || self.desired_workloads.contains(&record.owner)
+            || self
+                .workloads
+                .iter()
+                .any(|(n, c)| n == &record.owner || c.name == record.owner || c.cell == record.cell)
+            || self
+                .pending
+                .iter()
+                .any(|(n, p)| n == &record.owner || p.cell == record.cell)
+            || self
+                .rules
+                .iter()
+                .chain(self.pending.values().flat_map(|p| &p.intents))
+                .any(|r| {
+                    r.cell == record.cell
+                        || r.owner == record.owner
+                        || r.target_ip.parse::<std::net::Ipv4Addr>().ok() == Some(address)
+                })
+        {
+            return Err("numeric admission not verified fresh");
+        }
+        Ok(())
+    }
+}
+
+fn projection(schema: u32) -> RegistryProjection {
+    RegistryProjection {
+        schema,
+        numeric: (schema == 10).then(|| Ledger(BTreeMap::new())),
+        cells: BTreeMap::new(),
+        workloads: BTreeMap::new(),
+        pending: BTreeMap::new(),
+        guest_only: BTreeMap::new(),
+        old_remap_ids: BTreeMap::new(),
+        spec_hashes: BTreeMap::new(),
+        desired_cells: BTreeSet::new(),
+        desired_workloads: BTreeSet::new(),
+        rules: vec![],
+    }
+}
+fn cell_projection(record: &Record) -> CellProjection {
+    CellProjection {
+        name: record.cell.clone(),
+        ip: "10.77.0.10".into(),
+        kind: ironcell_core::CellKind::Isolated,
+        variant: ProjectedVariant::NumericRemapV1,
+        source: Some(record.source.clone()),
+        numeric_owner: Some(record.owner.clone()),
+        old_remap_owner: None,
+        volume_owner: None,
+        registered_count: 0,
+        reserved_memory_mib: 0,
+        vcpus: 1,
+        memory_mib: 128,
+    }
+}
+fn workload_projection(record: &Record) -> WorkloadProjection {
+    WorkloadProjection {
+        name: record.owner.clone(),
+        cell: record.cell.clone(),
+        candidate: Some(record.candidate),
+        image: record.candidate.spec().0.into(),
+        descriptor_sha256: record.descriptor_sha256.clone(),
+        memory_mib: 128,
+        vcpus: 1,
+        legacy_profile: None,
+        guest_only: false,
+        colocated: false,
+        port_count: 0,
+        volume_count: 0,
+        stack: false,
+    }
+}
+fn pending_projection(record: &Record) -> PendingProjection {
+    PendingProjection {
+        cell: record.cell.clone(),
+        candidate: Some(record.candidate),
+        descriptor_sha256: record.descriptor_sha256.clone(),
+        old_profile: None,
+        guest_only: false,
+        named_volumes: false,
+        intents: vec![],
+    }
+}
+fn projected_record(record: &Record) -> RegistryProjection {
+    let mut p = projection(10);
+    p.numeric = Some(Ledger(BTreeMap::from([(
+        record.cell.clone(),
+        record.clone(),
+    )])));
+    let mut c = cell_projection(record);
+    match record.state {
+        Phase::Posting {} => {
+            p.pending
+                .insert(record.owner.clone(), pending_projection(record));
+        }
+        Phase::Registered { .. } => {
+            p.workloads
+                .insert(record.owner.clone(), workload_projection(record));
+            p.spec_hashes
+                .insert(record.owner.clone(), record.descriptor_sha256.clone());
+            c.registered_count = 1;
+            c.reserved_memory_mib = 128;
+        }
+        _ => {}
+    }
+    p.cells.insert(record.cell.clone(), c);
+    p
+}
+fn unrelated_guest_only(p: &mut RegistryProjection) {
+    let r = reserved(Candidate::Nginx101, "private");
+    let mut c = cell_projection(&r);
+    c.ip = "10.77.0.22".into();
+    c.variant = ProjectedVariant::Standard;
+    c.source = None;
+    c.numeric_owner = None;
+    p.cells.insert(r.cell.clone(), c);
+    p.guest_only.insert(r.cell, r.owner);
+}
+fn mislabeled_rule() -> RuleProjection {
+    RuleProjection {
+        cell: "unrelated".into(),
+        owner: "other".into(),
+        target_ip: "10.77.0.10".into(),
+        active: false,
+    }
+}
+
+#[test]
+fn schema_projection_preserves_explicit_legacy_floors_and_never_migrates() {
+    for schema in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] {
+        let p = projection(schema);
+        let wire = serde_json::to_string(&p).unwrap();
+        let recovered: RegistryProjection = serde_json::from_str(&wire).unwrap();
+        assert_eq!(p, recovered);
+        assert!(recovered.validate_inert().is_ok());
+        assert_eq!(wire.contains("\"numeric\""), schema == 10);
+    }
+    for schema in [0, 11, 100, u32::MAX] {
+        assert!(projection(schema).validate().is_err());
+    }
+    let mut old = projection(9);
+    unrelated_guest_only(&mut old);
+    assert!(old.validate_inert().is_ok());
+    let mut mixed = projection(10);
+    unrelated_guest_only(&mut mixed);
+    assert!(mixed.validate_inert().is_ok());
+    let mut wrong = old.clone();
+    wrong.schema = 8;
+    assert!(wrong.validate().is_err());
+    wrong = old.clone();
+    wrong.numeric = Some(Ledger(BTreeMap::new()));
+    assert!(wrong.validate().is_err());
+    let mut wrong = projection(10);
+    wrong.numeric = None;
+    assert!(wrong.validate().is_err());
+    let raw = serde_json::to_string(&old).unwrap();
+    assert!(
+        serde_json::from_str::<RegistryProjection>(
+            &raw.replace("\"schema\":9", "\"schema\":9,\"numeric\":null")
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn phase_cross_registry_projection_requires_exact_rows_and_no_inert_active_registry() {
+    let r = reserved(Candidate::HttpEcho1000, "echo");
+    let p = posting(&r);
+    let a = registered(&p, &"a".repeat(64));
+    let t = a.retire(true, Some(&"a".repeat(64))).unwrap();
+    let u = p.retire(true, None).unwrap();
+    for record in [&r, &p, &a, &t, &u] {
+        let mut state = projected_record(record);
+        unrelated_guest_only(&mut state);
+        assert!(state.validate().is_ok());
+        assert!(state.validate_inert().is_err());
+        let encoded = serde_json::to_string(&state).unwrap();
+        let loaded: RegistryProjection = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(loaded, state);
+        let mut downgrade = loaded.clone();
+        downgrade.schema = 9;
+        assert!(downgrade.validate().is_err());
+        let mut wrong = state.clone();
+        wrong.cells.remove(&record.cell);
+        assert!(wrong.validate().is_err());
+        let mut wrong = state.clone();
+        wrong.cells.get_mut(&record.cell).unwrap().variant = ProjectedVariant::Standard;
+        assert!(wrong.validate().is_err());
+        let mut wrong = state.clone();
+        wrong
+            .cells
+            .get_mut(&record.cell)
+            .unwrap()
+            .source
+            .as_mut()
+            .unwrap()
+            .source_commit = "f".repeat(40);
+        assert!(wrong.validate().is_err());
+        let mut wrong = state.clone();
+        wrong.rules.push(mislabeled_rule());
+        assert!(wrong.validate().is_err());
+        let mut wrong = state.clone();
+        wrong
+            .guest_only
+            .insert("elsewhere".into(), record.owner.clone());
+        assert!(wrong.validate().is_err());
+        if !matches!(record.state, Phase::Registered { .. }) {
+            let mut wrong = state.clone();
+            wrong.desired_workloads.insert(record.owner.clone());
+            assert!(wrong.validate().is_err());
+        }
+    }
+    let mut wrong = projected_record(&p);
+    wrong.pending.clear();
+    assert!(wrong.validate().is_err());
+    let mut wrong = projected_record(&a);
+    wrong.spec_hashes.clear();
+    assert!(wrong.validate().is_err());
+    let mut wrong = projected_record(&a);
+    wrong.workloads.get_mut(&a.owner).unwrap().colocated = true;
+    assert!(wrong.validate().is_err());
+    let mut wrong = projected_record(&t);
+    wrong
+        .workloads
+        .insert(t.owner.clone(), workload_projection(&t));
+    assert!(wrong.validate().is_err());
+}
+
+#[test]
+fn numeric_projection_rejects_aliases_in_both_rows_and_hidden_publication_intents() {
+    let r = reserved(Candidate::Nginx101, "nginx");
+    let a = registered(&posting(&r), &"a".repeat(64));
+    let valid = projected_record(&a);
+    let mut wrong = valid.clone();
+    let mut alias = cell_projection(&r);
+    alias.name = "other".into();
+    alias.numeric_owner = None;
+    alias.source = None;
+    alias.variant = ProjectedVariant::Standard;
+    wrong.cells.insert("other".into(), alias);
+    assert!(wrong.validate().is_err());
+
+    let mut wrong = valid.clone();
+    wrong.pending.insert(
+        "foreign".into(),
+        PendingProjection {
+            cell: "unrelated".into(),
+            candidate: None,
+            descriptor_sha256: "unknown".into(),
+            old_profile: None,
+            guest_only: false,
+            named_volumes: false,
+            intents: vec![mislabeled_rule()],
+        },
+    );
+    assert!(wrong.validate().is_err());
+    let mut wrong = valid.clone();
+    wrong
+        .workloads
+        .insert("foreign".into(), workload_projection(&a));
+    assert!(wrong.validate().is_err());
+    let mut wrong = valid.clone();
+    wrong.workloads.get_mut(&r.owner).unwrap().cell = "foreign".into();
+    assert!(wrong.validate().is_err());
+    let mut wrong = valid.clone();
+    wrong.old_remap_ids.insert(r.owner.clone(), "b".repeat(64));
+    assert!(wrong.validate().is_err());
+    let mut wrong = valid.clone();
+    wrong.cells.get_mut(&r.cell).unwrap().volume_owner = Some(r.owner.clone());
+    assert!(wrong.validate().is_err());
+    let mut wrong = valid.clone();
+    wrong.cells.get_mut(&r.cell).unwrap().ip = "10.077.0.10".into();
+    assert!(wrong.validate().is_err());
+    let mut wrong = valid.clone();
+    wrong.numeric = Some(Ledger(BTreeMap::new()));
+    assert!(wrong.validate().is_err());
+
+    let encoded = serde_json::to_string(&valid).unwrap();
+    let cell = serde_json::to_string(&valid.cells[&r.cell]).unwrap();
+    let original = format!("\"{}\":{}", r.cell, cell);
+    let duplicate = format!("{original},{original}");
+    assert!(
+        serde_json::from_str::<RegistryProjection>(&encoded.replace(&original, &duplicate))
+            .is_err()
+    );
+    assert!(
+        serde_json::from_str::<RegistryProjection>(
+            &encoded.replace("\"schema\":10", "\"schema\":10,\"schema\":10")
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn prospective_admission_requires_fresh_owner_cell_ip_and_independent_disk_absence() {
+    let r = reserved(Candidate::Nginx101, "nginx");
+    let valid = projection(10);
+    assert!(
+        valid
+            .check_fresh(&r, "10.77.0.10", DiskProjection::VerifiedNoSnapshots)
+            .is_ok()
+    );
+    for bad in [DiskProjection::Unknown, DiskProjection::SnapshotAlias] {
+        assert!(valid.check_fresh(&r, "10.77.0.10", bad).is_err());
+    }
+    assert!(
+        projection(9)
+            .check_fresh(&r, "10.77.0.10", DiskProjection::VerifiedNoSnapshots)
+            .is_err()
+    );
+    let t = posting(&r).retire(true, None).unwrap();
+    assert!(
+        projected_record(&t)
+            .check_fresh(&r, "10.77.0.11", DiskProjection::VerifiedNoSnapshots)
+            .is_err()
+    );
+    let mut wrong = valid.clone();
+    wrong.rules.push(mislabeled_rule());
+    assert!(
+        wrong
+            .check_fresh(&r, "10.77.0.10", DiskProjection::VerifiedNoSnapshots)
+            .is_err()
+    );
+    let mut wrong = valid.clone();
+    wrong.pending.insert(
+        "other".into(),
+        PendingProjection {
+            cell: "other".into(),
+            candidate: None,
+            descriptor_sha256: "unknown".into(),
+            old_profile: None,
+            guest_only: false,
+            named_volumes: false,
+            intents: vec![mislabeled_rule()],
+        },
+    );
+    assert!(
+        wrong
+            .check_fresh(&r, "10.77.0.10", DiskProjection::VerifiedNoSnapshots)
+            .is_err()
+    );
+    let mut wrong = valid.clone();
+    unrelated_guest_only(&mut wrong);
+    assert!(
+        wrong
+            .check_fresh(&r, "10.77.0.22", DiskProjection::VerifiedNoSnapshots)
+            .is_err()
+    );
+    assert!(
+        wrong
+            .check_fresh(&r, "10.77.0.10", DiskProjection::VerifiedNoSnapshots)
+            .is_ok()
+    );
+}

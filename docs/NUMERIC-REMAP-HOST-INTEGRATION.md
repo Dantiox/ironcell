@@ -343,3 +343,115 @@ or using arbitrary shell/observer. Only after exact independent
 acceptance, add explicit reviewed private selector and on-demand
 CLI/UI; no universal/default remap or rootless claim. No new wire,
 runtime activation or production behavior is authorized by this plan.
+
+## Held schema projection oracle (source 7e78397)
+
+The test-compiled `RegistryProjection` in
+`crates/ironcelld/tests/numeric_remap_ledger_design.rs` intentionally is
+**not** the installed `PersistedState` or its wire schema. It adds a second
+stage to the monotonic ledger model: verify that a record binds the unique
+canonical cell and IPv4 address, exact closed variant, owner, bundle/source
+pin, descriptor, phase-specific registry rows, resource counts, and
+exclusive publication/ownership policy. It rejects duplicate projected map
+keys, malformed records, cross-record aliases, stale pending/registered
+rows, and host publication intents even with mismatched owner/cell labels
+when the destination IP is the numeric cell. Ordinary and guest-only rows
+may coexist independently; the existing full validation of those rows is
+still mandatory and not replaced by this projection.
+
+### Schema admission before any actual lifecycle
+
+The prospective explicit supported set is 1,2,3,4,5,6,7,8,9,10. Preserve
+each existing floor, missing legacy schema behavior and old serialization;
+do not infer support for 11 or higher. Before 10 the new numeric field must
+be absent, including rejection of explicit empty and null fields. At 10 a
+well-formed explicit ledger is required, even when empty. Retirement or
+verified removal never lowers the floor. Schema 9 guest-only ownership
+remains sticky, and existing standard guest-only rows can continue under
+10 after the corresponding predicate update. The existing per-profile,
+named-volume, remap, colocation, guest-only and pending validation must
+still run. Numeric state must not be interpreted by existing root-remap
+branches. No implicit migration is proposed.
+
+The conservative **inert** reader/writer (a future separate production
+slice) should admit only a valid empty numeric ledger on schema 10 and
+refuse any numeric variant/record until its lifecycle/stop/recovery paths
+are independently reviewed. It must not create that new schema on legacy
+load or persist, and must not expose a caller selector or raise the floor
+merely on ordinary admission. The model tests that narrower predicate,
+alongside structural validation of hypothetical populated phases for a
+later lifecycle slice. The fresh-selection test is also hypothetical:
+only 10, exact private reserved descriptor, no conflicting registry row
+or IP/rule, and independent absence of snapshot/orphan storage; it is not
+an admission function for the inert reader.
+
+### Concrete projection callsites
+
+- `api.rs::PersistedState` owns `cells`, `containers`, `port_forwards`,
+  `guest_only_owners`, `guest_tokens`, `desired_cells`,
+  `desired_containers`, `spec_hashes`, `remap_container_ids`, and
+  `pending_deployments`. In a future parser add strict duplicate-key
+  detection for newly persisted ledger and exact identity-critical maps
+  before materializing into a BTreeMap. Existing serde maps may otherwise
+  collapse duplicates; decide legacy compatibility deliberately and test
+  raw bytes, not a Value already stripped of duplicates. Keep 64MiB
+  bounded private file read/write, no-follow metadata and atomic publish
+  unchanged. Both `read_state` and `write_state_with_limit` require
+  identical full predicates; read_state additionally checks named-volume
+  ownership/pending port identities after its current profile checks.
+  The new validator must not rely on write-only or recovery projections.
+- `schema_allows_named_volumes`, `schema_allows_active_remap`,
+  `profile_schema_allowed`, `validate_guest_only`,
+  `validate_runtime_profiles`, `validate_remap_reservations` and
+  `validate_colocation_markers` need explicit known 10 support for the
+  existing modes only. Replace broad nonstandard assumptions by exact
+  variant dispatch; inactive root-remap floors 4–6 cannot silently become
+  active merely due to adding a numeric mode. `security_observation.rs`
+  currently has an inclusive 1–9 check; use a shared exact supported-set
+  predicate. Updater >=2 block already covers 10; prove it stays blocked.
+- `CellInfo` canonical key/name, `ip_address`, isolated `kind`,
+  variant-specific `guest_bundle_pin`, absent legacy `remap_owner` and
+  `volume_owner`, fixed resources and actual registered/pending counts
+  derive the cell projection. A numeric source/init/build identity needs
+  a distinct immutable private pin verified from guest assets: never
+  accept its values as caller evidence. `guest_tokens`, actual
+  `ProcessIdentity`/VMM state, private launch permission and verified
+  runtime receipt must be checked separately before any live adoption;
+  they cannot be inferred from this projected row.
+- `ContainerInfo` contains the exact registered name/key, `cell_name`,
+  request-derived image, resources, placement, ports, volumes, stack and
+  profile/co-location/scope marker. Its missing durable original USER
+  means the numeric descriptor needs its own private exact binding;
+  `spec_hashes` is compared, not regenerated from historical inventory.
+  `workload_admission::PendingDeployment` contains the reserved key,
+  cell, VMM identity, port intents, named-volume and typed profile/scope.
+  A new private numeric pending identity must bind exact descriptor and
+  candidate before POST. Do not overload the old root-remap stable ID map.
+- `check_guest_only_selection` and `check_guest_only_new_ip` illustrate
+  the required **all** durable public/pending intent checks. Add the
+  numeric guard to prospective allocation, direct and checked plan/apply,
+  publish `api.rs::publish_workload_port` and `checked_start.rs::publish`
+  before external nft mutation, not just validation after writes.
+  Compare numeric IPv4 destinations, owner and cell independently of rule
+  labels; no new publication at all, including inactive pending intents.
+  `workload_admission::check_existing` and stack planner must reject
+  numeric ownership aliases before ordinary match/reapply or placement.
+- Snapshot/orphan directory absence is an independent physical storage
+  check before reservation (not a caller field or registry-derived
+  boolean). The model represents the absence as one closed projected
+  fact with Unknown and alias refusal. `snapshots::stopped_identity`
+  currently rejects nonstandard; keep export/restore/import/creation
+  unavailable for numeric, and preserve standard offline behavior.
+  Check existing cell disk, snapshot storage, state marker and reparse
+  canonical owner under the mutation lock before any clone.
+- `recovery::normalize` and resume/boot hooks must distinguish numeric
+  Registered from all incomplete/retired phases before restoring intent;
+  `checked_start` must not treat a numeric candidate as existing root
+  remap. A later exact bound guest capability, fixed asset verification,
+  strict response framing, stable object digest and lifecycle proof are
+  needed. The inert predicate intentionally avoids activating any of
+  these paths.
+
+These are structural projections and design tests, not actual installed
+state migration, verified disk facts, runtime adoption, isolation,
+publication enforcement, or proof of host kernel behavior.

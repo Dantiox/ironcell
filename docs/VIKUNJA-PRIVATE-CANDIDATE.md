@@ -22,8 +22,7 @@ nonroot operation and separately writable database and attachment paths.
 The fixture requests explicit UID:GID1000:1000, no extra capabilities or
 privilege, isolated 1 CPU/512 MiB and two owner-pinned managed claims
 db:/db and files:/app/vikunja/files, guest-only TCP3456 and no host publish.
-The image's exact actual ability to write both claims and start with this
-identity still requires KVM acceptance.
+The exact generic checked-workload fixture passed [hosted KVM run 53164776886](https://github.com/Dantiox/ironcell/actions/runs/53164776886), including both claims, private first user, retained project/task/attachment data and closed registration. The dedicated catalog route is separate and still requires its own actual KVM acceptance.
 
 ## First private user and persistence
 
@@ -76,3 +75,34 @@ separate. No OCI/ISO publication is part of this mode.
 The scripts have pure synthetic application response tests and Bash syntax
 checks; no live app pull, KVM, host routing, production registration, or
 release publication has been performed by this slice.
+
+
+## Held private catalog contract (dedicated hosted acceptance pending)
+
+Admin-only POST `/v1/catalog/vikunja/plan` takes exactly a canonical name,
+`trusted_host_access_acknowledged:true` and
+`private_registration_setup_acknowledged:true`. A separate explicit
+`/v1/catalog/vikunja/apply` request adds the reviewed plan_digest. A plan
+is create-only for a fresh isolated cell and cannot adopt existing data.
+Both routes refuse a node without the configured InternetOnly egress policy;
+they do not edit the node configuration or independently attest current
+kernel firewall state. Guest-only TCP3456 never creates a host DNAT port.
+
+Registration is **enabled initially**. Only use this advanced private setup
+from a separately authorized trusted-host administration path. The catalog
+does not create accounts, provide a web proxy, verify that the operator
+actually has that access, or make the first personal user a global instance
+administrator. No public registration, host exposure or automatic closure
+is offered.
+
+A separately tested manual procedure is to verify the retained same owner,
+both claims and the exact original fixed configuration before deleting only
+the workload, preserve its cell and disks, and obtain a new checked generic
+plan for that same owner and cell with the exact same fixed configuration
+except VIKUNJA_SERVICE_ENABLEREGISTRATION=false. Review and apply only that
+plan, then independently verify signup returns 404, fresh authenticated
+access and the existing task/project/attachment data. If ownership, data or
+the exact original configuration is uncertain, stop rather than recreate.
+The catalog has no closure endpoint and does not attest that an application
+registration has been closed. Deleting the cell destroys its local retained
+data. Take a verified offline backup before risky data lifecycle changes.

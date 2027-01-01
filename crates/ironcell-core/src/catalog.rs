@@ -85,6 +85,59 @@ impl MemosCatalogRequest {
     }
 }
 
+/// Fixed private first-user setup. Never exposes a host port or creates
+/// accounts. Registration is initially enabled on the private guest only.
+pub const VIKUNJA_IMAGE: &str = "ghcr.io/go-vikunja/vikunja@sha256:9b267e4fa1c8545c95cdd1431168b6eaff8e5227298e4a6d3213b29808136f70";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VikunjaCatalogRequest {
+    pub name: String,
+    pub trusted_host_access_acknowledged: bool,
+    pub private_registration_setup_acknowledged: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VikunjaCatalogApply {
+    pub name: String,
+    pub trusted_host_access_acknowledged: bool,
+    pub private_registration_setup_acknowledged: bool,
+    pub plan_digest: String,
+}
+
+impl VikunjaCatalogRequest {
+    pub fn workload(&self) -> Result<DeployContainerRequest, ValidationError> {
+        validate_container_name(&self.name)?;
+        if !self.trusted_host_access_acknowledged || !self.private_registration_setup_acknowledged {
+            return Err(ValidationError::InvalidWorkload("Vikunja requires trusted-host access and private registration acknowledgements"));
+        }
+        Ok(DeployContainerRequest {
+            publication_scope: Some(crate::PublicationScope::GuestOnly),
+            identity_policy: Some(crate::IdentityPolicy::NonRootNumeric),
+            runtime_profile: None,
+            name: self.name.clone(), image: VIKUNJA_IMAGE.into(), placement: PlacementMode::Isolated,
+            memory_mib: Some(512), vcpus: Some(1), user: Some("1000:1000".into()),
+            sensitive: true, volumes: vec!["db:/db".into(), "files:/app/vikunja/files".into()],
+            ports: vec![PortMapping { host_port: 3456, container_port: 3456, protocol: "tcp".into() }],
+            command: vec![],
+            env: [
+                ("VIKUNJA_SERVICE_PUBLICURL", "http://127.0.0.1:3456/"),
+                ("VIKUNJA_SERVICE_ENABLEREGISTRATION", "true"),
+                ("VIKUNJA_DATABASE_TYPE", "sqlite"),
+                ("VIKUNJA_DATABASE_PATH", "/db/vikunja.db"),
+                ("VIKUNJA_FILES_BASEPATH", "/app/vikunja/files"),
+                ("VIKUNJA_FILES_TYPE", "local"),
+                ("VIKUNJA_SERVICE_ENABLELINKSHARING", "false"),
+                ("VIKUNJA_SERVICE_ENABLECALDAV", "false"),
+                ("VIKUNJA_SERVICE_ENABLEPUBLICTEAMS", "false"),
+                ("VIKUNJA_MAILER_ENABLED", "false"),
+            ].into_iter().map(|(key,value)| (key.into(),value.into())).collect(),
+            stack: None, privileged: false, cap_add: vec![], host_network: false, devices: vec![],
+        })
+    }
+}
+
 /// A public registry receipt is evidence of reported metadata, not trusted
 /// image authenticity. The opaque ticket is verified by the node, never
 /// interpreted by a client or included in a workload request.
@@ -231,6 +284,38 @@ mod tests {
         let mut changed = request;
         changed.manifest_digest = "sha256:short".into();
         assert!(changed.workload().is_err());
+    }
+
+    #[test]
+    fn vikunja_catalog_exact_fixture_descriptor_and_acknowledgements() {
+        let request: VikunjaCatalogRequest = serde_json::from_str(r#"{"name":"vikunja-test","trusted_host_access_acknowledged":true,"private_registration_setup_acknowledged":true}"#).unwrap();
+        let body = request.workload().unwrap();
+        assert_eq!(serde_json::to_value(&body).unwrap(), serde_json::json!({
+            "name":"vikunja-test","image":VIKUNJA_IMAGE,"publication_scope":"guest_only",
+            "identity_policy":"non_root_numeric","placement":"isolated","sensitive":true,
+            "user":"1000:1000","memory_mib":512,"vcpus":1,
+            "volumes":["db:/db","files:/app/vikunja/files"],
+            "ports":[{"host_port":3456,"container_port":3456,"protocol":"tcp"}],"command":[],
+            "env":{"VIKUNJA_SERVICE_PUBLICURL":"http://127.0.0.1:3456/","VIKUNJA_SERVICE_ENABLEREGISTRATION":"true",
+                "VIKUNJA_DATABASE_TYPE":"sqlite","VIKUNJA_DATABASE_PATH":"/db/vikunja.db",
+                "VIKUNJA_FILES_BASEPATH":"/app/vikunja/files","VIKUNJA_FILES_TYPE":"local",
+                "VIKUNJA_SERVICE_ENABLELINKSHARING":"false","VIKUNJA_SERVICE_ENABLECALDAV":"false",
+                "VIKUNJA_SERVICE_ENABLEPUBLICTEAMS":"false","VIKUNJA_MAILER_ENABLED":"false"},
+            "stack":null,"privileged":false,"cap_add":[],"host_network":false,"devices":[]
+        }));
+        assert!(crate::validate::validate_deploy_request(&body, &crate::config::PlacementConfig::default(),9443,9444).is_ok());
+        assert!(crate::validate::validate_new_workload_identity(&body).is_ok());
+        for (trusted,registration) in [(false,true),(true,false),(false,false)] {
+            assert!(VikunjaCatalogRequest{name:request.name.clone(),trusted_host_access_acknowledged:trusted,private_registration_setup_acknowledged:registration}.workload().is_err());
+        }
+        for bad in [
+            r#"{"name":"vikunja-test","trusted_host_access_acknowledged":true}"#,
+            r#"{"name":"vikunja-test","trusted_host_access_acknowledged":true,"private_registration_setup_acknowledged":"true"}"#,
+            r#"{"name":"vikunja-test","trusted_host_access_acknowledged":true,"private_registration_setup_acknowledged":true,"private_registration_setup_acknowledged":false}"#,
+            r#"{"name":"vikunja-test","trusted_host_access_acknowledged":true,"private_registration_setup_acknowledged":true,"host_port":3456}"#,
+        ] {
+            assert!(serde_json::from_str::<VikunjaCatalogRequest>(bad).is_err());
+        }
     }
 
     #[test]

@@ -60,14 +60,16 @@ class Preboot(unittest.TestCase):
         guard=p.spent.Spent("a"*40,"123",self.temp,self.root)
         self.addCleanup(guard.close)
         gen=guard.take_generation()
-        ready=p.generation_record(guard,gen,"b"*64,"c"*64)
+        ready=p.generation_record(guard,gen,p.DESCRIPTOR,"c"*64)
         self.assertEqual(json.loads(ready),{
             "schema_version":1,"fixture":"memos_object_binding_fixture_v1","source_commit":"a"*40,
             "run_id":"123","run_attempt":"1","generation":gen.decode(),"generation_sha256":sha(gen),
-            "descriptor_sha256":"b"*64,"manifest_digest":p.MANIFEST,"config_digest":p.CONFIG,"token_sha256":"c"*64})
+            "descriptor_sha256":p.DESCRIPTOR,"manifest_digest":p.MANIFEST,"config_digest":p.CONFIG,"token_sha256":"c"*64})
         self.assertNotIn(gen, (self.temp/p.spent.SPENT/guard.marker).read_bytes())
         with self.assertRaises(ValueError):
-            p.generation_record(guard,b"A"*64,"b"*64,"c"*64)
+            p.generation_record(guard,b"A"*64,p.DESCRIPTOR,"c"*64)
+        with self.assertRaises(ValueError):
+            p.generation_record(guard,gen,"b"*64,"c"*64)
 
     def test_binary_marker_and_no_wrong_variant(self):
         data=bytearray(20);data[:6]=b"\x7fELF\x02\x01";data[18:20]=b"\x3e\x00"
@@ -91,7 +93,7 @@ class Preboot(unittest.TestCase):
         self.addCleanup(guard.close)
         with patch.object(p,"ROOT",self.root), patch.object(p,"stock_evidence",side_effect=ValueError("test")):
             with self.assertRaises(ValueError):
-                p.prepare(guard,{},"1"*64,"2"*64,"3"*64,"4"*64,"5"*64)
+                p.prepare(guard,{},"1"*64,"2"*64,"3"*64,p.DESCRIPTOR,"5"*64)
         self.assertFalse(guard.work.exists())
         with self.assertRaises(ValueError):
             guard.take_generation()

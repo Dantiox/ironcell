@@ -32,6 +32,7 @@ LAUNCH = FIXTURE_PATH + "/launch"
 SEED = FIXTURE_PATH + "/memos-dir"
 MANIFEST = "sha256:5466b9cc0b652b7f93bba3a3e5f4d77fd8552420c6e98ea07508a04d4bcef86a"
 CONFIG = "sha256:a950c1e80f4f9df9baf7f65a21590b076bab594045b588e2b92aea8e155a3eb3"
+DESCRIPTOR = "1211fb8f5734e8160edb7f6ec25ce5a68e40cf0e58ff01afa9fc8b83a7d4b281"
 SKOPEO = "0e6ca9bfd1fb368914e1a02f39f9c2a698c5c0d8b2dc37a7953113d27ef633f0"
 SKOPEO_SIZE = 28201048
 RPM = "d3ed4f5d207fd107a870d74ebe79eec8a2288a30fb4d1e266da678ece885c3fb"
@@ -173,7 +174,7 @@ def copy_fixed(source, destination, expected_sha, cap, sparse=False):
 
 def generation_record(guard, generation, descriptor_sha, token_sha):
     require(re.fullmatch(rb"[a-f0-9]{64}", generation) and generation != b"0"*64)
-    require(spent.sha(descriptor_sha) and descriptor_sha != "0"*64 and spent.sha(token_sha) and token_sha != "0"*64)
+    require(descriptor_sha == DESCRIPTOR and spent.sha(token_sha) and token_sha != "0"*64)
     require(hashlib.sha256(generation).hexdigest() == guard.generation_sha256)
     require(re.fullmatch(r"run-[1-9][0-9]{0,19}-attempt-1.spent", guard.marker))
     run_id = guard.marker.removeprefix("run-").removesuffix("-attempt-1.spent")

@@ -39,8 +39,10 @@ exact builder ID and RPM inventory hash, with no seed facts mixed into
 this receipt. Host-side preboot independently matches the selected
 receipt SHA and pinned package/executable bytes; signed header/payload
 verification must actually have run separately. No signature or
-dependency execution proof is fabricated here. This staging contract
-and exact descriptor SHA remain prerequisites for actual driver wiring.
+dependency execution proof is fabricated here. This staging contract remains a prerequisite for actual driver wiring.
+The independently verified Rust descriptor vector is pinned to
+1211fb8f5734e8160edb7f6ec25ce5a68e40cf0e58ff01afa9fc8b83a7d4b281;
+other descriptor hashes are refused.
 
 The private clone is created exclusively via file descriptors under the
 one authorized work directory, sparse copied, hashed/read back, and may

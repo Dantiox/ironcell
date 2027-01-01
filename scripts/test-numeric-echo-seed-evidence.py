@@ -61,6 +61,28 @@ class SeedTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode,0)
                 self.assertFalse((Path(work)/"gnupg").exists())
 
+    def test_exact_signed_skopeo_identity_and_full_version_gate(self):
+        script=Path(__file__).with_name("ci-prepare-numeric-echo-seed.sh").read_text()
+        self.assertIn("d3ed4f5d207fd107a870d74ebe79eec8a2288a30fb4d1e266da678ece885c3fb",script)
+        identity=script.split("stage=fixture-executable-identity\n",1)[1].split("stage=fixture-executable-deps\n",1)[0]
+        self.assertIn("= 28201048",identity)
+        self.assertIn("0e6ca9bfd1fb368914e1a02f39f9c2a698c5c0d8b2dc37a7953113d27ef633f0",identity)
+        self.assertIn("shadow-utils-subid",script)
+        self.assertIn("libsubid.so.6 =>",script)
+        stage=script.split("stage=fixture-executable-version\n",1)[1].split("stage=immutable-source\n",1)[0]
+        checker=next(line.strip() for line in stage.splitlines() if 'test "$(/fixture/skopeo --version)"' in line)
+        expected="skopeo version 1.25.1 commit: 849f8f0f9443e56435f4302f81ccadcf6a56da21"
+        self.assertIn(expected,checker)
+        with tempfile.TemporaryDirectory() as work:
+            fake=Path(work)/"fake"
+            for value,ok in ((expected,True),("skopeo version 1.25.1",False),
+                             (expected[:-1]+"2",False),(expected+" extra",False)):
+                fake.write_text("#!/bin/sh\nprintf '%s\\n' '"+value+"'\n")
+                fake.chmod(0o700)
+                result=subprocess.run(["bash","-e","-c",checker.replace("/fixture/skopeo",str(fake))],
+                                      timeout=5,capture_output=True)
+                self.assertEqual(result.returncode==0,ok)
+
     def test_exact_local_bytes_and_missing_extra_file(self):
         with self.build():
             value = seed.verify(self.directory)

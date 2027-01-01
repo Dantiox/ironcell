@@ -83,3 +83,29 @@ before checking its full primary fingerprint. The independently obtained
 [official public key](https://src.fedoraproject.org/rpms/fedora-repos/raw/f45/f/RPM-GPG-KEY-fedora-45-primary)
 matches these constraints and contains one primary key, no subkeys.
 RPM signature gates and private sole-key database are unchanged.
+
+## Signed Skopeo executable identity
+
+The corrected 928d1f0 hosted run passed the packaged key and signed RPM
+checks, then stopped at the combined fixture-executable stage before
+image preparation or KVM. The exact public stable RPM was independently
+verified against the sole pinned Fedora45 key in a private temporary RPM
+database, extracted without installation, and inspected. RPM
+8,955,739 bytes SHA256
+d3ed4f5d207fd107a870d74ebe79eec8a2288a30fb4d1e266da678ece885c3fb;
+signed /usr/bin/skopeo mode755, 28,201,048 bytes SHA256
+0e6ca9bfd1fb368914e1a02f39f9c2a698c5c0d8b2dc37a7953113d27ef633f0.
+Its Go build info embeds vcs.revision
+849f8f0f9443e56435f4302f81ccadcf6a56da21. The Skopeo
+[v1.25.1 version command source](https://github.com/podman-container-tools/skopeo/blob/v1.25.1/cmd/skopeo/main.go)
+appends that commit where present, and independent local execution of
+the verified public package confirmed the full version text. The prior
+bare version expectation could not match even a correct executable.
+The hosted exact extraction, executable identity, dependency and
+version checks now have distinct closed diagnostic stages; Ubuntu host
+cpio extraction method is unchanged, and the actual hosted failing
+subcommand was not exposed by the old combined stage. All observed
+ELF dependency providers, including shadow-utils-subid/libsubid.so.6,
+are present in the prior guest RPM inventory and are still verified in
+the exact same builder before use. These are preparation corrections,
+not selected-init workload or deployment acceptance.

@@ -74,10 +74,15 @@ def seed_receipt(env,temp,source,build):
     expected={"schema":1,"source_commit":source,"run_id":env["GITHUB_RUN_ID"],"run_attempt":env["GITHUB_RUN_ATTEMPT"],
               "builder_image_id":builder,"fedora_key_fingerprint":"4F50A6114CD5C6976A7F1179655A4B02F577861E",
               "skopeo_nevra":"1:1.25.1-2.fc45.x86_64","rpm_size":8955739,
-              "rpm_sha256":file_hash(work/"skopeo.rpm",32<<20),"skopeo_sha256":file_hash(work/"skopeo",64<<20),
+              "rpm_sha256":"d3ed4f5d207fd107a870d74ebe79eec8a2288a30fb4d1e266da678ece885c3fb",
+              "skopeo_sha256":"0e6ca9bfd1fb368914e1a02f39f9c2a698c5c0d8b2dc37a7953113d27ef633f0",
+              "skopeo_size":28201048,
+              "skopeo_version":"skopeo version 1.25.1 commit: 849f8f0f9443e56435f4302f81ccadcf6a56da21",
               "builder_rpms_sha256":build["assets"]["GUEST-RPMS.txt"],
               "image_seed_evidence_sha256":hashlib.sha256(raw).hexdigest()}
-    require((work/"skopeo.rpm").stat().st_size==8955739 and
+    require((work/"skopeo.rpm").stat().st_size==8955739 and (work/"skopeo").stat().st_size==28201048 and
+            file_hash(work/"skopeo.rpm",32<<20)==expected["rpm_sha256"] and
+            file_hash(work/"skopeo",64<<20)==expected["skopeo_sha256"] and
             file_hash(work/"builder-rpms",8388608)==build["assets"]["GUEST-RPMS.txt"] and
             health.canonical_equal(provenance,expected),"seed provenance drift")
     return work,image,expected

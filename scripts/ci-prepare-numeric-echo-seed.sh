@@ -37,7 +37,7 @@ sudo -n podman run --rm --network=none --pull=never --read-only --entrypoint rpm
 cmp "$work/builder-rpms" "$bundle/GUEST-RPMS.txt"
 # These are the declared dependencies of the fixed Skopeo build. No new
 # dependency is allowed; the executable will be tested in this exact image.
-for dep in containers-common glibc gpgme sqlite-libs; do
+for dep in containers-common glibc glibc-common gpgme sqlite-libs shadow-utils-subid; do
   test "$(grep -c "^$dep"$'\t' "$work/builder-rpms")" = 1
 done
 if grep -q '^skopeo'$'\t' "$work/builder-rpms"; then false; fi
@@ -61,6 +61,7 @@ rpm_url=https://download.fedoraproject.org/pub/fedora/linux/updates/45/Everythin
 timeout 90 curl -fsSL --proto '=https' --proto-redir '=https' --max-time 80 --max-filesize 33554432 \
   -o "$work/skopeo.rpm" "$rpm_url"
 test "$(stat -c %s "$work/skopeo.rpm")" = 8955739
+printf '%s  %s\n' d3ed4f5d207fd107a870d74ebe79eec8a2288a30fb4d1e266da678ece885c3fb "$work/skopeo.rpm" | sha256sum -c -
 # Fedora-compatible rpmkeys inside the identical builder, private temp RPM
 # database containing solely the exact verified public key. No host rpmdb.
 sudo -n podman run --rm --network=none --pull=never --read-only -v "$work:/fixture:ro" \
@@ -81,18 +82,26 @@ test "$filename" = /usr/bin/skopeo
 test "$mode" = '-rwxr-xr-x'
 [[ "$executable_sha" =~ ^[0-9a-f]{64}$ ]]
 
-stage=fixture-executable
+stage=fixture-executable-extract
 # Extract only the fixed signed RPM member to stdout. Never install RPM or
 # unpack other files onto the host/guest; the signed payload hash must match.
 rpm2cpio "$work/skopeo.rpm" | cpio --extract --to-stdout --quiet './usr/bin/skopeo' >"$work/skopeo"
-test "$(stat -c %s "$work/skopeo")" -le 67108864
+stage=fixture-executable-identity
+test "$(stat -c %s "$work/skopeo")" = 28201048
+test "$executable_sha" = 0e6ca9bfd1fb368914e1a02f39f9c2a698c5c0d8b2dc37a7953113d27ef633f0
 printf '%s  %s\n' "$executable_sha" "$work/skopeo" | sha256sum -c -
 chmod 700 "$work/skopeo"
+stage=fixture-executable-deps
 sudo -n podman run --rm --network=none --pull=never --read-only -v "$work:/fixture:ro" \
   --entrypoint /bin/bash "$builder" -ceu '
     ldd /fixture/skopeo > /tmp/fixture-ldd
     if grep -Fq "not found" /tmp/fixture-ldd; then exit 1; fi
-    test "$(/fixture/skopeo --version)" = "skopeo version 1.25.1"
+    grep -Fq "libsubid.so.6 =>" /tmp/fixture-ldd
+  '
+stage=fixture-executable-version
+sudo -n podman run --rm --network=none --pull=never --read-only -v "$work:/fixture:ro" \
+  --entrypoint /bin/bash "$builder" -ceu '
+    test "$(/fixture/skopeo --version)" = "skopeo version 1.25.1 commit: 849f8f0f9443e56435f4302f81ccadcf6a56da21"
   '
 stage=immutable-source
 # No ambient registry credentials, no local/guest network fallback.
@@ -113,7 +122,9 @@ def sha(name):return hashlib.sha256((w/name).read_bytes()).hexdigest()
 raw={"schema":1,"source_commit":sys.argv[4],"run_id":sys.argv[5],"run_attempt":sys.argv[6],
      "builder_image_id":sys.argv[2],"fedora_key_fingerprint":sys.argv[3],
      "skopeo_nevra":"1:1.25.1-2.fc45.x86_64","rpm_size":8955739,"rpm_sha256":sha("skopeo.rpm"),
-     "skopeo_sha256":sha("skopeo"),"builder_rpms_sha256":sha("builder-rpms"),
+     "skopeo_sha256":sha("skopeo"),"skopeo_size":28201048,
+     "skopeo_version":"skopeo version 1.25.1 commit: 849f8f0f9443e56435f4302f81ccadcf6a56da21",
+     "builder_rpms_sha256":sha("builder-rpms"),
      "image_seed_evidence_sha256":sha("IMAGE-SEED.json")}
 with (w/"SEED-PROVENANCE.json").open("x") as f:json.dump(raw,f,sort_keys=True,separators=(",",":"));f.write("\n")
 PY

@@ -70,7 +70,7 @@ hosted value, not externally rehashable from the small artifact.
 ## Fedora45 packaged key relocation
 
 The first dedicated run on ef667c7 reached the verified schema3 bundle
-and stopped at the key-read stage before the RPM/image fetch. Fedora45's
+and stopped at the combined `fedora-key` stage (key read/identity) before the RPM/image fetch. Fedora45's
 fedora-gpg-keys 45-1 package now stores the actual key in
 /usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-45-primary; the legacy /etc
 location is only a directory. This is documented by the

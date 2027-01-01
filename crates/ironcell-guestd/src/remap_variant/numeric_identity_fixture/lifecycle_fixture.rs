@@ -12,6 +12,8 @@ use ironcell_core::{
 };
 use serde::Deserialize;
 
+mod kernel_proof;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Candidate {
@@ -206,7 +208,8 @@ impl Lifecycle {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Inspect {
     id: String,
     name: String,

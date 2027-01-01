@@ -80,7 +80,7 @@ def prerequisite_records(*,source,run_id,builder,pins,stock_raw,seed_raw,result_
         "layer_count":len(SEED.LAYERS),"compressed_layer_bytes":SEED.COMPRESSED_BYTES,
         "uncompressed_layer_bytes":uncompressed,"declared_volumes":["/var/opt/memos"],"files":files}
     need(P.canonical_json(seed)==P.canonical_json(expected_seed))
-    expected={**ident,"scope":"offline_memos_seed_prerequisites_only","builder_image_id":builder,
+    expected={**ident,"scope":"offline_memos_runtime_prerequisites_only","builder_image_id":builder,
         "stock_receipt_sha256":pins["MEMOS_EXPECTED_STOCK_RECEIPT_SHA"],"stock_rpms_sha256":assets["GUEST-RPMS.txt"],
         "signed_skopeo_receipt_sha256":pins["MEMOS_EXPECTED_SKOPEO_RECEIPT_SHA"],
         "seed_receipt_sha256":pins["MEMOS_EXPECTED_SEED_RECEIPT_SHA"],"memos_manifest_digest":D.MANIFEST,
@@ -180,6 +180,11 @@ def scoped_network_commands(outer,ns):
     base=DIRECT.run
     allowed={
         ("ip","-j","link","show"),
+        ("ip","-j","-details","link","show"),
+        ("ip","-j","addr","show"),
+        ("ip","-4","-j","route","show","table","all"),
+        ("ip","-6","-j","route","show","table","all"),
+        ("ip","-4","-j","rule","show"),("ip","-6","-j","rule","show"),
         ("ip","-4","-j","route","show","table","main"),
         ("ip","-6","-j","route","show","table","main"),
         ("nft","-j","list","tables"),
@@ -208,6 +213,31 @@ def scoped_network_commands(outer,ns):
         raw=base([tool,*argv[1:]],timeout=timeout,input_data=input_data,limit=limit,env=C.ENV)
         namespace(outer,ns);return raw
     return run
+
+
+def fresh_namespace(outer,ns):
+    """Read-only exact empty private topology before reserving a generation."""
+    namespace(outer,ns)
+    links=C.M.load_rows(DIRECT.run(["ip","-j","-details","link","show"]))
+    need(len(links)==1)
+    lo=links[0];flags=lo.get("flags")
+    need(lo.get("ifname")=="lo" and D.integer(lo.get("ifindex")) and
+         lo.get("link_type")=="loopback" and "master" not in lo and
+         type(flags) is list and flags==["LOOPBACK"])
+    addresses=C.M.load_rows(DIRECT.run(["ip","-j","addr","show"]))
+    need(len(addresses)==1 and addresses[0].get("ifname")=="lo" and
+         addresses[0].get("ifindex")==lo["ifindex"] and addresses[0].get("addr_info")==[])
+    for family in ("-4","-6"):
+        need(C.M.load_rows(DIRECT.run(["ip",family,"-j","route","show","table","all"]))==[])
+    C.M.default_policy_rules(DIRECT.run(["ip","-4","-j","rule","show"]),DIRECT.run(["ip","-6","-j","rule","show"]))
+    need(C.nft_objects(DIRECT.run(["nft","-j","list","tables"]))==[])
+    namespace(outer,ns)
+
+
+def verify_stock_assets(guard,assets):
+    need(type(assets) is dict and set(assets)==set(P.CAPS))
+    for name,cap in P.CAPS.items():
+        need(P.checked_input(guard.bundle.parent/name,cap)[0]==assets[name])
 
 
 def prepare_network(outer,ns):
@@ -270,19 +300,26 @@ def run_inner():
     outer=os.environ.get("MEMOS_OUTER_NETNS","");ns=namespace(outer)
     need(Path.cwd()==ROOT and Path("/dev/kvm").is_char_device() and Path("/dev/net/tun").is_char_device())
     need(not Path("/var/lib/ironcell").exists() and not Path("/var/lib/ironcell").is_symlink())
+    H.check_source(source)
     os.umask(0o077)
     pins={key:os.environ.get(key,"") for key in ENV_KEYS};need(all(D.sha(v) for v in pins.values()))
     builder=os.environ.get("MEMOS_EXPECTED_BUILDER_ID","")
-    # Reserve generation before clone or network effects. Independent
-    # prerequisite receipts remain same-run, runner-owned and hash pinned.
-    guard=P.spent.reserve(os.environ);process=adapter=None;success=False
+    # First prove actual empty isolated topology using read-only commands;
+    # only then reserve generation before any clone/network mutation.
+    stage("namespace");DIRECT.run=scoped_network_commands(outer,ns)
+    fresh_namespace(outer,ns)
+    guard=P.spent.reserve(os.environ);process=adapter=None;assets=None;success=False;stock_checked=False
     try:
         stage("prerequisites")
         assets=runner_receipts(guard,run_id,pins,builder)
         vmm=H.vmm_pins();need(vmm["version"]=="v55.0")
         exe=ROOT/"dist/bin/cloud-hypervisor";exe_stat=exe.lstat()
         exe_id=A.identity(exe_stat)
-        token=secrets.token_hex(32);need(D.sha(token));token_sha=digest(token.encode("ascii"))
+        stage("network");prepare_network(outer,ns)
+        # A plain bearer is generated only after the private owned network
+        # is prepared. Only its hash reaches the clone and VMM argv.
+        wrong="f"*64
+        token=secrets.token_hex(32);need(D.sha(token) and token!=wrong);token_sha=digest(token.encode("ascii"))
         stage("preboot")
         prepared=P.prepare(guard,assets,pins["MEMOS_EXPECTED_FIXTURE_SHA"],pins["MEMOS_EXPECTED_SEED_RECEIPT_SHA"],
                    pins["MEMOS_EXPECTED_SKOPEO_RECEIPT_SHA"],D.DESCRIPTOR,token_sha)
@@ -290,9 +327,6 @@ def run_inner():
              and prepared["generation_sha256"]==guard.generation_sha256 and prepared["descriptor_sha256"]==D.DESCRIPTOR
              and prepared["fixture_sha256"]==pins["MEMOS_EXPECTED_FIXTURE_SHA"] and prepared["kernel_sha256"]==assets["vmlinux"]
              and D.sha(prepared["clone_sha256"]))
-        stage("namespace");namespace(outer,ns)
-        stage("network");DIRECT.run=scoped_network_commands(outer,ns)
-        prepare_network(outer,ns)
         stage("boot")
         guard.recheck();need(H.vmm_pins()==vmm and A.identity(exe.lstat())==exe_id
                             and H.digest(ROOT/"dist/guest/vmlinux",128<<20)[0]==assets["vmlinux"])
@@ -320,6 +354,9 @@ def run_inner():
             D.health_reply(reply,guard.generation_sha256);break
         need(adapter.observe()==binding)
         need(D.exact_reply(wire(outer,ns,"GET",D.HEALTH,None,5),401)=={"error":"memos fixture unavailable"})
+        need(adapter.observe()==binding)
+        need(D.exact_reply(wire(outer,ns,"GET",D.HEALTH,wrong,5),401)=={"error":"memos fixture unavailable"})
+        need(adapter.observe()==binding)
         stage("proof")
         single=D.OneShot(guard,guard.generation_sha256,adapter.observe)
         result=single.exercise(lambda method,path,timeout:wire(outer,ns,method,path,token,timeout))
@@ -335,7 +372,7 @@ def run_inner():
             env=C.ENV,timeout=10,check=True)
         need(process.wait(timeout=10)==0)
         stage("cleanup");guard.recheck()
-        need(H.digest(guard.bundle,P.spent.MAX_DISK)[0]==assets["rootfs.ext4"])
+        stock_checked=True;verify_stock_assets(guard,assets)
         cleanup_network(outer,ns)
         # Only exact owned workdir, no symlink-following deletion; spent
         # sibling remains permanently. Success requires source identity.
@@ -346,6 +383,8 @@ def run_inner():
         if adapter is not None:adapter.close()
         try:
             reap(process)
+            if process is not None and assets is not None and not stock_checked:
+                verify_stock_assets(guard,assets)
             # If setup or teardown was uncertain, the owned namespace is
             # discarded with the runner; never mutate over a live VMM.
             # A failed or partial topology is discarded by this owned

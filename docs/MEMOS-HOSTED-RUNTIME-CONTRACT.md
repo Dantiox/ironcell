@@ -169,7 +169,10 @@ identity, which must equal PID1 and differ from the child, is passed as
 `MEMOS_OUTER_NETNS`. No local invocation is permitted. The separate runtime
 flag is `MEMOS_RUNTIME_ONLY=true`; the prerequisite-only mode is false,
 existing Memos object-binding mode true and all competing flags false.
-Reserve the original one-shot spent marker inside the namespace before
+Verify exact tracked source using the existing HEAD/toplevel/clean tracked
+source guard, then read-only exact fresh child loopback/address/all-table
+routes, default policy and empty nft table inventory **before** reserving
+the original one-shot spent marker. Reserve inside the namespace before
 clone/network/boot effects; never issue a replacement generation.
 
 Required same-run nonsecret independent inputs: `MEMOS_EXPECTED_BUILDER_ID`,
@@ -177,7 +180,13 @@ Required same-run nonsecret independent inputs: `MEMOS_EXPECTED_BUILDER_ID`,
 `MEMOS_EXPECTED_SKOPEO_RECEIPT_SHA`, `MEMOS_EXPECTED_SEED_RECEIPT_SHA`,
 `MEMOS_EXPECTED_FIXTURE_SHA`, exact source/run/attempt and checked stock,
 signed tool, seed and debug-agent files at their existing fixed paths.
-The prerequisite receipt is canonical and source/run/builder/asset bound;
+The runtime prerequisite receipt must have distinct exact scope
+`offline_memos_runtime_prerequisites_only` and be canonical and
+source/run/builder/asset bound. The already accepted source-only
+`offline_memos_seed_prerequisites_only` receipt is intentionally refused,
+even when its independent digest matches; current workflow cannot run
+this launcher until a reviewed same-run runtime-only prerequisite contract
+is separately integrated. In particular,
 the root reader opens only three fixed runner-owned 0600 records using
 the pinned directory FD. It does not read registry-auth.json. The preboot
 helper independently revalidates the actual bytes and injects only its
@@ -185,7 +194,8 @@ fixed private clone. CH v55.0 and ch-remote are separately verified
 against the source Containerfile hashes. No old run receipt, user path,
 unsigned tool fallback, online acquisition or image fetch occurs here.
 
-Network setup reuses the already exercised synthetic direct guard witness
+After spent reservation and before generating the bearer or preparing the
+private clone, network setup reuses the already exercised synthetic direct guard witness
 through a finite fixed argv allowlist with absolute system tools and same
 namespace checks before/after each command. Configure only its lo and
 fixed TAP in the private namespace, no uplink/default/bridge/forwarding,
@@ -198,7 +208,7 @@ root source 192.0.2.1, strict HTTP/1.1 closed valid JSON Content-Length,
 no redirects/chunked/compression, bounded headers/body/deadline. Only
 startup GET connection refusals may wait; no operation/request retry.
 Authenticate health with matching launch generation and descriptor,
-negative unauthenticated GET, then the existing durable permit consumes
+negative unauthenticated and one fixed wrong-bearer GET, then the existing durable permit consumes
 exactly one proof POST. A second POST is solely a deliberate negative
 409 replay after confirmed first result and repeated same binding.
 No app HTTP or credentials are read. Only fixed terminal markers leave
@@ -208,7 +218,9 @@ Graceful shutdown verifies current owned process and socket again before
 the pinned ch-remote operation; exact zero exit required for success.
 Any uncertainty reaps only the owned direct Popen child and discards its
 private namespace; never repair or delete a live/unreaped guest. Successful
-teardown checks unchanged source disk, removes only fixed namespace
+teardown checks all five independently pinned unchanged stock assets
+(kernel, rootfs and three metadata files), including after a reaped failure,
+and removes only fixed namespace
 table/TAP and the exact private workdir by guarded FD-relative symlink-safe
 deletion, retaining the durable spent sibling. Failed partial work is
 left private for runner destruction, not retried/adopted/uploaded.

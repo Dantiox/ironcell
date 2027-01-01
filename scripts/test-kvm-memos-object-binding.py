@@ -36,7 +36,7 @@ class Tests(unittest.TestCase):
             "declared_volumes":["/var/opt/memos"],"files":{"manifest.json":D.MANIFEST,D.CONFIG[7:]:D.CONFIG,
             "version":M.SEED.digest(M.SEED.VERSION),**{layer:"sha256:"+layer for _,layer,_ in M.SEED.LAYERS}}})
         pins={M.ENV_KEYS[1]:M.digest(stock),M.ENV_KEYS[2]:"d"*64,M.ENV_KEYS[3]:M.digest(seed),M.ENV_KEYS[4]:"e"*64}
-        result={**ident,"scope":"offline_memos_seed_prerequisites_only","builder_image_id":builder,
+        result={**ident,"scope":"offline_memos_runtime_prerequisites_only","builder_image_id":builder,
             "stock_receipt_sha256":pins[M.ENV_KEYS[1]],"stock_rpms_sha256":assets["GUEST-RPMS.txt"],
             "signed_skopeo_receipt_sha256":pins[M.ENV_KEYS[2]],"seed_receipt_sha256":pins[M.ENV_KEYS[3]],
             "memos_manifest_digest":D.MANIFEST,"memos_config_digest":D.CONFIG,"layer_count":5,
@@ -46,7 +46,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(M.prerequisite_records(**kw),assets)
         self.assertRaises(ValueError,M.prerequisite_records,**{**kw,"run_id":"13"})
         self.assertRaises(ValueError,M.prerequisite_records,**{**kw,"seed_raw":seed+b" "})
-        bad=M.P.canonical_json({**result,"scope":"runtime"});badpins={**pins,M.ENV_KEYS[0]:M.digest(bad)}
+        bad=M.P.canonical_json({**result,"scope":"offline_memos_seed_prerequisites_only"});badpins={**pins,M.ENV_KEYS[0]:M.digest(bad)}
         self.assertRaises(ValueError,M.prerequisite_records,**{**kw,"result_raw":bad,"pins":badpins})
     def test_runtime_environment_closed_and_prerequisite_owner(self):
         env={**M.P.spent.HOSTED,**{key:"false" for key in M.P.spent.COMPETITORS},
@@ -66,6 +66,32 @@ class Tests(unittest.TestCase):
                 path.chmod(0o644)
                 self.assertRaises(ValueError,M.read_runner_record,fd,"STOCK.json",os.getuid())
             finally:os.close(fd)
+
+    def test_fresh_namespace_read_only_exact_and_all_stock_pins(self):
+        def enc(value):return json.dumps(value).encode()
+        lo={"ifname":"lo","ifindex":1,"link_type":"loopback","flags":["LOOPBACK"]}
+        policy=[{"priority":0,"src":"all","table":"local"},{"priority":32766,"src":"all","table":"main"}]
+        rows={
+          ("ip","-j","-details","link","show"):enc([lo]),
+          ("ip","-j","addr","show"):enc([{**lo,"addr_info":[]}]),
+          ("ip","-4","-j","route","show","table","all"):enc([]),
+          ("ip","-6","-j","route","show","table","all"):enc([]),
+          ("ip","-4","-j","rule","show"):enc(policy+[{"priority":32767,"src":"all","table":"default"}]),
+          ("ip","-6","-j","rule","show"):enc(policy),
+          ("nft","-j","list","tables"):enc({"nftables":[{"metainfo":{"version":"1.0.9","release_name":"Lester Gooch","json_schema_version":1}}]})}
+        with patch.object(M,"namespace",return_value="net:[20]"),patch.object(M.DIRECT,"run",side_effect=lambda args:rows[tuple(args)]) as read:
+            M.fresh_namespace("net:[10]","net:[20]")
+            self.assertEqual(read.call_count,7)
+            rows[("ip","-j","-details","link","show")]=enc([{**lo,"flags":["LOOPBACK","UP"]}])
+            self.assertRaises(ValueError,M.fresh_namespace,"net:[10]","net:[20]")
+        guard=type("Guard",(),{"bundle":Path("/fixed/rootfs.ext4")})()
+        assets={name:"a"*64 for name in M.P.CAPS}
+        calls=[]
+        with patch.object(M.P,"checked_input",side_effect=lambda path,cap:calls.append(path.name) or (assets[path.name],1)):
+            M.verify_stock_assets(guard,assets)
+        self.assertEqual(set(calls),set(M.P.CAPS))
+        with patch.object(M.P,"checked_input",side_effect=lambda path,cap:("b"*64 if path.name=="GUEST-RPMS.txt" else assets[path.name],1)):
+            self.assertRaises(ValueError,M.verify_stock_assets,guard,assets)
 
     def test_scoped_command_whitelist_mock(self):
         calls=[]

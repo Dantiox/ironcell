@@ -333,6 +333,7 @@ jobs:
           cargo clippy --locked -p ironcell-guestd --all-targets --features kvm-numeric-echo-proof -- -D warnings
           # Debug fixture compile guard is deliberate; never build it as a release payload.
           cargo build --locked -p ironcell-guestd --features kvm-numeric-echo-proof --target-dir target/numeric-echo-proof-fixture
+          bash scripts/stage-numeric-echo-fixture.sh
 
       - name: Build and verify distinct numeric guest bundle before KVM
         run: |

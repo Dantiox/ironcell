@@ -145,8 +145,12 @@ class NumericGateTest(unittest.TestCase):
         fixture_command=[line.strip() for line in fixture_build.splitlines()
                          if line.strip().startswith("cargo build ") and "--features kvm-numeric-echo-proof" in line]
         self.assertEqual(fixture_command,["cargo build --locked -p ironcell-guestd --features kvm-numeric-echo-proof --target-dir target/numeric-echo-proof-fixture"])
-        self.assertIn("target/numeric-echo-proof-fixture/debug/ironcell-guestd",
+        self.assertIn("bash scripts/stage-numeric-echo-fixture.sh",fixture_build)
+        self.assertLess(fixture_build.index(fixture_command[0]),fixture_build.index("bash scripts/stage-numeric-echo-fixture.sh"))
+        self.assertIn("target/numeric-echo-proof-fixture/staged/ironcell-guestd",
                       (ROOT/"scripts/kvm-numeric-echo-proof.py").read_text())
+        self.assertIn('source="$base/debug/ironcell-guestd"',
+                      (ROOT/"scripts/stage-numeric-echo-fixture.sh").read_text())
         self.assertNotIn("target/numeric-echo-proof-fixture/release/ironcell-guestd",
                          (ROOT/"scripts/kvm-numeric-echo-proof.py").read_text())
         self.assertEqual(steps[-1]["with"]["path"].splitlines()[-1],"dist/guest-remap-numeric-v1/NUMERIC-ECHO-CI.json")

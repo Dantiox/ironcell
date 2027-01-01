@@ -3,6 +3,9 @@
 """Pure/real synthetic ext4 fixtures only; never boot a VM or import an image."""
 import importlib.util
 import json
+import os
+import hashlib
+from unittest.mock import patch
 from pathlib import Path
 import shutil
 import subprocess
@@ -24,6 +27,47 @@ class EchoTest(unittest.TestCase):
         self.assertNotIn("http",echo.EXPECTED)
         value=dict(echo.EXPECTED,version=True)
         self.assertFalse(echo.health.canonical_equal(value,echo.EXPECTED))
+
+    def test_stage_private_single_link_copy_and_fixture_reader(self):
+        script=echo.ROOT/"scripts/stage-numeric-echo-fixture.sh"
+        with tempfile.TemporaryDirectory() as work:
+            folder=Path(work)
+            base=folder/"target/numeric-echo-proof-fixture"
+            debug=base/"debug";debug.mkdir(parents=True)
+            source=debug/"ironcell-guestd"
+            # Synthetic ELF identification and exact fixture-only markers.
+            binary=b"\x7fELF\x02\x01"+b"\x00"*12+b"\x3e\x00"+echo.PROFILE.encode()+echo.ROUTE.encode()
+            source.write_bytes(binary)
+            os.link(source,debug/"cargo-deps-hardlink")
+            self.assertEqual(source.stat().st_nlink,2)
+            with self.assertRaises((ValueError,RuntimeError)):
+                echo.health.bounded(source,128<<20)
+            def stage(ok):
+                result=subprocess.run(["bash",str(script)],cwd=folder,capture_output=True,timeout=5)
+                self.assertEqual(result.returncode==0,ok)
+            stage(True)
+            copy=base/"staged/ironcell-guestd"
+            self.assertEqual(copy.stat().st_nlink,1)
+            self.assertEqual(copy.stat().st_mode&0o777,0o700)
+            self.assertFalse(os.path.samefile(source,copy))
+            with patch.object(echo,"ROOT",folder):
+                actual,digest=echo.fixture_binary()
+                self.assertEqual(actual,copy)
+                self.assertEqual(digest,hashlib.sha256(binary).hexdigest())
+            stage(False) # existing stage cannot be overwritten
+            copy.unlink()
+            os.link(source,base/"staged/ironcell-guestd")
+            stage(False) # hardlinked destination unchanged
+            self.assertEqual(source.stat().st_nlink,3)
+            (base/"staged/ironcell-guestd").unlink()
+            (base/"staged").rmdir()
+            (base/"staged").symlink_to(base/"missing")
+            stage(False)
+            (base/"staged").unlink()
+            source.unlink()
+            source.symlink_to(debug/"cargo-deps-hardlink")
+            stage(False)
+            self.assertFalse((base/"staged").exists())
 
     def test_exact_authenticated_replay_refusal(self):
         raw=b'{"error":"numeric echo fixture proof unavailable"}'

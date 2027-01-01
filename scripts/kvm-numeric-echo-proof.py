@@ -88,7 +88,7 @@ def seed_receipt(env,temp,source,build):
     return work,image,expected
 
 def fixture_binary():
-    agent=ROOT/"target/numeric-echo-proof-fixture/debug/ironcell-guestd"
+    agent=ROOT/"target/numeric-echo-proof-fixture/staged/ironcell-guestd"
     raw=health.bounded(agent,128<<20)
     require(raw[:6]==b"\x7fELF\x02\x01" and raw[18:20]==b"\x3e\x00" and
             PROFILE.encode() in raw and ROUTE.encode() in raw and

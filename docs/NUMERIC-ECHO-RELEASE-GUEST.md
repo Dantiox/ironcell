@@ -54,7 +54,9 @@ public API has been activated by this change.
 All dedicated guest routes are authenticated, bounded, no-store;
 nonempty requests are denied except strict admit `{name}`. The guest
 returns only typed receipts or fixed, redacted failure, never raw IDs,
-PIDs, proc data or subprocess output. ## Source-pinned hosted runtime acceptance
+PIDs, proc data or subprocess output.
+
+## Source-pinned hosted runtime acceptance
 
 The separate hosted runtime-only gate passed at exact feature commit
 6009e40857517b64cceca684dd305ec0e7bed11e:
@@ -69,7 +71,9 @@ Echo image through its fixed public IPv4 destination allowlist, and
 verified selected-init identity and security facts. The same object
 survived explicit stop/start and guest reboot after the uplink was
 revoked. Retirement/reboot denied readmission; 36 generic-route denials,
-five private-network guard probes and unsolicited inbound denial passed.
+plus the separate synthetic network fixture's five private-network guard
+probes and unsolicited inbound denial passed. The forwarded registry
+traffic and selected-init VM admission were actual guest observations.
 No ports, local seed or image injection were used; the VMM was reaped
 and source disk hash remained unchanged. This is destination-IP allowlist
 evidence, not a hostname-exclusive firewall claim.

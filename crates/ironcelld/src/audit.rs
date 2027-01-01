@@ -854,6 +854,7 @@ fn route_template(path: &str) -> &'static str {
         (Some(""), Some("v1"), Some("health"), None, None, None) => "/v1/health",
         (Some(""), Some("v1"), Some("audit"), None, None, None) => "/v1/audit",
         (Some(""), Some("v1"), Some("audit"), Some("page"), None, None) => "/v1/audit/page",
+        (Some(""), Some("v1"), Some("snapshots"), Some("inventory"), None, None) => "/v1/snapshots/inventory",
         (Some(""), Some("v1"), Some("ports"), None, None, None) => "/v1/ports",
         (Some(""), Some("v1"), Some("cells"), None, None, None) => "/v1/cells",
         (Some(""), Some("v1"), Some("cells"), Some(_), None, None) => "/v1/cells/{name}",

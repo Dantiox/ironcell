@@ -724,6 +724,7 @@ pub fn build_router(state: AppState, is_unix: bool) -> Router {
         .route("/v1/cells", get(list_cells).post(create_cell))
         .route("/v1/cells/{name}/start", post(start_cell))
         .route("/v1/cells/{name}/stop", post(stop_cell))
+        .route("/v1/snapshots/inventory", get(snapshots::inventory::get))
         .route("/v1/cells/{name}/snapshots", get(snapshots::list))
         .route("/v1/cells/{name}/snapshots/{snapshot}", post(snapshots::create).delete(snapshots::delete))
         .route("/v1/cells/{name}/snapshots/{snapshot}/restore", post(snapshots::restore))
@@ -789,6 +790,7 @@ pub fn build_router(state: AppState, is_unix: bool) -> Router {
             state.request_metrics.clone(),
             request_metrics::observe,
         ))
+        .layer(middleware::from_fn(snapshots::inventory::no_store))
         .layer(middleware::from_fn(projects::no_store))
         .layer(middleware::from_fn(public_hub::no_store))
         .layer(middleware::from_fn(stack_plan::memos_no_store))

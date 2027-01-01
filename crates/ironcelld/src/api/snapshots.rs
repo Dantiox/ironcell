@@ -25,6 +25,8 @@ use std::{
 };
 use uuid::Uuid;
 
+pub(super) mod inventory;
+
 const DISK: &str = "rootfs.ext4";
 const MANIFEST: &str = "manifest.json";
 const PENDING: &str = "pending.ext4";
@@ -1899,6 +1901,144 @@ mod tests {
                 .unwrap(),
         )
         .unwrap()
+    }
+
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn node_snapshot_inventory_is_admin_only_bounded_and_incarnation_aware() {
+        let f = Fixture::new();
+        let initial = f.write_initial();
+        let state = app_state(&f);
+        let app = crate::api::build_router(state.clone(), true);
+        let path = "/v1/snapshots/inventory";
+        let get = || call(app.clone(), "GET", path, "admin-test", "");
+        let check_headers = |r: &Response| {
+            assert_eq!(r.headers()[axum::http::header::CACHE_CONTROL], "no-store");
+        };
+        let empty = get().await;
+        check_headers(&empty);
+        assert_eq!(empty.status(), StatusCode::OK);
+        let empty = response_json(empty).await;
+        assert_eq!(empty["snapshot_count"], 0);
+        assert_eq!(empty["cells"][0]["cell_name"], "alpha");
+        assert!(empty["cells"][0]["newest_at"].is_null());
+        for role in ["viewer", "operator"] {
+            let body = serde_json::json!({"label": role, "role": role, "ttl_seconds": 3600});
+            let token = response_json(call(app.clone(), "POST", "/v1/auth/credentials", "admin-test", &body.to_string()).await)
+                .await["token"].as_str().unwrap().to_string();
+            let denied = call(app.clone(), "GET", path, &token, "").await;
+            assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+            check_headers(&denied);
+        }
+        let denied = call(app.clone(), "GET", path, "invalid", "").await;
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        check_headers(&denied);
+        let first = create_snapshot(&f.cfg, &f.cell, "first").unwrap();
+        let second = create_snapshot(&f.cfg, &f.cell, "second").unwrap();
+        let r = get().await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let inventory = response_json(r).await;
+        assert_eq!(inventory["schema_version"], 1);
+        assert_eq!(inventory["snapshot_count"], 2);
+        assert_eq!(inventory["logical_bytes"], (initial.len() * 2) as u64);
+        assert_eq!(inventory["recovery_copies"], "excluded_unknown");
+        assert_eq!(inventory["staged_imports"], "excluded_unknown");
+        let group = &inventory["cells"][0];
+        assert_eq!(group["snapshot_count"], 2);
+        assert_eq!(group["newest_at"], serde_json::json!(first.created_at.max(second.created_at)));
+        assert_eq!(group["snapshots"][0]["snapshot_id"], "first");
+        assert_eq!(group["snapshots"][0]["incarnation"], "current");
+        assert!(!inventory.to_string().contains("fixture-guest-token"));
+        assert!(!inventory.to_string().contains("cell_config_sha256"));
+        assert!(!inventory.to_string().contains("rootfs.ext4"));
+
+        // Same-length corruption is not claimed to be detected. No disk
+        // content is read by this metadata-only inventory.
+        let mut changed = initial.clone();
+        changed[..4].copy_from_slice(b"bad!");
+        fs::write(f.snapshot("first").join(DISK), changed).unwrap();
+        assert_eq!(get().await.status(), StatusCode::OK);
+        state.store.write().await.cells.get_mut("alpha").unwrap().created_at =
+            f.cell.created_at + chrono::Duration::seconds(1);
+        assert_eq!(response_json(get().await).await["cells"][0]["snapshots"][0]["incarnation"], "previous");
+        state.store.write().await.cells.get_mut("alpha").unwrap().created_at =
+            f.cell.created_at - chrono::Duration::seconds(1);
+        assert_eq!(response_json(get().await).await["cells"][0]["snapshots"][0]["incarnation"], "unknown");
+        state.store.write().await.cells.remove("alpha");
+        let orphan = response_json(get().await).await;
+        assert_eq!(orphan["cells"][0]["registered"], false);
+        assert_eq!(orphan["cells"][0]["snapshots"][0]["incarnation"], "unknown");
+
+        // A concurrent mutation or unhealthy persistence never yields a
+        // positive or partial receipt.
+        let lock = state.mutation_lock.lock().await;
+        let busy = get().await;
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        check_headers(&busy);
+        drop(lock);
+        state.persistence_failed.store(true, Ordering::Release);
+        assert_eq!(get().await.status(), StatusCode::SERVICE_UNAVAILABLE);
+        state.persistence_failed.store(false, Ordering::Release);
+
+        let snapshot = f.snapshot("second");
+        let manifest = fs::read(snapshot.join(MANIFEST)).unwrap();
+        fs::write(snapshot.join(MANIFEST), b"{bad").unwrap();
+        let invalid = get().await;
+        assert_eq!(invalid.status(), StatusCode::CONFLICT);
+        check_headers(&invalid);
+        assert!(!response_json(invalid).await.to_string().contains("second"));
+        fs::write(snapshot.join(MANIFEST), manifest).unwrap();
+        let disk = snapshot.join(DISK);
+        fs::remove_file(&disk).unwrap();
+        symlink(f.disk(), &disk).unwrap();
+        assert_eq!(get().await.status(), StatusCode::CONFLICT);
+        fs::remove_file(&disk).unwrap();
+        fs::hard_link(f.disk(), &disk).unwrap();
+        assert_eq!(get().await.status(), StatusCode::CONFLICT);
+        fs::remove_file(&disk).unwrap();
+        snapshot_directory(&f.cfg, "alpha", false).unwrap().child("second", true).unwrap().new_file(DISK).unwrap();
+        assert_eq!(get().await.status(), StatusCode::CONFLICT);
+        delete_snapshot(&f.cfg, "alpha", "second").unwrap();
+        let root = Directory::open_absolute(&f.cfg.state_dir).unwrap().child("snapshots", true).unwrap();
+        root.mkdir("alpha", false).unwrap().mkdir(".interrupted", true).unwrap();
+        assert_eq!(get().await.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn node_snapshot_inventory_rejects_excess_groups_without_partial_totals() {
+        let f = Fixture::new();
+        let state = app_state(&f);
+        let app = crate::api::build_router(state.clone(), true);
+        let root = Directory::open_absolute(&f.cfg.state_dir).unwrap().mkdir("snapshots", true).unwrap();
+        for index in 0..256 {
+            root.mkdir(&format!("orphan-{index:03}"), true).unwrap();
+        }
+        let response = call(app, "GET", "/v1/snapshots/inventory", "admin-test", "").await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(response.headers()[axum::http::header::CACHE_CONTROL], "no-store");
+        assert!(response_json(response).await.get("logical_bytes").is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn node_snapshot_inventory_rejects_excess_snapshot_entries_before_reading_any() {
+        let f = Fixture::new();
+        let state = app_state(&f);
+        let app = crate::api::build_router(state, true);
+        let root = Directory::open_absolute(&f.cfg.state_dir).unwrap().mkdir("snapshots", true).unwrap();
+        let group = root.mkdir("alpha", true).unwrap();
+        for index in 0..1025 {
+            // These deliberately have no manifests; over-limit enumeration
+            // must stop before inspecting any snapshot.
+            fs::create_dir(f.cfg.state_dir.join("snapshots/alpha").join(format!("snap-{index:04}"))).unwrap();
+        }
+        let response = call(app.clone(), "GET", "/v1/snapshots/inventory", "admin-test", "").await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert!(response_json(response).await.get("snapshot_count").is_none());
+        let head = call(app, "HEAD", "/v1/snapshots/inventory", "admin-test", "").await;
+        assert_eq!(head.status(), StatusCode::CONFLICT);
+        assert_eq!(head.headers()[axum::http::header::CACHE_CONTROL], "no-store");
+        assert!(axum::body::to_bytes(head.into_body(), 1024).await.unwrap().is_empty());
+        drop(group);
     }
 
     #[tokio::test(flavor="multi_thread")]

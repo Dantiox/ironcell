@@ -16,6 +16,7 @@ or configured trusted local Unix identity). Except import, they take no JSON req
 | --- | --- |
 | `POST /v1/cells/{name}/snapshots/{snapshot}` | 201: new snapshot metadata |
 | `GET /v1/cells/{name}/snapshots` | 200: array of metadata |
+| `GET /v1/snapshots/inventory` | 200: bounded node-wide published snapshot inventory |
 | `POST /v1/cells/{name}/snapshots/{snapshot}/restore` | 200: restored checksum and recovery ID |
 | `POST /v1/cells/{name}/snapshots/{snapshot}/import` | 201: publish a staged same-incarnation backup as a local snapshot |
 | `DELETE /v1/cells/{name}/snapshots/{snapshot}` | 204: named snapshot removed; no response body |
@@ -38,6 +39,36 @@ SHA-256 of the complete logical disk, public allocation fingerprint and
 workload names/creation times. It excludes environment values, workload spec
 hashes, tokens and credentials. Listing reads manifests only; it is **not**
 a full checksum verification of every stored disk.
+
+## Node-wide published snapshot inventory
+
+Admin-only `GET /v1/snapshots/inventory` (also HEAD) reports exact registered
+cell names, including empty groups, and remaining published names of deleted
+cells. The version-1 response contains the aggregate snapshot count and logical
+byte total, `cells` sorted by name, and for each group registration status,
+count, logical bytes, newest snapshot timestamp (null if empty), and named
+snapshot entries sorted by ID. An entry contains ID, creation time, logical
+disk bytes and an incarnation label: `current` when the captured cell creation
+time matches the registered cell, `previous` when strictly older, and
+`unknown` when unregistered or the timestamp does not establish that order.
+This label does not prove restore eligibility; allocation, workload identity,
+runtime stop state and actual disk checksum are still checked separately.
+
+The inventory reads only the fixed private published snapshot tree. It checks
+exact manifest identity, bounded manifest size, fixed regular singly linked
+files and matching logical disk length. It does not open guest disk contents
+for reading, hash disk bytes, inspect application data, or infer physical
+allocated storage. Staged imports and retained pre-restore recovery copies
+are explicitly marked `excluded_unknown`; neither they nor external/exported
+copies, current guest disks or off-node protection are included.
+
+The complete projection is bounded to 256 groups (including registered empty
+groups), 1024 snapshots, 16 MiB aggregate manifest bytes, 256 KiB serialized
+response and JavaScript-safe exact logical byte totals. A malformed, unknown,
+hidden/incomplete, unsafe, changing or over-limit entry returns conflict (409)
+without partial totals. Busy nodes or unhealthy persistence return 503;
+there is no queue or automatic retry and no mutation. Responses are no-store.
+No inventory limit changes the existing per-cell deletion or retention policy.
 
 ## Bounded named snapshot retention
 

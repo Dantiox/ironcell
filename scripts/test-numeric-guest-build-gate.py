@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 from pathlib import Path
 import subprocess
+import stat
 import tempfile
 import unittest
 
@@ -123,6 +124,66 @@ class NumericGateTest(unittest.TestCase):
                 for forbidden in ("$"+"{{", "secrets.", "GITHUB_TOKEN", "podman push", "podman login", "scripts/kvm-test.sh", "target/debug/ironcelld", "bootc-image-builder"):
                     self.assertNotIn(forbidden, run)
                 subprocess.run(["bash", "-n"], input=run, text=True, check=True)
+
+    def test_health_parent_created_unprivileged_before_privileged_build(self):
+        workflow = yaml.load(WORKFLOW.read_text(), Loader=yaml.BaseLoader)
+        jobs = workflow["jobs"]
+        steps = jobs["numeric-guest-health-only"]["steps"]
+        build = next(s["run"] for s in steps if s.get("name") == "Build and verify distinct numeric guest bundle before KVM")
+        prefix, privileged = build.split("sudo env IRONCELL_BUILD_COMMIT=", 1)
+        self.assertEqual(prefix.splitlines()[1:], ["test ! -e dist", "test ! -L dist", "mkdir -m 700 dist"])
+        self.assertIn('sudo chown -R "$(id -u):$(id -g)" dist/guest-remap-numeric-v1', privileged)
+        self.assertNotIn('sudo chown -R "$(id -u):$(id -g)" dist\n', privileged)
+        old = next(s["run"] for s in jobs["numeric-guest-build-only"]["steps"]
+                   if s.get("name") == "Build and verify distinct numeric guest bundle (no VM)")
+        self.assertTrue(old.startswith("sudo env "))
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            def run_prefix(ok):
+                result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", prefix],
+                                        cwd=folder, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode == 0, ok)
+            run_prefix(True)
+            dist = folder / "dist"
+            info = dist.stat()
+            self.assertEqual(info.st_uid, os.geteuid())
+            self.assertEqual(stat.S_IMODE(info.st_mode), 0o700)
+            # Simulate the already validated child without invoking sudo. Its
+            # existence does not preclude the runner creating a VMM sibling.
+            (dist / "guest-remap-numeric-v1").mkdir()
+            (dist / "bin").mkdir(mode=0o700)
+            run_prefix(False)
+            (dist / "bin").rmdir()
+            (dist / "guest-remap-numeric-v1").rmdir()
+            dist.rmdir()
+            dist.symlink_to(folder / "absent")
+            run_prefix(False)
+            self.assertTrue(dist.is_symlink())
+            dist.unlink()
+            target = folder / "target"
+            target.mkdir()
+            dist.symlink_to(target, target_is_directory=True)
+            run_prefix(False)
+            self.assertEqual(list(target.iterdir()), [])
+
+    def test_health_devices_checked_independently_before_vmm_preparation(self):
+        workflow = yaml.load(WORKFLOW.read_text(), Loader=yaml.BaseLoader)
+        steps = workflow["jobs"]["numeric-guest-health-only"]["steps"]
+        vmm = next(s["run"] for s in steps if s.get("name") == "Prepare exact pinned VMM and disposable hardware")
+        self.assertEqual(vmm.splitlines()[:2], ["test -c /dev/kvm", "test -c /dev/net/tun"])
+        with tempfile.TemporaryDirectory() as work:
+            missing = str(Path(work) / "missing")
+            # Substitute existing /dev/null and a missing fixture path only;
+            # never open or access KVM/TUN or execute VMM preparation commands.
+            prefix = "\n".join(vmm.splitlines()[:2])
+            for first, second, ok in (("/dev/null", "/dev/null", True),
+                                       (missing, "/dev/null", False),
+                                       ("/dev/null", missing, False)):
+                check = prefix.replace("/dev/kvm", first).replace("/dev/net/tun", second)
+                result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", check + "\necho reached"],
+                                        capture_output=True, timeout=5)
+                self.assertEqual(result.returncode == 0, ok)
+                self.assertEqual(result.stdout == b"reached\n", ok)
 
     def test_route_truth_table_preserves_ordinary_and_denies_incomplete_opt_in(self):
         # The exact selectors are checked above. For dual true, only

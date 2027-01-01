@@ -189,6 +189,10 @@ jobs:
 
       - name: Build and verify distinct numeric guest bundle before KVM
         run: |
+          # Keep the fresh parent runner-owned; sudo creates only the child.
+          test ! -e dist
+          test ! -L dist
+          mkdir -m 700 dist
           sudo env IRONCELL_BUILD_COMMIT="$GITHUB_SHA" bash scripts/build-guest.sh \
             dist/guest-remap-numeric-v1 target/numeric-health-guest-release/release/ironcell-guestd disjoint_numeric_v1
           sudo chown -R "$(id -u):$(id -g)" dist/guest-remap-numeric-v1
@@ -201,7 +205,8 @@ jobs:
 
       - name: Prepare exact pinned VMM and disposable hardware
         run: |
-          test -c /dev/kvm && test -c /dev/net/tun
+          test -c /dev/kvm
+          test -c /dev/net/tun
           test ! -e dist/bin && test ! -L dist/bin
           mkdir -m 700 dist/bin
           version=$(sed -n 's/^ARG CH_VERSION=//p' Containerfile)

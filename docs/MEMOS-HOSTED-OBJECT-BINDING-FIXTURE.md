@@ -547,7 +547,7 @@ publication, OCI/ISO output, or deployment claim follows from a
 successful prerequisite run; actual disconnected import and selected
 object binding require a later independently reviewed KVM gate.
 
-### Reserved dedicated runtime submode: not enabled
+### Held dedicated runtime submode: wired, not dispatched
 
 The distinct optional boolean `memos_runtime_only` defaults false. It
 requires the parent Memos flag true and the source-only prerequisite flag
@@ -555,17 +555,20 @@ false; a true submode by itself or both submodes together routes only to
 the Memos job and refuses before checkout. The fourteen prior jobs,
 including both Vikunja caller jobs and publication, all exclude this
 manual route. The existing seven source-only effect step bodies remain
-unchanged; their explicit selector now also admits the reserved runtime
-flag, but implicit step-success gating cannot reach them after the
-intentional failure below. Valid first-attempt runtime context verifies the clean exact
-checkout and Cargo.lock, then **intentionally fails** with
-`Memos object binding dedicated runtime disabled; reviewed launcher not wired`.
-There is no enabled path from this flag to acquisition, package tools,
-build, launcher, namespace, VM, POST or upload. Do not dispatch it.
+unchanged; their explicit selector also admits the reviewed runtime
+submode. Parent-only still intentionally refuses before any effects;
+dual/missing/malformed submodes refuse before checkout. Valid exact
+first-attempt runtime checks the clean checkout and Cargo.lock and
+then runs the shared prerequisites followed by only six runtime-specific
+steps. The runtime job has a bounded 70-minute ceiling (source-only
+retains 45 minutes). This is held wiring for root review, not an actual
+run or acceptance. The earlier source-only hosted proof
+[53214739576](https://github.com/Dantiox/ironcell/actions/runs/53214739576)
+at exact `28344160` verified the separate prerequisites only; no
+guest, workflow upload or object-binding runtime was proved there.
 
-The separate future runtime activation must be a reviewed change, not a
-toggle of this reserved exit alone. The following is the held interface
-contract, not an available execution command:
+The following exact held runtime interface is wired only in this
+explicit disposable candidate, never by an ordinary workflow:
 
 1. Repeat the accepted prerequisite algorithm in the **same hosted
    source/ref/run/attempt** as the runtime. Do not reuse files or
@@ -586,7 +589,9 @@ contract, not an available execution command:
    `MEMOS_EXPECTED_SKOPEO_RECEIPT_SHA`, and
    `MEMOS_EXPECTED_SEED_RECEIPT_SHA`; the independently verified
    combined `PREREQUISITES.json` digest
-   `MEMOS_EXPECTED_PREREQUISITES_SHA` plus exact selected
+   `MEMOS_EXPECTED_PREREQUISITES_SHA` is printed only as a checked
+   step-output value after re-running the exact shared verifier and
+   comparing its sole fixed digest line to the receipt bytes; the exact selected
    `MEMOS_EXPECTED_BUILDER_ID` are additional launcher inputs. Check the
    exact source, run and attempt, actual stock asset map, raw pinned
    tool bytes and complete seed again immediately before root transfer
@@ -608,16 +613,27 @@ contract, not an available execution command:
    It rejects wrong markers, ELF, symlinks, unsafe source modes,
    changed identity, oversize and preexisting stage. The inert exact
    `DEBUG_BUILD_ARGV` and `stage_fixture` contract are tested without
-   compilation. The expected fixture hash `MEMOS_EXPECTED_FIXTURE_SHA`
+   compilation in this held change. The runtime job alone runs the
+   fixed dev build with a 600-second ceiling and records the staged
+   fixture SHA; the ordinary release build is separate. The expected fixture hash `MEMOS_EXPECTED_FIXTURE_SHA`
    must be separately recorded by the runner. Required positive markers and forbidden ordinary,
    observer and other variant markers are checked by the existing
    preboot helper. Never supply this binary to `build-guest.sh` or the
    ordinary bundle verifier as a normal agent.
-3. Stage exact existing Cloud Hypervisor v55.0 / ch-remote pins from
-   Containerfile into the fresh fixed `dist/bin` only after review;
-   require exact SHA, owned regular file, and hosted /dev/kvm and
-   /dev/net/tun without any host setting changes. No fallback.
-4. Future launcher interface proposed by the network worker is
+3. The runtime-only job installs only the fixed disposable nftables,
+   iproute2 and util-linux tooling, with no global settings or storage
+   repair. It then stages the exact existing Cloud Hypervisor v55.0 /
+   ch-remote pins from Containerfile into fresh fixed `dist/bin`.
+   The held `ci-memos-runtime-stage.py` requires the known exact
+   version and both source hash pins, verifies both bounded downloads
+   and independently rehashes the final owned regular single-link
+   executables. The fixed public GitHub releases HTTPS URLs permit
+   one exact `release-assets.githubusercontent.com` HTTPS redirect,
+   no credentials, proxy, wildcard, retry or fallback; cap 128 MiB
+   per binary, 15-second socket and 300-second total. Actual redirect
+   and framing remain a hosted gate; mismatch fails closed. Require
+   hosted /dev/kvm and /dev/net/tun, never alter host settings.
+4. The reviewed launcher interface is
    `scripts/kvm-memos-object-binding.py --inner`, inside
    `/usr/bin/unshare --net -- /usr/bin/python3 -I -B` with
    `MEMOS_OUTER_NETNS` independently read before entry. The inert
@@ -640,7 +656,11 @@ contract, not an available execution command:
    never take these values from caller input or preserve a caller's
    same-named variables. Require truthful generated IDs/name and
    runner temp ownership before accepting transfer. If exact sudo
-   preservation is not available, refuse. The unshare boundary itself
+   preservation is not available, refuse. The fixed 1200-second
+   timeout with 60-second kill-after runs inside sudo and owns only
+   its launcher process group; the independent output gate has a
+   1900-second ceiling. A timeout or uncertain teardown never means
+   cleanup or success. The unshare boundary itself
    has no workload effect; reserve durable spent state **inside** that
    private namespace before topology, clone, VMM boot or POST. No
    outer-namespace TAP/routing or serialized/reissued spent authority.
@@ -648,19 +668,26 @@ contract, not an available execution command:
    hashes, expected fixture SHA, fixed seed receipt and signed-tool
    receipt at the preboot seam and verify actual root-owned copied
    bytes; no same-UID concurrent writers. Generated token/generation
-   never appear in tool or workflow output. Review the launcher,
-   guest and preboot contracts together before enabling any call.
-   The current held launcher contract returns only one closed marker,
+   never appear in tool or workflow output. The runtime stage wrapper
+   independently rechecks runner receipt bytes, staged agent and VMM
+   hashes immediately before the root command. The held launcher
+   returns only one closed marker,
    `Memos object-binding fixture passed` on exit0 or
    `Memos object-binding fixture failed at <stage>` on nonzero, with
    stage limited to preflight, prerequisites, preboot, namespace,
    network, boot, binding, health, proof, replay, shutdown, cleanup.
    It deliberately has no root-to-runner file receipt or object
-   hash/ID output. Thus an eventual gate must require an independent
-   strict singleton success/exit-status reader; an independent
+   hash/ID output. The existing bounded candidate-output reader now
+   requires the exact sole success marker and producer exit0, rejects
+   all other/duplicate/mixed or missing output, and emits only closed
+   failure categories. An independent
    post-run file receipt is **not** presently available and would need
    a separately reviewed closed nonsecret scope before being claimed.
    The runner-to-root receipt inputs remain independently digest-bound
    as above. No raw process, netns, IP, path, disk or request data, no
    artifact upload, no reboot/retry, no production admission or app
-   HTTP/accessibility claim. These stages remain intentionally unwired.
+   HTTP/accessibility claim. No actual runtime has been executed by
+   this held activation. Offline OCI import preserving manifest/config
+   identity, pasta without a default route, exact selected object/
+   volume/init evidence, replay denial and teardown all remain actual
+   hosted KVM gates; fail closed rather than relax any condition.

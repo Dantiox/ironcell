@@ -68,6 +68,7 @@ class Gate(unittest.TestCase):
                   "numeric-echo-sealed-pinned-hosts":"Numeric Echo sealed pinned-hosts KVM acceptance failed at dns-refresh",
                   "memos-phase2":"Memos private phase-two KVM acceptance failed at preflight",
                   "vikunja-private":"Vikunja private catalog KVM acceptance failed at preflight",
+                  "memos-object-binding":"Memos object-binding fixture failed at preflight",
                   "memos-phase1":"Memos private phase-one KVM acceptance failed at preflight",
                   "public-catalog":"Public catalog KVM acceptance failed at preflight",
                   "provider-catalog":"Provider catalog dual KVM acceptance failed at preflight"}
@@ -78,6 +79,26 @@ class Gate(unittest.TestCase):
                 self.assertNotEqual(p.returncode,0)
                 self.assertIn(marker+"\n",p.stdout)
                 self.assertNotIn(gate.SPECS[mode][0],p.stdout)
+    def test_memos_object_binding_closed_exact_driver_stage_gate(self):
+        import ast
+        tree=ast.parse((ROOT/"scripts/kvm-memos-object-binding.py").read_text())
+        def constant(name):
+            return next(ast.literal_eval(n.value) for n in tree.body if isinstance(n,ast.Assign)
+                        and any(isinstance(t,ast.Name) and t.id==name for t in n.targets))
+        success,allowed=gate.SPECS["memos-object-binding"]
+        self.assertEqual(success,constant("SUCCESS"))
+        prefix="Memos object-binding fixture failed at "
+        self.assertEqual(allowed,prefix+"("+"|".join(constant("STAGES"))+")")
+        for stage in constant("STAGES"):
+            for status,body in ((1,prefix+stage+"\n"),(0,prefix+stage+"\n"+success+"\n")):
+                result=self.execute("memos-object-binding",body,status)
+                self.assertNotEqual(result.returncode,0)
+                self.assertNotIn(success,result.stdout)
+        for unknown in ("unknown","proof raw-private","binding-token"):
+            result=self.execute("memos-object-binding",prefix+unknown+"\n",1)
+            self.assertNotEqual(result.returncode,0)
+            self.assertNotIn(unknown,result.stdout)
+
     def test_numeric_health_closed_stage_and_exact_success(self):
         mode = "numeric-health"
         success, allowed = gate.SPECS[mode]

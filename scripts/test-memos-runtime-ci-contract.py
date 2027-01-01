@@ -69,6 +69,7 @@ class Contract(unittest.TestCase):
         start=argv.index("/usr/bin/sudo")
         self.assertEqual(argv[4:start],tuple(key+"="+env[key] for key in c.SUDO_PRESERVE))
         self.assertEqual(argv[start:],("/usr/bin/sudo","-n","--preserve-env="+",".join(c.SUDO_PRESERVE),"--",
+                     "/usr/bin/timeout","--kill-after=60","1200",
                      "/usr/bin/unshare","--net","--","/usr/bin/python3","-I","-B",
                      "scripts/kvm-memos-object-binding.py","--inner"))
         self.assertFalse(any("SUDO_UID" in arg or "SUDO_GID" in arg or "SUDO_USER" in arg

@@ -66,6 +66,7 @@ def runtime_command_plan(env, readlink=os.readlink):
     return ("/usr/bin/env","-i","PATH=/usr/bin:/bin","LC_ALL=C",
             *(key+"="+handoff[key] for key in SUDO_PRESERVE),
             "/usr/bin/sudo","-n","--preserve-env="+",".join(SUDO_PRESERVE),"--",
+            "/usr/bin/timeout","--kill-after=60","1200",
             "/usr/bin/unshare","--net","--","/usr/bin/python3","-I","-B",LAUNCHER,"--inner")
 
 

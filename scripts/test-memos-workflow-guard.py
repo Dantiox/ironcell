@@ -36,7 +36,7 @@ class Guard(unittest.TestCase):
         dispatch=BUILD["on"]["workflow_dispatch"]["inputs"]
         self.assertEqual(len(dispatch),14)
         self.assertEqual({k for k,v in dispatch.items() if v["type"]=="boolean"},set(MAPPING.values())|{FLAG,"memos_seed_prerequisite_only","memos_runtime_only"})
-        self.assertEqual(dispatch[FLAG],{"description":"Reserved exclusive Memos object binding preflight (disabled; no acquisition or KVM)",
+        self.assertEqual(dispatch[FLAG],{"description":"Select exclusive Memos fixture parent (one explicit submode required)",
                                          "type":"boolean","required":"false","default":"false"})
         self.assertEqual(set(MAPPING),set(spent.COMPETITORS))
         self.assertEqual(JOB["if"],"github.event_name == 'workflow_dispatch' && (inputs.memos_object_binding_only == true || inputs.memos_seed_prerequisite_only == true || inputs.memos_runtime_only == true)")
@@ -54,10 +54,10 @@ class Guard(unittest.TestCase):
             "EXPECTED_MEMOS_SOURCE":"$"+"{{ inputs.expected_numeric_source }}"})
         self.assertEqual(JOB["permissions"],{"contents":"read"})
         self.assertEqual(JOB["runs-on"],"ubuntu-24.04")
-        self.assertEqual(JOB["timeout-minutes"],"45")
+        self.assertEqual(JOB["timeout-minutes"],"$"+"{{ inputs.memos_runtime_only && 70 || 45 }}")
         self.assertNotIn("needs",JOB)
         self.assertNotIn("secrets",JOB)
-        self.assertEqual(len(STEPS),10)
+        self.assertEqual(len(STEPS),16)
         self.assertEqual(STEPS[1],{"uses":"actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
                                   "with":{"ref":"$"+"{{ github.sha }}","persist-credentials":"false"}})
         for index in (0,2):
@@ -67,7 +67,7 @@ class Guard(unittest.TestCase):
                 self.assertNotIn(forbidden,script)
             subprocess.run(["bash","-n"],input=script,text=True,check=True)
         self.assertIn("exit 1",STEPS[2]["run"])
-        for step in STEPS[3:]:
+        for step in STEPS[3:10]:
             self.assertEqual(step["if"],"inputs.memos_seed_prerequisite_only == true || inputs.memos_runtime_only == true")
             script=step["run"]
             subprocess.run(["bash","-n"],input=script,text=True,check=True)
@@ -86,6 +86,30 @@ class Guard(unittest.TestCase):
             "MEMOS_EXPECTED_SEED_RECEIPT_SHA":"$"+"{{ steps.seed.outputs.seed_receipt_sha }}"})
         self.assertIn("scripts/memos-prerequisite-evidence.py capture",STEPS[9]["run"])
         self.assertIn("scripts/memos-prerequisite-evidence.py verify",STEPS[9]["run"])
+        for step in STEPS[10:]:
+            self.assertEqual(step["if"],"inputs.memos_runtime_only == true")
+            self.assertNotIn("continue-on-error",step)
+            script=step["run"]
+            subprocess.run(["bash","-n"],input=script,text=True,check=True)
+            for forbidden in ("upload-artifact","podman push","podman login","repair-ci-podman-storage",
+                              "bootc-image-builder","/etc/containers/storage.conf","secrets.","retry"):
+                self.assertNotIn(forbidden,script)
+        self.assertEqual(STEPS[11]["id"],"runtime_receipt")
+        self.assertEqual(STEPS[11]["env"],STEPS[9]["env"])
+        self.assertIn("scripts/memos-prerequisite-evidence.py verify",STEPS[11]["run"])
+        self.assertIn("PREREQUISITES.json",STEPS[11]["run"])
+        self.assertIn("prerequisites_sha=",STEPS[11]["run"])
+        self.assertEqual(STEPS[13]["id"],"runtime_fixture")
+        self.assertIn("cargo build --locked -p ironcell-guestd --features kvm-memos-object-binding --target-dir target/memos-object-binding-fixture",STEPS[13]["run"])
+        self.assertNotIn("--release",STEPS[13]["run"])
+        self.assertIn("scripts/ci-memos-runtime-stage.py --stage-fixture",STEPS[13]["run"])
+        self.assertEqual(STEPS[14]["run"],"python3 -B scripts/ci-memos-runtime-stage.py --stage-vmm")
+        self.assertEqual(STEPS[15]["env"],STEPS[9]["env"]|{
+            "MEMOS_EXPECTED_PREREQUISITES_SHA":"$"+"{{ steps.runtime_receipt.outputs.prerequisites_sha }}",
+            "MEMOS_EXPECTED_FIXTURE_SHA":"$"+"{{ steps.runtime_fixture.outputs.fixture_sha }}"})
+        self.assertEqual(STEPS[15]["run"].strip().splitlines(),[
+            "set -euo pipefail","ulimit -c 0","python3 -B scripts/ci-memos-runtime-stage.py --launch"])
+        self.assertEqual(sum(" --launch" in step.get("run","") for step in STEPS),1)
 
     def test_stock_directory_ownership_boundary_without_builder_or_sudo(self):
         script=STEPS[7]["run"]
@@ -151,7 +175,7 @@ class Guard(unittest.TestCase):
         self.assertEqual(run(STEPS[0]["run"],valid|{"MEMOS_RUNTIME_ONLY":"true","MEMOS_SEED_PREREQUISITE_ONLY":"false"}).returncode,0)
         self.assertNotEqual(run(STEPS[0]["run"],valid|{"MEMOS_RUNTIME_ONLY":"true","MEMOS_SEED_PREREQUISITE_ONLY":"false","MEMOS_OBJECT_BINDING_ONLY":"false"}).returncode,0)
 
-    def test_clean_source_still_refuses_runtime(self):
+    def test_clean_source_parent_only_disabled_but_exact_submodes_pass(self):
         with tempfile.TemporaryDirectory() as work:
             folder=Path(work).resolve()
             def git(*args):
@@ -167,8 +191,8 @@ class Guard(unittest.TestCase):
             marker=b"Memos object binding fixture runtime disabled; no acquisition or KVM\n"
             self.assertEqual(result.stdout,marker)
             runtime=run(STEPS[2]["run"],env|{"MEMOS_RUNTIME_ONLY":"true"},folder)
-            self.assertEqual(runtime.returncode,1)
-            self.assertEqual(runtime.stdout,b"Memos object binding dedicated runtime disabled; reviewed launcher not wired\n")
+            self.assertEqual(runtime.returncode,0)
+            self.assertEqual(runtime.stdout,b"")
             permitted=run(STEPS[2]["run"],env|{"MEMOS_SEED_PREREQUISITE_ONLY":"true"},folder)
             self.assertEqual(permitted.returncode,0)
             self.assertNotIn(marker,permitted.stdout)

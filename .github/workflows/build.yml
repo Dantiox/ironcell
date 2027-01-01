@@ -59,7 +59,7 @@ on:
         required: false
         default: false
       memos_object_binding_only:
-        description: "Reserved exclusive Memos object binding preflight (disabled; no acquisition or KVM)"
+        description: "Select exclusive Memos fixture parent (one explicit submode required)"
         type: boolean
         required: false
         default: false
@@ -69,7 +69,7 @@ on:
         required: false
         default: false
       memos_runtime_only:
-        description: "Reserved exclusive Memos object binding KVM runtime (disabled until reviewed)"
+        description: "Run only the reviewed disposable offline Memos object-binding KVM fixture"
         type: boolean
         required: false
         default: false
@@ -89,10 +89,10 @@ env:
 
 jobs:
   memos-object-binding-only:
-    name: Memos offline seed and signed tool prerequisites (runtime disabled)
+    name: Memos offline seed prerequisites or dedicated object-binding KVM fixture
     if: github.event_name == 'workflow_dispatch' && (inputs.memos_object_binding_only == true || inputs.memos_seed_prerequisite_only == true || inputs.memos_runtime_only == true)
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: ${{ inputs.memos_runtime_only && 70 || 45 }}
     permissions:
       contents: read
     defaults:
@@ -139,17 +139,13 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
-      - name: Check exact clean source and refuse dormant runtime unless prerequisite-only
+      - name: Check exact clean source and require one explicit Memos submode
         run: |
           set -euo pipefail
           [[ "$(pwd -P)" = "$GITHUB_WORKSPACE" && "$(git rev-parse HEAD)" = "$GITHUB_SHA" ]]
           git show "$GITHUB_SHA:Cargo.lock" | cmp -s Cargo.lock
           test -z "$(git status --porcelain --untracked-files=normal)"
-          if [[ "$MEMOS_RUNTIME_ONLY" = true ]]; then
-            printf '%s\n' 'Memos object binding dedicated runtime disabled; reviewed launcher not wired'
-            exit 1
-          fi
-          if [[ "$MEMOS_SEED_PREREQUISITE_ONLY" != true ]]; then
+          if [[ "$MEMOS_SEED_PREREQUISITE_ONLY" != true && "$MEMOS_RUNTIME_ONLY" != true ]]; then
             printf '%s\n' 'Memos object binding fixture runtime disabled; no acquisition or KVM'
             exit 1
           fi
@@ -281,6 +277,74 @@ jobs:
           python3 -B scripts/memos-prerequisite-evidence.py capture "$MEMOS_EXPECTED_BUILDER_ID"
           python3 -B scripts/memos-prerequisite-evidence.py verify "$MEMOS_EXPECTED_BUILDER_ID"
           printf '%s\n' 'Memos offline seed and signed tool prerequisites verified; no VM or import'
+
+      - name: Verify fixed dedicated Memos runtime contracts
+        if: inputs.memos_runtime_only == true
+        run: |
+          set -euo pipefail
+          python3 -B scripts/test-memos-runtime-ci-contract.py
+          python3 -B scripts/test-ci-memos-runtime-stage.py
+          python3 -B scripts/test-kvm-memos-spent.py
+          python3 -B scripts/test-kvm-memos-object-binding.py
+          python3 -B scripts/test-kvm-memos-runtime-contract.py
+          python3 -B scripts/test-kvm-memos-runtime-adapter.py
+          python3 -B scripts/test-kvm-memos-runtime-collect.py
+          python3 -B scripts/test-kvm-memos-runtime-observe.py
+          python3 -B scripts/test-kvm-candidate-output.py
+
+      - name: Select independently verified same-run runtime prerequisite receipt
+        if: inputs.memos_runtime_only == true
+        id: runtime_receipt
+        env:
+          MEMOS_EXPECTED_BUILDER_ID: ${{ steps.stock.outputs.builder_id }}
+          MEMOS_EXPECTED_STOCK_RECEIPT_SHA: ${{ steps.stock.outputs.stock_receipt_sha }}
+          MEMOS_EXPECTED_SKOPEO_RECEIPT_SHA: ${{ steps.signed.outputs.skopeo_receipt_sha }}
+          MEMOS_EXPECTED_SEED_RECEIPT_SHA: ${{ steps.seed.outputs.seed_receipt_sha }}
+        run: |
+          set -euo pipefail
+          digest="$(python3 -B scripts/memos-prerequisite-evidence.py verify "$MEMOS_EXPECTED_BUILDER_ID" |
+            sed -n 's/^Verified same-run Memos offline prerequisite receipt sha256:\([0-9a-f]\{64\}\)$/\1/p')"
+          [[ "$digest" =~ ^[0-9a-f]{64}$ && "$digest" != 0000000000000000000000000000000000000000000000000000000000000000 ]]
+          test "$digest" = "$(sha256sum "$RUNNER_TEMP/ironcell-memos-prerequisites/PREREQUISITES.json" | cut -d' ' -f1)"
+          printf 'prerequisites_sha=%s\n' "$digest" >>"$GITHUB_OUTPUT"
+
+      - name: Install only disposable dedicated runtime network tools
+        if: inputs.memos_runtime_only == true
+        run: |
+          set -euo pipefail
+          sudo -n apt-get install -y --no-install-recommends iproute2 nftables util-linux
+          test -c /dev/kvm
+          test -c /dev/net/tun
+
+      - name: Build and verify separately staged dev-only Memos fixture
+        if: inputs.memos_runtime_only == true
+        id: runtime_fixture
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ ! -e target/memos-object-binding-fixture && ! -L target/memos-object-binding-fixture ]]
+          timeout --kill-after=30 600 cargo build --locked -p ironcell-guestd --features kvm-memos-object-binding --target-dir target/memos-object-binding-fixture
+          digest="$(python3 -B scripts/ci-memos-runtime-stage.py --stage-fixture)"
+          [[ "$digest" =~ ^[0-9a-f]{64}$ && "$digest" != 0000000000000000000000000000000000000000000000000000000000000000 ]]
+          printf 'fixture_sha=%s\n' "$digest" >>"$GITHUB_OUTPUT"
+
+      - name: Stage and independently verify fixed v55.0 VMM executables
+        if: inputs.memos_runtime_only == true
+        run: python3 -B scripts/ci-memos-runtime-stage.py --stage-vmm
+
+      - name: Run one dedicated offline Memos object-binding KVM fixture
+        if: inputs.memos_runtime_only == true
+        env:
+          MEMOS_EXPECTED_BUILDER_ID: ${{ steps.stock.outputs.builder_id }}
+          MEMOS_EXPECTED_STOCK_RECEIPT_SHA: ${{ steps.stock.outputs.stock_receipt_sha }}
+          MEMOS_EXPECTED_SKOPEO_RECEIPT_SHA: ${{ steps.signed.outputs.skopeo_receipt_sha }}
+          MEMOS_EXPECTED_SEED_RECEIPT_SHA: ${{ steps.seed.outputs.seed_receipt_sha }}
+          MEMOS_EXPECTED_PREREQUISITES_SHA: ${{ steps.runtime_receipt.outputs.prerequisites_sha }}
+          MEMOS_EXPECTED_FIXTURE_SHA: ${{ steps.runtime_fixture.outputs.fixture_sha }}
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          python3 -B scripts/ci-memos-runtime-stage.py --launch
 
   vikunja-private-preflight:
     name: Require exact private Vikunja candidate dispatch and source

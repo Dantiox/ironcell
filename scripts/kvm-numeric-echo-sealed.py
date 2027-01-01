@@ -398,7 +398,7 @@ class Fence:
     def open(self):
         require(not self.opened and not self.explicit and not self.failed and self.assert_policy(False)==0,"one lease")
         # Conservative clock begins before atomic kernel timeout installation.
-        start=time.monotonic();self.deadline=start+LEASE;apply(self.directory,"open.nft");self.opened=True
+        start=time.monotonic();self.deadline=self.contract.conservative_lease_deadline(start);apply(self.directory,"open.nft");self.opened=True
         self.assert_policy(True)
         rows=fixed_json(["ip","-4","-j","route","show","table","main"])
         defaults=[x for x in rows if x.get("dst")=="default"]

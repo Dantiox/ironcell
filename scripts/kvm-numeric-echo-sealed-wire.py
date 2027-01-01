@@ -237,6 +237,16 @@ def _time_value(value):
     return type(value) in (float, int) and math.isfinite(value) and value >= 0
 
 
+
+def conservative_lease_deadline(start):
+    """Round toward a shorter monotonic window; never extend the kernel TTL."""
+    require(_time_value(start), "invalid lease start")
+    deadline = math.nextafter(start + LEASE_MAX, start)
+    require(_time_value(deadline) and 0 < deadline - start <= LEASE_MAX,
+            "lease window invalid")
+    return deadline
+
+
 class SealedSequence:
     """One disposable guest-session transaction. No recovery or replay API.
 

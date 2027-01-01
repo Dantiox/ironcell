@@ -166,7 +166,7 @@ class DriverSequenceIntegration(unittest.TestCase):
             def __init__(self):self.closed=False
             def bind(self,_):return binding
             def open(self):
-                events.append("lease");now=time.monotonic();return now,now+120
+                events.append("lease");now=time.monotonic();return now,m.conservative_lease_deadline(now)
             def failed_pull(self,actual,_):
                 assert actual==binding
                 events.append("failure-revoke");self.closed=True

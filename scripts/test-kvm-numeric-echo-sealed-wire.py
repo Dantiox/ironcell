@@ -77,6 +77,27 @@ class Fixture:
 
 
 class TestSealedWire(unittest.TestCase):
+    def test_float_lease_rounding_is_conservative_and_strict(self):
+        # Actual binary64 clocks near this uptime can round a nominal
+        # start+120 interval up by one ULP on subtraction.
+        start=100.00000000000004
+        self.assertGreater((start+m.LEASE_MAX)-start,m.LEASE_MAX)
+        deadline=m.conservative_lease_deadline(start)
+        self.assertLess(deadline,start+m.LEASE_MAX)
+        self.assertLessEqual(deadline-start,m.LEASE_MAX)
+        f=Fixture();f.now=start;f.preflight()
+        f.responses=[reply(200,m.HEALTH),reply(200,acquisition())]
+        f.seq.acquire(f.call,f.session,start,deadline)
+        self.assertEqual(f.seq.phase,"acquired")
+        for invalid in (start+m.LEASE_MAX,start+m.LEASE_MAX+1):
+            f=Fixture();f.now=start;f.preflight();before=list(f.events)
+            with self.assertRaises(ValueError):f.seq.acquire(f.call,f.session,start,invalid)
+            self.assertEqual(f.seq.acquire_stage,"acquire-window")
+            self.assertEqual(f.seq.phase,"failed")
+            self.assertEqual(f.events,before)
+        for start in (0.,1.,1e6):
+            self.assertTrue(0<m.conservative_lease_deadline(start)-start<=m.LEASE_MAX)
+
     def test_acquire_fixed_diagnostic_stages_never_authorize_failure(self):
         cases=[
             ("acquire-health-transport",[TimeoutError("secret")]),

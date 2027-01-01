@@ -1,5 +1,7 @@
 """Pure held Vikunja candidate tests; no HTTP/network/guest."""
 import copy
+import re
+import subprocess
 import importlib.util
 import tempfile
 from pathlib import Path
@@ -77,4 +79,94 @@ class Tests(unittest.TestCase):
             with self.assertRaises(FileExistsError):a.save(path,s)
             path.chmod(0o644)
             with self.assertRaises(ValueError):a.load(path)
+    def test_exact_catalog_transport_uses_stdin_and_no_store(self):
+        root=Path(__file__).resolve().parents[1]
+        source=(root/"scripts/kvm-vikunja-private-candidate.sh").read_text()
+        functions=source[source.index("catalog_header() {"):source.index("issue_catalog_actor() {")]
+        fake=r"""
+auth_header() { printf 'Authorization: Bearer ic_%064d\n' 0; }
+curl() {
+  local header="" out="" arg got
+  for arg in "$@"; do [[ "$arg" != *"ic_"* ]] || return 1; done
+  while (($#)); do
+    case "$1" in
+      -D) header=$2; shift ;;
+      -o) out=$2; shift ;;
+    esac
+    shift
+  done
+  got=$(cat)
+  case "$ACTOR" in
+    none) [[ -z "$got" ]] || return 1 ;;
+    bootstrap) [[ "$got" = "Authorization: Bearer ic_$(printf '%064d' 0)" ]] || return 1 ;;
+    viewer) [[ "$got" = "Authorization: Bearer ic_$(printf '%064d' 1)" ]] || return 1 ;;
+    *) return 1 ;;
+  esac
+  printf 'HTTP/1.1 403 Forbidden\r\n' >"$header"
+  case "$MODE" in
+    valid) printf 'Cache-Control: no-store\r\n' >>"$header" ;;
+    duplicate) printf 'cache-control: no-store\r\nCache-Control: no-store\r\n' >>"$header" ;;
+    conflict) printf 'cache-control: no-store\r\nCache-Control: public\r\n' >>"$header" ;;
+    missing) : ;;
+  esac
+  printf '\r\n' >>"$header"
+  printf '{"error":"private hidden"}' >"$out"
+  printf '403'
+}
+"""
+        with tempfile.TemporaryDirectory() as work:
+            folder=Path(work)
+            (folder/"viewer.json").write_text('{"token":"ic_'+"0"*63+'1"}')
+            for actor in ("none","bootstrap","viewer"):
+                for mode in ("valid","duplicate","conflict","missing"):
+                    script="set -euo pipefail\n"+functions+"\n"+fake+"""
+work=$1
+ACTOR=$2
+MODE=$3
+catalog_api "$ACTOR" /v1/catalog/vikunja/plan '{}' "$work/response" 30
+"""
+                    r=subprocess.run(["bash","-c",script,"fixture",str(folder),actor,mode],
+                                     capture_output=True,text=True,timeout=5)
+                    self.assertEqual(r.returncode==0,mode=="valid")
+                    self.assertEqual(r.stdout,"403" if mode=="valid" else "")
+                    self.assertNotIn("private hidden",r.stdout+r.stderr)
+    def test_exact_dedicated_catalog_route_before_manual_closure(self):
+        root=Path(__file__).resolve().parents[1]
+        shell=(root/"scripts/kvm-vikunja-private-candidate.sh").read_text()
+        gate=(root/"scripts/kvm-candidate-output.py").read_text()
+        self.assertIn('catalog_plan_path=/v1/catalog/vikunja/plan',shell)
+        self.assertIn('catalog_apply_path=/v1/catalog/vikunja/apply',shell)
+        self.assertEqual(shell.count('plan_apply "$closed_request" false'),1)
+        self.assertNotIn('plan_apply "$request" true',shell)
+        # No successful-looking generic deployment substitutes for the
+        # exact server-owned fresh request. The only other apply is a
+        # deliberate foreign-domain 409 before the sole catalog apply.
+        indices=[shell.index("stage='catalog InternetOnly policy denial'"),
+                 shell.index("stage='private network before deployment'"),
+                 shell.index("stage='catalog Admin acknowledgements and domain denial'"),
+                 shell.index("stage='fresh private catalog checked deployment'"),
+                 shell.index("stage='catalog descriptor and replay denial'"),
+                 shell.index("stage='private first user project task attachment'"),
+                 shell.index("stage='same cell restart health and persistence'"),
+                 shell.index("stage='retained owner catalog denial'"),
+                 shell.index('plan_apply "$closed_request" false'),
+                 shell.index("stage='closed signup and retained app data'")]
+        self.assertEqual(indices,sorted(indices))
+        for text in ('for actor in none viewer operator','issue_catalog_actor other-admin admin',
+                     'catalog_api other-admin "$catalog_apply_path"',
+                     'private_registration_setup_acknowledged=false','trusted_host_access_acknowledged=false',
+                     'test "$generic_digest" != "$catalog_digest"',
+                     'api POST /v1/containers/apply "$foreign_generic"',
+                     'recorded request digest matches; runtime not checked',
+                     'catalog requires a fresh isolated cell; retained data recovery is manual',
+                     'test "$(sha256sum "$state")" = "$catalog_before"',
+                     '--header @-', "grep -ic '^cache-control: no-store$'"):
+            self.assertIn(text,shell)
+        self.assertNotIn('Authorization: Bearer $token"',shell)
+        label=re.search(r"'vikunja-private': \('[^']+', '([^']+)'\)",gate).group(1)
+        for stage in {"preflight",*re.findall(r"^stage='([^']+)'",shell,re.M)}:
+            self.assertIsNotNone(re.fullmatch(label,"Vikunja private catalog KVM acceptance failed at "+stage))
+        self.assertIsNone(re.fullmatch(label,"Vikunja private catalog KVM acceptance failed at raw"))
+        self.assertIn("Vikunja private catalog KVM acceptance completed",gate)
+        subprocess.run(["bash","-n",str(root/"scripts/kvm-vikunja-private-candidate.sh")],check=True)
 if __name__=="__main__":unittest.main()

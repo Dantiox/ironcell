@@ -67,7 +67,7 @@ class Gate(unittest.TestCase):
                   "numeric-echo-sealed":"Numeric Echo sealed KVM acceptance failed at lease-revoke",
                   "numeric-echo-sealed-pinned-hosts":"Numeric Echo sealed pinned-hosts KVM acceptance failed at dns-refresh",
                   "memos-phase2":"Memos private phase-two KVM acceptance failed at preflight",
-                  "vikunja-private":"Vikunja private KVM feasibility failed at preflight",
+                  "vikunja-private":"Vikunja private catalog KVM acceptance failed at preflight",
                   "memos-phase1":"Memos private phase-one KVM acceptance failed at preflight",
                   "public-catalog":"Public catalog KVM acceptance failed at preflight",
                   "provider-catalog":"Provider catalog dual KVM acceptance failed at preflight"}

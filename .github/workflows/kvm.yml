@@ -774,7 +774,7 @@ jobs:
       - name: Summarize opted-in Vikunja private feasibility
         if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.vikunja_private_candidate && steps.vikunja_fixture.outcome == 'success' }}
         run: |
-          echo 'Held Vikunja private KVM feasibility passed: immutable private checked deployment, two owner-scoped volumes, first user/project/task/attachment, exact bytes after fresh authentication, same-cell restart and same-owner recreation with registration disabled, private routed ingress denial and teardown. No catalog activation, setup transport, kernel UID or full backup claim.' >>"$GITHUB_STEP_SUMMARY"
+          echo 'Held Vikunja private catalog KVM acceptance passed: exact Admin-only InternetOnly catalog plan/apply, acknowledgement/actor/domain/replay/retained-owner denials, exact immutable private descriptor, two owner-scoped volumes, first user/project/task/attachment, exact bytes after fresh authentication, same-cell restart and same-owner manual recreation with registration disabled, private routed ingress denial and teardown. No store activation, setup transport, kernel UID or full backup claim.' >>"$GITHUB_STEP_SUMMARY"
       - name: Report opted-in Vikunja private failure without raw logs
         if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.vikunja_private_candidate && steps.vikunja_fixture.outcome != 'success' }}
         run: echo 'Held Vikunja private acceptance did not complete; no runtime claim.' >>"$GITHUB_STEP_SUMMARY"

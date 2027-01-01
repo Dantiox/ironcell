@@ -139,8 +139,8 @@ class TestVikunjaGate(unittest.TestCase):
         label=re.search(r"'vikunja-private': \('[^']+', '([^']+)'\)",gate).group(1)
         stages=["preflight",*re.findall(r"^stage='([^']+)'",script,re.M)]
         for stage in stages:
-            self.assertIsNotNone(re.fullmatch(label,"Vikunja private KVM feasibility failed at "+stage))
-        self.assertIsNone(re.fullmatch(label,"Vikunja private KVM feasibility failed at raw data"))
+            self.assertIsNotNone(re.fullmatch(label,"Vikunja private catalog KVM acceptance failed at "+stage))
+        self.assertIsNone(re.fullmatch(label,"Vikunja private catalog KVM acceptance failed at raw data"))
         for file in ("kvm-test.sh","kvm-vikunja-private-candidate.sh"):
             subprocess.run(["bash","-n",str(ROOT/"scripts"/file)],check=True)
 

@@ -106,3 +106,25 @@ the exact original configuration is uncertain, stop rather than recreate.
 The catalog has no closure endpoint and does not attest that an application
 registration has been closed. Deleting the cell destroys its local retained
 data. Take a verified offline backup before risky data lifecycle changes.
+
+### Dedicated acceptance extension (held)
+
+The existing exclusive manual mode is reused on the new exact reviewed
+source. The earlier hosted feasibility run
+[53164776886](https://github.com/Dantiox/ironcell/actions/runs/53164776886)
+proved the generic checked request, not the dedicated catalog route.
+The extended fixture first proves both dedicated routes reject the
+unrestricted node without durable state or publication changes, then
+restarts its private daemon under InternetOnly. It verifies anonymous,
+Viewer and Operator denial, both required acknowledgements, actor and
+plan-domain binding, exact create/apply receipt, and read-only matching of
+the server-generated immutable descriptor against the registered request.
+Consumed replay and retained-owner catalog admission are denied before
+the existing explicit generic same-owner recreation (registration false).
+The original application, attachment, persistence, no-DNAT and routed
+ingress checks remain mandatory.
+
+Only the distinct singleton success marker
+`Vikunja private catalog KVM acceptance completed` with producer exit
+zero and all prior normal/timing gates constitutes this new hosted
+acceptance. The new route has not yet been accepted in real KVM.

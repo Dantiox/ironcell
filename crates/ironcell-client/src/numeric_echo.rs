@@ -23,6 +23,7 @@ impl NumericEchoObjectId {
     pub fn parse(value: &str) -> Result<Self> {
         ensure!(
             value.len() == 64
+                && value.bytes().any(|b| b != b'0')
                 && value
                     .bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
@@ -157,12 +158,23 @@ struct Admit<'a> {
 
 /// A fixed IPv4 peer, no DNS, redirects, generic requests, proxies or fallback.
 /// The caller independently binds this address and bearer to the selected cell.
+/// Serial per-request deadlines bound the aggregate network wait: health 5s,
+/// inventory/proof 70s, admit 445s, start 265s, stop/delete 200s, quiesce 205s.
+/// Caller cancellation or postcondition failure is an uncertain outcome.
 pub struct NumericEchoClient {
     peer: SocketAddrV4,
     token: String,
 }
 impl NumericEchoClient {
     pub fn new(peer: SocketAddrV4, token: String) -> Result<Self> {
+        ensure!(
+            peer.port() == ironcell_core::config::DEFAULT_GUEST_AGENT_PORT,
+            "unsupported numeric Echo guest port"
+        );
+        Self::with_peer(peer, token)
+    }
+    // Private constructor also permits isolated ephemeral loopback fixtures.
+    fn with_peer(peer: SocketAddrV4, token: String) -> Result<Self> {
         ensure!(
             peer.port() != 0
                 && !peer.ip().is_unspecified()
@@ -171,9 +183,10 @@ impl NumericEchoClient {
             "invalid numeric Echo peer"
         );
         ensure!(
-            token
-                .strip_prefix("ic_")
-                .is_some_and(|s| NumericEchoObjectId::parse(s).is_ok()),
+            token.strip_prefix("ic_").is_some_and(|s| s.len() == 64
+                && s.bytes().any(|b| b != b'0')
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))),
             "invalid numeric Echo bearer"
         );
         Ok(Self { peer, token })
@@ -252,6 +265,28 @@ impl NumericEchoClient {
         self.health().await?;
         self.inventory_inner(expected).await
     }
+    async fn require_status(
+        &self,
+        name: &str,
+        expected: &NumericEchoObjectId,
+        status: NumericEchoStatus,
+    ) -> Result<()> {
+        let row = self.inventory_inner(Some((name, expected))).await?;
+        ensure!(
+            row.is_some_and(|row| row.status == status),
+            "numeric Echo inventory state mismatch"
+        );
+        Ok(())
+    }
+    async fn independent_running_proof(
+        &self,
+        name: &str,
+        expected: &NumericEchoObjectId,
+    ) -> Result<NumericEchoProof> {
+        self.require_status(name, expected, NumericEchoStatus::Running)
+            .await?;
+        self.proof_inner(name, expected).await
+    }
     pub async fn admit(&self, name: &str) -> Result<NumericEchoProof> {
         Self::validate_name(name)?;
         self.inventory(None).await?;
@@ -263,7 +298,8 @@ impl NumericEchoClient {
             proof.valid(name, None),
             "numeric Echo admission proof mismatch"
         );
-        Ok(proof)
+        self.independent_running_proof(name, proof.object_id())
+            .await
     }
     pub async fn proof(
         &self,
@@ -272,6 +308,13 @@ impl NumericEchoClient {
     ) -> Result<NumericEchoProof> {
         Self::validate_name(name)?;
         self.health().await?;
+        self.proof_inner(name, expected).await
+    }
+    async fn proof_inner(
+        &self,
+        name: &str,
+        expected: &NumericEchoObjectId,
+    ) -> Result<NumericEchoProof> {
         let proof: NumericEchoProof = self
             .request("GET", &format!("{BASE}/{name}/proof"), b"", OP_TIMEOUT)
             .await?;
@@ -287,7 +330,9 @@ impl NumericEchoClient {
         expected: &NumericEchoObjectId,
     ) -> Result<NumericEchoProof> {
         Self::validate_name(name)?;
-        self.inventory(Some((name, expected))).await?;
+        self.health().await?;
+        self.require_status(name, expected, NumericEchoStatus::Stopped)
+            .await?;
         let proof: NumericEchoProof = self
             .request("POST", &format!("{BASE}/{name}/start"), b"", OP_TIMEOUT)
             .await?;
@@ -295,7 +340,7 @@ impl NumericEchoClient {
             proof.valid(name, Some(expected)),
             "numeric Echo start proof mismatch"
         );
-        Ok(proof)
+        self.independent_running_proof(name, expected).await
     }
     async fn lifecycle(
         &self,
@@ -304,7 +349,17 @@ impl NumericEchoClient {
         delete: bool,
     ) -> Result<NumericEchoLifecycleReceipt> {
         Self::validate_name(name)?;
-        self.inventory(Some((name, expected))).await?;
+        self.health().await?;
+        self.require_status(
+            name,
+            expected,
+            if delete {
+                NumericEchoStatus::Stopped
+            } else {
+                NumericEchoStatus::Running
+            },
+        )
+        .await?;
         let (method, path, status) = if delete {
             ("DELETE", format!("{BASE}/{name}"), "deleted")
         } else {
@@ -315,6 +370,12 @@ impl NumericEchoClient {
             row.name == name && row.status == status && row.object_id() == expected,
             "numeric Echo lifecycle receipt mismatch"
         );
+        if delete {
+            self.inventory_inner(None).await?;
+        } else {
+            self.require_status(name, expected, NumericEchoStatus::Stopped)
+                .await?;
+        }
         Ok(row)
     }
     pub async fn stop(
@@ -386,7 +447,7 @@ mod tests {
             panic!("IPv4 required")
         };
         let token = format!("ic_{}", "b".repeat(64));
-        let client = NumericEchoClient::new(peer, token.clone()).unwrap();
+        let client = NumericEchoClient::with_peer(peer, token.clone()).unwrap();
         let script: Vec<_> = script
             .into_iter()
             .map(|(line, body, resp)| (line.to_owned(), body.to_owned(), resp))
@@ -437,17 +498,23 @@ mod tests {
             ("GET /guest/v1/health HTTP/1.1","",response(health_json())),
             ("GET /guest/v1/numeric-echo HTTP/1.1","",response(json!([]))),
             ("POST /guest/v1/numeric-echo/admit HTTP/1.1",r#"{"name":"echo"}"#,response(proof_json())),
+            ("GET /guest/v1/numeric-echo HTTP/1.1","",response(inventory_json("running"))),
+            ("GET /guest/v1/numeric-echo/echo/proof HTTP/1.1","",response(proof_json())),
             ("GET /guest/v1/health HTTP/1.1","",response(health_json())),
             ("GET /guest/v1/numeric-echo/echo/proof HTTP/1.1","",response(proof_json())),
             ("GET /guest/v1/health HTTP/1.1","",response(health_json())),
             ("GET /guest/v1/numeric-echo HTTP/1.1","",response(inventory_json("stopped"))),
             ("POST /guest/v1/numeric-echo/echo/start HTTP/1.1","",response(proof_json())),
+            ("GET /guest/v1/numeric-echo HTTP/1.1","",response(inventory_json("running"))),
+            ("GET /guest/v1/numeric-echo/echo/proof HTTP/1.1","",response(proof_json())),
             ("GET /guest/v1/health HTTP/1.1","",response(health_json())),
             ("GET /guest/v1/numeric-echo HTTP/1.1","",response(inventory_json("running"))),
             ("POST /guest/v1/numeric-echo/echo/stop HTTP/1.1","",response(json!({"name":OWNER,"status":"stopped","container_id_sha256":object().as_str()}))),
+            ("GET /guest/v1/numeric-echo HTTP/1.1","",response(inventory_json("stopped"))),
             ("GET /guest/v1/health HTTP/1.1","",response(health_json())),
             ("GET /guest/v1/numeric-echo HTTP/1.1","",response(inventory_json("stopped"))),
             ("DELETE /guest/v1/numeric-echo/echo HTTP/1.1","",response(json!({"name":OWNER,"status":"deleted","container_id_sha256":object().as_str()}))),
+            ("GET /guest/v1/numeric-echo HTTP/1.1","",response(json!([]))),
             ("GET /guest/v1/health HTTP/1.1","",response(health_json())),
             ("GET /guest/v1/numeric-echo HTTP/1.1","",response(json!([]))),
             ("POST /guest/v1/quiesce HTTP/1.1","",response(json!({"synced":true}))),
@@ -535,7 +602,7 @@ mod tests {
         let std::net::SocketAddr::V4(peer) = listener.local_addr().unwrap() else {
             panic!("IPv4 required")
         };
-        let client = NumericEchoClient::new(peer, format!("ic_{}", "b".repeat(64))).unwrap();
+        let client = NumericEchoClient::with_peer(peer, format!("ic_{}", "b".repeat(64))).unwrap();
         let task = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut raw = Vec::new();
@@ -583,6 +650,133 @@ mod tests {
         task.await.unwrap();
     }
 
+    #[tokio::test]
+    async fn wrong_pre_status_never_sends_mutation() {
+        for (verb, status) in [
+            ("start", "running"),
+            ("delete", "running"),
+            ("stop", "stopped"),
+        ] {
+            let (client, task) = server(vec![
+                ("GET /guest/v1/health HTTP/1.1", "", response(health_json())),
+                (
+                    "GET /guest/v1/numeric-echo HTTP/1.1",
+                    "",
+                    response(inventory_json(status)),
+                ),
+            ])
+            .await;
+            let id = object();
+            let denied = match verb {
+                "start" => client.start(OWNER, &id).await.is_err(),
+                "delete" => client.delete(OWNER, &id).await.is_err(),
+                "stop" => client.stop(OWNER, &id).await.is_err(),
+                _ => unreachable!(),
+            };
+            assert!(denied);
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn independent_post_inventory_mismatch_denies_every_mutation() {
+        for (verb, pre, request, body, receipt, post) in [
+            (
+                "admit",
+                json!([]),
+                "POST /guest/v1/numeric-echo/admit HTTP/1.1",
+                r#"{"name":"echo"}"#,
+                proof_json(),
+                inventory_json("stopped"),
+            ),
+            (
+                "start",
+                inventory_json("stopped"),
+                "POST /guest/v1/numeric-echo/echo/start HTTP/1.1",
+                "",
+                proof_json(),
+                json!([]),
+            ),
+            (
+                "stop",
+                inventory_json("running"),
+                "POST /guest/v1/numeric-echo/echo/stop HTTP/1.1",
+                "",
+                json!({"name":OWNER,"status":"stopped","container_id_sha256":object().as_str()}),
+                inventory_json("running"),
+            ),
+            (
+                "delete",
+                inventory_json("stopped"),
+                "DELETE /guest/v1/numeric-echo/echo HTTP/1.1",
+                "",
+                json!({"name":OWNER,"status":"deleted","container_id_sha256":object().as_str()}),
+                inventory_json("stopped"),
+            ),
+        ] {
+            let (client, task) = server(vec![
+                ("GET /guest/v1/health HTTP/1.1", "", response(health_json())),
+                ("GET /guest/v1/numeric-echo HTTP/1.1", "", response(pre)),
+                (request, body, response(receipt)),
+                ("GET /guest/v1/numeric-echo HTTP/1.1", "", response(post)),
+            ])
+            .await;
+            let id = object();
+            let denied = match verb {
+                "admit" => client.admit(OWNER).await.is_err(),
+                "start" => client.start(OWNER, &id).await.is_err(),
+                "stop" => client.stop(OWNER, &id).await.is_err(),
+                "delete" => client.delete(OWNER, &id).await.is_err(),
+                _ => unreachable!(),
+            };
+            assert!(denied);
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn independent_proof_must_match_after_running_receipt() {
+        let mut wrong = proof_json();
+        wrong["zero_capabilities"] = json!(false);
+        for (admit, pre, request, body) in [
+            (
+                true,
+                json!([]),
+                "POST /guest/v1/numeric-echo/admit HTTP/1.1",
+                r#"{"name":"echo"}"#,
+            ),
+            (
+                false,
+                inventory_json("stopped"),
+                "POST /guest/v1/numeric-echo/echo/start HTTP/1.1",
+                "",
+            ),
+        ] {
+            let (client, task) = server(vec![
+                ("GET /guest/v1/health HTTP/1.1", "", response(health_json())),
+                ("GET /guest/v1/numeric-echo HTTP/1.1", "", response(pre)),
+                (request, body, response(proof_json())),
+                (
+                    "GET /guest/v1/numeric-echo HTTP/1.1",
+                    "",
+                    response(inventory_json("running")),
+                ),
+                (
+                    "GET /guest/v1/numeric-echo/echo/proof HTTP/1.1",
+                    "",
+                    response(wrong.clone()),
+                ),
+            ])
+            .await;
+            assert!(if admit {
+                client.admit(OWNER).await.is_err()
+            } else {
+                client.start(OWNER, &object()).await.is_err()
+            });
+            task.await.unwrap();
+        }
+    }
+
     #[test]
     fn exact_receipt_fields_and_fingerprint() {
         for (field, bad) in [
@@ -622,5 +816,30 @@ mod tests {
             .replace("\"version\":1", "\"version\":1,\"version\":1");
         assert!(serde_json::from_str::<NumericEchoProof>(&duplicate).is_err());
         assert!(NumericEchoObjectId::parse(&"A".repeat(64)).is_err());
+        assert!(NumericEchoObjectId::parse(&"0".repeat(64)).is_err());
+        let mut zero = proof_json();
+        zero["container_id_sha256"] = json!("0".repeat(64));
+        assert!(serde_json::from_value::<NumericEchoProof>(zero).is_err());
+        assert!(
+            NumericEchoClient::new(
+                "127.0.0.1:9444".parse().unwrap(),
+                format!("ic_{}", "0".repeat(64))
+            )
+            .is_err()
+        );
+        assert!(
+            NumericEchoClient::new(
+                "127.0.0.1:9443".parse().unwrap(),
+                format!("ic_{}", "a".repeat(64))
+            )
+            .is_err()
+        );
+        assert!(
+            NumericEchoClient::new(
+                "127.0.0.1:9444".parse().unwrap(),
+                format!("ic_{}", "a".repeat(64))
+            )
+            .is_ok()
+        );
     }
 }

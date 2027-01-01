@@ -156,3 +156,70 @@ Keep this held until signed seed/guest/preboot and independent hosted
 runtime integration, actual policy readback, wire and teardown gates are
 reviewed. This does not establish a successful boot, a Memos object, an
 app setup target or a production access path.
+
+## Held end-to-end fixed launcher source
+
+`scripts/kvm-memos-object-binding.py --inner` is a future hosted-only
+entrypoint, not enabled by any workflow. The outer caller must use an
+independently reviewed, bounded, first-attempt manual hosted invocation
+with a clean environment before sudo, preserve only exact nonsecret
+source/run/receipt variables, let sudo create its own SUDO_UID/GID/USER,
+and enter a fresh `unshare --net --` child. The fixed original namespace
+identity, which must equal PID1 and differ from the child, is passed as
+`MEMOS_OUTER_NETNS`. No local invocation is permitted. The separate runtime
+flag is `MEMOS_RUNTIME_ONLY=true`; the prerequisite-only mode is false,
+existing Memos object-binding mode true and all competing flags false.
+Reserve the original one-shot spent marker inside the namespace before
+clone/network/boot effects; never issue a replacement generation.
+
+Required same-run nonsecret independent inputs: `MEMOS_EXPECTED_BUILDER_ID`,
+`MEMOS_EXPECTED_PREREQUISITES_SHA`, `MEMOS_EXPECTED_STOCK_RECEIPT_SHA`,
+`MEMOS_EXPECTED_SKOPEO_RECEIPT_SHA`, `MEMOS_EXPECTED_SEED_RECEIPT_SHA`,
+`MEMOS_EXPECTED_FIXTURE_SHA`, exact source/run/attempt and checked stock,
+signed tool, seed and debug-agent files at their existing fixed paths.
+The prerequisite receipt is canonical and source/run/builder/asset bound;
+the root reader opens only three fixed runner-owned 0600 records using
+the pinned directory FD. It does not read registry-auth.json. The preboot
+helper independently revalidates the actual bytes and injects only its
+fixed private clone. CH v55.0 and ch-remote are separately verified
+against the source Containerfile hashes. No old run receipt, user path,
+unsigned tool fallback, online acquisition or image fetch occurs here.
+
+Network setup reuses the already exercised synthetic direct guard witness
+through a finite fixed argv allowlist with absolute system tools and same
+namespace checks before/after each command. Configure only its lo and
+fixed TAP in the private namespace, no uplink/default/bridge/forwarding,
+IPv6 disabled, exact default-drop guard. Before authentication the full
+held readback adapter must verify actual policy, routes, TAP, disk, socket
+and owned CH process. Kernel/nft/iproute2 actual response shapes are still
+a real hosted gate; mismatch aborts, never normalize unknown permission.
+The proof reads only fixed numeric 192.0.2.2:9444 in that namespace with
+root source 192.0.2.1, strict HTTP/1.1 closed valid JSON Content-Length,
+no redirects/chunked/compression, bounded headers/body/deadline. Only
+startup GET connection refusals may wait; no operation/request retry.
+Authenticate health with matching launch generation and descriptor,
+negative unauthenticated GET, then the existing durable permit consumes
+exactly one proof POST. A second POST is solely a deliberate negative
+409 replay after confirmed first result and repeated same binding.
+No app HTTP or credentials are read. Only fixed terminal markers leave
+the process, no raw response/object digest/private disk receipt/artifact.
+
+Graceful shutdown verifies current owned process and socket again before
+the pinned ch-remote operation; exact zero exit required for success.
+Any uncertainty reaps only the owned direct Popen child and discards its
+private namespace; never repair or delete a live/unreaped guest. Successful
+teardown checks unchanged source disk, removes only fixed namespace
+table/TAP and the exact private workdir by guarded FD-relative symlink-safe
+deletion, retaining the durable spent sibling. Failed partial work is
+left private for runner destruction, not retried/adopted/uploaded.
+
+This source was not run. Pure tests cover canonical same-run receipts,
+fixed env/temporary ownership, strict request/response parsing and
+mock command whitelist; prior adapter/contract tests remain independent.
+Actual signed same-run debug staging, complete source pins, hosted
+network/proc/HTTP real shapes, offline guest import, selected object,
+kernel facts, replay and cleanup are not proven by these tests. The
+existing prerequisite run passed only offline acquisition and receipts.
+A reviewed future workflow must enforce a singleton success marker and
+zero fixed failures together with process exit 0; no publish or artifact
+upload. Failure stages are the closed literal list in the driver.

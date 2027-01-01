@@ -1,0 +1,82 @@
+import importlib.util
+import json
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+S=importlib.util.spec_from_file_location("memos_driver",Path(__file__).with_name("kvm-memos-object-binding.py"))
+M=importlib.util.module_from_spec(S);S.loader.exec_module(M)
+D=M.D
+
+def wire(body=b'{"version":1}',status=b"200 OK",extras=b"",length=None):
+    if length is None:length=str(len(body)).encode()
+    return b"HTTP/1.1 "+status+b"\r\ncontent-type: application/json\r\ncache-control: no-store\r\ncontent-length: "+length+b"\r\n"+extras+b"\r\n"+body
+
+class Tests(unittest.TestCase):
+    def test_strict_http_and_request(self):
+        self.assertEqual(M.parse_http(wire()),(200,["no-store"],b'{"version":1}'))
+        self.assertEqual(M.parse_http(wire(status=b"409 Conflict"))[0],409)
+        for raw in (wire(status=b"302 Found"),wire(extras=b"content-length: 13\r\n"),
+                    wire(extras=b"transfer-encoding: chunked\r\n"),wire(length=b"013"),wire(length=b"1"),
+                    wire()+b"x",wire(body=b"x"*4097),wire().replace(b"no-store",b"public"),
+                    wire().replace(b"HTTP/1.1",b"HTTP/1.0")):
+            self.assertRaises(ValueError,M.parse_http,raw)
+        request=M.request_bytes("POST",D.POST,"a"*64)
+        self.assertIn(b"Host: 192.0.2.2:9444\r\n",request)
+        self.assertTrue(request.endswith(b"\r\n\r\n"))
+        for method,path,token in (("POST",D.POST,None),("GET","/other","a"*64),("GET",D.HEALTH,"x")):
+            self.assertRaises(ValueError,M.request_bytes,method,path,token)
+    def test_prerequisite_exact_same_run_and_pins(self):
+        source="a"*40;run_id="12";builder="sha256:"+"b"*64
+        assets={k:"c"*64 for k in M.P.CAPS};assets["vmlinux"]=M.P.assets.KERNEL
+        ident={"schema":1,"source_commit":source,"run_id":run_id,"run_attempt":"1"}
+        stock=M.P.canonical_json({**ident,"builder_image_id":builder,"asset_sha256":assets})
+        seed=M.P.canonical_json({"schema":1,"image":M.SEED.IMAGE,"manifest_digest":D.MANIFEST,"config_digest":D.CONFIG,
+            "layer_count":5,"compressed_layer_bytes":M.SEED.COMPRESSED_BYTES,"uncompressed_layer_bytes":123,
+            "declared_volumes":["/var/opt/memos"],"files":{"manifest.json":D.MANIFEST,D.CONFIG[7:]:D.CONFIG,
+            "version":M.SEED.digest(M.SEED.VERSION),**{layer:"sha256:"+layer for _,layer,_ in M.SEED.LAYERS}}})
+        pins={M.ENV_KEYS[1]:M.digest(stock),M.ENV_KEYS[2]:"d"*64,M.ENV_KEYS[3]:M.digest(seed),M.ENV_KEYS[4]:"e"*64}
+        result={**ident,"scope":"offline_memos_seed_prerequisites_only","builder_image_id":builder,
+            "stock_receipt_sha256":pins[M.ENV_KEYS[1]],"stock_rpms_sha256":assets["GUEST-RPMS.txt"],
+            "signed_skopeo_receipt_sha256":pins[M.ENV_KEYS[2]],"seed_receipt_sha256":pins[M.ENV_KEYS[3]],
+            "memos_manifest_digest":D.MANIFEST,"memos_config_digest":D.CONFIG,"layer_count":5,
+            "compressed_layer_bytes":M.SEED.COMPRESSED_BYTES,"uncompressed_layer_bytes":123}
+        raw=M.P.canonical_json(result);pins[M.ENV_KEYS[0]]=M.digest(raw)
+        kw=dict(source=source,run_id=run_id,builder=builder,pins=pins,stock_raw=stock,seed_raw=seed,result_raw=raw)
+        self.assertEqual(M.prerequisite_records(**kw),assets)
+        self.assertRaises(ValueError,M.prerequisite_records,**{**kw,"run_id":"13"})
+        self.assertRaises(ValueError,M.prerequisite_records,**{**kw,"seed_raw":seed+b" "})
+        bad=M.P.canonical_json({**result,"scope":"runtime"});badpins={**pins,M.ENV_KEYS[0]:M.digest(bad)}
+        self.assertRaises(ValueError,M.prerequisite_records,**{**kw,"result_raw":bad,"pins":badpins})
+    def test_runtime_environment_closed_and_prerequisite_owner(self):
+        env={**M.P.spent.HOSTED,**{key:"false" for key in M.P.spent.COMPETITORS},
+             "GITHUB_SHA":"a"*40,"GITHUB_WORKFLOW_SHA":"a"*40,"EXPECTED_MEMOS_SOURCE":"a"*40,
+             "GITHUB_RUN_ID":"12","MEMOS_RUNTIME_ONLY":"true","MEMOS_SEED_PREREQUISITE_ONLY":"false"}
+        self.assertEqual(M.runtime_env(env),("a"*40,"12"))
+        self.assertRaises(ValueError,M.runtime_env,{**env,"HTTPS_PROXY":"unexpected"})
+        self.assertRaises(ValueError,M.runtime_env,{**env,"MEMOS_SEED_PREREQUISITE_ONLY":"true"})
+        import os,tempfile
+        with tempfile.TemporaryDirectory() as work:
+            path=Path(work)/"STOCK.json";path.write_bytes(b"fixture");path.chmod(0o600)
+            fd=os.open(work,M.A.DIR_FLAGS)
+            try:
+                self.assertEqual(M.read_runner_record(fd,"STOCK.json",os.getuid()),b"fixture")
+                self.assertRaises(ValueError,M.read_runner_record,fd,"STOCK.json",os.getuid()+1)
+                self.assertRaises(ValueError,M.read_runner_record,fd,"registry-auth.json",os.getuid())
+                path.chmod(0o644)
+                self.assertRaises(ValueError,M.read_runner_record,fd,"STOCK.json",os.getuid())
+            finally:os.close(fd)
+
+    def test_scoped_command_whitelist_mock(self):
+        calls=[]
+        with patch.object(M,"namespace",return_value="net:[20]"),patch.object(M.DIRECT,"run",side_effect=lambda *a,**k:calls.append((a,k)) or b"{}"),patch.object(M.os,"stat") as st:
+            st.return_value.st_mode=0o100755;st.return_value.st_uid=0
+            reader=M.scoped_network_commands("net:[10]","net:[20]")
+            self.assertEqual(reader(["ip","-j","link","show"]),b"{}")
+            self.assertEqual(calls[0][0][0][0],"/usr/sbin/ip")
+            for argv,extra in ((["ip","route","add","default"],{}),(["nft","flush","ruleset"],{}),
+                               (["nft","-f","-"],{"input_data":b"invalid"})):
+                self.assertRaises(ValueError,reader,argv,**extra)
+            self.assertEqual(len(calls),1)
+
+if __name__=="__main__":unittest.main()

@@ -20,7 +20,15 @@ async function render(overrides={},current=true,role="viewer"){
  const calls=[],nav=[],views=new Map(),state={current,role},data={"/v1/ports":rules,"/v1/containers":workloads,"/v1/projects":projects,"/v1/cells":cells,...overrides};
  const IC={el:node,view:(id,_t,_d,f)=>views.set(id,f),captureScope:()=>()=>state.current,currentRole:()=>state.role,
    openWorkload:(...args)=>nav.push(args),api:async(path,options)=>{calls.push([path,options]);if(data[path] instanceof Error)throw data[path];return data[path]}};
- vm.runInNewContext(source,{window:{IC},IC,TextEncoder,TextDecoder,AbortController,document:{addEventListener(){}}});
+ const browser={IC};
+ // Exercise the real private destination helper without adding a shipped
+ // global API; browser smoke separately tests the actual navigation event.
+ const instrumented=source.replace(/\}\)\(\);\s*$/, "window.__freshAccessBinding=freshAccessBinding;})();");
+ vm.runInNewContext(instrumented,{window:browser,IC,TextEncoder,TextDecoder,AbortController,document:{addEventListener(){}}});
+ assert.equal(typeof browser.__freshAccessBinding,"function");
+ assert.equal(browser.__freshAccessBinding(workloads[0],cells),browser.__freshAccessBinding(workloads[0],[cells[0]]));
+ assert.equal(browser.__freshAccessBinding(workloads[0],[cells[0],cells[0]]),null);
+ assert.equal(browser.__freshAccessBinding(workloads[0],cells.slice(1)),null);
  const root=node("main");await views.get("ports")(root);return {root,calls,nav,state};
 }
 (async()=>{

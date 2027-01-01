@@ -1244,14 +1244,14 @@
             if (exactName!==null) {
                 indices=workloads.flatMap((w,i)=>w.name===exactName?[i]:[]);
                 if (!exactName || indices.length!==1 || (exactBinding!==null &&
-                    (typeof exactBinding!=="string" || accessBinding(workloads[indices[0]],cells.find(c=>c.name===workloads[indices[0]].cell_name))!==exactBinding))) {
+                    (typeof exactBinding!=="string" || freshAccessBinding(workloads[indices[0]],cells)!==exactBinding))) {
                     filterStatus.dataset.state="missing";
                     filterStatus.textContent="Выбранная нагрузка не найдена однозначно в текущем реестре. Другой экземпляр не выбран.";
                     filtered.replaceChildren(empty("Проверьте имя или явно покажите все нагрузки."));
                     return;
                 }
                 filterStatus.dataset.state="exact";
-                filterStatus.textContent="Выбрана точная запись: "+exactName+"." + (exactBinding!==null ? " Совпала версия записи реестра, а не идентичность работающего объекта." : "");
+                filterStatus.textContent="Выбрана точная запись: "+exactName+"." + (exactBinding!==null ? " Совпали проверяемые поля записи реестра, а не идентичность работающего объекта." : "");
             } else {
                 const query = filter.value.trim().slice(0,48).toLowerCase();
                 indices=workloads.flatMap((w,i)=>!query || [w.name,w.cell_name,w.stack].some(v=>typeof v==="string"&&v.toLowerCase().includes(query))?[i]:[]);
@@ -1300,6 +1300,11 @@
             (c.pending_deployments!==undefined&&(!Array.isArray(c.pending_deployments)||c.pending_deployments.length)))return null;
         return JSON.stringify([w.name,w.cell_name,w.created_at,c.created_at,w.image,accessMode(w),c.ip_address??null,
             w.ports.map(accessTuple).sort()]);
+    }
+    function freshAccessBinding(workload,cells) {
+        if(!workload||!Array.isArray(cells))return null;
+        const matching=cells.filter(c=>c?.name===workload.cell_name);
+        return matching.length===1?accessBinding(workload,matching[0]):null;
     }
     function accessMap(workloads,cells,projects,rules) {
         const bad=()=>{throw new Error("Несогласованная карта доступа");};

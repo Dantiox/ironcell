@@ -945,7 +945,7 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
         # disposable mock daemon. No VM, port, app request or mutation.
         cdp.evaluate("""(() => {
             const original=window.fetch, t="2026-01-01T00:00:00Z";
-            const fixture={original,changed:false,mismatch:false};
+            const fixture={original,changed:false,mismatch:false,duplicate:false};
             window.__accessMapFixture=fixture;
             const port=(host_port,container_port)=>({host_port,container_port,protocol:"tcp"});
             const makeCell=(name,ip_address)=>({name,ip_address,created_at:t,kind:"isolated",state:"running",
@@ -966,7 +966,7 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
                 if(method!=="GET"||!res.ok||!["/v1/ports","/v1/cells","/v1/containers","/v1/projects"].includes(path))return res;
                 const data=path==="/v1/ports"?[{...port(8080,80),container_name:"map-web",cell_name:cells[1].name,
                     target_ip:fixture.mismatch?cells[0].ip_address:cells[1].ip_address,active:true}]:
-                    path==="/v1/cells"?cells:path==="/v1/projects"?projects:
+                    path==="/v1/cells"?(fixture.duplicate?[...cells,cells[0]]:cells):path==="/v1/projects"?projects:
                     workloads.map(w=>fixture.changed&&w.name==="map-private"?{...w,created_at:"2026-01-02T00:00:00Z"}:w);
                 const headers=new Headers(res.headers);headers.delete("content-length");
                 return new Response(JSON.stringify(data),{status:200,headers});
@@ -991,7 +991,13 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
             click('[data-open-access-workload="map-private"]')
             cdp.wait(exists('#workload-filter-status[data-state="missing"]'),"replaced registry incarnation denied")
             assert cdp.evaluate("!document.querySelector('#workload-filter-results [data-container-name]')")
-            cdp.evaluate("window.__accessMapFixture.mismatch=true")
+            cdp.evaluate("window.__accessMapFixture.changed=false")
+            navigate("ports",'#access-map-status[data-state="registered"]')
+            cdp.evaluate("window.__accessMapFixture.duplicate=true")
+            click('[data-open-access-workload="map-private"]')
+            cdp.wait(exists('#workload-filter-status[data-state="missing"]'),"duplicate current cell denied")
+            assert cdp.evaluate("!document.querySelector('#workload-filter-results [data-container-name]')")
+            cdp.evaluate("window.__accessMapFixture.duplicate=false;window.__accessMapFixture.mismatch=true")
             navigate("ports",'#access-map-status[data-state="unknown"]')
             assert cdp.evaluate("!document.querySelector('[data-open-access-workload]')")
             assert writes_since(start)==[]

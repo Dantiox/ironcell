@@ -19,13 +19,104 @@ fn full_id(value: &str) -> bool {
 }
 
 // A successful, bounded creation subprocess must emit exactly one full
-// object ID, followed by LF. Never trim, accept image IDs, or parse a name.
+// ID, followed by LF. The syntax cannot distinguish a container from an
+// image ID; only command provenance and independent inspection can do that.
 fn captured_id(success: bool, bytes: &[u8]) -> Option<String> {
     if !success || bytes.len() != 65 {
         return None;
     }
     let id = std::str::from_utf8(bytes).ok()?.strip_suffix('\n')?;
     full_id(id).then(|| id.to_owned())
+}
+
+// Mirror the existing bounded inspect child pattern without changing any
+// runtime caller. A separate explicit cancellation channel lets the owner
+// reap its exact child before returning an uncertain outcome.
+async fn capture_child(
+    child: &mut tokio::process::Child,
+    deadline: std::time::Duration,
+    mut cancel: tokio::sync::oneshot::Receiver<()>,
+) -> Option<String> {
+    use tokio::io::AsyncReadExt;
+    let result = tokio::select! {
+        biased;
+        _ = &mut cancel => None,
+        result = tokio::time::timeout(deadline, async {
+            let mut bytes = Vec::with_capacity(66);
+            child.stdout.take()?.take(66).read_to_end(&mut bytes).await.ok()?;
+            if bytes.len() != 65 {
+                return None;
+            }
+            let status = child.wait().await.ok()?;
+            captured_id(status.success(), &bytes)
+        }) => result.ok().flatten(),
+    };
+    if result.is_none() {
+        // Only this owned Child is signalled. No PID lookup, conmon or
+        // process group operation; the spawn also enables kill_on_drop.
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
+    }
+    result
+}
+
+fn spawn_capture_fixture(script: &str) -> tokio::process::Child {
+    use std::process::Stdio;
+    // Fixed test snippets only. No shell, external command, user data or
+    // Podman; disregard ambient Python configuration and inherited env.
+    tokio::process::Command::new("/usr/bin/python3")
+        .args(["-I", "-S", "-c", script])
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn memos_object_actual_child_stdout_is_bounded_and_exit_required() {
+    use std::time::Duration;
+    let valid = "a".repeat(64);
+    for (script, expected) in [
+        ("import os; os.write(2,b'x'*262144); os.write(1,b'a'*64+b'\\n')", Some(valid.as_str())),
+        ("import os; os.write(1,b'a'*64+b'\\n'); os._exit(1)", None),
+        ("import os; os.write(1,b'a'*64+b'\\n'+b'x'*262144)", None),
+        ("import os; os.write(1,b'a'*63+b'\\xff\\n')", None),
+        ("import os; os.write(1,b'a'*64)", None),
+        ("import os; os.write(2,b'a'*64+b'\\n')", None),
+    ] {
+        let mut child = spawn_capture_fixture(script);
+        let (_keep_cancel_open, cancel) = tokio::sync::oneshot::channel();
+        let receipt = capture_child(&mut child, Duration::from_secs(5), cancel).await;
+        assert_eq!(receipt.as_deref(), expected);
+        assert!(child.id().is_none(), "owned fixture child was not reaped");
+    }
+}
+
+#[tokio::test]
+async fn memos_object_actual_child_timeout_and_cancel_reap_without_receipt() {
+    use std::time::Duration;
+    // Exact 65-byte stdout is not success until the child exits zero.
+    let script = "import os,time; os.write(1,b'a'*64+b'\\n'); time.sleep(60)";
+    let mut child = spawn_capture_fixture(script);
+    let (_keep_cancel_open, cancel) = tokio::sync::oneshot::channel();
+    assert!(capture_child(&mut child, Duration::from_millis(100), cancel).await.is_none());
+    assert!(child.id().is_none(), "timed-out fixture child was not reaped");
+
+    let mut child = spawn_capture_fixture(script);
+    let (send_cancel, cancel) = tokio::sync::oneshot::channel();
+    let (receipt, sent) = tokio::join!(
+        capture_child(&mut child, Duration::from_secs(5), cancel),
+        async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            send_cancel.send(())
+        }
+    );
+    assert!(sent.is_ok());
+    assert!(receipt.is_none());
+    assert!(child.id().is_none(), "cancelled fixture child was not reaped");
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

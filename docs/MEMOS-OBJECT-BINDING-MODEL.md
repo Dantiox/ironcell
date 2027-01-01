@@ -59,3 +59,20 @@ transport. Host durable binding, exclusive VMM/owner/IP reproof,
 snapshot-generation fencing, authorization, real isolated KVM positive and
 negative cases, and release binary route/marker exclusion remain separate
 gates. Existing normal guest handlers are unchanged.
+
+
+The test-only subprocess follow-up runs fixed synthetic snippets in
+`/usr/bin/python3 -I -S -c` (no shell, inherited environment, Podman, network,
+or guest state). At most 66 stdout bytes are read: the 66th rejects overflow;
+a 65-byte exact LF ID is accepted only after successful exit. Stderr is
+redirected to the null device and never buffered, logged or inspected (this
+does not impose a byte-count restriction on the child's writes). Actual tests
+cover valid output, excessive stderr, nonzero exit even with valid output,
+overflow, invalid UTF-8, short output, stderr-only, deadline and explicit
+cancellation. On a failed/uncertain result the owned child alone is killed
+and a bounded reap attempted; tests require that this synthetic direct child
+is reaped. Dropping the child enables kill-on-drop, not a proven timely reap.
+This does not prove cleanup of Podman/conmon, descendants, or any object
+created before timeout. ID syntax alone cannot distinguish image IDs from
+container IDs; only trusted command provenance and independent inspection
+of the exact object can establish that distinction.

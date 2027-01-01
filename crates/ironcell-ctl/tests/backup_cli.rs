@@ -75,6 +75,7 @@ fn offline_cli_verifies_without_api_and_requires_local_root_and_confirmation_for
     let report: serde_json::Value = serde_json::from_slice(&verified.stdout).unwrap();
     assert_eq!(report["verified"], true);
     assert_eq!(report["sha256"], digest);
+    assert_eq!(report["manifest_sha256"], hex::encode(Sha256::digest(fs::read(source.join("manifest.json")).unwrap())));
     assert!(!String::from_utf8_lossy(&verified.stdout).contains("fixture application bytes"));
 
     let export = |confirm: bool| {
@@ -128,6 +129,8 @@ fn offline_cli_verifies_without_api_and_requires_local_root_and_confirmation_for
         let bundle=destination.join("alpha__first");
         let manifest=fs::read(bundle.join("manifest.json")).unwrap();
         let manifest_hash=hex::encode(Sha256::digest(&manifest));
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&confirmed.stdout).unwrap()["manifest_sha256"],manifest_hash);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&exported.stdout).unwrap()["manifest_sha256"],manifest_hash);
         fs::remove_dir_all(&source).unwrap(); // disposable fixture snapshot
         let stage=|confirm:bool| {
             let mut cmd=Command::new(cli);

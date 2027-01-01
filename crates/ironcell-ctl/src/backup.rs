@@ -35,9 +35,9 @@ const MANIFEST: &str = "manifest.json";
 /// The daemon's on-disk snapshot format is versioned independently of the
 /// export operation. This strict reader deliberately rejects unknown schema
 /// versions and fields rather than copying ambiguous metadata.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Manifest {
+pub(super) struct Manifest {
     schema_version: u32,
     cell_name: String,
     snapshot_id: String,
@@ -49,7 +49,7 @@ struct Manifest {
     cell_config_sha256: String,
 }
 
-#[derive(Debug, Deserialize, Eq, PartialEq)]
+#[derive(Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct WorkloadIdentity {
     name: String,
@@ -65,12 +65,13 @@ pub(super) struct BackupReport {
     pub created_at: DateTime<Utc>,
     pub disk_bytes: u64,
     pub sha256: String,
+    pub manifest_sha256: String,
     pub bundle: PathBuf,
     pub exported: bool,
 }
 
 impl Manifest {
-    fn report(self, bundle: &Path, exported: bool) -> BackupReport {
+    fn report(self, bundle: &Path, exported: bool, raw_manifest: &[u8]) -> BackupReport {
         BackupReport {
             verified: true,
             cell_name: self.cell_name,
@@ -79,6 +80,7 @@ impl Manifest {
             created_at: self.created_at,
             disk_bytes: self.disk_bytes,
             sha256: self.sha256,
+            manifest_sha256: hex::encode(Sha256::digest(raw_manifest)),
             bundle: bundle.to_path_buf(),
             exported,
         }
@@ -592,7 +594,7 @@ fn export_local(
     target_dir.sync().context(
         "backup published but final directory sync failed; inspect and verify before transfer",
     )?;
-    Ok(exported.manifest.report(&destination.join(name), true))
+    Ok(exported.manifest.report(&destination.join(name), true, &exported.manifest_bytes))
 }
 
 fn verified_files(
@@ -638,7 +640,35 @@ pub(super) fn verify(
     max_bytes: u64,
     expected_sha256: Option<&str>,
 ) -> Result<BackupReport> {
-    Ok(verified_files(bundle, max_bytes, expected_sha256)?.manifest.report(bundle, false))
+    let verified = verified_files(bundle, max_bytes, expected_sha256)?;
+    Ok(verified.manifest.report(bundle, false, &verified.manifest_bytes))
+}
+
+pub(super) fn validate_import_request(cell:&str,id:&str,disk:&str,manifest:&str,confirm:bool) -> Result<()> {
+    ensure!(confirm,"import publishes a local snapshot only; pass --confirm");
+    ensure!(validate_cell_name(cell).is_ok() && validate_cell_name(id).is_ok(),"invalid snapshot identity; no import sent");
+    ensure!(lowercase_sha256(disk) && lowercase_sha256(manifest),"both digests must be 64 lowercase hexadecimal characters");
+    Ok(())
+}
+
+pub(super) async fn import_snapshot(
+    client:&ironcell_client::ApiClient,cell:&str,id:&str,disk:&str,manifest:&str,
+) -> Result<Manifest> {
+    validate_import_request(cell,id,disk,manifest,true)?;
+    // The local snapshot format caps manifest bytes at 256 KiB. Bound the
+    // canonical JSON receipt plus HTTP framing independently at 512 KiB.
+    const MAX_RECEIPT:usize=512*1024;
+    let receipt:Manifest=client.post_strict_json_201(
+        &format!("/v1/cells/{cell}/snapshots/{id}/import"),
+        &serde_json::json!({"expected_sha256":disk,"expected_manifest_sha256":manifest}),MAX_RECEIPT
+    ).await.map_err(|_| anyhow!("snapshot import result not confirmed; inspect the named snapshot before any manual retry"))?;
+    ensure!(receipt.schema_version==1 && receipt.cell_name==cell && receipt.snapshot_id==id
+        && receipt.sha256==disk && (1..=HARD_MAX_BYTES).contains(&receipt.disk_bytes)
+        && lowercase_sha256(&receipt.cell_config_sha256)
+        && receipt.workloads.iter().all(|w|validate_cell_name(&w.name).is_ok())
+        && receipt.workloads.windows(2).all(|p|p[0].name<p[1].name),
+        "snapshot import receipt does not match; inspect the named snapshot before any manual retry");
+    Ok(receipt)
 }
 
 #[derive(Debug, Serialize)]
@@ -880,6 +910,7 @@ mod tests {
         assert!(exported.verified && exported.exported);
         assert_eq!(exported.bundle, f.bundle());
         assert_eq!(exported.sha256, f.digest);
+        assert_eq!(exported.manifest_sha256, hex::encode(Sha256::digest(&f.manifest)));
         assert_eq!(fs::read(f.bundle().join(DISK)).unwrap(), f.data);
         assert_eq!(fs::read(f.bundle().join(MANIFEST)).unwrap(), f.manifest);
         assert_eq!(fs::read(f.source.join(DISK)).unwrap(), f.data);
@@ -905,6 +936,15 @@ mod tests {
         .unwrap();
         assert!(checked.verified && !checked.exported);
         assert_eq!(checked.sha256, f.digest);
+        assert_eq!(checked.manifest_sha256, exported.manifest_sha256);
+        // Same typed metadata, different raw bytes; independently retained
+        // evidence must detect whitespace/re-encoding changes.
+        let mut reformatted=f.manifest.clone();reformatted.push(b'\n');
+        private_write(&f.bundle().join(MANIFEST),&reformatted);
+        let reformatted_report=verify(&f.bundle(),f.data.len() as u64,Some(&f.digest)).unwrap();
+        assert_eq!(reformatted_report.manifest_sha256,hex::encode(Sha256::digest(&reformatted)));
+        assert_ne!(reformatted_report.manifest_sha256,checked.manifest_sha256);
+        private_write(&f.bundle().join(MANIFEST),&f.manifest);
         assert!(f
             .export()
             .unwrap_err()

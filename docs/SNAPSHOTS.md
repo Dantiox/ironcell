@@ -353,7 +353,12 @@ local root administrator can restore access to an exported backup even
 after the named local snapshot was deleted. This is **same-incarnation
 snapshot re-import**, not a portable cell import. Decrypt separately in
 trusted private storage if necessary. Record both the independent disk
-SHA-256 and exact original `manifest.json` SHA-256 when exporting.
+SHA-256 and exact original `manifest.json` SHA-256 when exporting. Both
+`snapshot export` and `snapshot verify` report `sha256` (logical disk bytes)
+and `manifest_sha256` (exact raw manifest bytes, including whitespace).
+Preserve both from the trusted export receipt separately from the backup.
+A later verify receipt reports what was read; by itself it is not
+independently trusted evidence.
 
 ```bash
 sudo ironcellctl snapshot stage-import /mnt/backup/ironcell/alpha__before-update \
@@ -385,7 +390,12 @@ published as an ordinary named snapshot; it never replaces existing
 snapshot files, changes the live disk, starts the cell or deletes the
 staged backup. Import and restore are intentionally separate; restore
 retains the previous live disk as before. No automatic retries or
-cleanup of an ambiguous published snapshot.
+cleanup of an ambiguous published snapshot. The import CLI accepts only
+a bounded, well-framed HTTP 201 JSON receipt with matching cell, snapshot
+and disk SHA-256, strict metadata fields and valid allocation digest/ordered
+workload identities. A missing, malformed or mismatched response does not
+prove that publication failed; inspect the named snapshot before any manual
+retry. It never follows with a restore.
 
 Staged incoming copies are sensitive plaintext, separate from the named
 snapshot budget, and intentionally retained after import. A local

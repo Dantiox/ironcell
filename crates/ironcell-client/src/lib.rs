@@ -340,7 +340,7 @@ impl ApiClient {
         path: &str,
         body: Option<&B>,
     ) -> Result<R> {
-        self.request_inner(method, path, body, None, false).await
+        self.request_inner(method, path, body, None, None).await
     }
 
     /// Bound a response from an untrusted guest before parsing HTTP or JSON.
@@ -353,7 +353,7 @@ impl ApiClient {
         max_response_bytes: usize,
     ) -> Result<R> {
         anyhow::ensure!(max_response_bytes > 0, "response limit must be positive");
-        self.request_inner(method, path, body, Some(max_response_bytes), false).await
+        self.request_inner(method, path, body, Some(max_response_bytes), None).await
     }
 
     /// One bounded, exact HTTP/1.1 200 JSON GET. Explicitly opt in for
@@ -365,7 +365,24 @@ impl ApiClient {
         &self, path: &str, max_response_bytes: usize,
     ) -> Result<R> {
         anyhow::ensure!(max_response_bytes > 0, "response limit must be positive");
-        self.request_inner::<(),R>("GET", path, None, Some(max_response_bytes), true).await
+        self.request_inner::<(),R>("GET", path, None, Some(max_response_bytes), Some(200)).await
+            .map_err(|error| {
+                if let Some(http) = error.downcast_ref::<ApiHttpError>() {
+                    ApiHttpError { status: http.status, body: "values omitted".into() }.into()
+                } else {
+                    anyhow::anyhow!("strict JSON request unavailable or invalid; values omitted")
+                }
+            })
+    }
+
+    /// One bounded, exact HTTP/1.1 201 JSON POST. Used for explicitly
+    /// confirmed snapshot import, never as a retry or restore operation.
+    /// No upstream body or transport diagnostics are retained on error.
+    pub async fn post_strict_json_201<B: Serialize, R: DeserializeOwned>(
+        &self, path: &str, body: &B, max_response_bytes: usize,
+    ) -> Result<R> {
+        anyhow::ensure!(max_response_bytes > 0, "response limit must be positive");
+        self.request_inner("POST", path, Some(body), Some(max_response_bytes), Some(201)).await
             .map_err(|error| {
                 if let Some(http) = error.downcast_ref::<ApiHttpError>() {
                     ApiHttpError { status: http.status, body: "values omitted".into() }.into()
@@ -381,7 +398,7 @@ impl ApiClient {
         path: &str,
         body: Option<&B>,
         response_limit: Option<usize>,
-        strict_response: bool,
+        strict_status: Option<u16>,
     ) -> Result<R> {
         if !matches!(method, "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE")
             || !path.starts_with('/') || path.bytes().any(|b| !(0x21..=0x7e).contains(&b)) {
@@ -448,9 +465,9 @@ impl ApiClient {
             }
         };
 
-        if strict_response {
+        if let Some(expected_status) = strict_status {
             let (status, resp_body) = parse_strict_http_response(&resp_bytes)?;
-            if status != 200 {
+            if status != expected_status {
                 return Err(ApiHttpError { status, body: "values omitted".into() }.into());
             }
             return serde_json::from_slice(&resp_body).context("invalid bounded JSON response");
@@ -549,7 +566,7 @@ fn parse_strict_http_response_with_cache(raw: &[u8], require_no_store: bool) -> 
     }
     anyhow::ensure!(!require_no_store || no_store, "missing HTTP no-store policy");
     anyhow::ensure!(length.is_some() != chunked, "missing or ambiguous HTTP body framing");
-    if status == 200 {
+    if matches!(status, 200 | 201) {
         anyhow::ensure!(content_type.is_some_and(|value| value.eq_ignore_ascii_case("application/json")),
             "unsupported HTTP content type");
     }

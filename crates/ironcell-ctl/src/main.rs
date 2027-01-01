@@ -494,6 +494,10 @@ async fn main() -> Result<()> {
         ironcell_core::catalog::KumaCatalogRequest { name: name.clone(), host_port: *host_port }.workload()
             .map_err(|_| anyhow::anyhow!("invalid catalog name or host port; no deployment sent"))?;
     }
+    let is_snapshot_import = if let Cmd::Snapshot { action: SnapshotCmd::Import { cell,id,expected_sha256,expected_manifest_sha256,confirm } } = &cli.cmd {
+        backup::validate_import_request(cell,id,expected_sha256,expected_manifest_sha256,*confirm)?;
+        true
+    } else { false };
     let is_security = if let Cmd::Container { action: ContainerCmd::Security { name } } = &cli.cmd {
         ironcell_core::validate_container_name(name).map_err(|_| anyhow::anyhow!("invalid workload name"))?;
         true
@@ -517,6 +521,8 @@ async fn main() -> Result<()> {
             anyhow::anyhow!("support bundle connection configuration invalid; no report produced")
         } else if is_security {
             anyhow::anyhow!("security observation connection configuration invalid; values omitted")
+        } else if is_snapshot_import {
+            anyhow::anyhow!("snapshot import connection configuration invalid; no import sent")
         } else {
             error
         }
@@ -901,12 +907,8 @@ async fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&client.restore_snapshot(&cell, &id).await?)?);
             }
             SnapshotCmd::Import {cell,id,expected_sha256,expected_manifest_sha256,confirm} => {
-                anyhow::ensure!(confirm,"import publishes a local snapshot only; pass --confirm");
-                ironcell_core::validate_cell_name(&cell)?;
-                ironcell_core::validate_cell_name(&id)?;
-                let valid=|value:&str| value.len()==64 && value.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b));
-                anyhow::ensure!(valid(&expected_sha256)&&valid(&expected_manifest_sha256),"both digests must be 64 lowercase hexadecimal characters");
-                let response:ironcell_core::management::SnapshotMetadata=client.request("POST",&format!("/v1/cells/{cell}/snapshots/{id}/import"),Some(&serde_json::json!({"expected_sha256":expected_sha256,"expected_manifest_sha256":expected_manifest_sha256}))).await?;
+                backup::validate_import_request(&cell,&id,&expected_sha256,&expected_manifest_sha256,confirm)?;
+                let response=backup::import_snapshot(&client,&cell,&id,&expected_sha256,&expected_manifest_sha256).await?;
                 println!("{}",serde_json::to_string_pretty(&response)?);
             }
             SnapshotCmd::StageImport{..} | SnapshotCmd::Export { .. } | SnapshotCmd::Verify { .. } | SnapshotCmd::Encrypt { .. } | SnapshotCmd::PlanImport { .. } | SnapshotCmd::VerifyEncrypted { .. } => unreachable!("offline backup commands handled before API construction"),

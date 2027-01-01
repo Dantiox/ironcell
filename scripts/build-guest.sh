@@ -27,6 +27,12 @@ if [[ ! -f "$GUESTD_BIN" ]]; then
   exit 1
 fi
 
+# Memos object binding is debug-only and may only be injected separately
+# into an owned private clone, never passed to any guest bundle builder.
+if grep -aqF 'memos_object_binding_fixture_v1' "$GUESTD_BIN" || grep -aqF '/guest/v1/kvm/memos-object-binding' "$GUESTD_BIN" || grep -aqF 'Memos object binding fixture unavailable: hosted guard not connected' "$GUESTD_BIN"; then
+  echo "ERROR: Memos object binding fixture binary forbidden in guest bundle" >&2; exit 1
+fi
+
 # Prefetch is injected only into a private disposable preparation clone,
 # never into a regular guest bundle. Refuse even a caller-selected seed agent.
 if grep -aqF '/guest/v1/kvm/app-prefetch' "$GUESTD_BIN" || grep -aqF 'paired_app_prefetch_v1' "$GUESTD_BIN" || grep -aqF 'paired_app_prefetch_halt_v1' "$GUESTD_BIN"; then

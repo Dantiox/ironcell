@@ -97,6 +97,8 @@ SEALED_EXCLUSIVE_MARKERS = tuple(m for m in SEALED_REQUIRED_MARKERS if m not in 
 SCHEMAS = {"standard": "1", "workload_root_remap_v1": "2", NUMERIC_VARIANT: "3", ECHO_VARIANT: "4", SEALED_VARIANT: "5"}
 EXPLICIT_DIRECTORIES = {NUMERIC_VARIANT: NUMERIC_DIRECTORY, ECHO_VARIANT: ECHO_DIRECTORY, SEALED_VARIANT: SEALED_DIRECTORY}
 ECHO_REQUIRED_MARKERS = (ECHO_MARKER, b"numeric_echo_profile", b"/guest/v1/numeric-echo/admit", b"/guest/v1/quiesce")
+MEMOS_FIXTURE_MARKERS = (b"memos_object_binding_fixture_v1", b"/guest/v1/kvm/memos-object-binding",
+                         b"Memos object binding fixture unavailable: hosted guard not connected")
 ECHO_FIXTURE_MARKERS = (b"numeric_echo_proof_fixture_v1", b"/guest/v1/kvm/numeric-echo-proof")
 ECHO_FORBIDDEN_MARKERS = (b"/guest/v1/containers", b"/guest/v1/debug/", b"/guest/v1/kvm/", b"io.ironcell.kvm.",
                           b"/var/lib/ironcell-fixture", b"http-echo-dir", b"/usr/bin/skopeo",
@@ -207,7 +209,7 @@ def production_evidence(directory: Path, variant: str, expected_source: str | No
             marker in binary for marker in SEALED_EXCLUSIVE_MARKERS
         )) or (not echo and any(
             marker in binary for marker in ECHO_REQUIRED_MARKERS[:-1]
-        )) or any(marker in binary for marker in OBSERVERS + ECHO_FIXTURE_MARKERS) or (
+        )) or any(marker in binary for marker in OBSERVERS + ECHO_FIXTURE_MARKERS + MEMOS_FIXTURE_MARKERS) or (
             numeric and any(marker in binary for marker in
                             (b"/guest/v1/debug/", b"/guest/v1/kvm/", b"io.ironcell.kvm."))
         ) or (echo and (not all(marker in binary for marker in ECHO_REQUIRED_MARKERS)

@@ -49,6 +49,23 @@ class GuestAssetsTest(unittest.TestCase):
                 self.assertIn(b"seed-only prefetch binary forbidden", result.stderr)
                 self.assertFalse(output.exists())
 
+    def test_memos_fixture_binary_refused_by_every_builder_variant_before_effects(self):
+        agent = self.directory / "fixture-agent"
+        markers = (b"memos_object_binding_fixture_v1", b"/guest/v1/kvm/memos-object-binding",
+                   b"Memos object binding fixture unavailable: hosted guard not connected")
+        for variant, target in (("standard","guest"),("workload_root_remap_v1","guest-remap-v1"),
+                                ("disjoint_numeric_v1","guest-remap-numeric-v1"),
+                                ("disjoint_numeric_echo_release_v1","guest-remap-numeric-echo-v1"),
+                                ("disjoint_numeric_echo_sealed_v1","guest-remap-numeric-echo-sealed-v1")):
+            for marker in markers:
+                agent.write_bytes(b"synthetic " + marker)
+                result = subprocess.run(["bash",str(SCRIPT.with_name("build-guest.sh")),
+                                         "dist/"+target,str(agent),variant], cwd=self.directory,
+                                        capture_output=True, timeout=5, check=False)
+                self.assertNotEqual(result.returncode,0)
+                self.assertIn(b"Memos object binding fixture binary forbidden",result.stderr)
+                self.assertFalse((self.directory/"dist").exists())
+
     def test_numeric_preflight_refuses_invalid_variants_without_side_effects(self):
         agent = self.directory / "agent"
         cases = [
@@ -261,6 +278,28 @@ class ProductionGuestEvidenceTest(unittest.TestCase):
                 self.verify(other)
             with self.assertRaisesRegex(ValueError, "source commit"):
                 self.verify(variant, "c"*40)
+
+    @unittest.skipUnless(shutil.which("mkfs.ext4") and shutil.which("debugfs"), "requires e2fsprogs")
+    def test_memos_fixture_markers_refused_by_every_production_variant(self):
+        original=self.directory
+        cases = [("standard","guest",b"",{"remap":False}),
+                 ("workload_root_remap_v1","guest-remap-v1",self.verifier.MARKER,{}),
+                 (self.verifier.NUMERIC_VARIANT,self.verifier.NUMERIC_DIRECTORY,self.verifier.NUMERIC_MARKER,{"numeric":True}),
+                 (self.verifier.ECHO_VARIANT,self.verifier.ECHO_DIRECTORY,b" ".join(self.verifier.ECHO_REQUIRED_MARKERS),{"echo":True}),
+                 (self.verifier.SEALED_VARIANT,self.verifier.SEALED_DIRECTORY,b" ".join(self.verifier.SEALED_REQUIRED_MARKERS),{"sealed":True})]
+        for variant,target,required,kwargs in cases:
+            self.directory=original/target
+            self.directory.mkdir()
+            (self.directory/"vmlinux").write_bytes(b"synthetic kernel")
+            for marker in self.verifier.MEMOS_FIXTURE_MARKERS:
+                self.bundle(marker=required+b" "+marker,**kwargs)
+                fixture_pin = (self.verifier.digest(original/"sealed-fixture-root/sbin/init")
+                               if kwargs.get("sealed") else self.verifier.SEALED_INIT_SHA256)
+                # Synthetic sealed init alone uses the fixture pin; the
+                # existing dedicated test verifies actual source init bytes.
+                with patch.object(self.verifier,"SEALED_INIT_SHA256",fixture_pin):
+                    with self.assertRaisesRegex(ValueError,"guest binary variant marker/observer mismatch"):
+                        self.verify(variant)
 
     @unittest.skipUnless(shutil.which("mkfs.ext4") and shutil.which("debugfs"), "requires e2fsprogs")
     def test_numeric_exact_ext4_evidence_and_swapped_contracts(self):

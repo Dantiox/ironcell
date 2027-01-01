@@ -459,3 +459,34 @@ must wait for owned VM cleanup and never retry. No actual guest startup,
 Podman, Skopeo, import, KVM or app workload has been executed by this
 change. The isolated loopback router tests use only spent state, never
 a runtime permit.
+
+### Reserved workflow preflight (runtime deliberately disabled)
+
+The new direct `build.yml` manual boolean
+`memos_object_binding_only` defaults false. The existing
+`expected_numeric_source` input is transported as
+`EXPECTED_MEMOS_SOURCE` in this job. On manual invocation this flag
+takes routing precedence over all fourteen prior jobs, including both
+Vikunja reusable caller jobs and publication. Nonmanual and old-mode
+routing/payloads are unchanged. The reserved job checks the fixed hosted
+repository, feature ref, workflow ref and SHA, first attempt, canonical
+run ID, matching expected source, non-root Linux/amd64, and ten explicit
+literal false competitors before pinned checkout. It then verifies the
+exact clean checkout and Cargo.lock and **always exits nonzero** with a
+fixed disabled marker. No tool provisioning, image acquisition, guest
+build, boot, artifact upload or publication is wired. Do not dispatch
+this reserved job as acceptance.
+
+The Memos debug marker, exclusive fixture route, and dormant startup
+refusal marker are independently rejected by the guest bundle builder
+and production asset verifier, including all five production variants.
+Future activation must retain these negative release checks while its
+separate private-clone injection remains exact and independently reviewed.
+
+Before enabling a runtime, require the complete signed Skopeo provenance
+and pristine stock bundle verification, exact bounded offline Memos seed,
+private staged dev agent, reviewed preboot and one-use marker/generation,
+isolated no-uplink driver with authenticated one-shot receipt, negative
+route and replay evidence, owned cleanup, and a distinct closed singleton
+output gate with independently verified small receipt. No partial stage
+is actual Memos object binding proof or a supported deployment path.

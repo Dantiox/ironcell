@@ -13,6 +13,7 @@ const WORKLOADS: &[u8] = include_bytes!("../../web/workloads.js");
 const SETTINGS: &[u8] = include_bytes!("../../web/settings.js");
 const STORE: &[u8] = include_bytes!("../../web/store.js");
 const PROJECTS: &[u8] = include_bytes!("../../web/projects.js");
+const BACKUPS: &[u8] = include_bytes!("../../web/backups.js");
 const STACKS: &[u8] = include_bytes!("../../web/stacks.js");
 const UPDATER: &[u8] = include_bytes!("../../web/updater.js");
 
@@ -50,6 +51,9 @@ async fn store() -> Response {
 async fn projects() -> Response {
     static_response("text/javascript; charset=utf-8", PROJECTS)
 }
+async fn backups() -> Response {
+    static_response("text/javascript; charset=utf-8", BACKUPS)
+}
 async fn stacks() -> Response {
     static_response("text/javascript; charset=utf-8", STACKS)
 }
@@ -74,6 +78,7 @@ where
         .route("/admin/store.js", get(store))
         .route("/admin/stacks.js", get(stacks))
         .route("/admin/projects.js", get(projects))
+        .route("/admin/backups.js", get(backups))
         .route("/admin/updater.js", get(updater))
 }
 
@@ -152,7 +157,7 @@ mod tests {
             .unwrap()
     }
 
-    const ASSETS: [(&str, &str, &[u8]); 10] = [
+    const ASSETS: [(&str, &str, &[u8]); 11] = [
         ("/admin", "text/html; charset=utf-8", INDEX),
         ("/admin/", "text/html; charset=utf-8", INDEX),
         ("/admin/style.css", "text/css; charset=utf-8", STYLE),
@@ -170,6 +175,7 @@ mod tests {
         ("/admin/store.js", "text/javascript; charset=utf-8", STORE),
         ("/admin/stacks.js", "text/javascript; charset=utf-8", STACKS),
         ("/admin/projects.js", "text/javascript; charset=utf-8", PROJECTS),
+        ("/admin/backups.js", "text/javascript; charset=utf-8", BACKUPS),
         ("/admin/updater.js", "text/javascript; charset=utf-8", UPDATER),
     ];
 

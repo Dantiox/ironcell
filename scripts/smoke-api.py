@@ -534,7 +534,7 @@ with tempfile.TemporaryDirectory() as tmp:
                             ("/admin/style.css", "text/css"), ("/admin/app.js", "javascript"),
                             ("/admin/workloads.js", "javascript"), ("/admin/settings.js", "javascript"),
                             ("/admin/store.js", "javascript"), ("/admin/stacks.js", "javascript"),
-                            ("/admin/projects.js", "javascript")):
+                            ("/admin/projects.js", "javascript"), ("/admin/backups.js", "javascript")):
             code, headers, payload = https_request("GET", route)
             assert code == 200 and mime in headers["content-type"] and payload
             assert headers["x-content-type-options"].lower() == "nosniff"

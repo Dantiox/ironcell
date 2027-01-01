@@ -246,11 +246,66 @@
     return result;
   }
 
+  const BACKUP_INVENTORY_POLICY = Symbol("backup inventory");
+  const BACKUP_INVENTORY_DEADLINE_MS = 10000;
+  function backupInventoryResponseError() {
+    const error = new ApiError(0, "Инвентаризация снимков не подтверждена. Нет достоверных итогов.");
+    error.name = "BackupInventoryResponseError";
+    return error;
+  }
+  // Reject duplicate decoded keys and unsafe/non-canonical integers prior to
+  // closed schema validation. Bound the depth and collection sizes.
+  function parseBackupInventory(raw) {
+    const stringToken = /"(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"/y;
+    const integerToken = /(?:0|[1-9]\d*)/y;
+    let offset = 0;
+    function space() { while (offset < raw.length && /[ \t\r\n]/.test(raw[offset])) offset++; }
+    function take(char) {
+      space(); if (raw[offset] !== char) throw backupInventoryResponseError(); offset++;
+    }
+    function token(pattern) {
+      space(); pattern.lastIndex = offset;
+      const match = pattern.exec(raw); if (!match) throw backupInventoryResponseError();
+      offset = pattern.lastIndex; return match[0];
+    }
+    function value(depth) {
+      if (depth > 5) throw backupInventoryResponseError();
+      space();
+      if (raw[offset] === "{") {
+        take("{"); const keys = new Set(); space();
+        if (raw[offset] === "}") { offset++; return; }
+        while (true) {
+          const key = JSON.parse(token(stringToken));
+          if (keys.has(key) || keys.size >= 7) throw backupInventoryResponseError();
+          keys.add(key); take(":"); value(depth+1); space();
+          if (raw[offset] === "}") { offset++; return; } take(",");
+        }
+      } else if (raw[offset] === "[") {
+        take("["); space();
+        if (raw[offset] === "]") { offset++; return; }
+        let count = 0;
+        while (true) {
+          if (++count > 1024) throw backupInventoryResponseError();
+          value(depth+1); space();
+          if (raw[offset] === "]") { offset++; return; } take(",");
+        }
+      } else if (raw[offset] === '"') token(stringToken);
+      else if (raw.startsWith("true", offset)) offset += 4;
+      else if (raw.startsWith("false", offset)) offset += 5;
+      else if (raw.startsWith("null", offset)) offset += 4;
+      else if (!Number.isSafeInteger(Number(token(integerToken)))) throw backupInventoryResponseError();
+    }
+    value(0); space();
+    if (offset !== raw.length) throw backupInventoryResponseError();
+    return JSON.parse(raw);
+  }
+
   async function api(path, { method = "GET", body, responseLimit } = {}, observationPolicy = null) {
     const initObservation = observationPolicy?.marker === INIT_OBSERVATION_POLICY;
     const snapshotImport = observationPolicy?.marker === SNAPSHOT_IMPORT_POLICY;
-    const strictReceipt = initObservation || snapshotImport;
-    const strictError = initObservation ? observationResponseError : snapshotImportResponseError;
+    const backupInventory = observationPolicy?.marker === BACKUP_INVENTORY_POLICY;
+    const strictReceipt = initObservation || snapshotImport || backupInventory;
+    const strictError = initObservation ? observationResponseError : backupInventory ? backupInventoryResponseError : snapshotImportResponseError;
     if (!token) throw new ApiError(401, "Подключитесь к узлу, прежде чем отправлять запрос.");
     if (typeof path !== "string" || !path.startsWith("/v1/") || /[\\\u0000-\u001f\u007f]/.test(path)) {
       throw new ApiError(0, "Недопустимый путь API управления.");
@@ -304,8 +359,8 @@
     let response, raw;
     try {
       response = await fetch(url.pathname + url.search, options);
-      if (strictReceipt && response.ok && (response.status !== (initObservation ? 200 : 201) ||
-          (snapshotImport && response.headers.get("content-type") !== "application/json"))) {
+      if (strictReceipt && response.ok && (response.status !== (snapshotImport ? 201 : 200) ||
+          ((snapshotImport || backupInventory) && response.headers.get("content-type") !== "application/json"))) {
         // Never accept another successful-looking status (e.g. partial 206).
         void response.body?.cancel().catch(() => {});
         throw strictError();
@@ -356,7 +411,8 @@
     } catch (error) {
       if (!live()) throw interrupted();
       if ((initObservation && error?.name === "ObservationResponseError") ||
-          (snapshotImport && error?.name === "SnapshotImportResponseError")) throw error;
+          (snapshotImport && error?.name === "SnapshotImportResponseError") ||
+          (backupInventory && error?.name === "BackupInventoryResponseError")) throw error;
       setConnection(false);
       throw new ApiError(0, "Не удалось связаться с API управления. Проверьте подключение к узлу.");
     }
@@ -365,6 +421,8 @@
     let data = null;
     if (initObservation && response.status === 200) {
       try { data = parseInitObservation(raw); } catch { throw observationResponseError(); }
+    } else if (backupInventory && response.status === 200) {
+      try { data = parseBackupInventory(raw); } catch { throw backupInventoryResponseError(); }
     } else if (snapshotImport && response.status === 201) {
       try { data = parseSnapshotImport(raw); } catch { throw snapshotImportResponseError(); }
     } else if (raw) {
@@ -446,6 +504,29 @@
         api("/v1/cells/" + encodeURIComponent(cell) + "/snapshots/" + encodeURIComponent(id) + "/import",
           {method:"POST",body:{expected_sha256:disk,expected_manifest_sha256:manifest},responseLimit:262144},
           {marker:SNAPSHOT_IMPORT_POLICY,signal}),
+        interruptedWait,
+      ]);
+    } finally { clearTimeout(timer); signal.removeEventListener("abort",cancelWait); }
+  }
+
+  async function readBackupInventory() {
+    if (sessionIdentity?.role !== "admin" || (sessionIdentity.expires_at && Date.parse(sessionIdentity.expires_at) <= Date.now())) {
+      throw new ApiError(403, statusMessage(403));
+    }
+    const deadline = new AbortController();
+    const viewSignal = scope.signal;
+    const signal = AbortSignal.any([viewSignal, deadline.signal]);
+    if (signal.aborted) throw interrupted();
+    const timer = setTimeout(() => deadline.abort(), BACKUP_INVENTORY_DEADLINE_MS);
+    let cancelWait;
+    const interruptedWait = new Promise((_, reject) => {
+      cancelWait = () => reject(viewSignal.aborted ? interrupted() : backupInventoryResponseError());
+      signal.addEventListener("abort", cancelWait, {once:true});
+    });
+    try {
+      return await Promise.race([
+        api("/v1/snapshots/inventory", {method:"GET",responseLimit:262144},
+          {marker:BACKUP_INVENTORY_POLICY,signal}),
         interruptedWait,
       ]);
     } finally { clearTimeout(timer); signal.removeEventListener("abort",cancelWait); }
@@ -883,7 +964,7 @@
   }
 
   window.IC = Object.freeze({
-    api, observeInitSecurity, importSnapshot, el, view, notify, confirm: confirmAction, refresh, format, captureScope, openWorkload,
+    api, observeInitSecurity, importSnapshot, readBackupInventory, el, view, notify, confirm: confirmAction, refresh, format, captureScope, openWorkload,
     // Presentation hint only: server authorizes every request.
     currentRole: () => signedIn && sessionIdentity &&
       (!sessionIdentity.expires_at || Date.parse(sessionIdentity.expires_at) > Date.now()) ? sessionIdentity.role : null,

@@ -850,6 +850,26 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
         assert cdp.evaluate("document.querySelector('#project-filter')?.type === 'search'")
         assert writes_since(start) == []
 
+        # Actual browser file, not just a synthetic Blob.
+        cdp.evaluate("document.querySelector('#project-inventory-download').scrollIntoView({block:'center'})")
+        position = cdp.evaluate("(()=>{const r=document.querySelector('#project-inventory-download').getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2]})()")
+        assert cdp.evaluate(f"document.elementFromPoint({position[0]},{position[1]})?.id === 'project-inventory-download'")
+        dest = downloads / "ironcell-project-inventory.json"
+        assert not dest.exists()
+        before_export = mark()
+        cdp.call("Input.dispatchMouseEvent", type="mousePressed", x=position[0], y=position[1], button="left", clickCount=1)
+        cdp.call("Input.dispatchMouseEvent", type="mouseReleased", x=position[0], y=position[1], button="left", clickCount=1)
+        deadline = time.monotonic() + 15
+        while not dest.is_file() and time.monotonic() < deadline:
+            time.sleep(.15)
+        assert dest.is_file(), "browser project inventory JSON download absent"
+        raw = dest.read_text()
+        assert len(raw.encode()) <= 1048832 and admin_token not in raw and viewer_token not in raw
+        assert json.loads(raw) == {"schema_version":1,"kind":"ironcell_project_inventory_report","deployable":False,
+            "inventory":{"version":1,"groups":[],"pending":[],"retained_volume_owners":[]}}
+        assert mark() == before_export, "project export made an API request"
+        dest.unlink()
+
     def exercise_host_update(viewer):
         start = mark()
         navigate("host-update", "#host-update-status")

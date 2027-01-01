@@ -93,8 +93,55 @@
         return el("section",{className:"card stack"},el("h2",{},title),el("p",{className:"muted"},description),
             table(["Владелец / нагрузка","МикроВМ"],owners.map(o=>[o.name,o.cell_name]),"Записей нет."));
     }
+    function inventoryReport(data) {
+        // Explicit projection only; never export the raw response or infer a
+        // DeployContainerRequest from registered state and aggregate counts.
+        const owners = entries => entries.map(({name,cell_name})=>({name,cell_name}));
+        return {schema_version:1,kind:"ironcell_project_inventory_report",deployable:false,inventory:{
+            version:1,
+            groups:data.groups.map(g=>({
+                stack:g.stack,logical_vcpus:g.logical_vcpus,logical_memory_mib:g.logical_memory_mib,
+                workloads:g.workloads.map(({name,image,cell_name,state,vcpus,memory_mib,volume_claim_count,publication,port_count,has_error})=>
+                    ({name,image,cell_name,state,vcpus,memory_mib,volume_claim_count,publication,port_count,has_error})),
+                cells:g.cells.map(({name,kind,state,other_registered_workloads})=>({name,kind,state,other_registered_workloads})),
+            })),
+            pending:owners(data.pending),retained_volume_owners:owners(data.retained_volume_owners),
+        }};
+    }
+    function exportControl(data,container,current,role) {
+        const eligible = () => current() && container.isConnected &&
+            ["viewer","operator","admin"].includes(role) && IC.currentRole() === role;
+        const download = el("button",{type:"button",className:"btn",id:"project-inventory-download",
+            disabled:!eligible()},"Скачать сводку JSON (не манифест)");
+        let busy = false;
+        download.addEventListener("click",()=>{
+            if (!eligible() || !download.isConnected || busy) return;
+            let url, link;
+            try {
+                const report = new Blob([JSON.stringify(inventoryReport(data))+"\n"],{type:"application/json"});
+                // Same bounded order of magnitude as the GET, plus fixed
+                // envelope. No partial/truncated or repeated export.
+                if (report.size > 1048832 || !eligible()) throw new Error();
+                busy = true;
+                url = URL.createObjectURL(report);
+                link = document.createElement("a");
+                link.href = url;
+                link.download = "ironcell-project-inventory.json";
+                container.append(link);
+                link.click();
+            } catch (_) {
+                if (eligible()) IC.notify("Не удалось скачать сводку проектов.", "error");
+            } finally {
+                link?.remove();
+                if (url) setTimeout(()=>{URL.revokeObjectURL(url);busy=false;},1000);
+                else busy=false;
+            }
+        });
+        return el("div",{className:"stack"},download,
+            el("p",{className:"muted"},"Скачиваются все группы из текущей сводки, включая ожидающие нагрузки и удерживаемых владельцев; фильтр действует только на экран. Это справочный список с именами и образами, не манифест развёртывания, не резервная копия и не выгрузка конфигурации. Перед передачей проверьте содержимое."));
+    }
     view("projects","Проекты","Единый реестр зарегистрированных нагрузок и логических стеков.",async container=>{
-        const current = captureScope();
+        const current = captureScope(), role = IC.currentRole();
         const data = parse(await api("/v1/projects",{responseLimit:1024*1024}));
         if (!current() || !container.isConnected) return;
         const search = el("input",{id:"project-filter",type:"search",placeholder:"Имя стека, нагрузки или образа",maxlength:256});
@@ -108,7 +155,7 @@
         search.addEventListener("input",render);
         container.append(el("section",{className:"card stack"},el("h2",{},"Общий пул приложений"),
             el("p",{className:"muted"},"Группы — логические имена из реестра, а не арендаторы, границы изоляции или общие микроВМ. Заявленные ресурсы не являются фактическим потреблением или физическими резервами узла. Порты — заявленные намерения, а не проверенная доступность. Управляйте отдельными нагрузками на странице «Контейнеры»."),
-            el("label",{htmlFor:"project-filter"},"Фильтр групп"),search),list,
+            el("label",{htmlFor:"project-filter"},"Фильтр групп"),search,exportControl(data,container,current,role)),list,
             ownerPanel("Незавершённые развёртывания","Стек не установлен: проверяйте восстановление выбранной нагрузки отдельно.",data.pending),
             ownerPanel("Удерживаемые владельцы данных","Владелец тома без зарегистрированной нагрузки. Стек и наличие данных отдельно не проверяются.",data.retained_volume_owners));
         render();

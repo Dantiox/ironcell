@@ -23,11 +23,18 @@ function walk(n) {
 function text(n) {
     return n && typeof n==="object" ? n.children.map(text).join(" ") : String(n);
 }
-async function render(data,current=true) {
-    let handler; const calls=[],navigation=[];
+async function render(data,current=true,role="viewer") {
+    let handler; const calls=[],navigation=[],downloads=[],revoked=[],timers=[];
+    const state={current,role}, links=[];
+    const document={createElement(tag){assert.equal(tag,"a");const link={click(){downloads.push({name:this.download,url:this.href});},
+        remove(){this.removed=true;}};links.push(link);return link;}};
+    const blobs=[];
+    const URL={createObjectURL(blob){blobs.push(blob);return "blob:fixture";},revokeObjectURL(url){revoked.push(url);}};
+
     const context={IC:{api:async(path,options)=>{calls.push([path,options]);return data;},
         el:node,view:(id,title,desc,fn)=>{assert.equal(id,"projects");handler=fn;},
-        captureScope:()=>()=>current,openWorkload:name=>navigation.push(name)}};
+        captureScope:()=>()=>state.current,currentRole:()=>state.role,notify:()=>{},openWorkload:name=>navigation.push(name)},
+        document,Blob,URL,setTimeout:fn=>timers.push(fn)};
     vm.runInNewContext(code,context);
     const root=node("main");
     await handler(root);
@@ -35,7 +42,7 @@ async function render(data,current=true) {
     assert.equal(calls[0][0],"/v1/projects");
     assert.equal(calls[0][1].method,undefined);
     assert.equal(calls[0][1].body,undefined);
-    root.navigation=navigation;return root;
+    Object.assign(root,{navigation,downloads,revoked,timers,blobs,links,state,calls});return root;
 }
 (async()=>{
     const root=await render(fixture);
@@ -48,7 +55,7 @@ async function render(data,current=true) {
     assert.match(all,/pending/);
     assert.match(all,/retained/);
     const elements=walk(root);
-    const actions=elements.filter(n=>n.tag==="button");
+    const actions=elements.filter(n=>n.tag==="button"&&n.attrs["data-open-workload"]);
     assert.equal(actions.length,3);
     assert.ok(actions.every(n=>n.attrs["data-open-workload"]));
     actions.find(n=>n.attrs["data-open-workload"]==="db").attrs.onClick();
@@ -58,6 +65,19 @@ async function render(data,current=true) {
     assert.doesNotMatch(text(root),/Стек: home/);
     assert.match(text(root),/standalone/);
     assert.match(text(root),/pending/);
+    const download=elements.find(n=>n.attrs.id==="project-inventory-download");
+    assert.equal(download.attrs.disabled,false);
+    download.listeners.click(); download.listeners.click();
+    assert.equal(root.downloads.length,1);assert.equal(root.calls.length,1);
+    assert.deepEqual(root.downloads[0],{name:"ironcell-project-inventory.json",url:"blob:fixture"});
+    assert.equal(root.blobs[0].type,"application/json");
+    assert.deepEqual(JSON.parse(await root.blobs[0].text()),{schema_version:1,kind:"ironcell_project_inventory_report",deployable:false,inventory:fixture});
+    assert.ok(root.links[0].removed);root.timers[0]();assert.deepEqual(root.revoked,["blob:fixture"]);
+    root.state.current=false;download.listeners.click();assert.equal(root.downloads.length,1);
+    root.state.current=true;root.state.role="operator";download.listeners.click();assert.equal(root.downloads.length,1);
+    root.state.role="viewer";root.isConnected=false;download.listeners.click();assert.equal(root.downloads.length,1);
+    const unknown=await render(fixture,true,null), unknownButton=walk(unknown).find(n=>n.attrs.id==="project-inventory-download");
+    assert.equal(unknownButton.attrs.disabled,true);unknownButton.listeners.click();assert.equal(unknown.downloads.length,0);
     const invalid=structuredClone(fixture);invalid.groups[0].cells[0].other_registered_workloads=9;
     await assert.rejects(render(invalid),/несогласованные/);
     const leaked=structuredClone(fixture);leaked.groups[0].workloads[0].raw_error="private";

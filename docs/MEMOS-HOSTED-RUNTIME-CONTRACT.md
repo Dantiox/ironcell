@@ -121,3 +121,38 @@ proof still need a separately reviewed driver; the adapter seam has no
 runtime caller. No VM, HTTP, nft, ip or proc access in these tests.
 
 Run all three pure test files; this is not a real hosted acceptance.
+
+## Held real read-only adapter (not invoked)
+
+`kvm-memos-runtime-adapter.py` supplies actual private read callbacks
+without a runtime entry point. Constructor requires exact hosted identity,
+root, known spent guard/workspace/run and an owned unreaped Popen child
+with exact fixed argv. It refuses the original/PID1 network namespace
+before command reads. It pins /proc and fixed pid directories, namespace,
+FD/FDinfo/net directories and private workdir by open descriptors; pins an
+owned pidfd, compares process path/current procdir inode and poll state,
+and reads exact bounded FD-relative names. Actual disk FD and listener
+inode must match the pinned clone and socket observation; fd list and
+readlink/stat identities are rechecked and unknown/churning data rejects.
+TAP fdinfo and listener assumptions remain as in the source-backed
+projection. The original source and clone guard is checked before/after.
+
+Only the fixed read-only absolute ip/nft argv map is admitted, with
+root-owned non-writable executable, fixed environment, no shell, closed
+stdin, discarded stderr, streamed bounded stdout and monotonic deadline.
+On error the owned direct read-command child is killed and reaped (never
+the VMM). No arbitrary child, path, command or process ID interface is
+exposed. Sysctl reads are FD-relative fixed names; IPv6 disabled is
+required. Proc iteration checks time and bounded list/file lengths;
+an uninterruptible kernel proc/sysctl read is not an independently proven
+hard cancellation guarantee, so a future outer runner also needs its
+own bounded supervision. No cleanup or VM signal is implemented here.
+
+The adapter was **not invoked**. Tests use actual private temporary files
+only for bounded no-follow/FD-name helpers, fake pipes/selectors/processes
+for command success/overflow/timeout and never run a real command.
+Unknown hosted iproute2/nftables/proc formatting still fails closed.
+Keep this held until signed seed/guest/preboot and independent hosted
+runtime integration, actual policy readback, wire and teardown gates are
+reviewed. This does not establish a successful boot, a Memos object, an
+app setup target or a production access path.

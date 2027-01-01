@@ -3,6 +3,7 @@
 """Pure driver readback and receipt tests. No nft, network or VMM invocation."""
 import importlib.util
 import json
+import time
 from pathlib import Path
 import unittest
 
@@ -89,5 +90,80 @@ class SealedDriverContractTests(unittest.TestCase):
         self.assertTrue(checks["no_workload_http_claim"])
         with self.assertRaises(ValueError):d.receipt({}, {}, {**checks,"unverified":True})
         with self.assertRaises(ValueError):d.expect_checks("0"*64)
+
+class DriverSequenceIntegration(unittest.TestCase):
+    def test_driver_order_against_exact_wire_module(self):
+        # Actual strict pure verifier + fake guest/fence. This exercises the
+        # integration call contract, not production network or KVM.
+        if not (Path(__file__).with_name("kvm-numeric-echo-sealed-wire.py")).is_file():
+            self.skipTest("held guest wire prerequisite not yet integrated")
+        m=d.load("test_exact_sealed_wire","kvm-numeric-echo-sealed-wire.py")
+        token="secret";cache="b"*64;obj="c"*64;events=[];state=["fresh"]
+        binding=m.GuardBinding(3,4,50,1234)
+        def reply(status,value):return status,["no-store"],json.dumps(value,separators=(",",":")).encode()
+        def proof():
+            return {"name":m.NAME,"image":m.IMAGE,"status":"running","profile":m.PROFILE,
+                    "version":1,"container_id_sha256":obj,"manifest_digest":m.MANIFEST,"config_digest":m.CONFIG,
+                    "outer_uid_count":131072,"outer_gid_count":131072,"child_uid_base":65536,"child_gid_base":65536,
+                    "child_uid_count":65536,"child_gid_count":65536,"guest_uid":66536,"guest_gid":66536,
+                    "distinct_user_namespace":True,"zero_capabilities":True,"no_new_privileges":True,
+                    "seccomp_filter":True,"pids_limit":512,"no_ports":True}
+        class Fence:
+            registry=7
+            def __init__(self):self.closed=False
+            def bind(self,_):return binding
+            def open(self):
+                events.append("lease");now=time.monotonic();return now,now+120
+            def revoke(self,actual,_):
+                assert actual==binding
+                events.append("revoke");self.closed=True
+            def read_closed(self,actual,_):
+                assert self.closed and actual==binding
+                events.append("readback")
+                return m.ClosedGuardObservation(binding,time.monotonic(),True,True,True,True,True,True,True)
+            def assert_policy(self,opened):assert not opened and self.closed;return self.registry
+        fence=Fence()
+        prefix=d.BASE+"/"+d.NAME
+        def call(method,path,body=None,timeout=65,auth=token):
+            if (method,path) in d.prior.ROUTES:return reply(404,{})
+            if auth!=token:return reply(401,{})
+            if path==d.health.HEALTH_PATH:
+                return reply(200,m.HEALTH) if method=="GET" else reply(405,{})
+            if path==d.BASE+"/admit":return reply(405,{})
+            if path==d.BASE+"/acquire":
+                if body!={"name":d.NAME} and body!={"name":d.OTHER}:return reply(400,{})
+                if state[0]!="fresh":return reply(503,d.prior.ERROR)
+                events.append("acquire");state[0]="acquired";return reply(200,m._acquire_expected(cache))
+            if path==prefix+"/cache-proof":
+                assert fence.closed and state[0]=="acquired";events.append("cache-proof")
+                return reply(200,m._acquire_expected(cache))
+            if path==prefix+"/run":
+                assert fence.closed and state[0]=="acquired" and body=={"cache_receipt_sha256":cache}
+                events.append("run");state[0]="running";return reply(200,proof())
+            if path==d.BASE:
+                return reply(200,m.inventory(obj,state[0]) if state[0] in ("running","stopped") else [])
+            if path==prefix+"/proof":
+                return reply(200,proof()) if state[0]=="running" else reply(503,d.prior.ERROR)
+            if path==prefix+"/stop":
+                assert state[0]=="running";state[0]="stopped";return reply(200,m.lifecycle(obj,"stopped"))
+            if path==prefix+"/start":
+                if state[0]!="stopped":return reply(503,d.prior.ERROR)
+                state[0]="running";return reply(200,proof())
+            if path==prefix and method=="DELETE":
+                assert state[0]=="stopped";state[0]="retired";return reply(200,m.lifecycle(obj,"deleted"))
+            if path==d.QUIESCE:return reply(200,{"synced":True})
+            raise AssertionError("unexpected call")
+        def boot():events.append("boot")
+        def shutdown():events.append("shutdown")
+        self.assertEqual(d.exercise(m,call,boot,shutdown,fence,lambda:None,token),obj)
+        self.assertEqual(events.count("run"),1)
+        self.assertEqual(events.count("acquire"),1)
+        self.assertLess(events.index("lease"),events.index("acquire"))
+        self.assertLess(events.index("acquire"),events.index("revoke"))
+        self.assertLess(events.index("revoke"),events.index("cache-proof"))
+        self.assertEqual(events[events.index("run")-1],"readback")
+        self.assertEqual(events.count("boot"),3)
+        self.assertEqual(events.count("shutdown"),3)
+
 
 if __name__=="__main__":unittest.main()

@@ -456,10 +456,10 @@ def exercise(contract,call,boot,shutdown,fence,process,token):
     require(type(digest) is str and re.fullmatch(r"[a-f0-9]{64}",digest) and digest!="0"*64,"object digest")
     contract.exact(call("GET",BASE),200,contract.inventory(digest,"running"))
     contract.proof(call("GET",prefix+"/proof"),digest)
-    # Reacquisition and run replay must not recreate or alter the exact object.
+    # Reacquisition must not recreate or alter the exact object. Do not send
+    # a second authenticated RUN even as a negative in the positive path.
     contract.exact(call("POST",BASE+"/acquire",{"name":NAME}),503,prior.ERROR)
     contract.exact(call("POST",BASE+"/acquire",{"name":OTHER}),503,prior.ERROR)
-    contract.exact(call("POST",prefix+"/run",{"cache_receipt_sha256":"a"*64}),503,prior.ERROR)
     contract.exact(call("GET",BASE),200,contract.inventory(digest,"running"))
     stage("stop-start")
     contract.exact(call("POST",prefix+"/stop"),200,contract.lifecycle(digest,"stopped"))

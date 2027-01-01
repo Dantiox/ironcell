@@ -158,7 +158,9 @@ fn guest_router(state: AppState) -> Router {
         return Router::new()
             .route("/guest/v1/health",get(kvm_numeric_echo_proof::health))
             .route("/guest/v1/kvm/numeric-echo-proof",post(kvm_numeric_echo_proof::run))
-            .layer(RequestBodyLimitLayer::new(1)).with_state(state);
+            .layer(RequestBodyLimitLayer::new(1))
+            .layer(axum::middleware::map_response(kvm_numeric_echo_proof::no_store))
+            .with_state(state);
     }
     // Build-only identity variant has no workload routes. It cannot fall
     // through to ordinary or root-remap handlers.

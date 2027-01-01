@@ -689,15 +689,34 @@ fn unavailable() -> Response {
         "numeric echo fixture proof unavailable".into(),
     )
 }
-pub(super) async fn health(headers: HeaderMap, State(state): State<AppState>) -> Response {
-    if let Err(r) = check_auth(&headers, &state) {
+// Outermost closed fixture router layer also covers auth denials,
+// extractor errors, method rejection and missing routes.
+pub(super) async fn no_store(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+fn checked_health(
+    headers: &HeaderMap,
+    state: &AppState,
+    check: impl FnOnce() -> Result<()>,
+) -> Response {
+    if let Err(r) = check_auth(headers, state) {
         return r;
     }
-    if outer_ready().is_err() {
+    if check().is_err() {
         return unavailable();
     }
     Json(serde_json::json!({"status":"ok","agent":"ironcell-guestd","guest_variant":MARKER}))
         .into_response()
+}
+fn proof_success() -> Response {
+    Json(receipt()).into_response()
+}
+pub(super) async fn health(headers: HeaderMap, State(state): State<AppState>) -> Response {
+    checked_health(&headers, &state, outer_ready)
 }
 pub(super) async fn run(
     headers: HeaderMap,
@@ -714,7 +733,7 @@ pub(super) async fn run(
         return err_resp(StatusCode::CONFLICT, "fixture busy".into());
     };
     match tokio::time::timeout(Duration::from_secs(240), execute(&state)).await {
-        Ok(Ok(())) => Json(receipt()).into_response(),
+        Ok(Ok(())) => proof_success(),
         _ => unavailable(),
     }
 }
@@ -798,7 +817,18 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            String::from_utf8(raw).unwrap()
+            let response = String::from_utf8(raw).unwrap();
+            assert_eq!(
+                response
+                    .split("\r\n\r\n")
+                    .next()
+                    .unwrap()
+                    .lines()
+                    .filter(|line| line.to_ascii_lowercase().starts_with("cache-control:"))
+                    .collect::<Vec<_>>(),
+                ["cache-control: no-store"]
+            );
+            response
         }
         assert!(
             req(addr, "POST", "/guest/v1/kvm/numeric-echo-proof", false, "")
@@ -815,6 +845,17 @@ mod tests {
                 .await
                 .starts_with("HTTP/1.1 503 ")
         );
+        assert!(req(addr, "GET", "/guest/v1/health", false, "")
+            .await
+            .starts_with("HTTP/1.1 401 "));
+        assert!(req(addr, "POST", "/guest/v1/health", true, "")
+            .await
+            .starts_with("HTTP/1.1 405 "));
+        assert!(
+            req(addr, "POST", "/guest/v1/kvm/numeric-echo-proof", true, "xx")
+                .await
+                .starts_with("HTTP/1.1 413 ")
+        );
         for (method, path) in [
             ("GET", "/guest/v1/containers"),
             ("POST", "/guest/v1/containers"),
@@ -828,6 +869,73 @@ mod tests {
             assert!(req(addr, method, path, true, "")
                 .await
                 .starts_with("HTTP/1.1 404 "));
+        }
+        server.abort();
+    }
+    #[tokio::test]
+    async fn successful_authenticated_fixture_receipts_use_exact_no_store() {
+        use axum::{
+            routing::{get, post},
+            Router,
+        };
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn successful_health(headers: HeaderMap, State(state): State<AppState>) -> Response {
+            checked_health(&headers, &state, || Ok(()))
+        }
+        async fn successful_proof(headers: HeaderMap, State(state): State<AppState>) -> Response {
+            if let Err(r) = check_auth(&headers, &state) {
+                return r;
+            }
+            proof_success()
+        }
+        let state = AppState {
+            token_hash: Arc::new(Some(ironcell_core::auth::hash_token("fixture"))),
+            listen_port: 9444,
+            pids_controller_ready: false,
+            vendor_seccomp_ready: false,
+            mutation_lock: Default::default(),
+        };
+        // Only the operation success seam is synthetic, never invoking
+        // live Podman or pretending local maps match. Same response
+        // construction and actual middleware as production-shaped fixture.
+        let router = Router::new()
+            .route("/guest/v1/health", get(successful_health))
+            .route("/guest/v1/kvm/numeric-echo-proof", post(successful_proof))
+            .layer(axum::middleware::map_response(no_store))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        for (method, path, expected) in [
+            (
+                "GET",
+                "/guest/v1/health",
+                serde_json::json!({"status":"ok","agent":"ironcell-guestd","guest_variant":MARKER}),
+            ),
+            ("POST", "/guest/v1/kvm/numeric-echo-proof", receipt()),
+        ] {
+            let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+            socket.write_all(format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer fixture\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            let mut raw = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), socket.read_to_end(&mut raw))
+                .await
+                .unwrap()
+                .unwrap();
+            let response = String::from_utf8(raw).unwrap();
+            let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+            assert!(headers.starts_with("HTTP/1.1 200 "));
+            assert_eq!(
+                headers
+                    .lines()
+                    .filter(|line| line.to_ascii_lowercase().starts_with("cache-control:"))
+                    .collect::<Vec<_>>(),
+                ["cache-control: no-store"]
+            );
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(body).unwrap(),
+                expected
+            );
         }
         server.abort();
     }

@@ -883,6 +883,11 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     assert cdp.evaluate("document.documentElement.lang === 'ru'")
     localized('[data-view="dashboard"]', "localized dashboard navigation")
     observe_fetches()
+    start = mark()
+    navigate("backup-center", "#view-content")
+    cdp.wait("document.querySelector('#view-content').innerText.includes('Только для администратора')", "viewer backup inventory blocked")
+    assert cdp.evaluate(f"!window.__smokeHttp.slice({start}).some(r=>r.path==='/v1/snapshots/inventory')")
+    assert not writes_since(start), "viewer backup inventory triggered a mutation"
     navigate("metrics", "#metrics-allocation")
     cdp.wait(exists('[data-resource="cells"]'), "logical capacity rendered")
     cdp.wait(exists('#metrics-host [data-host-metric="memory_available_bytes"]'), "measured host telemetry rendered")
@@ -1082,6 +1087,16 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
         accept()
         wait_http(start, "POST", "/v1/cells/stack-frontend/stop", 200)
         cdp.wait("IC.api('/v1/cells').then(cells=>cells[0]?.state==='stopped')", "retained fixture cell stopped")
+    # Real read-only Admin browser/API inventory over the retained fixture.
+    start = mark()
+    navigate("backup-center", "#backup-center-groups")
+    wait_http(start, "GET", "/v1/snapshots/inventory", 200)
+    cdp.wait(exists('[data-backup-cell="stack-frontend"]'), "registered cell in local snapshot inventory")
+    assert cdp.evaluate("document.querySelector('[data-backup-cell=stack-frontend]').innerText.includes('нет именованных локальных снимков')")
+    cdp.evaluate("document.querySelector('#backup-center-filter').value='missing-fixture'; document.querySelector('#backup-center-filter').dispatchEvent(new Event('input',{bubbles:true}))")
+    cdp.wait("document.querySelector('#backup-center-groups').innerText.includes('Подходящих микроВМ и снимков нет')", "local backup inventory filter")
+    assert cdp.evaluate(f"window.__smokeHttp.slice({start}).filter(r=>r.method==='GET' && r.path==='/v1/snapshots/inventory').length===1")
+    assert not writes_since(start), "backup inventory triggered a mutation"
     # Real Admin browser/API contract: import only an already staged
     # same-incarnation backup. This synthetic stopped cell has no staged
     # disk; expected 409 is intentional and must never trigger restore.

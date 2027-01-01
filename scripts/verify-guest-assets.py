@@ -84,8 +84,18 @@ NUMERIC_DIRECTORY = "guest-remap-numeric-v1"
 ECHO_MARKER = b"disjoint_numeric_echo_release_v1"
 ECHO_VARIANT = "disjoint_numeric_echo_release_v1"
 ECHO_DIRECTORY = "guest-remap-numeric-echo-v1"
-SCHEMAS = {"standard": "1", "workload_root_remap_v1": "2", NUMERIC_VARIANT: "3", ECHO_VARIANT: "4"}
-EXPLICIT_DIRECTORIES = {NUMERIC_VARIANT: NUMERIC_DIRECTORY, ECHO_VARIANT: ECHO_DIRECTORY}
+SEALED_MARKER = b"disjoint_numeric_echo_sealed_v1"
+SEALED_VARIANT = "disjoint_numeric_echo_sealed_v1"
+SEALED_DIRECTORY = "guest-remap-numeric-echo-sealed-v1"
+SEALED_INIT_SHA256 = "49147ec58b244b29c2aa00509035a9d2f3bd2a973b947210546f1c3f90696685"
+SEALED_REQUIRED_MARKERS = (SEALED_MARKER, b"numeric_echo_sealed_profile", b"http_echo_numeric_sealed_v1",
+                           b"/guest/v1/health", b"/guest/v1/numeric-echo/acquire",
+                           b"/guest/v1/numeric-echo/{name}/cache-proof", b"/guest/v1/numeric-echo/{name}/run",
+                           b"/guest/v1/quiesce")
+# Health/quiesce are shared permitted literal routes; all other sealed markers are exclusive.
+SEALED_EXCLUSIVE_MARKERS = tuple(m for m in SEALED_REQUIRED_MARKERS if m not in (b"/guest/v1/health", b"/guest/v1/quiesce"))
+SCHEMAS = {"standard": "1", "workload_root_remap_v1": "2", NUMERIC_VARIANT: "3", ECHO_VARIANT: "4", SEALED_VARIANT: "5"}
+EXPLICIT_DIRECTORIES = {NUMERIC_VARIANT: NUMERIC_DIRECTORY, ECHO_VARIANT: ECHO_DIRECTORY, SEALED_VARIANT: SEALED_DIRECTORY}
 ECHO_REQUIRED_MARKERS = (ECHO_MARKER, b"numeric_echo_profile", b"/guest/v1/numeric-echo/admit", b"/guest/v1/quiesce")
 ECHO_FIXTURE_MARKERS = (b"numeric_echo_proof_fixture_v1", b"/guest/v1/kvm/numeric-echo-proof")
 ECHO_FORBIDDEN_MARKERS = (b"/guest/v1/containers", b"/guest/v1/debug/", b"/guest/v1/kvm/", b"io.ironcell.kvm.",
@@ -104,14 +114,32 @@ def production_evidence(directory: Path, variant: str, expected_source: str | No
         raise ValueError("unsupported production guest variant")
     numeric = variant == NUMERIC_VARIANT
     echo = variant == ECHO_VARIANT
-    strict_numeric = numeric or echo
+    sealed = variant == SEALED_VARIANT
+    strict_numeric = numeric or echo or sealed
     expected_directory = EXPLICIT_DIRECTORIES.get(variant)
     if (expected_directory is not None and
         (directory.name != expected_directory or directory.is_symlink() or not directory.is_dir())
     ) or (expected_directory is None and directory.name in EXPLICIT_DIRECTORIES.values()):
         raise ValueError("guest numeric variant asset directory mismatch")
-    if echo and not expected_source:
+    if (echo or sealed) and not expected_source:
         raise ValueError("numeric Echo guest requires explicit source commit")
+    if sealed:
+        if not re.fullmatch(r"[0-9a-f]{40}", expected_source or "") or expected_source == "0" * 40:
+            raise ValueError("invalid sealed numeric guest source commit")
+        # No fixture or receipt files in the closed asset directory. Bound
+        # expensive hashing/extraction before opening the ext4 payload.
+        limits = {"vmlinux": 128 << 20, "rootfs.ext4": 8 << 30,
+                  "GUEST-BUILD.txt": 16384, "GUEST-RPMS.txt": 2 << 20, MANIFEST: 4096}
+        from itertools import islice
+        names = {path.name for path in islice(directory.iterdir(), len(limits) + 1)}
+        if not set(ARTIFACTS) <= names or not names <= set(limits):
+            raise ValueError("unexpected sealed numeric guest asset files")
+        for name in names:
+            path = directory / name
+            require_regular(path)
+            st = path.lstat()
+            if st.st_nlink != 1 or st.st_mode & 0o022 or st.st_size > limits[name]:
+                raise ValueError("unsafe sealed numeric guest asset file")
     with (directory / "GUEST-BUILD.txt").open("rb") as stream:
         raw = stream.read(16385)
     if not raw or len(raw) > 16384 or not raw.endswith(b"\n"):
@@ -168,26 +196,43 @@ def production_evidence(directory: Path, variant: str, expected_source: str | No
         if remap and digest(paths["/sbin/init"]) != fields["init_sha256"]:
             raise ValueError("guest init digest mismatch")
         agent = paths["/usr/local/bin/ironcell-guestd"]
+        if sealed and fields["init_sha256"] != SEALED_INIT_SHA256:
+            raise ValueError("sealed numeric guest exact init digest mismatch")
         if agent.stat().st_size > 128 * 1048576 or digest(agent) != fields["guestd_sha256"]:
             raise ValueError("guest agent digest mismatch")
         binary = agent.read_bytes()
         if (MARKER in binary) != (variant == "workload_root_remap_v1") or (
             (NUMERIC_MARKER in binary) != numeric
-        ) or ((ECHO_MARKER in binary) != echo) or (not echo and any(
+        ) or ((ECHO_MARKER in binary) != echo) or ((SEALED_MARKER in binary) != sealed) or (not sealed and any(
+            marker in binary for marker in SEALED_EXCLUSIVE_MARKERS
+        )) or (not echo and any(
             marker in binary for marker in ECHO_REQUIRED_MARKERS[:-1]
         )) or any(marker in binary for marker in OBSERVERS + ECHO_FIXTURE_MARKERS) or (
             numeric and any(marker in binary for marker in
                             (b"/guest/v1/debug/", b"/guest/v1/kvm/", b"io.ironcell.kvm."))
         ) or (echo and (not all(marker in binary for marker in ECHO_REQUIRED_MARKERS)
-                       or any(marker in binary for marker in ECHO_FORBIDDEN_MARKERS))):
+                       or any(marker in binary for marker in ECHO_FORBIDDEN_MARKERS))) or (sealed and (
+            not all(marker in binary for marker in SEALED_REQUIRED_MARKERS)
+            or any(marker in binary for marker in ECHO_FORBIDDEN_MARKERS))):
             raise ValueError("guest binary variant marker/observer mismatch")
-        if echo:
+        if echo or sealed:
             with (directory / "GUEST-RPMS.txt").open("rb") as stream:
                 rpm_inventory = stream.read(8388609)
             if not rpm_inventory or len(rpm_inventory) > 8388608 or any(
                 line.startswith(b"skopeo\t") for line in rpm_inventory.splitlines()
             ):
                 raise ValueError("numeric Echo guest fixture RPM present or unverified")
+            if sealed:
+                try:
+                    rows = rpm_inventory.decode("ascii").splitlines()
+                except UnicodeDecodeError as error:
+                    raise ValueError("invalid sealed numeric guest RPM inventory") from error
+                if (not rpm_inventory.endswith(b"\n") or rows != sorted(set(rows))
+                    or not any(row.startswith("podman\t") for row in rows)
+                    or any(not re.fullmatch(r"[A-Za-z0-9+._-]+\t[A-Za-z0-9+.:_~^-]+", row)
+                           or re.match(r"(?i)^(skopeo(?:-|\t)|qemu|libvirt-daemon-driver-qemu)", row)
+                           for row in rows)):
+                    raise ValueError("invalid sealed numeric guest RPM inventory")
             # The release bundle must not carry fixture tool, image seed or
             # attempt marker. debugfs absent path errors are checked explicitly;
             # a successful stat or unknown diagnostic is a refusal.

@@ -118,6 +118,47 @@ class GuestAssetsTest(unittest.TestCase):
         self.assertIn(b"fixture blocked download",result.stderr)
         self.assertEqual({p.name for p in (self.directory/"dist").iterdir()},{"guest-remap-numeric-echo-v1"})
 
+    def test_sealed_release_builder_only_exact_fresh_target(self):
+        agent = self.directory / "agent"
+        variant = "disjoint_numeric_echo_sealed_v1"
+        target = "dist/guest-remap-numeric-echo-sealed-v1"
+        required = (b"disjoint_numeric_echo_sealed_v1 numeric_echo_sealed_profile http_echo_numeric_sealed_v1 "
+                    b"/guest/v1/health /guest/v1/numeric-echo/acquire /guest/v1/numeric-echo/{name}/cache-proof "
+                    b"/guest/v1/numeric-echo/{name}/run /guest/v1/quiesce")
+        cases = [(target, b"ordinary", "standard", {}), (target, required, "standard", {}),
+                 ("dist/guest", required, variant, {}), ("dist/guest-remap-numeric-echo-v1", required, variant, {}),
+                 ("dist/guest-remap-numeric-echo-v1", required, "disjoint_numeric_echo_release_v1", {}),
+                 (target, required, variant, {"IRONCELL_BUILD_COMMIT": "unknown"}),
+                 (target, required, variant, {"ROOTFS_SIZE_MB": "0"}),
+                 (target, required, variant, {"ROOTFS_SIZE_MB": "8193"}),
+                 (target, required, variant, {"IRONCELL_KVM_REMAP_BUILD": "fixture-v1"}),
+                 (target, required.replace(b"/guest/v1/numeric-echo/{name}/run", b""), variant, {})]
+        for marker in (b"disjoint_numeric_echo_release_v1", b"workload_root_remap_v1", b"disjoint_numeric_v1",
+                       b"numeric_echo_profile", b"/guest/v1/numeric-echo/admit", b"/guest/v1/containers",
+                       b"/guest/v1/debug/future", b"/guest/v1/kvm/numeric-echo-proof", b"/usr/bin/skopeo",
+                       b"http-echo-dir", b"offline_content_verified", b"containers-storage:[vfs@"):
+            cases.append((target, required + b" " + marker, variant, {}))
+        for output, binary, selected, overrides in cases:
+            with self.subTest(output=output, binary=binary, selected=selected):
+                agent.write_bytes(binary)
+                result = subprocess.run(["bash", str(SCRIPT.with_name("build-guest.sh")), output, str(agent), selected],
+                                        cwd=self.directory, env=dict(os.environ, IRONCELL_BUILD_COMMIT="a"*40)|overrides,
+                                        capture_output=True, timeout=5)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((self.directory/"dist").exists())
+        fake = self.directory / "fake"; fake.mkdir()
+        curl = fake / "curl"; curl.write_text("#!/bin/sh\necho 'sealed fixture blocked download' >&2\nexit 19\n")
+        curl.chmod(0o700)
+        agent.write_bytes(required)
+        cmd = ["bash", str(SCRIPT.with_name("build-guest.sh")), target, str(agent), variant]
+        env = dict(os.environ, IRONCELL_BUILD_COMMIT="a"*40, PATH=str(fake)+os.pathsep+os.environ["PATH"])
+        result = subprocess.run(cmd, cwd=self.directory, env=env, capture_output=True, timeout=5)
+        self.assertIn(b"sealed fixture blocked download", result.stderr)
+        self.assertEqual({p.name for p in (self.directory/"dist").iterdir()}, {Path(target).name})
+        result = subprocess.run(cmd, cwd=self.directory, env=env, capture_output=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn(b"sealed fixture blocked download", result.stderr)
+
     def test_roundtrip(self):
         self.check_cli(ok=True)
 
@@ -167,14 +208,14 @@ class ProductionGuestEvidenceTest(unittest.TestCase):
         self.kernel = self.verifier.digest(self.directory / "vmlinux")
         self.source = "a" * 40
 
-    def bundle(self, remap=True, wrong_map=False, observer=False, wrong_agent=False, observer_index=0, numeric=False, marker=None, wrong_invocation=False, echo=False, fixture_path=None):
-        root = self.directory / "fixture-root"
+    def bundle(self, remap=True, wrong_map=False, observer=False, wrong_agent=False, observer_index=0, numeric=False, marker=None, wrong_invocation=False, echo=False, fixture_path=None, sealed=False):
+        root = self.directory.parent / "sealed-fixture-root" if sealed else self.directory / "fixture-root"
         for name in ("sbin", "usr/local/bin"):
             (root / name).mkdir(parents=True, exist_ok=True)
         count = "131072" if remap and not wrong_map else "65536"
         init = root / "sbin/init"
         invocation = f"exec unshare --user --map-users=0:0:{count} --map-groups=0:0:{count} --mount --propagation private /usr/local/bin/ironcell-guestd "
-        if numeric or echo:
+        if numeric or echo or sealed:
             init.write_text("#!/bin/sh\n" + invocation + chr(92) + '\n  --listen "0.0.0.0:$AGENT_PORT" '
                             + chr(92) + "\n  --token-hash-file /run/ironcell-guest/token.sha256\n")
         else:
@@ -183,7 +224,7 @@ class ProductionGuestEvidenceTest(unittest.TestCase):
             init.write_text(init.read_text().replace("--token-hash-file", "--other"))
         agent = root / "usr/local/bin/ironcell-guestd"
         agent.write_bytes(b"synthetic" + (marker if marker is not None else
-                          (b" ".join(self.verifier.ECHO_REQUIRED_MARKERS) if echo else self.verifier.NUMERIC_MARKER if numeric else self.verifier.MARKER if remap else b"")) +
+                          (b" ".join(self.verifier.SEALED_REQUIRED_MARKERS) if sealed else b" ".join(self.verifier.ECHO_REQUIRED_MARKERS) if echo else self.verifier.NUMERIC_MARKER if numeric else self.verifier.MARKER if remap else b"")) +
                           (self.verifier.OBSERVERS[observer_index] if observer else b""))
         if fixture_path is not None:
             extra = root / fixture_path.lstrip("/")
@@ -192,13 +233,13 @@ class ProductionGuestEvidenceTest(unittest.TestCase):
         disk = self.directory / "rootfs.ext4"
         disk.unlink(missing_ok=True)
         subprocess.run(["mkfs.ext4", "-q", "-F", "-d", str(root), str(disk), "8192"], check=True, capture_output=True)
-        fields = dict(schema="4" if echo else "3" if numeric else "2" if remap else "1", source_commit=self.source,
+        fields = dict(schema="5" if sealed else "4" if echo else "3" if numeric else "2" if remap else "1", source_commit=self.source,
                       guest_base="quay.io/fedora/fedora-minimal@sha256:" + "b"*64,
                       guest_base_original_tag="quay.io/fedora/fedora-minimal:45", guest_arch="amd64",
                       kernel_release="ch-release-v7.2.8-20261223", kernel_sha256=self.kernel,
                       guestd_sha256=("0"*64 if wrong_agent else self.verifier.digest(agent)), rootfs_size_mib="8")
         if remap:
-            fields.update(guest_variant=self.verifier.ECHO_VARIANT if echo else self.verifier.NUMERIC_VARIANT if numeric else "workload_root_remap_v1", outer_uid_count="131072",
+            fields.update(guest_variant=self.verifier.SEALED_VARIANT if sealed else self.verifier.ECHO_VARIANT if echo else self.verifier.NUMERIC_VARIANT if numeric else "workload_root_remap_v1", outer_uid_count="131072",
                           outer_gid_count="131072", init_sha256=self.verifier.digest(init))
         (self.directory / "GUEST-BUILD.txt").write_text("".join(f"{k}={v}\n" for k,v in fields.items()))
         (self.directory / "GUEST-RPMS.txt").write_text("podman\t0:1.0-1.x86_64\n")
@@ -342,6 +383,84 @@ class ProductionGuestEvidenceTest(unittest.TestCase):
             self.bundle(remap=remap,marker=required)
             with self.assertRaisesRegex(ValueError,"marker/observer"):
                 self.verify(other)
+
+    @unittest.skipUnless(shutil.which("mkfs.ext4") and shutil.which("debugfs"), "requires e2fsprogs")
+    def test_sealed_exact_ext4_evidence_and_exclusive_contract(self):
+        v = self.verifier
+        variant = v.SEALED_VARIANT
+        original = self.directory
+        self.directory = original / v.SEALED_DIRECTORY
+        self.directory.mkdir()
+        (self.directory / "vmlinux").write_bytes(b"synthetic kernel")
+        self.bundle(sealed=True)
+        init = self.directory.parent / "sealed-fixture-root" / "sbin/init"
+        fixture_init = v.digest(init)
+        # Exact production init pin is independently asserted against the
+        # unchanged source heredoc; only this synthetic ext4 uses a fixture pin.
+        builder = SCRIPT.with_name("build-guest.sh").read_bytes()
+        source_init = builder.split(b'cat > "$TMPDIR/rootfs/sbin/init" <<\'EOF\'\n', 1)[1].split(b'\nEOF\n', 1)[0]+b'\n'
+        source_init = source_init.replace(b"--map-users=0:0:65536 --map-groups=0:0:65536",
+                                          b"--map-users=0:0:131072 --map-groups=0:0:131072")
+        import hashlib
+        self.assertEqual(hashlib.sha256(source_init).hexdigest(), v.SEALED_INIT_SHA256)
+        with self.assertRaisesRegex(ValueError, "exact init digest"):
+            self.verify(variant)
+        with patch.object(v, "SEALED_INIT_SHA256", fixture_init):
+            self.verify(variant)
+            for other in ("standard", "workload_root_remap_v1", v.NUMERIC_VARIANT, v.ECHO_VARIANT):
+                with self.assertRaisesRegex(ValueError, "asset directory"):
+                    self.verify(other)
+            for args in (["--write"],["--write","--production-variant",variant],
+                         ["--write","--production-variant",v.ECHO_VARIANT,"--expected-source",self.source]):
+                result = subprocess.run([sys.executable,str(SCRIPT),str(self.directory),*args],capture_output=True,timeout=5)
+                self.assertNotEqual(result.returncode,0)
+            required = b" ".join(v.SEALED_REQUIRED_MARKERS)
+            for marker in (b"", v.ECHO_MARKER, v.NUMERIC_MARKER, v.MARKER,
+                           *(required+b" "+bad for bad in v.ECHO_REQUIRED_MARKERS[:-1]+v.OBSERVERS+v.ECHO_FIXTURE_MARKERS+v.ECHO_FORBIDDEN_MARKERS+(v.NUMERIC_MARKER,v.MARKER))):
+                self.bundle(sealed=True,marker=marker)
+                with self.assertRaisesRegex(ValueError,"marker/observer"):
+                    self.verify(variant)
+            for kwargs,error in (({"wrong_map":True},"map policy"),({"wrong_invocation":True},"init invocation"),
+                                 ({"wrong_agent":True},"agent digest")):
+                self.bundle(sealed=True,**kwargs)
+                with self.assertRaisesRegex(ValueError,error):
+                    self.verify(variant)
+            self.bundle(sealed=True)
+            for old,new,error in (("schema=5","schema=4","schema"),
+                                  ("outer_uid_count=131072","outer_uid_count=65536","identity"),
+                                  ("outer_gid_count=131072","outer_gid_count=65536","identity"),
+                                  ("guest_variant="+variant,"guest_variant="+v.ECHO_VARIANT,"identity"),
+                                  ("source_commit="+self.source,"source_commit="+"b"*40,"source commit")):
+                self.bundle(sealed=True)
+                evidence=self.directory/"GUEST-BUILD.txt"
+                evidence.write_text(evidence.read_text().replace(old,new))
+                v.write_manifest(self.directory)
+                with self.assertRaisesRegex(ValueError,error):
+                    self.verify(variant)
+            self.bundle(sealed=True)
+            for marker in ("skopeo","qemu-system-x86","libvirt-daemon-driver-qemu"):
+                (self.directory/"GUEST-RPMS.txt").write_text("podman\t0:1.0-1.x86_64\n"+marker+"\t0:1-1.x86_64\n")
+                v.write_manifest(self.directory)
+                with self.assertRaisesRegex(ValueError,"RPM"):
+                    self.verify(variant)
+            for path in v.ECHO_FORBIDDEN_PATHS:
+                self.bundle(sealed=True,fixture_path=path)
+                with self.assertRaisesRegex(ValueError,"fixture path"):
+                    self.verify(variant)
+                (self.directory.parent/"sealed-fixture-root"/path.lstrip("/")).unlink()
+            self.bundle(sealed=True)
+            extra=self.directory/"unexpected"
+            extra.write_bytes(b"unexpected")
+            with self.assertRaisesRegex(ValueError,"asset files"):
+                self.verify(variant)
+            extra.unlink()
+            self.verify(variant)
+        self.directory=original/v.ECHO_DIRECTORY
+        self.directory.mkdir()
+        (self.directory/"vmlinux").write_bytes(b"synthetic kernel")
+        self.bundle(echo=True,marker=b" ".join(v.ECHO_REQUIRED_MARKERS+v.SEALED_REQUIRED_MARKERS))
+        with self.assertRaisesRegex(ValueError,"marker/observer"):
+            self.verify(v.ECHO_VARIANT)
 
     @unittest.skipUnless(shutil.which("mkfs.ext4") and shutil.which("debugfs"), "requires e2fsprogs")
     def test_actual_ext4_wrong_mapping_observer_agent_and_duplicate_evidence(self):

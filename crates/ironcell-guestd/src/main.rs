@@ -31,6 +31,8 @@ use tower_http::limit::RequestBodyLimitLayer;
 use tracing::{info, warn};
 
 mod security;
+#[cfg(test)]
+mod memos_object_binding_model;
 #[cfg(all(feature = "kvm-app-prefetch", not(debug_assertions)))]
 compile_error!("the disposable KVM app prefetch cannot be built in a release profile");
 #[cfg(all(feature = "kvm-app-prefetch", any(feature = "kvm-readonly-observer", feature = "kvm-remap-observer", feature = "kvm-whoami-readonly-observer", feature = "kvm-cyberchef-readonly-observer", feature = "guest-remap-v1")))]

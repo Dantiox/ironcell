@@ -68,6 +68,11 @@ on:
         type: boolean
         required: false
         default: false
+      memos_runtime_only:
+        description: "Reserved exclusive Memos object binding KVM runtime (disabled until reviewed)"
+        type: boolean
+        required: false
+        default: false
       expected_numeric_source:
         description: "Exact reviewed 40-character source SHA for an exclusive numeric guest mode"
         type: string
@@ -85,7 +90,7 @@ env:
 jobs:
   memos-object-binding-only:
     name: Memos offline seed and signed tool prerequisites (runtime disabled)
-    if: github.event_name == 'workflow_dispatch' && (inputs.memos_object_binding_only == true || inputs.memos_seed_prerequisite_only == true)
+    if: github.event_name == 'workflow_dispatch' && (inputs.memos_object_binding_only == true || inputs.memos_seed_prerequisite_only == true || inputs.memos_runtime_only == true)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -96,6 +101,7 @@ jobs:
     env:
       MEMOS_OBJECT_BINDING_ONLY: ${{ inputs.memos_object_binding_only }}
       MEMOS_SEED_PREREQUISITE_ONLY: ${{ inputs.memos_seed_prerequisite_only }}
+      MEMOS_RUNTIME_ONLY: ${{ inputs.memos_runtime_only }}
       EXPECTED_MEMOS_SOURCE: ${{ inputs.expected_numeric_source }}
       NUMERIC_BUILD_ONLY: ${{ inputs.numeric_guest_build_only }}
       NUMERIC_HEALTH_ONLY: ${{ inputs.numeric_guest_health_only }}
@@ -117,6 +123,8 @@ jobs:
              "$GITHUB_WORKFLOW_REF" = 'Dantiox/ironcell/.github/workflows/build.yml@refs/heads/feat/ironcell-roadmap' &&
              "$MEMOS_OBJECT_BINDING_ONLY" = true &&
              ( "$MEMOS_SEED_PREREQUISITE_ONLY" = true || "$MEMOS_SEED_PREREQUISITE_ONLY" = false ) &&
+             ( "$MEMOS_RUNTIME_ONLY" = true || "$MEMOS_RUNTIME_ONLY" = false ) &&
+             ( "$MEMOS_SEED_PREREQUISITE_ONLY" = false || "$MEMOS_RUNTIME_ONLY" = false ) &&
              "$EXPECTED_MEMOS_SOURCE" =~ ^[0-9a-f]{40}$ &&
              "$EXPECTED_MEMOS_SOURCE" != 0000000000000000000000000000000000000000 &&
              "$GITHUB_SHA" = "$EXPECTED_MEMOS_SOURCE" && "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA" &&
@@ -137,6 +145,10 @@ jobs:
           [[ "$(pwd -P)" = "$GITHUB_WORKSPACE" && "$(git rev-parse HEAD)" = "$GITHUB_SHA" ]]
           git show "$GITHUB_SHA:Cargo.lock" | cmp -s Cargo.lock
           test -z "$(git status --porcelain --untracked-files=normal)"
+          if [[ "$MEMOS_RUNTIME_ONLY" = true ]]; then
+            printf '%s\n' 'Memos object binding dedicated runtime disabled; reviewed launcher not wired'
+            exit 1
+          fi
           if [[ "$MEMOS_SEED_PREREQUISITE_ONLY" != true ]]; then
             printf '%s\n' 'Memos object binding fixture runtime disabled; no acquisition or KVM'
             exit 1
@@ -272,7 +284,7 @@ jobs:
 
   vikunja-private-preflight:
     name: Require exact private Vikunja candidate dispatch and source
-    if: (github.event_name != 'workflow_dispatch' || (inputs.memos_object_binding_only != true && inputs.memos_seed_prerequisite_only != true)) && (github.event_name == 'workflow_dispatch' && inputs.vikunja_private_candidate == true)
+    if: (github.event_name != 'workflow_dispatch' || (inputs.memos_object_binding_only != true && inputs.memos_seed_prerequisite_only != true && inputs.memos_runtime_only != true)) && (github.event_name == 'workflow_dispatch' && inputs.vikunja_private_candidate == true)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -308,7 +320,7 @@ jobs:
 
   vikunja-private-candidate:
     name: Disposable KVM private Vikunja feasibility
-    if: (github.event_name != 'workflow_dispatch' || (inputs.memos_object_binding_only != true && inputs.memos_seed_prerequisite_only != true)) && (github.event_name == 'workflow_dispatch' && inputs.vikunja_private_candidate == true)
+    if: (github.event_name != 'workflow_dispatch' || (inputs.memos_object_binding_only != true && inputs.memos_seed_prerequisite_only != true && inputs.memos_runtime_only != true)) && (github.event_name == 'workflow_dispatch' && inputs.vikunja_private_candidate == true)
     needs: vikunja-private-preflight
     permissions:
       contents: read
@@ -320,7 +332,7 @@ jobs:
 
   numeric-echo-sealed-pinned-hosts-only:
     name: Disposable KVM sealed numeric Echo pinned-hosts acquire and cache-only lifecycle evidence
-    if: (github.event_name != 'workflow_dispatch' || (inputs.memos_object_binding_only != true && inputs.memos_seed_prerequisite_only != true)) && (github.event_name == 'workflow_dispatch' && inputs.vikunja_private_candidate != true && inputs.numeric_echo_sealed_pinned_hosts_only == true)
+    if: (github.event_name != 'workflow_dispatch' || (inputs.memos_object_binding_only != true && inputs.memos_seed_prerequisite_only != true && inputs.memos_runtime_only != true)) && (github.event_name == 'workflow_dispatch' && inputs.vikunja_private_candidate != true && inputs.numeric_echo_sealed_pinned_hosts_only == true)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -529,7 +541,7 @@ jobs:
 
   numeric-echo-sealed-runtime-only:
     name: Disposable KVM sealed numeric Echo acquire and cache-only lifecycle evidence
-    if: (github.event_name != 'workflow_dispatch' || (inputs.memos_object_binding_only != true && inputs.memos_seed_prerequisite_only != true)) && (github.event_name == 'workflow_dispatch' && inputs.vikunja_private_candidate != true && inputs.numeric_echo_sealed_pinned_hosts_only != true && inputs.numeric_echo_sealed_runtime_only == true)
+    if: (github.event_name != 'workflow_dispatch' || (inputs.memos_object_binding_only != true && inputs.memos_seed_prerequisite_only != true && inputs.memos_runtime_only != true)) && (github.event_name == 'workflow_dispatch' && inputs.vikunja_private_candidate != true && inputs.numeric_echo_sealed_pinned_hosts_only != true && inputs.numeric_echo_sealed_runtime_only == true)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -732,7 +744,7 @@ jobs:
 
   numeric-echo-sealed-build-only:
     name: Build-only distinct sealed numeric Echo schema5 guest evidence
-    if: (github.event_name != 'workflow_dispatch' || (inputs.memos_object_binding_only != true && inputs.memos_seed_prerequisite_only != true)) && (github.event_name == 'workflow_dispatch' && inputs.vikunja_private_candidate != true && inputs.numeric_echo_sealed_pinned_hosts_only != true && inputs.numeric_echo_sealed_runtime_only != true && inputs.numeric_echo_sealed_build_only == true)
+    if: (github.event_name != 'workflow_dispatch' || (inputs.memos_object_binding_only != true && inputs.memos_seed_prerequisite_only != true && inputs.memos_runtime_only != true)) && (github.event_name == 'workflow_dispatch' && inputs.vikunja_private_candidate != true && inputs.numeric_echo_sealed_pinned_hosts_only != true && inputs.numeric_echo_sealed_runtime_only != true && inputs.numeric_echo_sealed_build_only == true)
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     permissions:
@@ -847,7 +859,7 @@ jobs:
 
   registry-packet-fixture-only:
     name: Disposable registry acquisition planner packet evidence
-    if: (github.event_name != 'workflow_dispatch' || (inputs.memos_object_binding_only != true && inputs.memos_seed_prerequisite_only != true)) && (github.event_name == 'workflow_dispatch' && inputs.vikunja_private_candidate != true && inputs.numeric_echo_sealed_pinned_hosts_only != true && inputs.numeric_echo_sealed_runtime_only != true && inputs.numeric_echo_sealed_build_only != true && inputs.registry_packet_fixture_only == true)
+    if: (github.event_name != 'workflow_dispatch' || (inputs.memos_object_binding_only != true && inputs.memos_seed_prerequisite_only != true && inputs.memos_runtime_only != true)) && (github.event_name == 'workflow_dispatch' && inputs.vikunja_private_candidate != true && inputs.numeric_echo_sealed_pinned_hosts_only != true && inputs.numeric_echo_sealed_runtime_only != true && inputs.numeric_echo_sealed_build_only != true && inputs.registry_packet_fixture_only == true)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -992,7 +1004,7 @@ jobs:
 
   numeric-echo-release-runtime-only:
     name: Disposable KVM numeric Echo release lifecycle evidence
-    if: (github.event_name != 'workflow_dispatch' || (inputs.memos_object_binding_only != true && inputs.memos_seed_prerequisite_only != true)) && (github.event_name == 'workflow_dispatch' && inputs.vikunja_private_candidate != true && inputs.numeric_echo_sealed_pinned_hosts_only != true && inputs.numeric_echo_sealed_runtime_only != true && inputs.numeric_echo_sealed_build_only != true && inputs.registry_packet_fixture_only != true && inputs.numeric_echo_release_runtime_only == true)
+    if: (github.event_name != 'workflow_dispatch' || (inputs.memos_object_binding_only != true && inputs.memos_seed_prerequisite_only != true && inputs.memos_runtime_only != true)) && (github.event_name == 'workflow_dispatch' && inputs.vikunja_private_candidate != true && inputs.numeric_echo_sealed_pinned_hosts_only != true && inputs.numeric_echo_sealed_runtime_only != true && inputs.numeric_echo_sealed_build_only != true && inputs.registry_packet_fixture_only != true && inputs.numeric_echo_release_runtime_only == true)
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     permissions:
@@ -1141,7 +1153,7 @@ jobs:
 
   numeric-echo-release-build-only:
     name: Build-only distinct numeric Echo release guest evidence
-    if: (github.event_name != 'workflow_dispatch' || (inputs.memos_object_binding_only != true && inputs.memos_seed_prerequisite_only != true)) && (github.event_name == 'workflow_dispatch' && inputs.vikunja_private_candidate != true && inputs.numeric_echo_sealed_pinned_hosts_only != true && inputs.numeric_echo_sealed_runtime_only != true && inputs.numeric_echo_sealed_build_only != true && inputs.registry_packet_fixture_only != true && inputs.numeric_echo_release_runtime_only != true && inputs.numeric_echo_release_build_only == true)
+    if: (github.event_name != 'workflow_dispatch' || (inputs.memos_object_binding_only != true && inputs.memos_seed_prerequisite_only != true && inputs.memos_runtime_only != true)) && (github.event_name == 'workflow_dispatch' && inputs.vikunja_private_candidate != true && inputs.numeric_echo_sealed_pinned_hosts_only != true && inputs.numeric_echo_sealed_runtime_only != true && inputs.numeric_echo_sealed_build_only != true && inputs.registry_packet_fixture_only != true && inputs.numeric_echo_release_runtime_only != true && inputs.numeric_echo_release_build_only == true)
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     permissions:
@@ -1240,7 +1252,7 @@ jobs:
 
   numeric-guest-build-only:
     name: Build-only distinct numeric-remap guest evidence
-    if: (github.event_name != 'workflow_dispatch' || (inputs.memos_object_binding_only != true && inputs.memos_seed_prerequisite_only != true)) && (github.event_name == 'workflow_dispatch' && inputs.vikunja_private_candidate != true && inputs.numeric_echo_sealed_pinned_hosts_only != true && inputs.numeric_echo_sealed_runtime_only != true && inputs.numeric_echo_sealed_build_only != true && inputs.registry_packet_fixture_only != true && inputs.numeric_echo_release_runtime_only != true && inputs.numeric_echo_release_build_only != true && inputs.numeric_echo_proof_only != true && (inputs.numeric_guest_build_only == true || (inputs.numeric_guest_health_only != true && inputs.expected_numeric_source != '')))
+    if: (github.event_name != 'workflow_dispatch' || (inputs.memos_object_binding_only != true && inputs.memos_seed_prerequisite_only != true && inputs.memos_runtime_only != true)) && (github.event_name == 'workflow_dispatch' && inputs.vikunja_private_candidate != true && inputs.numeric_echo_sealed_pinned_hosts_only != true && inputs.numeric_echo_sealed_runtime_only != true && inputs.numeric_echo_sealed_build_only != true && inputs.registry_packet_fixture_only != true && inputs.numeric_echo_release_runtime_only != true && inputs.numeric_echo_release_build_only != true && inputs.numeric_echo_proof_only != true && (inputs.numeric_guest_build_only == true || (inputs.numeric_guest_health_only != true && inputs.expected_numeric_source != '')))
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     permissions:
@@ -1328,7 +1340,7 @@ jobs:
 
   numeric-guest-health-only:
     name: Disposable KVM numeric-remap guest health-only evidence
-    if: (github.event_name != 'workflow_dispatch' || (inputs.memos_object_binding_only != true && inputs.memos_seed_prerequisite_only != true)) && (github.event_name == 'workflow_dispatch' && inputs.vikunja_private_candidate != true && inputs.numeric_echo_sealed_pinned_hosts_only != true && inputs.numeric_echo_sealed_runtime_only != true && inputs.numeric_echo_sealed_build_only != true && inputs.registry_packet_fixture_only != true && inputs.numeric_echo_release_runtime_only != true && inputs.numeric_echo_release_build_only != true && inputs.numeric_echo_proof_only != true && inputs.numeric_guest_health_only == true && inputs.numeric_guest_build_only != true)
+    if: (github.event_name != 'workflow_dispatch' || (inputs.memos_object_binding_only != true && inputs.memos_seed_prerequisite_only != true && inputs.memos_runtime_only != true)) && (github.event_name == 'workflow_dispatch' && inputs.vikunja_private_candidate != true && inputs.numeric_echo_sealed_pinned_hosts_only != true && inputs.numeric_echo_sealed_runtime_only != true && inputs.numeric_echo_sealed_build_only != true && inputs.registry_packet_fixture_only != true && inputs.numeric_echo_release_runtime_only != true && inputs.numeric_echo_release_build_only != true && inputs.numeric_echo_proof_only != true && inputs.numeric_guest_health_only == true && inputs.numeric_guest_build_only != true)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -1463,7 +1475,7 @@ jobs:
 
   numeric-echo-proof-only:
     name: Disposable KVM fixed numeric Echo selected-init evidence
-    if: (github.event_name != 'workflow_dispatch' || (inputs.memos_object_binding_only != true && inputs.memos_seed_prerequisite_only != true)) && (github.event_name == 'workflow_dispatch' && inputs.vikunja_private_candidate != true && inputs.numeric_echo_sealed_pinned_hosts_only != true && inputs.numeric_echo_sealed_runtime_only != true && inputs.numeric_echo_sealed_build_only != true && inputs.registry_packet_fixture_only != true && inputs.numeric_echo_release_runtime_only != true && inputs.numeric_echo_release_build_only != true && inputs.numeric_echo_proof_only == true)
+    if: (github.event_name != 'workflow_dispatch' || (inputs.memos_object_binding_only != true && inputs.memos_seed_prerequisite_only != true && inputs.memos_runtime_only != true)) && (github.event_name == 'workflow_dispatch' && inputs.vikunja_private_candidate != true && inputs.numeric_echo_sealed_pinned_hosts_only != true && inputs.numeric_echo_sealed_runtime_only != true && inputs.numeric_echo_sealed_build_only != true && inputs.registry_packet_fixture_only != true && inputs.numeric_echo_release_runtime_only != true && inputs.numeric_echo_release_build_only != true && inputs.numeric_echo_proof_only == true)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -1611,7 +1623,7 @@ jobs:
           retention-days: 14
 
   rust-build:
-    if: (github.event_name != 'workflow_dispatch' || (inputs.memos_object_binding_only != true && inputs.memos_seed_prerequisite_only != true)) && (github.event_name != 'workflow_dispatch' || (inputs.numeric_guest_build_only != true && inputs.numeric_guest_health_only != true && inputs.numeric_echo_proof_only != true && inputs.numeric_echo_release_build_only != true && inputs.numeric_echo_release_runtime_only != true && inputs.registry_packet_fixture_only != true && inputs.numeric_echo_sealed_build_only != true && inputs.numeric_echo_sealed_runtime_only != true && inputs.numeric_echo_sealed_pinned_hosts_only != true && inputs.vikunja_private_candidate != true && inputs.expected_numeric_source == ''))
+    if: (github.event_name != 'workflow_dispatch' || (inputs.memos_object_binding_only != true && inputs.memos_seed_prerequisite_only != true && inputs.memos_runtime_only != true)) && (github.event_name != 'workflow_dispatch' || (inputs.numeric_guest_build_only != true && inputs.numeric_guest_health_only != true && inputs.numeric_echo_proof_only != true && inputs.numeric_echo_release_build_only != true && inputs.numeric_echo_release_runtime_only != true && inputs.registry_packet_fixture_only != true && inputs.numeric_echo_sealed_build_only != true && inputs.numeric_echo_sealed_runtime_only != true && inputs.numeric_echo_sealed_pinned_hosts_only != true && inputs.vikunja_private_candidate != true && inputs.expected_numeric_source == ''))
     name: Build & Test Rust Workspace (x86_64)
     runs-on: ubuntu-24.04
     steps:
@@ -1708,7 +1720,7 @@ jobs:
           retention-days: 7
 
   build-image-and-iso:
-    if: (github.event_name != 'workflow_dispatch' || (inputs.memos_object_binding_only != true && inputs.memos_seed_prerequisite_only != true)) && (github.event_name != 'workflow_dispatch' || (inputs.numeric_guest_build_only != true && inputs.numeric_guest_health_only != true && inputs.numeric_echo_proof_only != true && inputs.numeric_echo_release_build_only != true && inputs.numeric_echo_release_runtime_only != true && inputs.registry_packet_fixture_only != true && inputs.numeric_echo_sealed_build_only != true && inputs.numeric_echo_sealed_runtime_only != true && inputs.numeric_echo_sealed_pinned_hosts_only != true && inputs.vikunja_private_candidate != true && inputs.expected_numeric_source == ''))
+    if: (github.event_name != 'workflow_dispatch' || (inputs.memos_object_binding_only != true && inputs.memos_seed_prerequisite_only != true && inputs.memos_runtime_only != true)) && (github.event_name != 'workflow_dispatch' || (inputs.numeric_guest_build_only != true && inputs.numeric_guest_health_only != true && inputs.numeric_echo_proof_only != true && inputs.numeric_echo_release_build_only != true && inputs.numeric_echo_release_runtime_only != true && inputs.registry_packet_fixture_only != true && inputs.numeric_echo_sealed_build_only != true && inputs.numeric_echo_sealed_runtime_only != true && inputs.numeric_echo_sealed_pinned_hosts_only != true && inputs.vikunja_private_candidate != true && inputs.expected_numeric_source == ''))
     name: Build secureblue OCI Image & Anaconda ISO
     needs: rust-build
     runs-on: ubuntu-24.04
@@ -2014,7 +2026,7 @@ jobs:
   publish-release:
     name: Publish verified installer release
     needs: build-image-and-iso
-    if: (github.event_name != 'workflow_dispatch' || (inputs.memos_object_binding_only != true && inputs.memos_seed_prerequisite_only != true)) && ((github.event_name != 'workflow_dispatch' || (inputs.numeric_guest_build_only != true && inputs.numeric_guest_health_only != true && inputs.numeric_echo_proof_only != true && inputs.numeric_echo_release_build_only != true && inputs.numeric_echo_release_runtime_only != true && inputs.registry_packet_fixture_only != true && inputs.numeric_echo_sealed_build_only != true && inputs.numeric_echo_sealed_runtime_only != true && inputs.numeric_echo_sealed_pinned_hosts_only != true && inputs.vikunja_private_candidate != true && inputs.expected_numeric_source == '')) && github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')))
+    if: (github.event_name != 'workflow_dispatch' || (inputs.memos_object_binding_only != true && inputs.memos_seed_prerequisite_only != true && inputs.memos_runtime_only != true)) && ((github.event_name != 'workflow_dispatch' || (inputs.numeric_guest_build_only != true && inputs.numeric_guest_health_only != true && inputs.numeric_echo_proof_only != true && inputs.numeric_echo_release_build_only != true && inputs.numeric_echo_release_runtime_only != true && inputs.registry_packet_fixture_only != true && inputs.numeric_echo_sealed_build_only != true && inputs.numeric_echo_sealed_runtime_only != true && inputs.numeric_echo_sealed_pinned_hosts_only != true && inputs.vikunja_private_candidate != true && inputs.expected_numeric_source == '')) && github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')))
     runs-on: ubuntu-24.04
     permissions:
       contents: write

@@ -546,3 +546,108 @@ the private receipt. No host/runtime selection, production bundle
 publication, OCI/ISO output, or deployment claim follows from a
 successful prerequisite run; actual disconnected import and selected
 object binding require a later independently reviewed KVM gate.
+
+### Reserved dedicated runtime submode: not enabled
+
+The distinct optional boolean `memos_runtime_only` defaults false. It
+requires the parent Memos flag true and the source-only prerequisite flag
+false; a true submode by itself or both submodes together routes only to
+the Memos job and refuses before checkout. The fourteen prior jobs,
+including both Vikunja caller jobs and publication, all exclude this
+manual route. The existing seven source-only effect steps remain
+unchanged. Valid first-attempt runtime context verifies the clean exact
+checkout and Cargo.lock, then **intentionally fails** with
+`Memos object binding dedicated runtime disabled; reviewed launcher not wired`.
+There is no enabled path from this flag to acquisition, package tools,
+build, launcher, namespace, VM, POST or upload. Do not dispatch it.
+
+The separate future runtime activation must be a reviewed change, not a
+toggle of this reserved exit alone. The following is the held interface
+contract, not an available execution command:
+
+1. Repeat the accepted prerequisite algorithm in the **same hosted
+   source/ref/run/attempt** as the runtime. Do not reuse files or
+   receipts from the earlier successful source-only run, and do not set
+   the source-only submode true to bypass a producer gate. Extend the
+   producer/reader mode guard explicitly to admit only the reviewed
+   runtime mode with `MEMOS_RUNTIME_ONLY=true`,
+   `MEMOS_OBJECT_BINDING_ONLY=true`,
+   `MEMOS_SEED_PREREQUISITE_ONLY=false` and all ten competing false.
+   Preserve the actual three independently selected step digests
+   `MEMOS_EXPECTED_STOCK_RECEIPT_SHA`,
+   `MEMOS_EXPECTED_SKOPEO_RECEIPT_SHA`, and
+   `MEMOS_EXPECTED_SEED_RECEIPT_SHA`; the independently verified
+   combined `PREREQUISITES.json` digest
+   `MEMOS_EXPECTED_PREREQUISITES_SHA` plus exact selected
+   `MEMOS_EXPECTED_BUILDER_ID` are additional launcher inputs. Check the
+   exact source, run and attempt, actual stock asset map, raw pinned
+   tool bytes and complete seed again immediately before root transfer
+   (no hash merely self-selected from mutable data). No layer, raw
+   application response or private artifact is uploaded.
+2. Build the ordinary stock release agent separately; its pristine
+   standard `dist/guest` bundle must pass the original schema1 and
+   release-negative fixture marker checks. Compile only the debug
+   fixture in its distinct target using feature
+   `kvm-memos-object-binding` and target-dir
+   `target/memos-object-binding-fixture`, **not** release. The debug
+   feature has a release/incompatible-variant compile refusal. The
+   trusted producer path is `target/memos-object-binding-fixture/debug/ironcell-guestd`;
+   Cargo may hardlink it. The inert
+   `scripts/memos-runtime-ci-contract.py:stage_fixture(ROOT)` seam
+   makes a new mode0700, independently hashed, single-link private
+   staged copy at
+   `target/memos-object-binding-fixture/staged/ironcell-guestd`.
+   It rejects wrong markers, ELF, symlinks, unsafe source modes,
+   changed identity, oversize and preexisting stage. The expected
+   fixture hash `MEMOS_EXPECTED_FIXTURE_SHA` must be separately recorded
+   by the runner. Required positive markers and forbidden ordinary,
+   observer and other variant markers are checked by the existing
+   preboot helper. Never supply this binary to `build-guest.sh` or the
+   ordinary bundle verifier as a normal agent.
+3. Stage exact existing Cloud Hypervisor v55.0 / ch-remote pins from
+   Containerfile into the fresh fixed `dist/bin` only after review;
+   require exact SHA, owned regular file, and hosted /dev/kvm and
+   /dev/net/tun without any host setting changes. No fallback.
+4. Future launcher interface proposed by the network worker is
+   `scripts/kvm-memos-object-binding.py --inner`, inside
+   `/usr/bin/unshare --net -- /usr/bin/python3 -I -B` with
+   `MEMOS_OUTER_NETNS` independently read before entry. Use a sanitized
+   `env -i` **before** `/usr/bin/sudo -n` and explicitly preserve
+   only the reviewed nonsecret names listed in the pure
+   `memos-runtime-ci-contract.py:SUDO_PRESERVE` projection: exact
+   `kvm-memos-spent.HOSTED` and ten `COMPETITORS` keys,
+   `MEMOS_RUNTIME_ONLY`, `MEMOS_SEED_PREREQUISITE_ONLY`,
+   `MEMOS_EXPECTED_BUILDER_ID`, `MEMOS_OUTER_NETNS`,
+   `GITHUB_WORKSPACE`, `RUNNER_TEMP`, `GITHUB_SHA`,
+   `GITHUB_WORKFLOW_SHA`, `GITHUB_RUN_ID`, `EXPECTED_MEMOS_SOURCE`,
+   and the five expected receipt/fixture SHA names above. Its pure
+   `runtime_handoff` rejects missing or malformed values, zero
+   digests and conflicting mode flags and drops every other key. Do not clear the actual sudo-generated
+   `SUDO_UID`, `SUDO_GID` and `SUDO_USER` with an inner env-i;
+   never take these values from caller input or preserve a caller's
+   same-named variables. Require truthful generated IDs/name and
+   runner temp ownership before accepting transfer. If exact sudo
+   preservation is not available, refuse. The unshare boundary itself
+   has no workload effect; reserve durable spent state **inside** that
+   private namespace before topology, clone, VMM boot or POST. No
+   outer-namespace TAP/routing or serialized/reissued spent authority.
+5. The root driver must independently bind the same-run pristine stock
+   hashes, expected fixture SHA, fixed seed receipt and signed-tool
+   receipt at the preboot seam and verify actual root-owned copied
+   bytes; no same-UID concurrent writers. Generated token/generation
+   never appear in tool or workflow output. Review the launcher,
+   guest and preboot contracts together before enabling any call.
+   The current held launcher contract returns only one closed marker,
+   `Memos object-binding fixture passed` on exit0 or
+   `Memos object-binding fixture failed at <stage>` on nonzero, with
+   stage limited to preflight, prerequisites, preboot, namespace,
+   network, boot, binding, health, proof, replay, shutdown, cleanup.
+   It deliberately has no root-to-runner file receipt or object
+   hash/ID output. Thus an eventual gate must require an independent
+   strict singleton success/exit-status reader; an independent
+   post-run file receipt is **not** presently available and would need
+   a separately reviewed closed nonsecret scope before being claimed.
+   The runner-to-root receipt inputs remain independently digest-bound
+   as above. No raw process, netns, IP, path, disk or request data, no
+   artifact upload, no reboot/retry, no production admission or app
+   HTTP/accessibility claim. These stages remain intentionally unwired.

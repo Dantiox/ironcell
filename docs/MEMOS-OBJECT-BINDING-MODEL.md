@@ -96,3 +96,41 @@ identity. Those require separate observations. The source of exact Go
 template semantics and any different real guest response still needs
 review or actual disposable KVM verification; no parser loosening based
 on this synthetic test. Nothing invokes Podman or inspects a live process.
+
+## Test-only durable attempt fence
+
+The separate journal primitive is tested on real private temporary filesystem
+directories, without Podman or VM operations. It borrows the existing numeric
+Echo journal's exclusive mkdir, fixed nofollow relative open and fsync
+pattern, not its production schema. Only a **fresh process-local permit
+issued by the owning disposable fixture launch** may attempt the single
+claim. That permit is burned before any operation, including failure.
+Exclusive fixed private directory creation is synced to its parent, then
+a fixed private O_EXCL Posting record (owner, exact pinned digests and
+fixed descriptor hash) is synced as both file and directory. No overwrite,
+repair or unlink on failure. The exact owned directory/record descriptors,
+inode, mode, owner, link count, bounded bytes and readback are verified.
+
+Reopening an existing journal yields only Posting or Unknown. Empty,
+missing, corrupt, unsafe or uncertain records are Unknown; neither state
+grants any mutation, including when a whole directory disappeared. A new
+permit must NEVER be recreated from missing journal state, process reboot,
+guest restart or a reused disk. The pure model cannot independently
+establish a fresh disposable disk or detect root-controlled journal removal,
+disk rollback or replacement; host-side launch generation and disposal
+proof are required. No crash-power-loss simulation, storage-device durability
+attestation, success/Bound record or production recovery is claimed.
+
+The next hosted fixture must issue its only permit after independently
+verified fresh private cloned disk and authenticated isolated guest startup;
+require complete empty inventory, fixed exact storage and security
+prerequisites. Hold the exclusive mutation guard and persist this intent
+before acquisition or container/volume creation, then use fixed exact
+image/config selection, owner-labeled local-driver/options volume metadata,
+bounded full-ID capture and two independently obtained ID inspections.
+Require complete inventory with exactly the captured ID, same mount/port
+metadata and separate pinned procfd/cgroup2 selected-init proof. Only a
+confirmed, bounded authenticated receipt could be reported to the host;
+unknown failure requires disposal of the owned fixture, never reattempt
+or adoption by name. Host privacy, no public DNAT, current VMM and host
+generation evidence need independent acceptance. No route is enabled here.

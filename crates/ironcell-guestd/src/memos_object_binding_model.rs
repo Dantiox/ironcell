@@ -4,6 +4,8 @@
 use ironcell_core::auth::hash_token;
 use serde::{Deserialize, Serialize};
 
+mod journal;
+
 const NAME: &str = "memos-binding-fixture";
 const MANIFEST: &str = "sha256:5466b9cc0b652b7f93bba3a3e5f4d77fd8552420c6e98ea07508a04d4bcef86a";
 const CONFIG: &str = "sha256:a950c1e80f4f9df9baf7f65a21590b076bab594045b588e2b92aea8e155a3eb3";

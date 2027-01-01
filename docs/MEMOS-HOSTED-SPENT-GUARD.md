@@ -12,6 +12,8 @@ EXPECTED_MEMOS_SOURCE=<exact SHA>; the job must pass the exact GitHub
 workflow ref/SHA, run ID and attempt 1 with all competing inputs false.
 The helper independently checks the exact repository, feature branch,
 workflow, source Git HEAD, root identity and canonical workspace.
+All ten competing environment flags must be explicitly present as false,
+including VIKUNJA_ONLY (the workflow environment name, not the input name).
 
 The private root-owned mode-0700 directory under RUNNER_TEMP is
 ironcell-memos-object-binding-spent, separate from the disposable
@@ -21,8 +23,11 @@ the generation SHA-256. It is not a permission that can be read and
 reused. File, parent and runner temp are synced; failed writes or fsync
 burn the attempt, and the marker is never cleaned up by this helper.
 A second invocation cannot derive or issue a replacement generation.
-The same in-memory guard releases its 32-byte generation only once
-for the fixed launch-file injection; an uncertain injection is not
+The same in-memory guard releases its 64 lowercase ASCII hexadecimal
+characters (32 bytes of entropy encoded as hex) only once for the fixed
+launch-file injection; the digest hashes those exact 64 ASCII bytes, not
+the decoded bytes. The host spent file is a separate internal record, not
+the Rust guest adapter launch/consumed record or a guest permit. An uncertain injection is not
 recoverable. The bearer is a separate driver responsibility.
 
 After independently verified injection and fsck, bind_clone receives

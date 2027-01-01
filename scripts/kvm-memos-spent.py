@@ -24,6 +24,11 @@ HOSTED = {
     "MEMOS_OBJECT_BINDING_ONLY": "true", "GITHUB_RUN_ATTEMPT": "1",
     "GITHUB_WORKFLOW_REF": "Dantiox/ironcell/.github/workflows/build.yml@refs/heads/feat/ironcell-roadmap",
 }
+COMPETITORS = ("NUMERIC_BUILD_ONLY", "NUMERIC_HEALTH_ONLY", "NUMERIC_ECHO_PROOF_ONLY",
+               "NUMERIC_ECHO_RELEASE_BUILD_ONLY", "NUMERIC_ECHO_RELEASE_ONLY", "REGISTRY_PACKET_ONLY",
+               "NUMERIC_ECHO_SEALED_BUILD_ONLY", "NUMERIC_ECHO_SEALED_RUNTIME_ONLY",
+               "NUMERIC_ECHO_SEALED_PINNED_HOSTS_ONLY", "VIKUNJA_ONLY")
+
 
 
 def require(condition):
@@ -163,7 +168,8 @@ class Spent:
             # subsequent failure it stays spent, even if empty or partial.
             self._mark = self._own(os.open(self.marker, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                                           0o600, dir_fd=self._spent))
-            self._generation = secrets.token_bytes(32)
+            self._generation = secrets.token_hex(32).encode("ascii")
+            require(re.fullmatch(rb"[a-f0-9]{64}", self._generation))
             self.generation_sha256 = hashlib.sha256(self._generation).hexdigest()
             self._record = (json.dumps({"schema": 1, "source_commit": source, "run_id": run_id,
                                        "run_attempt": "1", "generation_sha256": self.generation_sha256},
@@ -208,7 +214,7 @@ class Spent:
         require(file_stamp(regular(self._mark, True, 512)) == self._mark_stamp)
 
     def take_generation(self):
-        """One private 32-byte value, only for the fixed launch-file injection."""
+        """One private 64-byte lowercase ASCII hex generation for launch injection."""
         try:
             require(not self._failed and self._generation is not None)
             self._check_marker()
@@ -277,11 +283,7 @@ class Spent:
 
 def hosted_identity(env):
     require(all(env.get(k) == v for k, v in HOSTED.items()))
-    competitors = ("NUMERIC_BUILD_ONLY","NUMERIC_HEALTH_ONLY","NUMERIC_ECHO_PROOF_ONLY",
-                   "NUMERIC_ECHO_RELEASE_BUILD_ONLY","NUMERIC_ECHO_RELEASE_ONLY","REGISTRY_PACKET_ONLY",
-                   "NUMERIC_ECHO_SEALED_BUILD_ONLY","NUMERIC_ECHO_SEALED_RUNTIME_ONLY",
-                   "NUMERIC_ECHO_SEALED_PINNED_HOSTS_ONLY","vikunja_private_candidate")
-    require(all(env.get(k) in (None, "false") for k in competitors))
+    require(all(env.get(k) == "false" for k in COMPETITORS))
     source = env.get("GITHUB_SHA", "")
     run_id = env.get("GITHUB_RUN_ID", "")
     require(re.fullmatch(r"[a-f0-9]{40}", source) and source != "0"*40 and env.get("EXPECTED_MEMOS_SOURCE") == source and env.get("GITHUB_WORKFLOW_SHA") == source)

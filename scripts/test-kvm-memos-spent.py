@@ -42,7 +42,8 @@ class Fixture(unittest.TestCase):
 
     def clone(self, item):
         generation = item.take_generation()
-        self.assertEqual(len(generation), 32)
+        self.assertEqual(len(generation), 64)
+        self.assertRegex(generation, rb"^[a-f0-9]{64}$")
         self.assertEqual(digest(generation), item.generation_sha256)
         self.assertNotIn(generation, self.marker.read_bytes())
         item.work.mkdir(mode=0o700)
@@ -55,15 +56,38 @@ class Fixture(unittest.TestCase):
         item.bind_clone(digest(b"stock"), digest(b"fixture"))
 
     def test_fixed_hosted_contract(self):
-        env = dict(spent.HOSTED, GITHUB_SHA=SOURCE, EXPECTED_MEMOS_SOURCE=SOURCE,
+        env = dict(spent.HOSTED, **dict.fromkeys(spent.COMPETITORS,"false"), GITHUB_SHA=SOURCE, EXPECTED_MEMOS_SOURCE=SOURCE,
                    GITHUB_WORKFLOW_SHA=SOURCE, GITHUB_RUN_ID="123")
         self.assertEqual(spent.hosted_identity(env),(SOURCE,"123"))
         for key,value in (("GITHUB_RUN_ATTEMPT","2"),("GITHUB_REPOSITORY","other/repo"),
                           ("GITHUB_RUN_ID","0123"),("GITHUB_WORKFLOW_SHA","2"*40),
                           ("GITHUB_REF","refs/heads/main"),("NUMERIC_ECHO_PROOF_ONLY","true"),
-                          ("vikunja_private_candidate","true")):
+                          ("VIKUNJA_ONLY","true")):
             with self.assertRaises(ValueError):
                 spent.hosted_identity(dict(env,**{key:value}))
+        for key in spent.COMPETITORS:
+            for bad in (None,"true","FALSE",""):
+                changed=dict(env)
+                if bad is None:
+                    changed.pop(key)
+                else:
+                    changed[key]=bad
+                with self.assertRaises(ValueError):
+                    spent.hosted_identity(changed)
+
+    def test_guest_adapter_ascii_known_vector(self):
+        # Rust adapter.rs::hash_token hashes the 64 ASCII characters
+        # rather than decoding the 32 random bytes.
+        expected="ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
+        with patch.object(spent.secrets,"token_hex",return_value="a"*64) as entropy:
+            item=self.reserve()
+        entropy.assert_called_once_with(32)
+        generation=item.take_generation()
+        self.assertEqual(generation,b"a"*64)
+        self.assertEqual(item.generation_sha256,expected)
+        self.assertEqual(json.loads(self.marker.read_bytes())["generation_sha256"],expected)
+        self.assertNotEqual(digest(bytes.fromhex(generation.decode())),expected)
+
 
     def test_marker_replaced_before_post(self):
         item = self.reserve()

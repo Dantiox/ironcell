@@ -145,15 +145,29 @@ fn inventory(raw: &[u8], contract: Contract) -> Result<()> {
         } else {
             name.to_owned()
         };
+        // RPM6 represents imported GPG keys as a typed pseudo-package,
+        // with literal architecture (none) rather than a normal RPM arch.
+        // Never allow parentheses in arbitrary package NEVRAs.
+        let valid_nevra = if name == "gpg-pubkey" {
+            nevra
+                .strip_prefix("0:")
+                .and_then(|v| v.strip_suffix(".(none)"))
+                .and_then(|v| v.split_once('-'))
+                .is_some_and(|(fingerprint, release)| {
+                    lower_hex(fingerprint, 40) && lower_hex(release, 8)
+                })
+        } else {
+            !nevra.is_empty()
+                && nevra
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"+:._-~^".contains(&b))
+        };
         ensure!(
             !name.is_empty()
                 && name
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"+._-".contains(&b))
-                && !nevra.is_empty()
-                && nevra
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"+:._-~^".contains(&b))
+                && valid_nevra
                 && previous.is_none_or(|p: &str| p < row)
                 && normalized != "skopeo"
                 && !normalized.starts_with("skopeo-")
@@ -556,6 +570,29 @@ mod tests {
         assert!(f.verify().is_err());
         f.repin();
         assert!(f.verify().is_ok());
+    }
+
+    #[test]
+    fn exact_fedora_rpm6_key_pseudo_nevra_only() {
+        let key = "gpg-pubkey\t0:4f50a6114cd5c6976a7f1179655a4b02f577861e-6888bc98.(none)\n";
+        let podman = "podman\t5:6.2.1-1.fc45.x86_64\n";
+        for contract in [Contract::Release, Contract::Sealed] {
+            let mut f = Fixture::for_contract(contract);
+            f.put(RPMS, (key.to_owned() + podman).as_bytes());
+            f.repin();
+            assert!(f.verify().is_ok());
+            for bad in [
+                key.replace("gpg-pubkey", "other-package"),
+                key.replace("0:4f50", "1:4f50"),
+                key.replace("6888bc98", "6888bc9"),
+                key.replace(".(none)", ".x86_64"),
+                key.replace("4f50", "4F50"),
+            ] {
+                f.put(RPMS, (bad + podman).as_bytes());
+                f.repin();
+                assert!(f.verify().is_err());
+            }
+        }
     }
 
     #[tokio::test]

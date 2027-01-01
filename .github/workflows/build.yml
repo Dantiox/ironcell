@@ -7,6 +7,17 @@ on:
   pull_request:
     branches: ["main"]
   workflow_dispatch:
+    inputs:
+      numeric_guest_build_only:
+        description: "Build and verify only the separate numeric-remap guest (no ISO, OCI publication or KVM)"
+        type: boolean
+        required: false
+        default: false
+      expected_numeric_source:
+        description: "Exact reviewed 40-character source SHA for numeric guest build-only"
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -17,7 +28,95 @@ env:
   CHANNEL: ${{ github.ref == 'refs/heads/beta' && 'home-beta' || 'latest' }}
 
 jobs:
+  numeric-guest-build-only:
+    name: Build-only distinct numeric-remap guest evidence
+    if: github.event_name == 'workflow_dispatch' && (inputs.numeric_guest_build_only == true || inputs.expected_numeric_source != '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Require exact numeric build-only dispatch and verified source
+        env:
+          NUMERIC_BUILD_ONLY: ${{ inputs.numeric_guest_build_only }}
+          EXPECTED_NUMERIC_SOURCE: ${{ inputs.expected_numeric_source }}
+        run: bash scripts/ci-numeric-guest-build-preflight.sh
+
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --component clippy
+          rustup override set 1.99.1
+          rustc -Vv
+
+      - name: Install disposable build runner tools
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y podman e2fsprogs uidmap slirp4netns curl python3-yaml
+          sudo mkdir -p /etc/containers
+          printf '[storage]\ndriver = "overlay"\nrunroot = "/run/containers/storage"\ngraphroot = "/var/lib/containers/storage"\n' | sudo tee /etc/containers/storage.conf
+          python3 -B scripts/test-ci-podman-storage.py
+          sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            python3 -B scripts/repair-ci-podman-storage.py
+          test "$(sudo podman info --format '{{.Store.GraphDriverName}}')" = overlay
+
+      - name: Verify build-only guard and numeric asset contracts
+        run: |
+          python3 -B scripts/test-numeric-guest-build-gate.py
+          python3 -B scripts/test-guest-assets.py
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git show "$GITHUB_SHA:Cargo.lock" | cmp - Cargo.lock
+
+      - name: Build separate numeric guest release binary
+        run: |
+          test ! -e dist && test ! -L dist
+          cargo test --locked -p ironcell-guestd --features guest-remap-numeric-v1
+          cargo clippy --locked -p ironcell-guestd --all-targets --features guest-remap-numeric-v1 -- -D warnings
+          cargo build --locked --release -p ironcell-guestd --features guest-remap-numeric-v1 --target-dir target/numeric-guest-release
+          agent=target/numeric-guest-release/release/ironcell-guestd
+          test -f "$agent" && test ! -L "$agent"
+          grep -aqF 'disjoint_numeric_v1' "$agent"
+          grep -aqF '/guest/v1/health' "$agent"
+          if grep -aqE 'workload_root_remap_v1|/guest/v1/containers|/guest/v1/quiesce|/guest/v1/kvm/|/guest/v1/debug/|io\.ironcell\.kvm\.|paired_app_prefetch' "$agent"; then
+            echo "ERROR: incompatible route or marker in numeric release agent" >&2
+            exit 1
+          else
+            test "$?" -eq 1
+          fi
+
+      - name: Build and verify distinct numeric guest bundle (no VM)
+        run: |
+          sudo env IRONCELL_BUILD_COMMIT="$GITHUB_SHA" bash scripts/build-guest.sh \
+            dist/guest-remap-numeric-v1 target/numeric-guest-release/release/ironcell-guestd disjoint_numeric_v1
+          sudo chown -R "$(id -u):$(id -g)" dist/guest-remap-numeric-v1
+          python3 -B scripts/verify-guest-assets.py dist/guest-remap-numeric-v1 \
+            --production-variant disjoint_numeric_v1 --expected-source "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(find dist -mindepth 1 -maxdepth 1 -printf '%f\n')" = guest-remap-numeric-v1
+          python3 -B scripts/numeric-guest-ci-evidence.py
+
+
+      - name: Upload numeric build-only evidence (no rootfs or kernel)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: numeric-guest-build-evidence-attempt-${{ github.run_attempt }}
+          path: |
+            dist/guest-remap-numeric-v1/GUEST-BUILD.txt
+            dist/guest-remap-numeric-v1/GUEST-RPMS.txt
+            dist/guest-remap-numeric-v1/SHA256SUMS.txt
+            dist/guest-remap-numeric-v1/NUMERIC-BUILD-CI.json
+          if-no-files-found: error
+          retention-days: 14
+
   rust-build:
+    if: github.event_name != 'workflow_dispatch' || (inputs.numeric_guest_build_only != true && inputs.expected_numeric_source == '')
     name: Build & Test Rust Workspace (x86_64)
     runs-on: ubuntu-24.04
     steps:
@@ -111,6 +210,7 @@ jobs:
           retention-days: 7
 
   build-image-and-iso:
+    if: github.event_name != 'workflow_dispatch' || (inputs.numeric_guest_build_only != true && inputs.expected_numeric_source == '')
     name: Build secureblue OCI Image & Anaconda ISO
     needs: rust-build
     runs-on: ubuntu-24.04
@@ -416,7 +516,7 @@ jobs:
   publish-release:
     name: Publish verified installer release
     needs: build-image-and-iso
-    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    if: (github.event_name != 'workflow_dispatch' || (inputs.numeric_guest_build_only != true && inputs.expected_numeric_source == '')) && github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-24.04
     permissions:
       contents: write

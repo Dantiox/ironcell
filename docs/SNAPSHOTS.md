@@ -70,6 +70,19 @@ without partial totals. Busy nodes or unhealthy persistence return 503;
 there is no queue or automatic retry and no mutation. Responses are no-store.
 No inventory limit changes the existing per-cell deletion or retention policy.
 
+The scan uses the same local filesystem type allowlist as staged import
+(ext2/3/4, Btrfs, XFS, F2FS, tmpfs, overlayfs) on the state directory and
+each traversed snapshot directory/file descriptor. This is a type check,
+not evidence that the underlying device, overlay backing or filesystem is
+healthy. The configured state path must reside on trusted, healthy local
+storage. Directory traversal and filesystem metadata reads are synchronous
+under the daemon mutation guard; there is no hard wall-time guarantee if
+storage stalls. The bounds limit enumeration and bytes, not individual
+kernel I/O deadlines. The projection is mutually exclusive with managed
+mutations, not an atomic filesystem snapshot or a security guarantee
+against concurrent changes by a privileged host administrator. Do not
+modify, remount or replace its storage outside the management API.
+
 ## Bounded named snapshot retention
 
 The host configuration provides finite per-cell-name limits for new snapshots.

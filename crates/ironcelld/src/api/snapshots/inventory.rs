@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Bounded projection of published snapshot metadata, not content verification.
-use super::{metadata_unchanged, read_manifest_file, Directory, DISK, MANIFEST, MAX_MANIFEST};
+use super::{local_file, metadata_unchanged, read_manifest_file, Directory, DISK, MANIFEST, MAX_MANIFEST};
 use crate::api::{json_err, meta_of, AppState};
 use anyhow::{ensure, Context, Result};
 use axum::{
@@ -84,6 +84,7 @@ fn private_regular_stat(dir: &Directory, name: &str) -> Result<(File, Metadata)>
     // O_PATH does not open file data or activate devices. fstat checks
     // the object itself, including symlinks, under O_NOFOLLOW.
     let fd = dir.open_os(OsStr::new(name), libc::O_PATH, 0)?;
+    local_file(&fd)?;
     let stat = fd.metadata()?;
     ensure!(
         stat.is_file() && stat.nlink() == 1 && stat.uid() == super::uid()
@@ -110,6 +111,7 @@ fn scan(cfg: &Config, registered: &BTreeMap<String, DateTime<Utc>>) -> Result<In
     let mut logical = 0u64;
     let mut manifest_bytes = 0u64;
     let state = Directory::open_absolute(&cfg.state_dir)?;
+    local_file(&state.0)?;
     let state_stat = state.0.metadata()?;
     let parent = match state.child("snapshots", true) {
         Ok(dir) => Some(dir),
@@ -117,6 +119,7 @@ fn scan(cfg: &Config, registered: &BTreeMap<String, DateTime<Utc>>) -> Result<In
         Err(error) => return Err(error),
     };
     if let Some(parent) = parent {
+        local_file(&parent.0)?;
         let parent_stat = parent.0.metadata()?;
         for name in bounded_entries(&parent, MAX_GROUPS)? {
             validate_cell_name(&name)?;
@@ -126,10 +129,12 @@ fn scan(cfg: &Config, registered: &BTreeMap<String, DateTime<Utc>>) -> Result<In
             }
             let group = groups.get_mut(&name).context("missing group")?;
             let dir = parent.child(&name, true)?;
+            local_file(&dir.0)?;
             let dir_stat = dir.0.metadata()?;
             for id in bounded_entries(&dir, MAX_SNAPSHOTS - count)? {
                 validate_cell_name(&id)?;
                 let item = dir.child(&id, true)?;
+                local_file(&item.0)?;
                 let item_stat = item.0.metadata()?;
                 let names = bounded_entries(&item, 2)?;
                 ensure!(names.len() == 2 && names[0] == MANIFEST && names[1] == DISK, "unexpected snapshot entries");
@@ -141,6 +146,7 @@ fn scan(cfg: &Config, registered: &BTreeMap<String, DateTime<Utc>>) -> Result<In
                 // Reopen the already pinned manifest, not an attacker-swapped
                 // path. The file is known regular, private and singly linked.
                 let manifest = File::open(format!("/proc/self/fd/{}", manifest_fd.as_raw_fd()))?;
+                local_file(&manifest)?;
                 ensure!(metadata_unchanged(&manifest_stat, &manifest.metadata()?), "manifest changed");
                 let meta = read_manifest_file(&manifest, &name, &id)?;
                 ensure!(meta.disk_bytes == disk_stat.len(), "disk length mismatch");
@@ -217,6 +223,14 @@ pub(in crate::api) async fn no_store(req: Request, next: Next) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn actual_procfs_descriptor_is_not_supported_local_snapshot_storage() {
+        // This is a read-only Linux descriptor, not a mount operation. The
+        // existing local-filesystem allowlist must reject procfs.
+        let proc = File::open("/proc/self").unwrap();
+        assert!(local_file(&proc).is_err());
+    }
+
     #[test]
     fn exact_counter_bounds() {
         assert_eq!(checked_bytes(MAX_LOGICAL_BYTES - 1, 1).unwrap(), MAX_LOGICAL_BYTES);

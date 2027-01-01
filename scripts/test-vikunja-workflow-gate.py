@@ -34,7 +34,7 @@ class TestVikunjaGate(unittest.TestCase):
         self.assertEqual(dispatch[FLAG],{"description":"Run only disposable private Vikunja first-user, project, attachment and persistence feasibility",
                                         "type":"boolean","required":"false","default":"false"})
         jobs=BUILD["jobs"];pre=jobs["vikunja-private-preflight"];call=jobs["vikunja-private-candidate"]
-        selected="(github.event_name != 'workflow_dispatch' || inputs.memos_object_binding_only != true) && (github.event_name == 'workflow_dispatch' && inputs.vikunja_private_candidate == true)"
+        selected="(github.event_name != 'workflow_dispatch' || (inputs.memos_object_binding_only != true && inputs.memos_seed_prerequisite_only != true)) && (github.event_name == 'workflow_dispatch' && inputs.vikunja_private_candidate == true)"
         self.assertEqual(pre["if"],selected);self.assertEqual(call["if"],selected)
         self.assertEqual(call["uses"],"./.github/workflows/kvm.yml")
         self.assertEqual(call["needs"],"vikunja-private-preflight")
@@ -68,7 +68,7 @@ class TestVikunjaGate(unittest.TestCase):
         step=BUILD["jobs"]["vikunja-private-preflight"]["steps"][0]
         old=tuple(k for k in step["env"] if k.startswith("OLD_MODE_"))
         expected={k for k,v in BUILD["on"]["workflow_dispatch"]["inputs"].items()
-                  if k not in (FLAG,"memos_object_binding_only") and v["type"]=="boolean"}
+                  if k not in (FLAG,"memos_object_binding_only","memos_seed_prerequisite_only") and v["type"]=="boolean"}
         self.assertEqual({step["env"][k].split("inputs.",1)[1].split()[0] for k in old},expected)
         self.assertEqual(len(old),9)
         sha="a"*40;env=context(sha)|{"EXPECTED_VIKUNJA_SOURCE":sha,"VIKUNJA_ONLY":"true"}

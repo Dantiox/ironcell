@@ -21,7 +21,7 @@ NUMERIC = "github.event_name == 'workflow_dispatch' && inputs.vikunja_private_ca
 HEALTH = "github.event_name == 'workflow_dispatch' && inputs.vikunja_private_candidate != true && inputs.numeric_echo_sealed_pinned_hosts_only != true && inputs.numeric_echo_sealed_runtime_only != true && inputs.numeric_echo_sealed_build_only != true && inputs.registry_packet_fixture_only != true && inputs.numeric_echo_release_runtime_only != true && inputs.numeric_echo_release_build_only != true && inputs.numeric_echo_proof_only != true && inputs.numeric_guest_health_only == true && inputs.numeric_guest_build_only != true"
 ORDINARY = "github.event_name != 'workflow_dispatch' || (inputs.numeric_guest_build_only != true && inputs.numeric_guest_health_only != true && inputs.numeric_echo_proof_only != true && inputs.numeric_echo_release_build_only != true && inputs.numeric_echo_release_runtime_only != true && inputs.registry_packet_fixture_only != true && inputs.numeric_echo_sealed_build_only != true && inputs.numeric_echo_sealed_runtime_only != true && inputs.numeric_echo_sealed_pinned_hosts_only != true && inputs.vikunja_private_candidate != true && inputs.expected_numeric_source == '')"
 def old_guard(expression):
-    return "(github.event_name != 'workflow_dispatch' || inputs.memos_object_binding_only != true) && ("+expression+")"
+    return "(github.event_name != 'workflow_dispatch' || (inputs.memos_object_binding_only != true && inputs.memos_seed_prerequisite_only != true)) && ("+expression+")"
 
 
 PUBLICATION = "github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))"
@@ -33,7 +33,7 @@ class NumericGateTest(unittest.TestCase):
         dispatch = workflow["on"]["workflow_dispatch"]["inputs"]
         self.assertEqual(dispatch["numeric_guest_build_only"]["type"], "boolean")
         self.assertEqual(dispatch["numeric_guest_build_only"]["default"], "false")
-        self.assertEqual(set(dispatch), {"numeric_guest_build_only", "numeric_guest_health_only", "numeric_echo_proof_only", "numeric_echo_release_build_only", "numeric_echo_release_runtime_only", "registry_packet_fixture_only", "numeric_echo_sealed_build_only", "numeric_echo_sealed_runtime_only", "numeric_echo_sealed_pinned_hosts_only", "vikunja_private_candidate", "memos_object_binding_only", "expected_numeric_source"})
+        self.assertEqual(set(dispatch), {"numeric_guest_build_only", "numeric_guest_health_only", "numeric_echo_proof_only", "numeric_echo_release_build_only", "numeric_echo_release_runtime_only", "registry_packet_fixture_only", "numeric_echo_sealed_build_only", "numeric_echo_sealed_runtime_only", "numeric_echo_sealed_pinned_hosts_only", "vikunja_private_candidate", "memos_object_binding_only", "memos_seed_prerequisite_only", "expected_numeric_source"})
         self.assertEqual(dispatch["numeric_guest_health_only"]["type"], "boolean")
         self.assertEqual(dispatch["numeric_guest_health_only"]["default"], "false")
         self.assertTrue(all(i["required"] == "false" for i in dispatch.values()))
@@ -236,10 +236,10 @@ class NumericGateTest(unittest.TestCase):
         # empty and supplied SHA and feature/main/tag refs. Runtime wins the
         # routing only; its preflight rejects every dual/missing/wrong input.
         flags=("numeric_guest_build_only","numeric_guest_health_only","numeric_echo_proof_only",
-               "numeric_echo_release_build_only","numeric_echo_release_runtime_only","registry_packet_fixture_only","numeric_echo_sealed_build_only","numeric_echo_sealed_runtime_only","numeric_echo_sealed_pinned_hosts_only","vikunja_private_candidate","memos_object_binding_only")
+               "numeric_echo_release_build_only","numeric_echo_release_runtime_only","registry_packet_fixture_only","numeric_echo_sealed_build_only","numeric_echo_sealed_runtime_only","numeric_echo_sealed_pinned_hosts_only","vikunja_private_candidate","memos_object_binding_only","memos_seed_prerequisite_only")
         for event,values,source,ref in itertools.product(("workflow_dispatch","push","pull_request"),
-                  itertools.product((False,True),repeat=11),("","a"*40),("refs/heads/feat/ironcell-roadmap","refs/heads/main","refs/tags/v1")):
-            build,health,echo,release,runtime,registry,sealed,sealed_runtime,pinned_hosts,vikunja,memos=values
+                  itertools.product((False,True),repeat=12),("","a"*40),("refs/heads/feat/ironcell-roadmap","refs/heads/main","refs/tags/v1")):
+            build,health,echo,release,runtime,registry,sealed,sealed_runtime,pinned_hosts,vikunja,memos,memos_seed=values
             env={"github.event_name":repr(event),"github.ref":repr(ref),"inputs.expected_numeric_source":repr(source)}
             env.update({"inputs."+key:str(value) for key,value in zip(flags,values)})
             enabled=[]
@@ -250,7 +250,7 @@ class NumericGateTest(unittest.TestCase):
             if event!="workflow_dispatch" or not any(values) and not source:
                 expected={"rust-build","build-image-and-iso"}
                 if event!="pull_request" and (ref=="refs/heads/main" or ref.startswith("refs/tags/v")):expected.add("publish-release")
-            elif memos:expected={"memos-object-binding-only"}
+            elif memos or memos_seed:expected={"memos-object-binding-only"}
             elif vikunja:expected={"vikunja-private-preflight","vikunja-private-candidate"}
             elif pinned_hosts:expected={"numeric-echo-sealed-pinned-hosts-only"}
             elif sealed_runtime:expected={"numeric-echo-sealed-runtime-only"}

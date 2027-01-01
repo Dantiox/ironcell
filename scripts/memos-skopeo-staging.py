@@ -120,7 +120,7 @@ def main():
     elif args == ["download"]:
         download(temp)
     elif len(args)==2 and args[0]=="publish":
-        publish(temp,source,run_id,args[1])
+        print(publish(temp,source,run_id,args[1]))
     else:
         require(False)
 

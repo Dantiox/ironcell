@@ -490,3 +490,56 @@ isolated no-uplink driver with authenticated one-shot receipt, negative
 route and replay evidence, owned cleanup, and a distinct closed singleton
 output gate with independently verified small receipt. No partial stage
 is actual Memos object binding proof or a supported deployment path.
+
+### Held explicit prerequisite-only submode
+
+A separate default-false `memos_seed_prerequisite_only=true` submode
+requires `memos_object_binding_only=true` on the same first-attempt
+reviewed feature-branch manual dispatch and all ten competing mode
+booleans literal false. Submode alone is selected for refusal before
+checkout, never routed to an ordinary or publication job. With the
+parent flag alone the previous intentional disabled exit remains.
+The thirteen dispatch inputs are below the GitHub limit; old job
+payloads remain unchanged apart from the reciprocal submode exclusion.
+
+After exact clean checkout and pure guard tests, the fixed anonymous
+OCI acquisition runs before stock output exists, preserving its original
+fully-clean source check. A separate local digest of the independently
+revalidated seed receipt anchors the later handoff. The required same-run
+stock schema1 bundle is built only to obtain the exact ordinary builder
+and inventory for signed dependency verification. It uses the unchanged
+stock builder source and pinned kernel, captures its observed base digest
+and actual RPM set (not a reproducibility claim), and permits only its
+five private declared outputs. No global runner storage configuration
+or repair is performed; an unavailable runner fails. The stock build
+is the only privileged build step, fixed to the reviewed standard
+builder and isolated disposable GitHub runner. Ownership is transferred
+only for those five files and their directory. No stock or image output
+is published or uploaded.
+
+The signed Skopeo stage rechecks the independently recorded stock
+schema, source, full asset hashes and exact GUEST-RPMS, then requires
+the same independently selected builder image ID, exact verified
+Fedora45 key, signed RPM and member bytes, dependency and full version.
+Every container inspection or package verification is fixed and local,
+with no uplink/pull during the signed builder checks; public package
+download is restricted to the preexisting exact HTTPS source. No RPM
+is installed into runner or guest. A separate producer digest anchors
+the canonical signed-tool receipt. The final bounded reader verifies
+all three independently recorded receipt hashes, exact stock assets,
+signed tool data and the complete OCI directory against the fixed seed
+contract, then captures and rechecks the private prerequisite receipt.
+The post-build reader alone permits precisely the three expected
+untracked stock metadata paths; acquisition's preflight is unchanged.
+Staging is isolated with no other writer, including same UID.
+
+This is source-only wiring and synthetic tests; the prerequisites have
+not yet run in hosted CI. A changed CDN, unavailable tool package,
+missing signed RPM or builder mismatch, gzip layout/bound failure, or
+other prerequisite refusal blocks combined acceptance. No VM, boot,
+guest clone, POST, application import, user account, or live workload
+is part of this submode. No artifact upload is configured, including
+the private receipt. No host/runtime selection, production bundle
+publication, OCI/ISO output, or deployment claim follows from a
+successful prerequisite run; actual disconnected import and selected
+object binding require a later independently reviewed KVM gate.

@@ -18,10 +18,11 @@ bundle=dist/guest
 stage=verified-bundle
 python3 -B scripts/verify-guest-assets.py "$bundle" --production-variant standard --expected-source "$GITHUB_SHA"
 stage=builder-identity
-builder="$(timeout 30 sudo -n podman image inspect --format '{{.Id}}' localhost/ironcell-guest-builder:beta)"
+builder="$(timeout 30 sudo -n env -i PATH=/usr/bin:/bin LC_ALL=C podman image inspect --format '{{.Id}}' localhost/ironcell-guest-builder:beta)"
 [[ "$builder" =~ ^[0-9a-f]{64}$|^sha256:[0-9a-f]{64}$ ]]
 builder="sha256:${builder#sha256:}"
-timeout 120 sudo -n podman run --rm --network=none --pull=never --read-only --entrypoint rpm "$builder" -qa \
+[[ "$builder" == "${MEMOS_EXPECTED_BUILDER_ID:-}" ]]
+timeout 120 sudo -n env -i PATH=/usr/bin:/bin LC_ALL=C podman run --rm --network=none --pull=never --read-only --entrypoint rpm "$builder" -qa \
   --qf '%{NAME}\t%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\n' | LC_ALL=C sort >"$work/builder-rpms"
 cmp "$work/builder-rpms" "$bundle/GUEST-RPMS.txt"
 # These are the declared dependencies of the fixed Skopeo build. No new
@@ -34,7 +35,7 @@ if grep -q '^skopeo'$'\t' "$work/builder-rpms"; then false; fi
 stage=fedora-key-read
 # Fedora45 fedora-gpg-keys 45-1 installs the RPM keys under /usr/share,
 # leaving /etc/pki/rpm-gpg as a directory; use only the packaged key.
-timeout 120 sudo -n podman run --rm --network=none --pull=never --read-only --entrypoint /bin/cat "$builder" \
+timeout 120 sudo -n env -i PATH=/usr/bin:/bin LC_ALL=C podman run --rm --network=none --pull=never --read-only --entrypoint /bin/cat "$builder" \
   /usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-45-primary >"$work/fedora45.asc"
 stage=fedora-key-identity
 test "$(stat -c %s "$work/fedora45.asc")" = 1672
@@ -49,7 +50,7 @@ test "$(stat -c %s "$work/skopeo.rpm")" = 8955739
 printf '%s  %s\n' d3ed4f5d207fd107a870d74ebe79eec8a2288a30fb4d1e266da678ece885c3fb "$work/skopeo.rpm" | sha256sum -c -
 # Fedora-compatible rpmkeys inside the identical builder, private temp RPM
 # database containing solely the exact verified public key. No host rpmdb.
-timeout 120 sudo -n podman run --rm --network=none --pull=never --read-only -v "$work:/fixture:ro" \
+timeout 120 sudo -n env -i PATH=/usr/bin:/bin LC_ALL=C podman run --rm --network=none --pull=never --read-only -v "$work:/fixture:ro" \
   --entrypoint /bin/bash "$builder" -ceu '
     export LC_ALL=C
     mkdir -m700 /tmp/fixture-rpmdb
@@ -77,19 +78,23 @@ test "$executable_sha" = 0e6ca9bfd1fb368914e1a02f39f9c2a698c5c0d8b2dc37a7953113d
 printf '%s  %s\n' "$executable_sha" "$work/skopeo" | sha256sum -c -
 chmod 700 "$work/skopeo"
 stage=fixture-executable-deps
-timeout 120 sudo -n podman run --rm --network=none --pull=never --read-only -v "$work:/fixture:ro" \
+timeout 120 sudo -n env -i PATH=/usr/bin:/bin LC_ALL=C podman run --rm --network=none --pull=never --read-only -v "$work:/fixture:ro" \
   --entrypoint /bin/bash "$builder" -ceu '
     ldd /fixture/skopeo > /tmp/fixture-ldd
     if grep -Fq "not found" /tmp/fixture-ldd; then exit 1; fi
     grep -Fq "libsubid.so.6 =>" /tmp/fixture-ldd
   '
 stage=fixture-executable-version
-timeout 120 sudo -n podman run --rm --network=none --pull=never --read-only -v "$work:/fixture:ro" \
+timeout 120 sudo -n env -i PATH=/usr/bin:/bin LC_ALL=C podman run --rm --network=none --pull=never --read-only -v "$work:/fixture:ro" \
   --entrypoint /bin/bash "$builder" -ceu '
     test "$(/fixture/skopeo --version)" = "skopeo version 1.25.1 commit: 849f8f0f9443e56435f4302f81ccadcf6a56da21"
   '
 stage=publish-receipt
 # Only after signed RPM, exact binary identity, dependency and exact
 # executable version succeeded. Separate image-seed verification remains.
-python3 -B scripts/memos-skopeo-staging.py publish "$builder"
+receipt_sha="$(python3 -B scripts/memos-skopeo-staging.py publish "$builder")"
+[[ "$receipt_sha" =~ ^[0-9a-f]{64}$ ]]
+if [[ "${MEMOS_SEED_PREREQUISITE_ONLY:-}" == true ]]; then
+  printf 'skopeo_receipt_sha=%s\n' "$receipt_sha" >>"$GITHUB_OUTPUT"
+fi
 printf 'Verified fixed Memos signed fixture Skopeo provenance\n' >&3

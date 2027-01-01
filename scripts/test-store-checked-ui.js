@@ -63,7 +63,9 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
                 if(path === "/v1/catalog/uptime-kuma/plan") return planReply(opts.body);
                 if(path === "/v1/catalog/uptime-kuma/apply") return applyReply(opts.body);
                 if(path === "/v1/catalog/memos/plan") return planReply(opts.body);
+                if(path === "/v1/catalog/vikunja/plan") return planReply(opts.body);
                 if(path === "/v1/catalog/memos/apply") return applyReply(opts.body);
+                if(path === "/v1/catalog/vikunja/apply") return applyReply(opts.body);
                 if((path.startsWith("/v1/catalog/public/") || path.startsWith("/v1/catalog/quay/") || path.startsWith("/v1/catalog/ghcr/")) && publicReply) return publicReply(path,opts);
                 throw Error("unexpected request");
             },
@@ -434,6 +436,42 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
     await Promise.resolve();await Promise.resolve();f.invalidateScope();await releaseMemos();await memosPending;
     assert.equal(memosState(f),"checking");assert.ok(f.byId("memos-apply-button").disabled);
     assert.equal(f.calls.length,1);
+
+    const vplan=async body=>({...await plan(body),note:"registered preview only"});
+    const vReview=f=>f.byId("vikunja-deploy-form").handlers.submit({preventDefault(){}});
+    const vApply=f=>f.byId("vikunja-apply-button").handlers.click();
+    const vState=f=>f.byId("vikunja-deploy-form").dataset.state;
+    const vAck=(f,id,value=true)=>{const a=f.byId("vikunja-"+id+"-ack");a.checked=value;a.handlers.change();};
+    for(const role of ["viewer","operator",null]) {
+        f=await fixture(vplan,success,null,role);f.select("vikunja-private");
+        assert.equal(vState(f),"denied");vAck(f,"trusted-host");vAck(f,"registration");
+        await vReview(f);await vApply(f);assert.equal(f.calls.length,0);
+    }
+    f=await fixture(vplan);f.select("vikunja-private");assert.equal(f.calls.length,0);
+    assert.ok(visible(f.byId("vikunja-private-scope")).includes("InternetOnly"));
+    assert.ok(visible(f.byId("vikunja-setup-warning")).includes("ВКЛЮЧЕНА"));
+    assert.equal(f.byId("store-publish"),undefined);
+    vAck(f,"trusted-host");await vReview(f);assert.equal(f.calls.length,0);
+    vAck(f,"registration");await vReview(f);assert.equal(vState(f),"ready");
+    assert.deepEqual(f.calls[0],{path:"/v1/catalog/vikunja/plan",opts:{method:"POST",
+        body:{name:"vikunja",trusted_host_access_acknowledged:true,private_registration_setup_acknowledged:true},responseLimit:262144}});
+    for(const label of ["1000:1000","3456:3456","db:/db","files:/app/vikunja/files","guest_only"])
+        assert.ok(visible(f.byId("vikunja-review")).includes(label));
+    f.confirms.push(false);await vApply(f);assert.equal(vState(f),"ready");assert.equal(f.calls.length,1);
+    assert.ok(f.confirmationText.at(-1).length+64<=1500);
+    await vApply(f);assert.equal(vState(f),"complete");
+    assert.deepEqual(f.calls[1].opts.body,{name:"vikunja",trusted_host_access_acknowledged:true,private_registration_setup_acknowledged:true,plan_digest:D});
+    assert.equal(f.calls[1].path,"/v1/catalog/vikunja/apply");await vApply(f);assert.equal(f.calls.length,2);
+    f=await fixture(vplan);f.select("vikunja-private");vAck(f,"trusted-host");vAck(f,"registration");await vReview(f);
+    vAck(f,"registration",false);await vApply(f);assert.equal(f.calls.length,1);
+    for(const mutate of [p=>p.extra="PRIVATE_RAW",p=>p.entries[0].extra="PRIVATE_RAW",p=>p.entries[0].proposed_cell="wrong-owner"]) {
+        f=await fixture(async body=>{const p=await vplan(body);mutate(p);return p;});
+        f.select("vikunja-private");vAck(f,"trusted-host");vAck(f,"registration");await vReview(f);await vApply(f);
+        assert.equal(f.calls.length,1);assert.ok(!visible(f.host).includes("PRIVATE_RAW"));
+    }
+    f=await fixture(vplan,async body=>({...await success(body),extra:"PRIVATE_RAW"}));
+    f.select("vikunja-private");vAck(f,"trusted-host");vAck(f,"registration");await vReview(f);await vApply(f);
+    assert.equal(vState(f),"uncertain");assert.ok(!visible(f.host).includes("PRIVATE_RAW"));await vApply(f);assert.equal(f.calls.length,2);
 
     // Public discovery is a separate, bounded, explicitly read-only flow.
     const searchPath="/v1/catalog/public/search", resolvePath="/v1/catalog/public/resolve";

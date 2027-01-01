@@ -840,6 +840,38 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
                                 "!document.querySelector('#stack-batch-preview').disabled")
             assert store_inventory() == changed, "stale checked apply changed inventory"
 
+    def exercise_private_vikunja_store(viewer):
+        baseline = store_inventory()
+        start = mark()
+        navigate("store", "#store-catalog")
+        click("[data-action='select-template'][data-template='vikunja-private']")
+        cdp.wait(exists("#vikunja-deploy-form"), "private Vikunja selected")
+        assert cdp.evaluate("!document.querySelector('#vikunja-trusted-host-ack').checked && "
+                            "!document.querySelector('#vikunja-registration-ack').checked && "
+                            "document.querySelector('#vikunja-review-button').disabled && "
+                            "document.querySelector('#vikunja-apply-button').disabled && "
+                            "!document.querySelector('#store-publish, #vikunja-deploy-form a, #vikunja-deploy-form iframe')")
+        assert cdp.evaluate("document.querySelector('#vikunja-private-scope').innerText.includes('InternetOnly') && "
+                            "document.querySelector('#vikunja-setup-warning').innerText.includes('ВКЛЮЧЕНА')")
+        assert writes_since(start) == [] and store_inventory() == baseline
+        if viewer:
+            assert cdp.evaluate("document.querySelector('#vikunja-deploy-form').dataset.state==='denied' && "
+                                "document.querySelector('#vikunja-registration-ack').disabled")
+            return
+        click("#vikunja-trusted-host-ack")
+        assert cdp.evaluate("document.querySelector('#vikunja-review-button').disabled")
+        click("#vikunja-registration-ack")
+        start = mark()
+        click("#vikunja-review-button")
+        # This ordinary disposable daemon uses the default unrestricted
+        # policy. Do not change policy just to pass the browser smoke.
+        wait_http(start, "POST", "/v1/catalog/vikunja/plan", 409)
+        cdp.wait(exists('#vikunja-deploy-form[data-state="failed"]'), "Vikunja InternetOnly requirement")
+        assert writes_since(start) == [{"method":"POST","path":"/v1/catalog/vikunja/plan","status":409}]
+        assert cdp.evaluate("document.querySelector('#vikunja-apply-button').disabled && "
+                            "document.querySelector('#vikunja-status').innerText.includes('InternetOnly')")
+        assert store_inventory() == baseline
+
     def exercise_projects():
         start = mark()
         navigate("projects", "#project-groups")
@@ -1000,6 +1032,7 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     exercise_readonly_store(viewer=True, template="cyberchef")
     exercise_kuma_store(viewer=True)
     exercise_private_memos_store(viewer=True)
+    exercise_private_vikunja_store(viewer=True)
     exercise_stacks(viewer=True)
     exercise_host_update(viewer=True)
     exercise_projects()
@@ -1053,6 +1086,7 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     exercise_readonly_store(viewer=False, template="cyberchef")
     exercise_kuma_store(viewer=False)
     exercise_private_memos_store(viewer=False)
+    exercise_private_vikunja_store(viewer=False)
     from web_public_oci_browser_smoke import exercise_public_oci
     exercise_public_oci(cdp, navigate, click, mark, writes_since, wait_http)
     exercise_stacks(viewer=False)

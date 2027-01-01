@@ -128,3 +128,24 @@ Only the distinct singleton success marker
 `Vikunja private catalog KVM acceptance completed` with producer exit
 zero and all prior normal/timing gates constitutes this new hosted
 acceptance. The new route has not yet been accepted in real KVM.
+
+### Held Russian store integration
+
+The private Vikunja card uses only the dedicated administrator plan/apply
+route, with two distinct unchecked acknowledgements, explicit reviewed
+digest and separate deployment confirmation. No browse/select/plan
+operation starts a workload. InternetOnly must already be configured on
+the node; the card cannot change it or offer host publication. It displays
+the initial private registration requirement, two fixed retained volumes
+and manual same-owner recreation procedure above before confirmation.
+The first account is not a guaranteed global administrator. IronCell
+does not create accounts, provide SSH/tunnels or close registration.
+Registration completion and actual application reachability are not
+inferred from a successful checked apply receipt.
+
+The Node fixture validates role, separate acknowledgements, bounded
+closed plan/apply receipts, cancellation, stale input and no fallback.
+Ordinary disposable browser smoke covers the real policy refusal on
+a default unrestricted node, without modifying its network policy.
+Dedicated actual private catalog KVM acceptance remains required before
+this card is published.

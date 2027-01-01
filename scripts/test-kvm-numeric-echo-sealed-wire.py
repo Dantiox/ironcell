@@ -107,6 +107,26 @@ class TestSealedWire(unittest.TestCase):
         self.assertEqual(f.seq.acquire_stage,"acquire-deadline")
         self.assertEqual(f.seq.phase,"failed")
 
+    def test_exact_typed_pull_subtypes_are_closed_and_never_permission(self):
+        expected={
+            "pull_timeout":"acquire-guest-pull-timeout",
+            "pull_spawn":"acquire-guest-pull-spawn",
+            "pull_io":"acquire-guest-pull-io",
+            "pull_output_limit":"acquire-guest-pull-output-limit",
+            "pull_exit_nonzero":"acquire-guest-pull-exit-nonzero",
+            "pull_signaled":"acquire-guest-pull-signaled",
+        }
+        for category, stage in expected.items():
+            f=Fixture();f.preflight()
+            response=reply(503,{"error":m.ERROR["error"],"category":category})
+            f.responses=[reply(200,m.HEALTH),response]
+            with self.assertRaises(ValueError):f.seq.acquire(f.call,f.session,f.now,f.now+120)
+            self.assertEqual(f.seq.acquire_stage,stage)
+            self.assertEqual(f.seq.phase,"failed")
+            with self.assertRaises(ValueError):f.seq.run(f.call,f.session,f.read_closed)
+        for category in ("pull-exit-nonzero","pull_exit_1","pull_signaled raw","pull_stderr","pull_timeout-secret"):
+            self.assertEqual(m.acquire_failure_stage(reply(503,{"error":m.ERROR["error"],"category":category})),"acquire-post-503")
+
     def test_closed_guest_acquire_diagnostic_is_never_authorization(self):
         for code, stage in m.ACQUIRE_FAILURE_STAGES.items():
             f=Fixture();f.preflight()

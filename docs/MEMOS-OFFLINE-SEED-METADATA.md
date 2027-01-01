@@ -155,3 +155,45 @@ policy and fixed CLI failure. Actual Memos gzip layout and expanded bytes
 remain unverified: the stricter single-member requirement must be proved
 on hosted acquisition and not weakened silently. No Skopeo/Podman import,
 volume ownership, or live workload result is implied.
+
+## Held hosted acquisition (not dispatched)
+
+The separate `python3 -B scripts/ci-acquire-memos-seed.py` entrypoint
+is restricted to a GitHub-hosted Linux/amd64 unprivileged first-attempt
+manual run of the exact feature source in the canonical checkout,
+`MEMOS_OBJECT_BINDING_ONLY=true` and matching
+`EXPECTED_NUMERIC_SOURCE`. The future workflow must also independently
+enforce all competing modes false before provisioning; this commit does
+not add any workflow or activate acquisition. No local invocation can
+claim acceptance. The script exclusively claims
+`$RUNNER_TEMP/ironcell-memos-seed` before the first network request;
+that directory is never repaired, reused or removed by the acquisition
+script, even on failure. Writers must be isolated under the runner's
+own UID; the local claim is not a global cross-run replay fence.
+
+The anonymous fixed repository pull token stays only in memory. All
+requests use HTTPS with fixed hosted system CA, no ambient proxy or
+credentials, no tags, no retries and bounded read framing. Registry
+manifest bytes and config are independently verified **before** the
+first layer request. Only the exact five digest URLs may then be
+requested. The manifest may not redirect; a blob may make exactly one
+HTTPS redirect to the previously observed exact
+`production.cloudfront.docker.com` hostname, with bearer stripped;
+any other endpoint or second redirect is refused. No wildcard, fallback
+or signed redirect URL logging. A different actual layer CDN or framing
+fails closed. Socket operations have a 15-second timeout and the whole
+acquisition has a 180-second ceiling; byte writes are limited to the
+exact pinned compressed sizes. Each file is exclusively created mode0600
+inside a new private staging directory. The prior validator streams,
+hashes and expands without extraction. Only after successful whole-tree
+verification is the directory renamed to the fixed
+`$RUNNER_TEMP/ironcell-memos-seed/memos-dir` using relative directory FDs
+and fsynced. A process failure at or after publication is still a failed
+gate; downstream must require the successful command result and
+independently revalidate immediately before transfer/import. No cleanup
+or retry occurs on refusal.
+
+All acquisition exercises in this change are synthetic mock HTTPS/local
+filesystem tests. Actual layer retrieval, gzip layout, transfer into a
+private disconnected guest, signed Skopeo verification and raw Podman
+import identity must still pass their distinct future hosted gates.

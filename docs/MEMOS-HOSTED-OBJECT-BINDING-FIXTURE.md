@@ -205,3 +205,39 @@ A larger production refactor is not needed to prove the disposable
 fixture. The actual host durable binding/authorization, reboot and
 snapshot-generation invalidation are separate future projects. Do not
 ship or expose a private setup link based on this experiment alone.
+
+### Held adapter contract (still no executable debug feature)
+
+The test-only adapter now constructs, but never executes, the exact absolute
+local `/usr/bin/podman --remote=false` command with cleared inherited
+environment and only the four fixed keys from the existing numeric release
+constructor (PATH/HOME/STORAGE_DRIVER/LC_ALL). It fixes all run arguments,
+volume name and immutable local config ID, and accepts only a full captured
+ID for inspection; no generic command, online pull or mutable tag. It has
+no runtime caller. A separate verified runner must still provide the
+launch/journal permit, exact image import and independently computed raw
+source/local manifest+config hashes and declarations. The pure evidence
+parser models those facts; matching strings are not the hash computation.
+It intentionally does not assert RepoDigest association. The earlier
+synthetic container projection requires ImageDigest exactly; actual offline
+import may omit it. If so, a future reviewed fixture must bind the exact
+stored image bytes and local content ID independently without manufacturing
+a registry association, and label that proof accordingly.
+
+The generation record is canonical version1, fixed fixture marker, source
+commit, decimal run ID/attempt, generation SHA, descriptor SHA and phase
+spent. Represent the 32 random launch bytes as exactly 64 lowercase hex
+ASCII; the generation digest hashes those ASCII bytes (not a decoded binary
+nonce). Never expose nonce. Compare the receipt to that unique generation
+and descriptor, with exact manifest/config, canonical nonzero full-ID hash
+and closed independent-fact flags. Strict JSON, no extra/duplicate fields,
+no raw ID. A parser cannot authenticate the receipt or verify the flags;
+the actual guest must collect facts and the host must bind transport/current
+VMM. The host spent file must be outside the cleanup-deleted clone work
+directory, atomically exclusive and synced for the whole run/attempt, never
+reissued by retry or reopened state. This contract does not create that
+host file. No executable debug feature is mounted until the external
+guard, generation consumption and actual receipt collection are reviewed.
+Writing a feature that silently falls through to ordinary lifecycle routes
+would be unsafe; no Cargo feature/route/production marker changes in this
+slice.

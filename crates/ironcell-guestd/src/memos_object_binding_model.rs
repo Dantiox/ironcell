@@ -4,6 +4,7 @@
 use ironcell_core::auth::hash_token;
 use serde::{Deserialize, Serialize};
 
+mod adapter;
 mod journal;
 
 const NAME: &str = "memos-binding-fixture";

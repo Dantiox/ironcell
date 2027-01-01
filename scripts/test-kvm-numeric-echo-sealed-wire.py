@@ -107,6 +107,29 @@ class TestSealedWire(unittest.TestCase):
         self.assertEqual(f.seq.acquire_stage,"acquire-deadline")
         self.assertEqual(f.seq.phase,"failed")
 
+    def test_closed_guest_acquire_diagnostic_is_never_authorization(self):
+        for code, stage in m.ACQUIRE_FAILURE_STAGES.items():
+            f=Fixture();f.preflight()
+            response=reply(503,{"error":m.ERROR["error"],"category":code})
+            f.responses=[reply(200,m.HEALTH),response]
+            with self.assertRaises(ValueError):f.seq.acquire(f.call,f.session,f.now,f.now+120)
+            self.assertEqual(f.seq.acquire_stage,stage)
+            self.assertEqual(f.seq.phase,"failed")
+            with self.assertRaises(ValueError):f.seq.run(f.call,f.session,f.read_closed)
+        invalid=[
+            reply(503,m.ERROR),
+            reply(503,{"error":m.ERROR["error"],"category":"unknown raw secret"}),
+            reply(503,{"error":m.ERROR["error"],"category":"pull_command","raw":"secret"}),
+            reply(503,{"error":"other","category":"pull_command"}),
+            reply(503,{"error":m.ERROR["error"],"category":True}),
+            (503,["no-cache"],reply(503,{"error":m.ERROR["error"],"category":"pull_command"})[2]),
+            (503,["no-store"],b"x"*513),
+            (503,["no-store"],b'{"error":"numeric Echo owner or proof unavailable; no retry or fallback","category":"pull_command","category":"pull_id"}'),
+        ]
+        for response in invalid:
+            self.assertEqual(m.acquire_failure_stage(response),"acquire-post-503")
+        self.assertEqual(m.acquire_failure_stage(reply(200,{"error":m.ERROR["error"],"category":"pull_command"})),"acquire-post-503")
+
     def test_exact_receipts_and_type_rejection(self):
         self.assertEqual(m.acquire_receipt(reply(200,acquisition())),CACHE)
         m.cache_proof(reply(200,acquisition()),CACHE)

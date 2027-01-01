@@ -59,7 +59,7 @@ HOSTS=prior.HOSTS
 LEASE=120
 MAX_DISK=8<<30
 STAGES=("preflight","bundle","vmm-pins","dns-allowlist","namespace","topology","renderer",
-        "closed-guard","disk-clone","boot","health","route-denial","lease-open","acquire","acquire-window","acquire-health-transport","acquire-health-response","acquire-post-transport","acquire-post-503","acquire-post-non200","acquire-receipt","acquire-deadline","outer-result-read","outer-result-decode","outer-child-exit","outer-slirp-exit",
+        "closed-guard","disk-clone","boot","health","route-denial","lease-open","acquire","acquire-window","acquire-health-transport","acquire-health-response","acquire-post-transport","acquire-post-503","acquire-post-non200","acquire-guest-readiness","acquire-guest-session","acquire-guest-journal-read","acquire-guest-journal-begin","acquire-guest-fresh-inventory","acquire-guest-credential-guard","acquire-guest-pull-command","acquire-guest-pull-id","acquire-guest-inspect-command","acquire-guest-inspect-metadata","acquire-guest-pinned-identity","acquire-guest-post-inventory","acquire-guest-journal-persist","acquire-guest-deadline","acquire-receipt","acquire-deadline","outer-result-read","outer-result-decode","outer-child-exit","outer-slirp-exit",
         "lease-revoke","cache-proof","run","identity","stop-start","reboot","retire",
         "retired-reboot","shutdown","cleanup","receipt")
 STAGE=STAGES[0]

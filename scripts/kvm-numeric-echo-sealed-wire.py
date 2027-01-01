@@ -98,6 +98,42 @@ def exact_denial(reply, status):
         _reply(reply, status)
 
 
+# Authenticated acquire-only failure categories. This mapping never
+# authorizes a request, and only exact closed JSON may refine the generic
+# HTTP503 diagnostic. No raw response field crosses the marker boundary.
+ACQUIRE_FAILURE_STAGES = {
+    "readiness": "acquire-guest-readiness",
+    "session": "acquire-guest-session",
+    "journal_read": "acquire-guest-journal-read",
+    "journal_begin": "acquire-guest-journal-begin",
+    "fresh_inventory": "acquire-guest-fresh-inventory",
+    "credential_guard": "acquire-guest-credential-guard",
+    "pull_command": "acquire-guest-pull-command",
+    "pull_id": "acquire-guest-pull-id",
+    "inspect_command": "acquire-guest-inspect-command",
+    "inspect_metadata": "acquire-guest-inspect-metadata",
+    "pinned_identity": "acquire-guest-pinned-identity",
+    "post_inventory": "acquire-guest-post-inventory",
+    "journal_persist": "acquire-guest-journal-persist",
+    "deadline": "acquire-guest-deadline",
+}
+
+def acquire_failure_stage(reply):
+    generic = "acquire-post-503"
+    try:
+        body = _reply(reply, 503)
+        require(len(body) <= 512, "diagnostic response bound")
+        value = _prior.health.decode(body)
+        if type(value) is not dict or set(value) != {"error", "category"}:
+            return generic
+        category = value["category"]
+        if type(category) is not str or value["error"] != ERROR["error"]:
+            return generic
+        return ACQUIRE_FAILURE_STAGES.get(category, generic)
+    except (ValueError, TypeError, UnicodeError):
+        return generic
+
+
 def _digest(value):
     require(type(value) is str and re.fullmatch(r"[a-f0-9]{64}", value)
             and value != "0"*64, "invalid fixed digest")
@@ -287,7 +323,7 @@ class SealedSequence:
             self.__acquire_stage = "acquire-receipt"
             if type(reply) is tuple and len(reply) == 3 and type(reply[0]) is int:
                 if reply[0] == 503:
-                    self.__acquire_stage = "acquire-post-503"
+                    self.__acquire_stage = acquire_failure_stage(reply)
                 elif reply[0] != 200:
                     self.__acquire_stage = "acquire-post-non200"
             digest = acquire_receipt(reply)

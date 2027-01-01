@@ -16,6 +16,7 @@ kvm-app-prefetch = []
 guest-remap-v1 = []
 # Separate build-only positive numeric remap identity; no workload routes.
 guest-remap-numeric-v1 = []
+guest-remap-numeric-echo-v1 = []
 kvm-numeric-echo-proof = ["dep:sha2"]
 
 [dependencies]

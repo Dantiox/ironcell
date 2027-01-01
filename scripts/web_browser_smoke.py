@@ -1087,6 +1087,64 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     # disk; expected 409 is intentional and must never trigger restore.
     navigate("snapshots", "#snapshot-import-form")
     cdp.wait("!document.querySelector('[data-action=import-snapshot]')?.disabled", "stopped standard snapshot import available")
+    # Synthetic Fetch transport only: exercise the exact public helper
+    # with real Chromium Response/ReadableStream/TextDecoder objects. The
+    # intercepted route never reaches the daemon or snapshot storage.
+    start = mark()
+    assert cdp.evaluate(r"""
+        (async()=>{
+          const path='/v1/cells/stack-frontend/snapshots/transport-fixture/import';
+          const disk='a'.repeat(64), manifest='b'.repeat(64);
+          const timestamp='2026-01-01T00:00:00Z';
+          const receipt={schema_version:1,cell_name:'stack-frontend',snapshot_id:'transport-fixture',
+            cell_created_at:timestamp,created_at:timestamp,disk_bytes:8589934592,
+            sha256:disk,cell_config_sha256:'c'.repeat(64),workloads:[]};
+          const raw=JSON.stringify(receipt), original=window.fetch;
+          const json={'content-type':'application/json'};
+          let calls=0, cancelled=false, chunks=0;
+          const cases=[
+            {status:201,headers:json,body:raw,ok:true},
+            {status:200,headers:json,body:raw},
+            {status:206,headers:json,body:raw},
+            {status:201,headers:{'content-type':'text/plain'},body:raw},
+            {status:201,headers:json,body:raw.replace('"schema_version":1','"schema_version":1,"schema_version":1')},
+            {status:201,headers:json,body:'\ufeff'+raw},
+            {status:201,headers:json,body:new Uint8Array([0x7b,0x22,0xc3,0x28,0x22,0x7d])},
+            {status:201,headers:json,body:raw.replace('"disk_bytes":8589934592','"disk_bytes":1e9')},
+            {status:201,headers:json,body:new ReadableStream({
+              pull(controller){chunks++;controller.enqueue(new Uint8Array(65536));},
+              cancel(){cancelled=true;}
+            }), oversized:true}
+          ];
+          try {
+            for(const test of cases){
+              window.fetch=async (input,options)=>{
+                if(input!==path) return original(input,options);
+                calls++;
+                if(options.method!=='POST'||options.cache!=='no-store'||options.redirect!=='error'||
+                  options.credentials!=='omit'||options.mode!=='same-origin'||
+                  options.headers['Content-Type']!=='application/json'||
+                  options.body!==JSON.stringify({expected_sha256:disk,expected_manifest_sha256:manifest}))
+                  throw new Error('fixture request mismatch');
+                return new Response(test.body,{status:test.status,headers:test.headers});
+              };
+              let accepted=false, rejected=false;
+              try {
+                const value=await IC.importSnapshot('stack-frontend','transport-fixture',disk,manifest);
+                accepted=JSON.stringify(value)===raw;
+              } catch(error) {
+                rejected=error?.name==='SnapshotImportResponseError';
+              }
+              if(test.ok?!accepted:!rejected) return false;
+              if(test.oversized&&(!cancelled||chunks<5||chunks>7)) return false;
+            }
+            return calls===cases.length;
+          } finally {
+            window.fetch=original;
+          }
+        })()
+    """), "snapshot import synthetic native Fetch transport contract"
+    assert not writes_since(start), "synthetic import receipt reached daemon"
     cdp.evaluate("document.querySelector('#snapshot-import-id').value='web-import';"
                  "document.querySelector('#snapshot-import-disk').value='a'.repeat(64);"
                  "document.querySelector('#snapshot-import-manifest').value='b'.repeat(64)")

@@ -141,6 +141,14 @@ class NumericGateTest(unittest.TestCase):
         self.assertLess(names.index("Prepare fixed signed Skopeo and anonymous offline image seed"),
                         names.index("Run dedicated numeric Echo selected-init KVM proof"))
         self.assertIn("scripts/kvm-candidate-output.py numeric-echo --",steps[names.index("Run dedicated numeric Echo selected-init KVM proof")]["run"])
+        fixture_build=steps[names.index("Build separate numeric guest release binary")]["run"]
+        fixture_command=[line.strip() for line in fixture_build.splitlines()
+                         if line.strip().startswith("cargo build ") and "--features kvm-numeric-echo-proof" in line]
+        self.assertEqual(fixture_command,["cargo build --locked -p ironcell-guestd --features kvm-numeric-echo-proof --target-dir target/numeric-echo-proof-fixture"])
+        self.assertIn("target/numeric-echo-proof-fixture/debug/ironcell-guestd",
+                      (ROOT/"scripts/kvm-numeric-echo-proof.py").read_text())
+        self.assertNotIn("target/numeric-echo-proof-fixture/release/ironcell-guestd",
+                         (ROOT/"scripts/kvm-numeric-echo-proof.py").read_text())
         self.assertEqual(steps[-1]["with"]["path"].splitlines()[-1],"dist/guest-remap-numeric-v1/NUMERIC-ECHO-CI.json")
         for item in steps:
             if "run" in item:

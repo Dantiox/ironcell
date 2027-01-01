@@ -87,3 +87,37 @@ not actual FD/nft JSON readback captured for this Memos contract.
 
 Run `python3 -B scripts/test-kvm-memos-runtime-observe.py` offline. No
 network or VM commands run.
+
+## Held bounded adapter collection
+
+`kvm-memos-runtime-collect.py` composes the prior projections with a fixed
+read-only argv map (ip link/address/all-table routes/policy; nft list tables
+and its one netdev guard table, no global host rule read). Each adapter call
+has a 3s operation cap and 64KiB stdout cap within 15s sampling, fixed child
+environment, namespace checked before/after, and fixed sysctl read labels.
+Real child process deadline, output bounds, reaping and procfs reads must be
+enforced by a future private adapter; the present code invokes no subprocess.
+
+The [Ubuntu Noble nftables 1.0.9-1ubuntu0.2 JSON schema](https://manpages.ubuntu.com/manpages/noble/man5/libnftables-json.5.html)
+documents named counter string references, match/payload/prefix forms,
+netdev chain device/hook/priority/policy and table/chain/counter/rule handles.
+The candidate expected policy inspects the complete exact isolated table
+inventory, one ingress default-drop chain, four exact ordered expressions,
+sole named denied counter zero, no additional object or rule, same observed
+table handle. It does not normalize unknown JSON expressions or treat a
+previous captured dump as authority. Actual symbolic EtherType/ARP field
+and implied protocol-dependency output of these exact rules is not established
+by the prior marker-only gates. If it differs, the candidate parser rejects;
+do not add guessed representations. Actual iproute2 all-table route and
+policy-rule formatting also requires hosted readback acceptance.
+
+The process adapter checks a fixed owned pidfd identity from
+[Linux v6.8 pid.c](https://github.com/torvalds/linux/blob/v6.8/kernel/pid.c),
+Pid/NSpid in the unchanged PID namespace (unshare net only), live poll,
+pinned procdir dev/inode, start ticks and network namespace both before and
+after the bounded sample. It uses prior inode/FD/socket/TAP projections and
+rejects drift. Actual pidfd creation, fd-relative reads and procfs race
+proof still need a separately reviewed driver; the adapter seam has no
+runtime caller. No VM, HTTP, nft, ip or proc access in these tests.
+
+Run all three pure test files; this is not a real hosted acceptance.

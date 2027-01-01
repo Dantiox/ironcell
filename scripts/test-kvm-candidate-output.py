@@ -65,6 +65,7 @@ class Gate(unittest.TestCase):
                   "numeric-echo":"Numeric Echo selected-init KVM acceptance failed at selected-init-proof",
                   "numeric-echo-release":"Numeric Echo release KVM acceptance failed at egress-revoke",
                   "numeric-echo-sealed":"Numeric Echo sealed KVM acceptance failed at lease-revoke",
+                  "numeric-echo-sealed-pinned-hosts":"Numeric Echo sealed pinned-hosts KVM acceptance failed at dns-refresh",
                   "memos-phase2":"Memos private phase-two KVM acceptance failed at preflight",
                   "memos-phase1":"Memos private phase-one KVM acceptance failed at preflight",
                   "public-catalog":"Public catalog KVM acceptance failed at preflight",
@@ -130,6 +131,37 @@ class Gate(unittest.TestCase):
         prefix="Numeric Echo sealed KVM acceptance failed at "
         diagnostic="acquire-guest-pull-(?:command|timeout|spawn|io|output-limit|exit-nonzero|signaled)-net-(?:[01]{4}|unknown)-close-(?:verified|unknown)"
         self.assertEqual(allowed,prefix+"("+"|".join((*declared,diagnostic))+")")
+        for stage in declared:
+            label=prefix+stage
+            for status,body in ((1,label+"\n"),(0,label+"\n"+success+"\n")):
+                result=self.execute(mode,body,status)
+                self.assertNotEqual(result.returncode,0)
+                self.assertEqual(result.stdout,label+"\nDedicated KVM acceptance did not produce one verified success marker\n")
+                self.assertEqual(result.stderr,"")
+        for status,output in ((0,success+"\n"),(1,success+"\n"),(0,success+"\n"+success+"\n")):
+            result=self.execute(mode,output,status)
+            self.assertEqual(result.returncode==0,status==0 and output==success+"\n")
+        for raw in ("unknown","lease-revoke token","acquire raw-secret"):
+            result=self.execute(mode,prefix+raw+"\n",1)
+            self.assertNotEqual(result.returncode,0);self.assertNotIn(raw,result.stdout)
+
+    def test_numeric_sealed_pinned_hosts_closed_stage_and_exact_success(self):
+        import ast
+        tree=ast.parse((ROOT/"scripts/kvm-numeric-echo-sealed-pinned-hosts.py").read_text())
+        declared=next(ast.literal_eval(n.value) for n in tree.body if isinstance(n,ast.Assign)
+                      and any(isinstance(t,ast.Name) and t.id=="STAGES" for t in n.targets))
+        mode="numeric-echo-sealed-pinned-hosts"
+        success,allowed=gate.SPECS[mode]
+        prefix="Numeric Echo sealed pinned-hosts KVM acceptance failed at "
+        diagnostic="acquire-guest-pull-(?:command|timeout|spawn|io|output-limit|exit-nonzero|signaled)-net-(?:[01]{4}|unknown)-close-(?:verified|unknown)"
+        self.assertEqual(allowed,prefix+"("+"|".join((*declared,diagnostic))+")")
+        pattern=re.compile(allowed,re.ASCII)
+        for subtype in ("command","timeout","spawn","io","output-limit","exit-nonzero","signaled"):
+            for bits in [f"{n:04b}" for n in range(16)]+["unknown"]:
+                for closed in ("verified","unknown"):
+                    self.assertIsNotNone(pattern.fullmatch(prefix+"acquire-guest-pull-"+subtype+"-net-"+bits+"-close-"+closed))
+        for raw in ("acquire-guest-pull-command-net-00000-close-verified","acquire-guest-pull-command-net-raw-close-verified"):
+            self.assertIsNone(pattern.fullmatch(prefix+raw))
         for stage in declared:
             label=prefix+stage
             for status,body in ((1,label+"\n"),(0,label+"\n"+success+"\n")):

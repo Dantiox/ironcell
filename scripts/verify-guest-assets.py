@@ -81,7 +81,18 @@ MARKER = b"workload_root_remap_v1"
 NUMERIC_MARKER = b"disjoint_numeric_v1"
 NUMERIC_VARIANT = "disjoint_numeric_v1"
 NUMERIC_DIRECTORY = "guest-remap-numeric-v1"
-SCHEMAS = {"standard": "1", "workload_root_remap_v1": "2", NUMERIC_VARIANT: "3"}
+ECHO_MARKER = b"disjoint_numeric_echo_release_v1"
+ECHO_VARIANT = "disjoint_numeric_echo_release_v1"
+ECHO_DIRECTORY = "guest-remap-numeric-echo-v1"
+SCHEMAS = {"standard": "1", "workload_root_remap_v1": "2", NUMERIC_VARIANT: "3", ECHO_VARIANT: "4"}
+EXPLICIT_DIRECTORIES = {NUMERIC_VARIANT: NUMERIC_DIRECTORY, ECHO_VARIANT: ECHO_DIRECTORY}
+ECHO_REQUIRED_MARKERS = (ECHO_MARKER, b"numeric_echo_profile", b"/guest/v1/numeric-echo/admit", b"/guest/v1/quiesce")
+ECHO_FIXTURE_MARKERS = (b"numeric_echo_proof_fixture_v1", b"/guest/v1/kvm/numeric-echo-proof")
+ECHO_FORBIDDEN_MARKERS = (b"/guest/v1/containers", b"/guest/v1/debug/", b"/guest/v1/kvm/", b"io.ironcell.kvm.",
+                          b"/var/lib/ironcell-fixture", b"http-echo-dir", b"/usr/bin/skopeo",
+                          b"offline_content_verified", b"numeric-echo-proof.attempted", b"containers-storage:[vfs@")
+ECHO_FORBIDDEN_PATHS = ("/usr/bin/skopeo", "/var/lib/ironcell-fixture",
+                        "/run/ironcell-guest/numeric-echo-proof.attempted")
 OBSERVERS = (b"/guest/v1/kvm/remap-observe", b"/guest/v1/kvm/readonly-observe",
              b"/guest/v1/debug/whoami-readonly", b"io.ironcell.kvm.whoami-readonly",
              b"/guest/v1/debug/cyberchef-readonly", b"io.ironcell.kvm.cyberchef-readonly",
@@ -92,10 +103,15 @@ def production_evidence(directory: Path, variant: str, expected_source: str | No
     if variant not in SCHEMAS:
         raise ValueError("unsupported production guest variant")
     numeric = variant == NUMERIC_VARIANT
-    if numeric != (directory.name == NUMERIC_DIRECTORY) or (
-        numeric and (directory.is_symlink() or not directory.is_dir())
-    ):
+    echo = variant == ECHO_VARIANT
+    strict_numeric = numeric or echo
+    expected_directory = EXPLICIT_DIRECTORIES.get(variant)
+    if (expected_directory is not None and
+        (directory.name != expected_directory or directory.is_symlink() or not directory.is_dir())
+    ) or (expected_directory is None and directory.name in EXPLICIT_DIRECTORIES.values()):
         raise ValueError("guest numeric variant asset directory mismatch")
+    if echo and not expected_source:
+        raise ValueError("numeric Echo guest requires explicit source commit")
     with (directory / "GUEST-BUILD.txt").open("rb") as stream:
         raw = stream.read(16385)
     if not raw or len(raw) > 16384 or not raw.endswith(b"\n"):
@@ -144,7 +160,7 @@ def production_evidence(directory: Path, variant: str, expected_source: str | No
         expected = b"exec unshare --user --map-users=0:0:" + count + b" --map-groups=0:0:" + count + b" --mount --propagation private /usr/local/bin/ironcell-guestd "
         if len([line for line in init.splitlines() if b"--map-users=" in line or b"--map-groups=" in line]) != 1 or not any(line.startswith(expected) for line in init.splitlines()):
             raise ValueError("guest init map policy mismatch")
-        if numeric and init.splitlines()[-3:] != [
+        if strict_numeric and init.splitlines()[-3:] != [
             expected + bytes((92,)), b'  --listen "0.0.0.0:$AGENT_PORT" ' + bytes((92,)),
             b"  --token-hash-file /run/ironcell-guest/token.sha256",
         ]:
@@ -157,11 +173,30 @@ def production_evidence(directory: Path, variant: str, expected_source: str | No
         binary = agent.read_bytes()
         if (MARKER in binary) != (variant == "workload_root_remap_v1") or (
             (NUMERIC_MARKER in binary) != numeric
-        ) or any(marker in binary for marker in OBSERVERS) or (
+        ) or ((ECHO_MARKER in binary) != echo) or (not echo and any(
+            marker in binary for marker in ECHO_REQUIRED_MARKERS[:-1]
+        )) or any(marker in binary for marker in OBSERVERS + ECHO_FIXTURE_MARKERS) or (
             numeric and any(marker in binary for marker in
                             (b"/guest/v1/debug/", b"/guest/v1/kvm/", b"io.ironcell.kvm."))
-        ):
+        ) or (echo and (not all(marker in binary for marker in ECHO_REQUIRED_MARKERS)
+                       or any(marker in binary for marker in ECHO_FORBIDDEN_MARKERS))):
             raise ValueError("guest binary variant marker/observer mismatch")
+        if echo:
+            with (directory / "GUEST-RPMS.txt").open("rb") as stream:
+                rpm_inventory = stream.read(8388609)
+            if not rpm_inventory or len(rpm_inventory) > 8388608 or any(
+                line.startswith(b"skopeo\t") for line in rpm_inventory.splitlines()
+            ):
+                raise ValueError("numeric Echo guest fixture RPM present or unverified")
+            # The release bundle must not carry fixture tool, image seed or
+            # attempt marker. debugfs absent path errors are checked explicitly;
+            # a successful stat or unknown diagnostic is a refusal.
+            for forbidden in ECHO_FORBIDDEN_PATHS:
+                result = subprocess.run(["debugfs", "-R", f"stat {forbidden}", str(directory / "rootfs.ext4")],
+                                        stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=False)
+                raw = result.stdout + result.stderr
+                if result.returncode != 0 or len(raw) > 8192 or b"File not found by ext2_lookup" not in raw or b"Inode:" in raw:
+                    raise ValueError("numeric Echo guest fixture path present or unverified")
     print(f"Verified production guest variant {variant}: exact evidence and ext4 init/agent")
 
 
@@ -175,9 +210,10 @@ def main() -> None:
     try:
         # Do not advertise a new numeric manifest until its independent
         # variant proof has succeeded. Ordinary checksum-only use is unchanged.
-        numeric = args.directory.name == NUMERIC_DIRECTORY or args.production_variant == NUMERIC_VARIANT
+        numeric = args.directory.name in EXPLICIT_DIRECTORIES.values() or args.production_variant in EXPLICIT_DIRECTORIES
         if numeric:
-            if args.production_variant != NUMERIC_VARIANT or not args.expected_source:
+            if (args.production_variant not in EXPLICIT_DIRECTORIES or
+                args.directory.name != EXPLICIT_DIRECTORIES[args.production_variant] or not args.expected_source):
                 raise ValueError("numeric guest requires an explicit variant and source commit")
             for name in ARTIFACTS:
                 require_regular(args.directory / name)

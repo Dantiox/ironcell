@@ -8,7 +8,7 @@ OUT_DIR="${1:-dist/guest}"
 GUESTD_BIN="${2:-dist/bin/ironcell-guestd}"
 ROOTFS_SIZE_MB="${ROOTFS_SIZE_MB:-768}"
 PRODUCTION_VARIANT="${3:-standard}"
-case "$PRODUCTION_VARIANT" in standard|workload_root_remap_v1|disjoint_numeric_v1) ;; *) echo "ERROR: unsupported guest variant" >&2; exit 1;; esac
+case "$PRODUCTION_VARIANT" in standard|workload_root_remap_v1|disjoint_numeric_v1|disjoint_numeric_echo_release_v1) ;; *) echo "ERROR: unsupported guest variant" >&2; exit 1;; esac
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 GUEST_BASE_REPO="quay.io/fedora/fedora-minimal"
 GUEST_BASE_TAG="45"
@@ -35,7 +35,34 @@ fi
 
 # The production remap bundle is a distinct release-only artifact. Never
 # widen the ordinary guest or reuse either debug observer binary.
-if [[ "$PRODUCTION_VARIANT" = disjoint_numeric_v1 ]]; then
+if [[ "$PRODUCTION_VARIANT" = disjoint_numeric_echo_release_v1 ]]; then
+  test "$OUT_DIR" = dist/guest-remap-numeric-echo-v1
+  test "$SOURCE_REVISION" != unknown
+  test -z "${IRONCELL_KVM_REMAP_BUILD:-}${IRONCELL_KVM_WHOAMI_READONLY_BUILD:-}${IRONCELL_KVM_CYBERCHEF_READONLY_BUILD:-}"
+  test ! -L dist
+  test ! -L "$OUT_DIR"
+  if [[ -e "$OUT_DIR" ]]; then
+    test -d "$OUT_DIR"
+    for artifact in vmlinux rootfs.ext4 GUEST-BUILD.txt GUEST-RPMS.txt SHA256SUMS.txt; do
+      path="$OUT_DIR/$artifact"
+      test ! -L "$path"
+      if [[ -e "$path" ]]; then
+        test -f "$path"
+        test "$(stat -c %h -- "$path")" = 1
+      fi
+    done
+  fi
+  for marker in disjoint_numeric_echo_release_v1 numeric_echo_profile /guest/v1/numeric-echo/admit /guest/v1/quiesce; do
+    grep -aqF "$marker" "$GUESTD_BIN"
+  done
+  if grep -aqE 'workload_root_remap_v1|disjoint_numeric_v1|/guest/v1/containers|/guest/v1/kvm/|/guest/v1/debug/|io\.ironcell\.kvm\.|numeric_echo_proof_fixture_v1|/var/lib/ironcell-fixture|http-echo-dir|/usr/bin/skopeo|offline_content_verified|numeric-echo-proof\.attempted|containers-storage:\[vfs@' "$GUESTD_BIN"; then
+    echo "ERROR: incompatible variant or offline fixture marker in numeric Echo release guest" >&2; exit 1
+  else
+    test "$?" = 1
+  fi
+elif grep -aqE 'disjoint_numeric_echo_release_v1|numeric_echo_profile|/guest/v1/numeric-echo/admit|numeric_echo_proof_fixture_v1|/guest/v1/kvm/numeric-echo-proof' "$GUESTD_BIN" || [[ "$(basename -- "$(realpath -m -- "$OUT_DIR")")" = guest-remap-numeric-echo-v1 ]]; then
+  echo "ERROR: numeric Echo release bundle requires its exact variant and forbids fixture binaries" >&2; exit 1
+elif [[ "$PRODUCTION_VARIANT" = disjoint_numeric_v1 ]]; then
   test "$OUT_DIR" = dist/guest-remap-numeric-v1
   test "$SOURCE_REVISION" != unknown
   test -z "${IRONCELL_KVM_REMAP_BUILD:-}${IRONCELL_KVM_WHOAMI_READONLY_BUILD:-}${IRONCELL_KVM_CYBERCHEF_READONLY_BUILD:-}"
@@ -261,7 +288,7 @@ exec unshare --user --map-users=0:0:65536 --map-groups=0:0:65536 --mount --propa
   --token-hash-file /run/ironcell-guest/token.sha256
 EOF
 # The preflight above permits the wider mapping only for the separate fixture or explicitly selected release variant.
-if [[ -n "${IRONCELL_KVM_REMAP_BUILD:-}" || "$PRODUCTION_VARIANT" = workload_root_remap_v1 || "$PRODUCTION_VARIANT" = disjoint_numeric_v1 ]]; then
+if [[ -n "${IRONCELL_KVM_REMAP_BUILD:-}" || "$PRODUCTION_VARIANT" = workload_root_remap_v1 || "$PRODUCTION_VARIANT" = disjoint_numeric_v1 || "$PRODUCTION_VARIANT" = disjoint_numeric_echo_release_v1 ]]; then
   sed -i 's/--map-users=0:0:65536 --map-groups=0:0:65536/--map-users=0:0:131072 --map-groups=0:0:131072/' "$TMPDIR/rootfs/sbin/init"
   grep -q -- '--map-users=0:0:131072 --map-groups=0:0:131072' "$TMPDIR/rootfs/sbin/init"
 fi
@@ -277,6 +304,7 @@ GUESTD_SHA256="$(sha256sum "$TMPDIR/rootfs/usr/local/bin/ironcell-guestd" | cut 
 SCHEMA=1
 if [[ "$PRODUCTION_VARIANT" = workload_root_remap_v1 ]]; then SCHEMA=2; fi
 if [[ "$PRODUCTION_VARIANT" = disjoint_numeric_v1 ]]; then SCHEMA=3; fi
+if [[ "$PRODUCTION_VARIANT" = disjoint_numeric_echo_release_v1 ]]; then SCHEMA=4; fi
 cat > "$OUT_DIR/GUEST-BUILD.txt" <<EOF
 schema=$SCHEMA
 source_commit=$SOURCE_REVISION
@@ -296,8 +324,8 @@ outer_gid_count=131072
 init_sha256=$(sha256sum "$TMPDIR/rootfs/sbin/init" | cut -d' ' -f1)
 EOF
 fi
-if [[ "$PRODUCTION_VARIANT" = disjoint_numeric_v1 ]]; then
-  python3 "$SCRIPT_DIR/verify-guest-assets.py" "$OUT_DIR" --write --production-variant disjoint_numeric_v1 --expected-source "$SOURCE_REVISION"
+if [[ "$PRODUCTION_VARIANT" = disjoint_numeric_v1 || "$PRODUCTION_VARIANT" = disjoint_numeric_echo_release_v1 ]]; then
+  python3 "$SCRIPT_DIR/verify-guest-assets.py" "$OUT_DIR" --write --production-variant "$PRODUCTION_VARIANT" --expected-source "$SOURCE_REVISION"
 else
   python3 "$SCRIPT_DIR/verify-guest-assets.py" "$OUT_DIR" --write
   if [[ "$PRODUCTION_VARIANT" = workload_root_remap_v1 ]]; then

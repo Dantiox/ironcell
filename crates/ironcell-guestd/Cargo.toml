@@ -14,6 +14,8 @@ kvm-cyberchef-readonly-observer = []
 kvm-app-prefetch = []
 # Production variant identity only; no workload admission in phase A.
 guest-remap-v1 = []
+# Separate build-only positive numeric remap identity; no workload routes.
+guest-remap-numeric-v1 = []
 
 [dependencies]
 anyhow.workspace = true

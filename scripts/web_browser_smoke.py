@@ -1143,6 +1143,10 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     cdp.wait("document.querySelector('#sidebar-role').dataset.role === 'unknown' && "
              "document.querySelector('#sidebar-role').textContent === '' && "
              "!document.querySelector('#session-expiry')", "viewer identity cleared on logout")
+    # Combined viewer map/navigation and draft checks share the same loopback
+    # source as subsequent admin tests. The disposable limiter has a fixed
+    # 60-second window; start a fresh window after logout, not a retry.
+    time.sleep(61)
     login(admin_token)
     cdp.wait(exists('#session-role[data-role="admin"]'), "authenticated administrator role")
     cdp.wait(exists('#sidebar-role[data-role="admin"]'), "admin role in shell")

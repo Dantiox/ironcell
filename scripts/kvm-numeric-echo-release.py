@@ -5,7 +5,11 @@
 Fixed DNS/IP allowlist is not a hostname firewall (CDN IPs may be shared).
 Private/LAN/metadata and unsolicited inbound witnesses are synthetic packets
 in the owned namespace; registry forwarding is observed during actual VM
-admission. No workload HTTP, general host integration or rootless claim.
+admission. Before stop/start the private forward chain becomes drop-only,
+IPv4 forwarding is disabled, default route removed and uplink link down.
+The owned slirp process remains alive until the final lifecycle cleanup;
+its mere existence is not represented as a live forward path. No workload
+HTTP, general host integration or rootless claim.
 """
 import hashlib
 import http.client
@@ -58,6 +62,10 @@ STAGES=("preflight","bundle","vmm-pins","dns-allowlist","namespace","network-gua
         "reboot","retire","retired-reboot","shutdown","cleanup","receipt")
 STAGE=STAGES[0]
 MAX_DISK=8<<30
+MAX_HTTP=4096
+LIFECYCLE_TIMEOUT=65 # guest bounds all typed operations at 60 seconds
+ADMIT_TIMEOUT=245 # guest bounds admission at 240 seconds
+HEALTH_TIMEOUT=5
 CI_KEYS=("GITHUB_ACTIONS","RUNNER_ENVIRONMENT","GITHUB_EVENT_NAME","GITHUB_REPOSITORY","GITHUB_REF","GITHUB_REF_TYPE",
          "GITHUB_SHA","GITHUB_RUN_ID","GITHUB_RUN_ATTEMPT","GITHUB_WORKSPACE","RUNNER_TEMP","EXPECTED_NUMERIC_SOURCE",
          "NUMERIC_ECHO_RELEASE_ONLY")
@@ -276,8 +284,69 @@ def revoke_network(addresses):
     direct.run(["ip","link","set",UPLINK,"down"])
     rows=direct.fixed_json(["ip","-4","-j","route","show","table","main"])
     require(not any(x.get("dst")=="default" for x in rows),"uplink revoked")
+    link=direct.fixed_json(["ip","-j","link","show","dev",UPLINK])
+    require(len(link)==1 and link[0].get("ifname")==UPLINK and type(link[0].get("flags")) is list
+            and "UP" not in link[0]["flags"] and Path("/proc/sys/net/ipv4/ip_forward").read_text()=="0\n","uplink down")
 
-def wire(method,path,token,body=None,timeout=4):
+def bounded_line(stream,cap):
+    line=stream.readline(cap+1)
+    require(line.endswith(b"\r\n") and len(line)<=cap,"HTTP line framing")
+    return line[:-2]
+
+def read_exact(stream,size):
+    raw=stream.read(size)
+    require(len(raw)==size,"truncated HTTP body")
+    return raw
+
+def parse_wire(stream):
+    # One direct HTTP/1.1 response, no redirects/interim responses, no
+    # ambiguous transfer framing or folded/duplicate significant headers.
+    line=stream.readline(129)
+    if not line:raise http.client.RemoteDisconnected("empty health response")
+    require(line.endswith(b"\r\n") and len(line)<=128,"HTTP status framing")
+    status_line=line[:-2]
+    match=re.fullmatch(rb"HTTP/1[.]1 ([0-9]{3}) [ -~]{1,96}",status_line)
+    require(match,"HTTP status framing")
+    status=int(match[1]);require(status in (200,400,401,404,405,409,413,503),"unexpected HTTP status")
+    headers={};total=0
+    for _ in range(48):
+        line=bounded_line(stream,2048);total+=len(line)+2
+        require(total<=8192,"HTTP header bound")
+        if not line:break
+        row=re.fullmatch(rb"([!#$%&'*+.^_`|~0-9A-Za-z-]+):([\t -~]*)",line)
+        require(row,"HTTP header framing")
+        key=row[1].decode("ascii").lower()
+        value=row[2].strip(b" \t").decode("ascii")
+        headers.setdefault(key,[]).append(value)
+    else:raise ValueError("HTTP header count")
+    for key in ("content-length","transfer-encoding","content-type","cache-control"):
+        require(len(headers.get(key,[]))<=1,"duplicate HTTP framing header")
+    lengths=headers.get("content-length",[]);transfers=headers.get("transfer-encoding",[])
+    require(bool(lengths)!=bool(transfers),"ambiguous HTTP framing")
+    if status in (200,503):
+        require(headers.get("content-type",[])==["application/json"],"JSON content type")
+    if lengths:
+        require(re.fullmatch(r"0|[1-9][0-9]{0,3}",lengths[0]),"Content-Length syntax")
+        size=int(lengths[0]);require(size<=MAX_HTTP,"HTTP body bound")
+        body=read_exact(stream,size)
+    else:
+        require(transfers==["chunked"],"Transfer-Encoding syntax")
+        parts=[];size=0
+        for _ in range(MAX_HTTP+1):
+            count=bounded_line(stream,16)
+            require(re.fullmatch(rb"0|[1-9a-fA-F][0-9a-fA-F]{0,3}",count),"chunk size framing")
+            amount=int(count,16)
+            if amount==0:
+                require(bounded_line(stream,2)==b"","unexpected chunk trailers")
+                break
+            size+=amount;require(size<=MAX_HTTP,"chunk body bound")
+            parts.append(read_exact(stream,amount))
+            require(read_exact(stream,2)==b"\r\n","chunk terminator")
+        else:raise ValueError("chunk count bound")
+        body=b"".join(parts)
+    return status,headers.get("cache-control",[]),body
+
+def wire(method,path,token,body=None,timeout=LIFECYCLE_TIMEOUT):
     payload=None if body is None else json.dumps(body,separators=(",",":"),ensure_ascii=True).encode("ascii")
     headers={} if token is None else {"Authorization":"Bearer "+token}
     if payload is not None:headers["Content-Type"]="application/json"
@@ -285,9 +354,8 @@ def wire(method,path,token,body=None,timeout=4):
     try:
         with direct.http_deadline(timeout):
             c.request(method,path,body=payload,headers=headers)
-            r=c.getresponse();raw=r.read(4097)
-            require(len(raw)<=4096,"response bound")
-            return r.status,r.headers.get_all("Cache-Control",[]),raw
+            require(c.sock is not None,"HTTP socket")
+            with c.sock.makefile("rb") as stream:return parse_wire(stream)
     finally:c.close()
 
 def exact(reply,status,expected):
@@ -298,7 +366,7 @@ def proof(reply,status,expected_hash=None):
     code,cache,body=reply;value=health.decode(body)
     require(type(value) is dict,"proof schema")
     digest=value.get("container_id_sha256")
-    require(type(digest) is str and re.fullmatch(r"[a-f0-9]{64}",digest) and (expected_hash is None or digest==expected_hash),"object digest")
+    require(type(digest) is str and re.fullmatch(r"[a-f0-9]{64}",digest) and digest!="0"*64 and (expected_hash is None or digest==expected_hash),"object digest")
     expected={"name":NAME,"image":IMAGE,"status":"running","profile":"http_echo_numeric_v1","version":1,"container_id_sha256":digest,
               "manifest_digest":IMAGE.rsplit("@",1)[1],"config_digest":CONFIG,"outer_uid_count":131072,"outer_gid_count":131072,
               "child_uid_base":65536,"child_gid_base":65536,"child_uid_count":65536,"child_gid_count":65536,
@@ -329,7 +397,7 @@ def exercise(call,boot,shutdown,addresses,token):
     bad=call("POST",BASE+"/admit",{"name":NAME,"extra":True});require(bad[0]==400 and bad[1]==["no-store"],"malformed denied")
     exact(call("GET",BASE),200,[])
     stage("admission")
-    digest=proof(call("POST",BASE+"/admit",{"name":NAME},timeout=240),200)
+    digest=proof(call("POST",BASE+"/admit",{"name":NAME},timeout=ADMIT_TIMEOUT),200)
     stage("identity")
     exact(call("GET",BASE),200,inventory(digest,"running"))
     proof(call("GET",prefix+"/proof"),200,digest)
@@ -340,20 +408,20 @@ def exercise(call,boot,shutdown,addresses,token):
     stage("egress-revoke");revoke_network(addresses)
     registry_count=counter("inet",NETTABLE,"registry")
     stage("stop-start")
-    exact(call("POST",prefix+"/stop",timeout=30),200,stopped(digest,"stopped"))
+    exact(call("POST",prefix+"/stop",timeout=LIFECYCLE_TIMEOUT),200,stopped(digest,"stopped"))
     exact(call("GET",BASE),200,inventory(digest,"stopped"))
     exact(call("GET",prefix+"/proof"),503,ERROR)
-    proof(call("POST",prefix+"/start",timeout=60),200,digest)
+    proof(call("POST",prefix+"/start",timeout=LIFECYCLE_TIMEOUT),200,digest)
     proof(call("GET",prefix+"/proof"),200,digest)
-    exact(call("POST",prefix+"/stop",timeout=30),200,stopped(digest,"stopped"))
+    exact(call("POST",prefix+"/stop",timeout=LIFECYCLE_TIMEOUT),200,stopped(digest,"stopped"))
     exact(call("POST",QUIESCE),200,{"synced":True});shutdown()
     stage("reboot");boot()
     exact(call("GET",BASE),200,inventory(digest,"stopped"))
-    proof(call("POST",prefix+"/start",timeout=60),200,digest)
+    proof(call("POST",prefix+"/start",timeout=LIFECYCLE_TIMEOUT),200,digest)
     proof(call("GET",prefix+"/proof"),200,digest)
     stage("retire")
-    exact(call("POST",prefix+"/stop",timeout=30),200,stopped(digest,"stopped"))
-    exact(call("DELETE",prefix,timeout=30),200,stopped(digest,"deleted"))
+    exact(call("POST",prefix+"/stop",timeout=LIFECYCLE_TIMEOUT),200,stopped(digest,"stopped"))
+    exact(call("DELETE",prefix,timeout=LIFECYCLE_TIMEOUT),200,stopped(digest,"deleted"))
     exact(call("GET",BASE),200,[])
     exact(call("POST",BASE+"/admit",{"name":NAME}),503,ERROR)
     exact(call("POST",BASE+"/admit",{"name":OTHER}),503,ERROR)
@@ -373,7 +441,7 @@ def run_vm(temp,build,vmm,addresses):
     disk=work/"rootfs.ext4";sock=work/"api.sock";process=None
     token=secrets.token_hex(32)
     require(re.fullmatch(r"[a-f0-9]{64}",token) and token!="0"*64,"private token")
-    def call(method,path,body=None,timeout=4,auth=token):return wire(method,path,auth,body,timeout)
+    def call(method,path,body=None,timeout=LIFECYCLE_TIMEOUT,auth=token):return wire(method,path,auth,body,timeout)
     def boot():
         nonlocal process
         stage("boot")
@@ -388,7 +456,7 @@ def run_vm(temp,build,vmm,addresses):
         stage("health");end=time.monotonic()+60
         while time.monotonic()<end:
             require(process.poll() is None,"VMM exited")
-            try:reply=call("GET",health.HEALTH_PATH)
+            try:reply=call("GET",health.HEALTH_PATH,timeout=HEALTH_TIMEOUT)
             except (ConnectionRefusedError,TimeoutError,ConnectionResetError,http.client.RemoteDisconnected):time.sleep(.2);continue
             exact(reply,200,HEALTH);return
         raise TimeoutError("health deadline")
@@ -420,7 +488,7 @@ def run_vm(temp,build,vmm,addresses):
             sock.unlink(missing_ok=True);disk.unlink(missing_ok=True);work.rmdir()
 
 def expect_checks(digest):
-    require(type(digest) is str and re.fullmatch(r"[a-f0-9]{64}",digest),"receipt digest")
+    require(type(digest) is str and re.fullmatch(r"[a-f0-9]{64}",digest) and digest!="0"*64,"receipt digest")
     return {"object_sha256":digest,"registry_forward_observed":True,"egress_revoked_before_start":True,"same_object_restart":True,
             "same_object_reboot":True,"retired_reboot_denied":True,"generic_routes_denied":2*len(ROUTES),"fresh_inventory_empty":True,
             "no_ports":True,"no_seed_or_image_injection":True,"private_guard_probes":5,"unsolicited_inbound_probe":True,"vmm_reaped":True,
@@ -431,7 +499,7 @@ def receipt(build,vmm,checks):
     return {"schema":1,"kind":"ironcell_numeric_echo_release_kvm_v1","build":build,"vmm":vmm,
             "network":{"model":"private_slirp_fixed_public_ipv4_destination_allowlist","registry_hosts":list(HOSTS),
                        "public_dns":list(DNS),"host_interface_or_firewall_changes":False,
-                       "slirp_reaped":True,"no_port_forwarding":True,"hostname_exclusivity_claim":False},
+                       "slirp_reaped_after_lifecycle":True,"uplink_down_before_restart":True,"no_port_forwarding":True,"hostname_exclusivity_claim":False},
             "checks":checks}
 
 def read_line(fd,seconds,cap=8192):

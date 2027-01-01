@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Pure fixtures and syntax only. No local KVM, Podman, namespace or network calls."""
 import hashlib
+import io
+import http.client
 import importlib.util
 import json
 from pathlib import Path
@@ -51,7 +53,7 @@ class TestRelease(unittest.TestCase):
     def test_exact_proof_and_receipt(self):
         value=proof_data()
         self.assertEqual(m.proof(reply(200,value),200),HASH)
-        for bad in (dict(value,guest_uid=0),dict(value,version=True),dict(value,pids_limit=513),dict(value,no_ports=False),dict(value,container_id_sha256="b"*64),dict(value,unknown=True)):
+        for bad in (dict(value,guest_uid=0),dict(value,version=True),dict(value,pids_limit=513),dict(value,no_ports=False),dict(value,container_id_sha256="b"*64),dict(value,container_id_sha256="0"*64),dict(value,unknown=True)):
             with self.assertRaises(ValueError):m.proof(reply(200,bad),200,HASH)
         with self.assertRaises(ValueError):m.proof(reply(201,value),200,HASH)
         with self.assertRaises(ValueError):m.proof((200,[],reply(200,value)[2]),200,HASH)
@@ -61,6 +63,42 @@ class TestRelease(unittest.TestCase):
         self.assertEqual(r["network"]["registry_hosts"],list(m.HOSTS))
         with self.assertRaises(ValueError):m.receipt({}, {}, dict(checks,egress_revoked_before_start=False))
         with self.assertRaises(ValueError):m.receipt({}, {}, dict(checks,unrecognized=True))
+        with self.assertRaises(ValueError):m.receipt({}, {}, dict(checks,object_sha256="0"*64))
+        with self.assertRaises(ValueError):m.proof(reply(200,dict(value,container_id_sha256="0"*64)),200)
+    def test_strict_http_wire_framing(self):
+        def wire(status,headers,body=b""):
+            return b"HTTP/1.1 "+status+b"\r\n"+b"".join(x+b"\r\n" for x in headers)+b"\r\n"+body
+        def parsed(status,headers,body=b""):
+            return m.parse_wire(io.BytesIO(wire(status,headers,body)))
+        base=[b"Content-Type: application/json",b"Cache-Control: no-store"]
+        self.assertEqual(parsed(b"200 OK",base+[b"Content-Length: 2"],b"{}"),(200,["no-store"],b"{}"))
+        self.assertEqual(parsed(b"503 Service Unavailable",base+[b"Transfer-Encoding: chunked"],b"1\r\n{\r\n1\r\n}\r\n0\r\n\r\n"),(503,["no-store"],b"{}"))
+        self.assertEqual(parsed(b"404 Not Found",[b"Content-Length: 0",b"Cache-Control: no-store"]),(404,["no-store"],b""))
+        self.assertEqual(parsed(b"405 Method Not Allowed",[b"Content-Type: text/plain",b"Content-Length: 1",b"Cache-Control: no-store"],b"x"),(405,["no-store"],b"x"))
+        for headers,body in (
+            (base+[b"Content-Length: 2",b"content-length: 2"],b"{}"),
+            (base+[b"Content-Length: 2",b"Transfer-Encoding: chunked"],b"{}"),
+            (base+[b"Content-Length: 02"],b"{}"),(base+[b"Content-Length: +2"],b"{}"),
+            (base+[b"Content-Length: 2"],b"{"),(base+[b"Content-Length: 4097"],b""),
+            (base+[b"Content-Length: 2",b"content-type: application/json"],b"{}"),
+            (base+[b"Content-Length: 2",b"cache-control: no-store"],b"{}"),
+            ([b"Content-Length: 2"],b"{}"),([b"Content-Type: text/plain",b"Content-Length: 2"],b"{}"),
+            (base+[b"Transfer-Encoding: chunked",b"transfer-encoding: chunked"],b"0\r\n\r\n"),
+            (base+[b"Transfer-Encoding: gzip, chunked"],b"0\r\n\r\n"),
+            (base+[b"Transfer-Encoding: chunked"],b"2;a=b\r\n{}\r\n0\r\n\r\n"),
+            (base+[b"Transfer-Encoding: chunked"],b"2\r\n{}\n0\r\n\r\n"),
+            (base+[b"Transfer-Encoding: chunked"],b"2\r\n{}\r\n0\r\nTrailer: x\r\n\r\n"),
+            (base+[b"Transfer-Encoding: chunked"],b"1001\r\n"),
+            (base+[b"Content-Length: 2",b" folded value"],b"{}"),
+        ):
+            with self.subTest(headers=headers,body=body):
+                with self.assertRaises(ValueError):parsed(b"200 OK",headers,body)
+        for status in (b"100 Continue",b"302 Found",b"204 No Content"):
+            with self.assertRaises(ValueError):parsed(status,[b"Content-Length: 0"])
+        with self.assertRaises(ValueError):m.parse_wire(io.BytesIO(b"HTTP/1.0 200 OK\r\n"))
+        with self.assertRaises(http.client.RemoteDisconnected):m.parse_wire(io.BytesIO(b""))
+        self.assertEqual((m.LIFECYCLE_TIMEOUT,m.ADMIT_TIMEOUT,m.HEALTH_TIMEOUT),(65,245,5))
+
     def test_schema4_receipt_from_small_evidence(self):
         source="a"*40
         with tempfile.TemporaryDirectory() as work:
@@ -97,7 +135,7 @@ class TestRelease(unittest.TestCase):
         def revoke(_):
             nonlocal egress
             self.assertTrue(egress);egress=False
-        def call(method,path,body=None,timeout=4,auth="good"):
+        def call(method,path,body=None,timeout=m.LIFECYCLE_TIMEOUT,auth="good"):
             nonlocal state,registry
             self.assertTrue(online)
             if (method,path) in m.ROUTES:return reply(404,{})
@@ -107,14 +145,14 @@ class TestRelease(unittest.TestCase):
             if path==m.BASE+"/admit":
                 if set(body)!={"name"}:return reply(400,{})
                 if state!="fresh" or body["name"]!=m.NAME:return reply(503,m.ERROR)
-                self.assertTrue(egress);registry+=1;state="running";return reply(200,proof_data())
+                self.assertTrue(egress);self.assertEqual(timeout,m.ADMIT_TIMEOUT);registry+=1;state="running";return reply(200,proof_data())
             if path==m.QUIESCE:return reply(200,{"synced":True})
             if path.endswith("/proof"):
                 return reply(200,proof_data()) if state=="running" else reply(503,m.ERROR)
             if path.endswith("/stop"):
-                self.assertFalse(egress);self.assertEqual(state,"running");state="stopped";return reply(200,m.stopped(HASH,"stopped"))
+                self.assertFalse(egress);self.assertEqual(timeout,m.LIFECYCLE_TIMEOUT);self.assertEqual(state,"running");state="stopped";return reply(200,m.stopped(HASH,"stopped"))
             if path.endswith("/start"):
-                self.assertFalse(egress)
+                self.assertFalse(egress);self.assertEqual(timeout,m.LIFECYCLE_TIMEOUT)
                 if state!="stopped":return reply(503,m.ERROR)
                 state="running";return reply(200,proof_data())
             if method=="DELETE":

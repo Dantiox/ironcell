@@ -230,6 +230,8 @@ def set_values(rows,group,open_state,addresses):
     item=names[TAG+"_"+group]
     require(item.get("type")=="ipv4_addr" and item.get("flags")==["timeout"],"kernel timeout set")
     elems=item.get("elem",[])
+    if type(elems) is dict:
+        elems=[elems]  # nft JSON permits a sole explicit element expression.
     require(type(elems) is list,"timed element schema")
     if not open_state:
         require(not elems,"lease set not empty")
@@ -415,6 +417,7 @@ def wire(contract,method,path,token,body=None,timeout=65):
             c.request(method,path,body=payload,headers=headers)
             require(c.sock is not None,"HTTP socket")
             with c.sock.makefile("rb") as stream:raw=stream.read(4097)
+            if not raw:raise http.client.RemoteDisconnected("empty health response")
             return contract.parse_wire(raw)
     finally:c.close()
 

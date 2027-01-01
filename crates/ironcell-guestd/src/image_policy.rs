@@ -127,6 +127,28 @@ pub(super) async fn select(requested:&str,claims:&[VolumeMount])->Result<Selecte
     let manifest=check_metadata(&metadata,&selected,requested,claims)?;
     Ok(SelectedImage{id:selected,manifest})
 }
+// Release numeric Echo only. Fixed local Podman, clean guest environment,
+// immutable public registry request and the same strict canonical metadata
+// parser as ordinary admission. Never consult a caller path or offline seed.
+#[cfg(feature="guest-remap-numeric-echo-v1")]
+pub(super) async fn select_numeric_release()->Result<SelectedImage>{
+    const IMAGE:&str=ironcell_core::HTTP_ECHO_REMAP_IMAGE;
+    const CONFIG:&str=ironcell_core::HTTP_ECHO_REMAP_CONFIG_DIGEST;
+    let fixed=|args:&[&str]|{
+        let mut cmd=Command::new("/usr/bin/podman");
+        cmd.env_clear().env("PATH","/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+            .env("HOME","/root").env("STORAGE_DRIVER","vfs").env("LC_ALL","C")
+            .arg("--remote=false").args(args);
+        cmd
+    };
+    let raw=bounded_command(fixed(&["pull","--policy=always","--quiet","--retry=0","--",IMAGE]),PULL_TIMEOUT,256).await?;
+    let selected=pull_id(&raw)?;
+    let metadata=bounded_command(fixed(&["image","inspect","--format",IMAGE_FORMAT,&selected]),INSPECT_TIMEOUT,LIMIT).await?;
+    let manifest=check_metadata(&metadata,&selected,IMAGE,&[])?;
+    let selected=SelectedImage{id:selected,manifest};
+    selected.verify_exact(IMAGE,CONFIG)?;
+    Ok(selected)
+}
 // Disposable numeric echo offline content verification ONLY. No asserted
 // registry association; fixture independently hashes local raw manifest.
 #[cfg(feature="kvm-numeric-echo-proof")]

@@ -18,6 +18,33 @@ use std::{
 const DIR: &str = "ironcell-numeric-echo-v1";
 const RECORD: &str = "owner.json";
 const TEMP: &str = "owner.next";
+use std::sync::atomic::{AtomicBool, Ordering};
+struct PersistenceFence(AtomicBool);
+impl PersistenceFence {
+    const fn new() -> Self {
+        Self(AtomicBool::new(false))
+    }
+    fn check(&self) -> Result<()> {
+        ensure!(
+            !self.0.load(Ordering::Acquire),
+            "journal persistence uncertain"
+        );
+        Ok(())
+    }
+    fn attempt<T>(&self, op: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.check()?;
+        let result = op();
+        if result.is_err() {
+            self.0.store(true, Ordering::Release);
+        }
+        result
+    }
+}
+static PERSISTENCE_FENCE: PersistenceFence = PersistenceFence::new();
+pub(super) fn persistence_healthy() -> Result<()> {
+    PERSISTENCE_FENCE.check()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "phase", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Phase {
@@ -247,6 +274,7 @@ fn write(dir: &File, phase: &Phase, uid: u32) -> Result<()> {
 }
 impl Journal {
     pub(super) fn load() -> Result<Option<Self>> {
+        persistence_healthy()?;
         Self::load_at(&directory(Path::new("/var/lib"))?, 0)
     }
     fn load_at(parent: &File, uid: u32) -> Result<Option<Self>> {
@@ -264,39 +292,50 @@ impl Journal {
         Ok(Some(Self { dir, phase }))
     }
     pub(super) fn begin(owner: &str) -> Result<Self> {
-        Self::begin_at(&directory(Path::new("/var/lib"))?, 0, owner)
+        persistence_healthy()?;
+        Self::begin_at(
+            &directory(Path::new("/var/lib"))?,
+            0,
+            owner,
+            &PERSISTENCE_FENCE,
+        )
     }
-    fn begin_at(parent: &File, uid: u32, owner: &str) -> Result<Self> {
+    fn begin_at(parent: &File, uid: u32, owner: &str, fence: &PersistenceFence) -> Result<Self> {
+        fence.check()?;
         owned_dir(parent, uid, false)?;
         ironcell_core::validate_container_name(owner)?;
         let name = CString::new(DIR)?;
         // Existing directory (even empty) means unknown/consumed; do not
         // repair it. Persist directory before posting record.
-        ensure!(
-            unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } == 0,
-            "owner journal already exists or unavailable"
-        );
-        parent.sync_all()?;
-        let dir = relative(
-            parent,
-            DIR,
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
-        )?;
-        let phase = Phase::Posting {
-            owner: owner.into(),
-        };
-        write(&dir, &phase, uid)?;
-        Ok(Self { dir, phase })
+        ensure!(absent(parent, DIR)?, "owner journal already exists");
+        fence.attempt(|| {
+            ensure!(
+                unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } == 0,
+                "owner journal unavailable"
+            );
+            parent.sync_all()?;
+            let dir = relative(
+                parent,
+                DIR,
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+            )?;
+            let phase = Phase::Posting {
+                owner: owner.into(),
+            };
+            write(&dir, &phase, uid)?;
+            Ok(Self { dir, phase })
+        })
     }
     pub(super) fn advance(&mut self, next: Phase) -> Result<()> {
-        self.advance_at(next, 0)
+        self.advance_at(next, 0, &PERSISTENCE_FENCE)
     }
-    fn advance_at(&mut self, next: Phase, uid: u32) -> Result<()> {
+    fn advance_at(&mut self, next: Phase, uid: u32, fence: &PersistenceFence) -> Result<()> {
+        fence.check()?;
         ensure!(
             self.phase.transition(&next) && read(&self.dir, uid)? == self.phase,
             "invalid or changed journal transition"
         );
-        write(&self.dir, &next, uid)?;
+        fence.attempt(|| write(&self.dir, &next, uid))?;
         self.phase = next;
         Ok(())
     }
@@ -312,6 +351,30 @@ mod tests {
         }
     }
     #[test]
+    fn sticky_fence_blocks_visible_rename_after_failed_sync() {
+        let fence = PersistenceFence::new();
+        let path = std::env::temp_dir().join(format!(
+            "ironcell-numeric-release-fsync-{}",
+            std::process::id()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let _scratch = Scratch(path.clone());
+        let record = path.join("record");
+        let staged = path.join("next");
+        fs::write(&staged, b"new visible phase").unwrap();
+        assert!(fence
+            .attempt::<()>(|| {
+                fs::rename(&staged, &record)?;
+                anyhow::bail!("injected directory fsync failure")
+            })
+            .is_err());
+        assert_eq!(fs::read(&record).unwrap(), b"new visible phase");
+        assert!(fence.check().is_err());
+        assert!(fence
+            .attempt::<()>(|| panic!("persistence failure must block subsequent writes"))
+            .is_err());
+    }
+    #[test]
     fn durable_posting_registration_retirement_never_reusable() {
         let path = std::env::temp_dir().join(format!(
             "ironcell-numeric-release-journal-{}",
@@ -321,13 +384,14 @@ mod tests {
         let _scratch = Scratch(path.clone());
         let parent = directory(&path).unwrap();
         let uid = parent.metadata().unwrap().uid();
+        let fence = PersistenceFence::new();
         assert!(Journal::load_at(&parent, uid).unwrap().is_none());
-        let mut j = Journal::begin_at(&parent, uid, "demo").unwrap();
+        let mut j = Journal::begin_at(&parent, uid, "demo", &fence).unwrap();
         assert_eq!(
             Journal::load_at(&parent, uid).unwrap().unwrap().phase,
             j.phase
         );
-        assert!(Journal::begin_at(&parent, uid, "demo").is_err());
+        assert!(Journal::begin_at(&parent, uid, "demo", &fence).is_err());
         let hash = "a".repeat(64);
         assert!(j
             .advance_at(
@@ -335,7 +399,8 @@ mod tests {
                     owner: "other".into(),
                     container_id_sha256: hash.clone()
                 },
-                uid
+                uid,
+                &fence
             )
             .is_err());
         j.advance_at(
@@ -344,6 +409,7 @@ mod tests {
                 container_id_sha256: hash.clone(),
             },
             uid,
+            &fence,
         )
         .unwrap();
         j.advance_at(
@@ -352,20 +418,22 @@ mod tests {
                 container_id_sha256: hash.clone(),
             },
             uid,
+            &fence,
         )
         .unwrap();
         assert_eq!(
             Journal::load_at(&parent, uid).unwrap().unwrap().phase,
             j.phase
         );
-        assert!(Journal::begin_at(&parent, uid, "demo").is_err());
+        assert!(Journal::begin_at(&parent, uid, "demo", &fence).is_err());
         assert!(j
             .advance_at(
                 Phase::Registered {
                     owner: "demo".into(),
                     container_id_sha256: "b".repeat(64)
                 },
-                uid
+                uid,
+                &fence
             )
             .is_err());
         j.advance_at(
@@ -374,6 +442,7 @@ mod tests {
                 container_id_sha256: hash.clone(),
             },
             uid,
+            &fence,
         )
         .unwrap();
         j.advance_at(
@@ -382,6 +451,7 @@ mod tests {
                 container_id_sha256: hash.clone(),
             },
             uid,
+            &fence,
         )
         .unwrap();
         assert_eq!(
@@ -394,6 +464,7 @@ mod tests {
                 container_id_sha256: hash.clone(),
             },
             uid,
+            &fence,
         )
         .unwrap();
         j.advance_at(
@@ -402,6 +473,7 @@ mod tests {
                 container_id_sha256: hash.clone(),
             },
             uid,
+            &fence,
         )
         .unwrap();
         j.advance_at(
@@ -410,19 +482,21 @@ mod tests {
                 container_id_sha256: hash,
             },
             uid,
+            &fence,
         )
         .unwrap();
         assert_eq!(
             Journal::load_at(&parent, uid).unwrap().unwrap().phase,
             j.phase
         );
-        assert!(Journal::begin_at(&parent, uid, "demo").is_err());
+        assert!(Journal::begin_at(&parent, uid, "demo", &fence).is_err());
         assert!(j
             .advance_at(
                 Phase::Posting {
                     owner: "demo".into()
                 },
-                uid
+                uid,
+                &fence
             )
             .is_err());
         fs::write(path.join(DIR).join(TEMP), b"uncertain").unwrap();
@@ -430,13 +504,13 @@ mod tests {
         fs::remove_file(path.join(DIR).join(TEMP)).unwrap();
         fs::remove_file(path.join(DIR).join(RECORD)).unwrap();
         assert!(Journal::load_at(&parent, uid).is_err());
-        assert!(Journal::begin_at(&parent, uid, "demo").is_err());
+        assert!(Journal::begin_at(&parent, uid, "demo", &fence).is_err());
         std::os::unix::fs::symlink(path.join("missing"), path.join(DIR).join(RECORD)).unwrap();
         assert!(Journal::load_at(&parent, uid).is_err());
         fs::remove_file(path.join(DIR).join(RECORD)).unwrap();
         fs::remove_dir(path.join(DIR)).unwrap();
         std::os::unix::fs::symlink(path.join("missing"), path.join(DIR)).unwrap();
         assert!(Journal::load_at(&parent, uid).is_err());
-        assert!(Journal::begin_at(&parent, uid, "demo").is_err());
+        assert!(Journal::begin_at(&parent, uid, "demo", &fence).is_err());
     }
 }

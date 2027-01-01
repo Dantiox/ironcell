@@ -499,6 +499,7 @@ async fn no_store(mut response: Response) -> Response {
 }
 fn ready(state: &AppState) -> Result<()> {
     outer_ready()?;
+    journal::persistence_healthy()?;
     ensure!(
         state.pids_controller_ready
             && state.vendor_seccomp_ready
@@ -515,7 +516,7 @@ async fn health(headers: HeaderMap, State(state): State<AppState>, body: Bytes) 
     if !body.is_empty() {
         return err_resp(StatusCode::BAD_REQUEST, "empty input required".into());
     }
-    if outer_ready().is_err() {
+    if outer_ready().is_err() || journal::persistence_healthy().is_err() {
         return unavailable();
     }
     let mut health =
@@ -610,6 +611,86 @@ async fn inventory_object(expected: Option<&str>) -> Result<()> {
     }
     no_volumes().await
 }
+#[derive(Clone, Copy)]
+enum ImageInventory {
+    Fresh,
+    Pinned,
+    Retired,
+}
+fn exact_image_inventory(raw: &[u8], expected: ImageInventory) -> bool {
+    let Ok(value) = std::str::from_utf8(raw) else {
+        return false;
+    };
+    let exact = value == format!("{CONFIG}\n")
+        || value == format!("{}\n", CONFIG.strip_prefix("sha256:").unwrap());
+    match expected {
+        ImageInventory::Fresh => value.is_empty(),
+        ImageInventory::Pinned => exact,
+        ImageInventory::Retired => value.is_empty() || exact,
+    }
+}
+async fn image_inventory(expected: ImageInventory) -> Result<()> {
+    let raw = podman(
+        &[
+            "image",
+            "list",
+            "--all",
+            "--no-trunc",
+            "--format",
+            "{{.ID}}",
+        ],
+        5,
+        8192,
+    )
+    .await?;
+    ensure!(
+        exact_image_inventory(&raw, expected),
+        "image inventory mismatch"
+    );
+    Ok(())
+}
+async fn empty_verified(expected: ImageInventory) -> Result<()> {
+    storage_verified().await?;
+    inventory_object(None).await?;
+    image_inventory(expected).await
+}
+// Fixed fresh exported guest rootfs has no injected credentials. Refuse
+// known default containers/image auth paths and env overrides; the
+// dedicated pull command additionally clears ambient environment.
+fn known_auth_absent() -> Result<()> {
+    ensure!(
+        std::env::var("HOME").as_deref() == Ok("/root"),
+        "guest home mismatch"
+    );
+    for key in [
+        "REGISTRY_AUTH_FILE",
+        "DOCKER_CONFIG",
+        "XDG_CONFIG_HOME",
+        "XDG_RUNTIME_DIR",
+        "CONTAINERS_REGISTRIES_CONF",
+        "CONTAINERS_REGISTRIES_CONF_DIR",
+        "CONTAINERS_CONF",
+        "CONTAINERS_STORAGE_CONF",
+    ] {
+        ensure!(
+            std::env::var_os(key).is_none(),
+            "unexpected registry environment"
+        );
+    }
+    for path in [
+        "/root/.docker/config.json",
+        "/root/.dockercfg",
+        "/root/.config/containers/auth.json",
+        "/run/containers/0/auth.json",
+        "/run/user/0/containers/auth.json",
+    ] {
+        match std::fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => anyhow::bail!("unexpected known credential path"),
+        }
+    }
+    Ok(())
+}
 async fn registered(name: &str) -> Result<(Journal, Identity)> {
     ironcell_core::validate_container_name(name)?;
     let j = Journal::load()?.context("owner not registered")?;
@@ -622,6 +703,7 @@ async fn registered(name: &str) -> Result<(Journal, Identity)> {
     };
     ensure!(owner == name, "owner mismatch");
     storage_verified().await?;
+    image_inventory(ImageInventory::Pinned).await?;
     let i = inspect(name, None).await?;
     ensure!(hash(&i) == *container_id_sha256, "durable object mismatch");
     inventory_object(Some(&i.id)).await?;
@@ -645,13 +727,14 @@ async fn admit_inner(state: &AppState, name: &str) -> Result<serde_json::Value> 
     ready(state)?;
     ironcell_core::validate_container_name(name)?;
     ensure!(Journal::load()?.is_none(), "guest already owned");
-    // Durable posting BEFORE even initializing the Podman graph root.
-    // Unknown or orphan inventory becomes permanently fenced too.
+    // Durable posting before acquisition or workload mutation. Earlier
+    // read-only inventory queries may initialize graph-store metadata.
     let mut j = Journal::begin(name)?;
-    storage_verified().await?;
-    inventory_object(None).await?;
-    let selected = super::image_policy::select(IMAGE, &[]).await?;
+    empty_verified(ImageInventory::Fresh).await?;
+    known_auth_absent()?;
+    let selected = super::image_policy::select_numeric_release().await?;
     selected.verify_exact(IMAGE, CONFIG)?;
+    image_inventory(ImageInventory::Pinned).await?;
     let args = run_args(name, selected.reference());
     let refs: Vec<_> = args.iter().map(String::as_str).collect();
     let raw = podman(&refs, 45, 256).await?;
@@ -730,7 +813,7 @@ async fn delete_inner(name: &str) -> Result<serde_json::Value> {
         container_id_sha256: id.clone(),
     })?;
     podman(&["rm", &stopped.id], 15, 256).await?;
-    inventory_object(None).await?;
+    empty_verified(ImageInventory::Retired).await?;
     j.advance(Phase::Retired {
         owner: name.into(),
         container_id_sha256: id.clone(),
@@ -741,12 +824,12 @@ async fn inventory_inner() -> Result<serde_json::Value> {
     outer_ready()?;
     match Journal::load()? {
         None => {
-            inventory_object(None).await?;
+            empty_verified(ImageInventory::Fresh).await?;
             Ok(serde_json::json!([]))
         }
         Some(j) => match j.phase {
             Phase::Retired { .. } => {
-                inventory_object(None).await?;
+                empty_verified(ImageInventory::Retired).await?;
                 Ok(serde_json::json!([]))
             }
             Phase::Registered { owner, .. } => {
@@ -770,9 +853,9 @@ async fn proof_inner(name: &str) -> Result<serde_json::Value> {
 async fn quiesce_inner() -> Result<serde_json::Value> {
     outer_ready()?;
     match Journal::load()? {
-        None => inventory_object(None).await?,
+        None => empty_verified(ImageInventory::Fresh).await?,
         Some(j) => match j.phase {
-            Phase::Retired { .. } => inventory_object(None).await?,
+            Phase::Retired { .. } => empty_verified(ImageInventory::Retired).await?,
             Phase::Registered { owner, .. } => {
                 let (mut j, i) = registered(&owner).await?;
                 stop_exact(&mut j, i).await?;
@@ -805,7 +888,7 @@ async fn admit(headers: HeaderMap, State(state): State<AppState>, body: Bytes) -
         return busy();
     };
     match tokio::time::timeout(Duration::from_secs(240), admit_inner(&state, &req.name)).await {
-        Ok(Ok(value)) => (StatusCode::CREATED, Json(value)).into_response(),
+        Ok(Ok(value)) => Json(value).into_response(),
         _ => unavailable(),
     }
 }
@@ -1013,6 +1096,33 @@ mod tests {
                 .starts_with("HTTP/1.1 404 "));
         }
         server.abort();
+    }
+    #[test]
+    fn exact_fresh_and_retired_image_inventory_are_distinct() {
+        let pinned = format!("{CONFIG}\n");
+        let bare = format!("{}\n", CONFIG.strip_prefix("sha256:").unwrap());
+        assert!(exact_image_inventory(b"", ImageInventory::Fresh));
+        assert!(!exact_image_inventory(
+            pinned.as_bytes(),
+            ImageInventory::Fresh
+        ));
+        for value in [pinned, bare] {
+            assert!(exact_image_inventory(
+                value.as_bytes(),
+                ImageInventory::Pinned
+            ));
+            assert!(exact_image_inventory(
+                value.as_bytes(),
+                ImageInventory::Retired
+            ));
+            assert!(!exact_image_inventory(
+                format!("{value}{value}").as_bytes(),
+                ImageInventory::Retired
+            ));
+        }
+        assert!(exact_image_inventory(b"", ImageInventory::Retired));
+        assert!(!exact_image_inventory(b"", ImageInventory::Pinned));
+        assert!(!exact_image_inventory(b"other\n", ImageInventory::Retired));
     }
     #[test]
     fn no_overrides_or_ports() {

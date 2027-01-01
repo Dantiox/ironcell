@@ -6,7 +6,10 @@ The separately accepted no-port CI fixture used verified offline image
 content; this release variant does NOT reuse that ingestion model or
 claim its local registry association. It invokes the normal exact pinned
 registry acquisition and requires the canonical RepoDigest receipt,
-immutable local ID, manifest/config digests and no declared VOLUME. If
+immutable local ID, manifest/config digests and no declared VOLUME. The
+initial complete image inventory must be empty; the fixed absolute local
+Podman pull always acquires the exact pin with no injected credentials,
+known auth paths/overrides refused. If
 that request fails, no alternate image, storage driver, privilege,
 identity, local import or network workaround is permitted.
 
@@ -26,11 +29,16 @@ is independent of volatile PID/start ticks/namespace; no descendant or
 application HTTP proof is implied.
 
 Journal /var/lib/ironcell-numeric-echo-v1/owner.json is root-private and
-durably writes Posting before any workload operation. Starting, Stopping,
+durably writes Posting before image acquisition or workload mutation.
+Read-only inventory/health operations can initialize Podman graph-store
+metadata; no workload or image is acquired by those queries. Starting, Stopping,
 Retiring are durable intent transitions before mutation; Registered and
 Retired are committed only after exact result verification. An interrupted
 transition, missing record in existing journal directory, stale temporary
-file, malformed/unknown phase or mismatched object fails closed. There is
+file, malformed/unknown phase or mismatched object fails closed. A failed durable write (including rename visible before directory fsync
+failure) latches all subsequent positive operations off in this agent
+process. Restart cannot prove the previously failed fsync durable; the
+host sticky ledger independently fences that uncertainty. There is
 no supported online clear or retry of uncertain creation/lifecycle. A
 retired owner cannot re-admit even if Podman inventory is empty.
 Stop/start applies only the registered exact object; delete leaves

@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Closed separate production numeric Echo lifecycle. No generic routes,
 //! offline import, app publication, or caller-selected image/flags.
-use super::{check_auth, err_resp, AppState};
-use anyhow::{ensure, Context, Result};
+use super::{AppState, check_auth, err_resp};
+use anyhow::{Context, Result, ensure};
 use axum::{
+    Json, Router,
     body::Bytes,
     extract::{Path as ExtractPath, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
-    Json, Router,
 };
 use serde::Deserialize;
 use std::{
@@ -26,8 +26,18 @@ use tokio::{io::AsyncReadExt, process::Command};
 use tower_http::limit::RequestBodyLimitLayer;
 mod journal;
 use journal::{Journal, Phase};
+#[cfg(not(feature = "guest-remap-numeric-echo-sealed-v1"))]
 const VARIANT: &str = "disjoint_numeric_echo_release_v1";
+#[cfg(not(feature = "guest-remap-numeric-echo-sealed-v1"))]
 const PROFILE: &str = "http_echo_numeric_v1";
+#[cfg(feature = "guest-remap-numeric-echo-sealed-v1")]
+const VARIANT: &str = "disjoint_numeric_echo_sealed_v1";
+#[cfg(feature = "guest-remap-numeric-echo-sealed-v1")]
+const PROFILE: &str = "http_echo_numeric_sealed_v1";
+#[cfg(feature = "guest-remap-numeric-echo-sealed-v1")]
+mod sealed;
+#[cfg(feature = "guest-remap-numeric-echo-sealed-v1")]
+pub(super) use sealed::initialize_session;
 const IMAGE: &str = ironcell_core::HTTP_ECHO_REMAP_IMAGE;
 const MANIFEST: &str = ironcell_core::HTTP_ECHO_REMAP_MANIFEST_DIGEST;
 const CONFIG: &str = ironcell_core::HTTP_ECHO_REMAP_CONFIG_DIGEST;
@@ -125,6 +135,15 @@ async fn bounded(mut command: Command, deadline: Duration, limit: usize) -> Resu
 }
 async fn podman(args: &[&str], seconds: u64, limit: usize) -> Result<Vec<u8>> {
     let mut cmd = Command::new("/usr/bin/podman");
+    #[cfg(feature = "guest-remap-numeric-echo-sealed-v1")]
+    cmd.env_clear()
+        .env(
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        )
+        .env("HOME", "/root")
+        .env("STORAGE_DRIVER", "vfs")
+        .env("LC_ALL", "C");
     cmd.arg("--remote=false").args(args);
     bounded(cmd, Duration::from_secs(seconds), limit).await
 }
@@ -522,7 +541,14 @@ async fn health(headers: HeaderMap, State(state): State<AppState>, body: Bytes) 
     let mut health =
         serde_json::json!({"status":"ok","agent":"ironcell-guestd","guest_variant":VARIANT});
     if ready(&state).is_ok() {
-        health["numeric_echo_profile"] = serde_json::json!(1);
+        #[cfg(not(feature = "guest-remap-numeric-echo-sealed-v1"))]
+        {
+            health["numeric_echo_profile"] = serde_json::json!(1);
+        }
+        #[cfg(feature = "guest-remap-numeric-echo-sealed-v1")]
+        if sealed::session_ready() {
+            health["numeric_echo_sealed_profile"] = serde_json::json!(1);
+        }
     }
     Json(health).into_response()
 }
@@ -693,6 +719,8 @@ fn known_auth_absent() -> Result<()> {
 }
 async fn registered(name: &str) -> Result<(Journal, Identity)> {
     ironcell_core::validate_container_name(name)?;
+    #[cfg(feature = "guest-remap-numeric-echo-sealed-v1")]
+    sealed::validate_owner(name)?;
     let j = Journal::load()?.context("owner not registered")?;
     let Phase::Registered {
         owner,
@@ -723,6 +751,7 @@ async fn storage_verified() -> Result<()> {
     );
     Ok(())
 }
+#[cfg(not(feature = "guest-remap-numeric-echo-sealed-v1"))]
 async fn admit_inner(state: &AppState, name: &str) -> Result<serde_json::Value> {
     ready(state)?;
     ironcell_core::validate_container_name(name)?;
@@ -871,6 +900,7 @@ async fn quiesce_inner() -> Result<serde_json::Value> {
 struct Admit {
     name: String,
 }
+#[cfg(not(feature = "guest-remap-numeric-echo-sealed-v1"))]
 async fn admit(headers: HeaderMap, State(state): State<AppState>, body: Bytes) -> Response {
     if let Err(r) = check_auth(&headers, &state) {
         return r;
@@ -921,6 +951,10 @@ async fn proof(
     if let Err(r) = check_auth(&headers, &state) {
         return r;
     }
+    #[cfg(feature = "guest-remap-numeric-echo-sealed-v1")]
+    if sealed::validate_owner(&name).is_err() {
+        return err_resp(StatusCode::BAD_REQUEST, "invalid owner".into());
+    }
     if !body.is_empty() {
         return err_resp(StatusCode::BAD_REQUEST, "empty input required".into());
     }
@@ -937,6 +971,10 @@ async fn start(
 ) -> Response {
     if let Err(r) = check_auth(&headers, &state) {
         return r;
+    }
+    #[cfg(feature = "guest-remap-numeric-echo-sealed-v1")]
+    if sealed::validate_owner(&name).is_err() {
+        return err_resp(StatusCode::BAD_REQUEST, "invalid owner".into());
     }
     if !body.is_empty() {
         return err_resp(StatusCode::BAD_REQUEST, "empty input required".into());
@@ -955,6 +993,10 @@ async fn stop(
     if let Err(r) = check_auth(&headers, &state) {
         return r;
     }
+    #[cfg(feature = "guest-remap-numeric-echo-sealed-v1")]
+    if sealed::validate_owner(&name).is_err() {
+        return err_resp(StatusCode::BAD_REQUEST, "invalid owner".into());
+    }
     if !body.is_empty() {
         return err_resp(StatusCode::BAD_REQUEST, "empty input required".into());
     }
@@ -971,6 +1013,10 @@ async fn remove(
 ) -> Response {
     if let Err(r) = check_auth(&headers, &state) {
         return r;
+    }
+    #[cfg(feature = "guest-remap-numeric-echo-sealed-v1")]
+    if sealed::validate_owner(&name).is_err() {
+        return err_resp(StatusCode::BAD_REQUEST, "invalid owner".into());
     }
     if !body.is_empty() {
         return err_resp(StatusCode::BAD_REQUEST, "empty input required".into());
@@ -993,10 +1039,20 @@ async fn quiesce(headers: HeaderMap, State(state): State<AppState>, body: Bytes)
     respond(quiesce_inner()).await
 }
 pub(super) fn router(state: AppState) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/guest/v1/health", get(health))
-        .route("/guest/v1/numeric-echo", get(inventory))
-        .route("/guest/v1/numeric-echo/admit", post(admit))
+        .route("/guest/v1/numeric-echo", get(inventory));
+    #[cfg(not(feature = "guest-remap-numeric-echo-sealed-v1"))]
+    let router = router.route("/guest/v1/numeric-echo/admit", post(admit));
+    #[cfg(feature = "guest-remap-numeric-echo-sealed-v1")]
+    let router = router
+        .route("/guest/v1/numeric-echo/acquire", post(sealed::acquire))
+        .route(
+            "/guest/v1/numeric-echo/{name}/cache-proof",
+            get(sealed::cache_proof),
+        )
+        .route("/guest/v1/numeric-echo/{name}/run", post(sealed::run));
+    router
         .route("/guest/v1/numeric-echo/{name}/proof", get(proof))
         .route("/guest/v1/numeric-echo/{name}/start", post(start))
         .route("/guest/v1/numeric-echo/{name}/stop", post(stop))
@@ -1062,39 +1118,107 @@ mod tests {
         for (method, path) in [
             ("GET", "/guest/v1/health"),
             ("GET", "/guest/v1/numeric-echo"),
+            #[cfg(not(feature = "guest-remap-numeric-echo-sealed-v1"))]
             ("POST", "/guest/v1/numeric-echo/admit"),
+            #[cfg(feature = "guest-remap-numeric-echo-sealed-v1")]
+            ("POST", "/guest/v1/numeric-echo/acquire"),
+            #[cfg(feature = "guest-remap-numeric-echo-sealed-v1")]
+            ("GET", "/guest/v1/numeric-echo/demo/cache-proof"),
+            #[cfg(feature = "guest-remap-numeric-echo-sealed-v1")]
+            ("POST", "/guest/v1/numeric-echo/demo/run"),
             ("GET", "/guest/v1/numeric-echo/demo/proof"),
             ("POST", "/guest/v1/numeric-echo/demo/start"),
             ("POST", "/guest/v1/numeric-echo/demo/stop"),
             ("DELETE", "/guest/v1/numeric-echo/demo"),
             ("POST", "/guest/v1/quiesce"),
         ] {
-            assert!(req(addr, method, path, false, "")
-                .await
-                .starts_with("HTTP/1.1 401 "));
-            assert!(req(addr, method, path, true, "x")
-                .await
-                .starts_with("HTTP/1.1 400 "));
+            assert!(
+                req(addr, method, path, false, "")
+                    .await
+                    .starts_with("HTTP/1.1 401 ")
+            );
+            assert!(
+                req(addr, method, path, true, "x")
+                    .await
+                    .starts_with("HTTP/1.1 400 ")
+            );
         }
-        assert!(req(
-            addr,
-            "POST",
-            "/guest/v1/numeric-echo/admit",
-            true,
-            r#"{"name":"demo"}"#
-        )
-        .await
-        .starts_with("HTTP/1.1 503 "));
+        #[cfg(not(feature = "guest-remap-numeric-echo-sealed-v1"))]
+        assert!(
+            req(
+                addr,
+                "POST",
+                "/guest/v1/numeric-echo/admit",
+                true,
+                r#"{"name":"demo"}"#
+            )
+            .await
+            .starts_with("HTTP/1.1 503 ")
+        );
+        #[cfg(feature = "guest-remap-numeric-echo-sealed-v1")]
+        assert!(
+            req(
+                addr,
+                "POST",
+                "/guest/v1/numeric-echo/acquire",
+                true,
+                r#"{"name":"demo"}"#
+            )
+            .await
+            .starts_with("HTTP/1.1 503 ")
+        );
         for (method, path) in [
             ("POST", "/guest/v1/containers"),
             ("GET", "/guest/v1/containers"),
             ("POST", "/guest/v1/kvm/numeric-echo-proof"),
             ("POST", "/guest/v1/kvm/app-prefetch"),
         ] {
-            assert!(req(addr, method, path, true, "")
-                .await
-                .starts_with("HTTP/1.1 404 "));
+            assert!(
+                req(addr, method, path, true, "")
+                    .await
+                    .starts_with("HTTP/1.1 404 ")
+            );
         }
+        #[cfg(feature = "guest-remap-numeric-echo-sealed-v1")]
+        assert!(
+            req(
+                addr,
+                "POST",
+                "/guest/v1/numeric-echo/acquire",
+                true,
+                r#"{"name":"acquire"}"#
+            )
+            .await
+            .starts_with("HTTP/1.1 400 ")
+        );
+        #[cfg(feature = "guest-remap-numeric-echo-sealed-v1")]
+        for (method, path) in [
+            ("GET", "/guest/v1/numeric-echo/acquire/cache-proof"),
+            ("GET", "/guest/v1/numeric-echo/acquire/proof"),
+            ("POST", "/guest/v1/numeric-echo/acquire/start"),
+            ("POST", "/guest/v1/numeric-echo/acquire/stop"),
+            ("DELETE", "/guest/v1/numeric-echo/BAD"),
+        ] {
+            assert!(
+                req(addr, method, path, true, "")
+                    .await
+                    .starts_with("HTTP/1.1 400 ")
+            );
+        }
+        // Old admission POST is not registered, but matches the fixed
+        // DELETE-only owner path, so HTTP405 is correct rather than 404.
+        #[cfg(feature = "guest-remap-numeric-echo-sealed-v1")]
+        assert!(
+            req(addr, "POST", "/guest/v1/numeric-echo/admit", true, "")
+                .await
+                .starts_with("HTTP/1.1 405 ")
+        );
+        #[cfg(not(feature = "guest-remap-numeric-echo-sealed-v1"))]
+        assert!(
+            req(addr, "POST", "/guest/v1/numeric-echo/acquire", true, "")
+                .await
+                .starts_with("HTTP/1.1 405 ")
+        );
         server.abort();
     }
     #[test]
@@ -1141,9 +1265,11 @@ mod tests {
             "--privileged",
             "--replace",
         ] {
-            assert!(!args
-                .iter()
-                .any(|a| a == bad || a.starts_with(&format!("{bad}="))));
+            assert!(
+                !args
+                    .iter()
+                    .any(|a| a == bad || a.starts_with(&format!("{bad}=")))
+            );
         }
     }
 }

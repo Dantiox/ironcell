@@ -205,3 +205,25 @@ policy for convenience.
 
 No implementation, runtime change, OCI pull, KVM, push or dispatch is
 performed by this design.
+
+## Held refinement oracle
+
+The test-only `release_echo` module in
+`crates/ironcelld/tests/numeric_remap_ledger_design.rs` refines the earlier
+two-candidate ledger/projection model to this one release Echo. It requires
+the closed release variant, exact candidate and schema10, desired=false
+in all phases, same-object double receipt before registration, immutable
+known-ID Retiring before delete, same-ID deletion and independent empty
+inventory before Retired. Nonserial model permits are unavailable to
+a restarted transaction; uncertain Posting/Retiring cannot replay,
+re-reserve or become an ordinary exact-match admission. The model
+independently rejects all host publication intents by numeric IP, owner
+or cell (including mislabeled inactive rules), canonical slug collisions,
+unknown or duplicate fields, and uncertain snapshot absence.
+
+Existing production schema10 is still **empty-only**. The test projection
+is deliberately not the actual persisted daemon format or API. Authentic
+current VMM binding, durability, verified artifact/storage absence and
+guest proof provenance are separate projected test facts; none are
+established by these model tests. There are no actual effects or guest
+routes in this host slice.

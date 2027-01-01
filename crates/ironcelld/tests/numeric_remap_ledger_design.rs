@@ -100,12 +100,16 @@ enum Phase {
     Reserved {},
     Posting {},
     Registered { stable_object_sha256: String },
+    Retiring { stable_object_sha256: String },
     Retired { object: RetiredObject },
 }
 impl Phase {
     fn stable_digest(&self) -> Option<&str> {
         match self {
             Self::Registered {
+                stable_object_sha256,
+            }
+            | Self::Retiring {
                 stable_object_sha256,
             }
             | Self::Retired {
@@ -864,7 +868,7 @@ impl RegistryProjection {
                         return Err("inconsistent posting fence");
                     }
                 }
-                Phase::Registered { .. } => {
+                Phase::Registered { .. } | Phase::Retiring { .. } => {
                     let item = workload.ok_or("registered workload missing")?;
                     if pending.is_some()
                         || spec != Some(&record.descriptor_sha256)
@@ -1033,7 +1037,7 @@ fn projected_record(record: &Record) -> RegistryProjection {
             p.pending
                 .insert(record.owner.clone(), pending_projection(record));
         }
-        Phase::Registered { .. } => {
+        Phase::Registered { .. } | Phase::Retiring { .. } => {
             p.workloads
                 .insert(record.owner.clone(), workload_projection(record));
             p.spec_hashes
@@ -1291,4 +1295,567 @@ fn prospective_admission_requires_fresh_owner_cell_ip_and_independent_disk_absen
             .check_fresh(&r, "10.77.0.10", DiskProjection::VerifiedNoSnapshots)
             .is_ok()
     );
+}
+
+// Fixed release-Echo refinement of the earlier prospective two-candidate
+// oracle. Not a real daemon state format, guest receipt verifier or effect.
+mod release_echo {
+    use super::*;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum ReleaseVariant {
+        DisjointNumericEchoReleaseV1,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ReleaseRegistry {
+        variant: ReleaseVariant,
+        registry: RegistryProjection,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Proof {
+        name: String,
+        image: String,
+        status: String,
+        profile: String,
+        version: u32,
+        container_id_sha256: String,
+        manifest_digest: String,
+        config_digest: String,
+        outer_uid_count: u32,
+        outer_gid_count: u32,
+        child_uid_base: u32,
+        child_gid_base: u32,
+        child_uid_count: u32,
+        child_gid_count: u32,
+        guest_uid: u32,
+        guest_gid: u32,
+        distinct_user_namespace: bool,
+        zero_capabilities: bool,
+        no_new_privileges: bool,
+        seccomp_filter: bool,
+        pids_limit: u32,
+        no_ports: bool,
+    }
+    impl Proof {
+        fn exact(&self, r: &Record) -> bool {
+            self.name == r.owner
+                && self.image == Candidate::HttpEcho1000.spec().0
+                && self.status == "running"
+                && self.profile == "http_echo_numeric_v1"
+                && self.version == 1
+                && canonical_hex(&self.container_id_sha256, 64)
+                && self.manifest_digest == r.manifest_digest
+                && self.config_digest == r.config_digest
+                && self.outer_uid_count == 131072
+                && self.outer_gid_count == 131072
+                && self.child_uid_base == 65536
+                && self.child_gid_base == 65536
+                && self.child_uid_count == 65536
+                && self.child_gid_count == 65536
+                && self.guest_uid == 66536
+                && self.guest_gid == 66536
+                && self.distinct_user_namespace
+                && self.zero_capabilities
+                && self.no_new_privileges
+                && self.seccomp_filter
+                && self.pids_limit == 512
+                && self.no_ports
+        }
+    }
+    #[derive(Debug, PartialEq, Eq, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Removed {
+        name: String,
+        status: String,
+        container_id_sha256: String,
+    }
+
+    // A nonserial lease for the same in-flight POST. The existence of a
+    // persisted Posting row does not grant another POST or receipt authority.
+    struct PostLease {
+        exact: Record,
+    }
+    struct RetireLease {
+        exact: Record,
+    }
+
+    impl ReleaseRegistry {
+        fn empty() -> Self {
+            Self {
+                variant: ReleaseVariant::DisjointNumericEchoReleaseV1,
+                registry: projection(10),
+            }
+        }
+        fn ledger(&self) -> Checked<&Ledger> {
+            self.registry
+                .numeric
+                .as_ref()
+                .ok_or("missing release ledger")
+        }
+        fn validate(&self) -> Checked<()> {
+            self.registry.validate()?;
+            if self.registry.schema != 10 {
+                return Err("release requires exact schema10");
+            }
+            for r in self.ledger()?.0.values() {
+                if r.candidate != Candidate::HttpEcho1000
+                    || self.registry.desired_cells.contains(&r.cell)
+                    || self.registry.desired_workloads.contains(&r.owner)
+                    || matches!(
+                        r.state,
+                        Phase::Retired {
+                            object: RetiredObject::Unknown {}
+                        }
+                    )
+                {
+                    return Err("invalid closed release phase or desired intent");
+                }
+            }
+            Ok(())
+        }
+        fn decode(bytes: &[u8]) -> Checked<Self> {
+            let state: Self = serde_json::from_slice(bytes).map_err(|_| "invalid release model")?;
+            state.validate()?;
+            // The parent typed decoder rejects duplicate map/struct keys.
+            // Compare semantic canonical JSON as well, so BTreeSet cannot
+            // silently discard duplicate or noncanonical desired entries.
+            let raw: serde_json::Value =
+                serde_json::from_slice(bytes).map_err(|_| "invalid release model")?;
+            if serde_json::to_value(&state).map_err(|_| "invalid release model")? != raw {
+                return Err("noncanonical release model");
+            }
+            Ok(state)
+        }
+        // Before even a generic existing-match fast path, guard both
+        // canonical selection and durable owner; do not allow an alias to
+        // claim an exact-match means numeric repeat admission.
+        fn ordinary_allowed(
+            &self,
+            owner: &str,
+            cell: &str,
+            prospective_ip: Option<&str>,
+        ) -> Checked<()> {
+            self.validate()?;
+            let prospective = prospective_ip
+                .map(|v| ip(v).ok_or("invalid prospective IP"))
+                .transpose()?;
+            if self.ledger()?.0.values().any(|r| {
+                r.owner == owner
+                    || r.cell == cell
+                    || r.cell == isolated_cell_name(owner)
+                    || prospective.is_some_and(|address| {
+                        self.registry.cells.get(&r.cell).and_then(|c| ip(&c.ip)) == Some(address)
+                    })
+            }) {
+                return Err("numeric ownership cannot enter ordinary match or selection");
+            }
+            Ok(())
+        }
+        fn publish_allowed(&self, rule: &RuleProjection) -> Checked<()> {
+            self.validate()?;
+            let target = ip(&rule.target_ip).ok_or("invalid publication IP")?;
+            if self.ledger()?.0.values().any(|r| {
+                r.owner == rule.owner
+                    || r.cell == rule.cell
+                    || self.registry.cells.get(&r.cell).and_then(|c| ip(&c.ip)) == Some(target)
+            }) {
+                return Err("numeric publication denied");
+            }
+            Ok(())
+        }
+        fn reserve(
+            &self,
+            r: Record,
+            address: &str,
+            disk: DiskProjection,
+        ) -> Checked<(Self, FreshPostPermit)> {
+            self.validate()?;
+            if r.candidate != Candidate::HttpEcho1000 {
+                return Err("closed Echo only");
+            }
+            self.registry.check_fresh(&r, address, disk)?;
+            let (ledger, permit) = self.ledger()?.reserve_fresh(r.clone())?;
+            let mut next = self.clone();
+            let mut cell = cell_projection(&r);
+            cell.ip = address.into();
+            next.registry.cells.insert(r.cell.clone(), cell);
+            next.registry.numeric = Some(ledger);
+            next.validate()?;
+            Ok((next, permit))
+        }
+        fn begin_post(
+            &self,
+            permit: FreshPostPermit,
+            verified_source: &SourcePin,
+        ) -> Checked<(Self, PostLease)> {
+            self.validate()?;
+            let previous = permit.exact_reservation.clone();
+            let ledger = self.ledger()?.begin_fresh_post(
+                permit,
+                verified_source,
+                &previous.descriptor_sha256,
+            )?;
+            let exact = ledger.0[&previous.cell].clone();
+            let mut next = self.clone();
+            next.registry.numeric = Some(ledger);
+            next.registry
+                .pending
+                .insert(exact.owner.clone(), pending_projection(&exact));
+            next.validate()?;
+            Ok((next, PostLease { exact }))
+        }
+        // Caller still needs independently authenticated current VMM/asset
+        // checks before both responses. Boolean is a projected test fact.
+        fn register(
+            &self,
+            lease: PostLease,
+            first: &Proof,
+            second: &Proof,
+            current_binding_verified: bool,
+        ) -> Checked<Self> {
+            self.validate()?;
+            let r = lease.exact;
+            if !current_binding_verified
+                || self.ledger()?.0.get(&r.cell) != Some(&r)
+                || r.state != (Phase::Posting {})
+                || !first.exact(&r)
+                || first != second
+            {
+                return Err("registration evidence not exact");
+            }
+            let registered =
+                r.register(&r.source, &r.descriptor_sha256, &first.container_id_sha256)?;
+            let mut next = self.clone();
+            next.registry.numeric = Some(self.ledger()?.replace(&r, registered.clone())?);
+            next.registry.pending.remove(&r.owner);
+            next.registry
+                .workloads
+                .insert(r.owner.clone(), workload_projection(&registered));
+            next.registry
+                .spec_hashes
+                .insert(r.owner.clone(), r.descriptor_sha256.clone());
+            let cell = next.registry.cells.get_mut(&r.cell).ok_or("missing cell")?;
+            cell.registered_count = 1;
+            cell.reserved_memory_mib = 128;
+            next.validate()?;
+            Ok(next)
+        }
+        fn confirm_existing(
+            &self,
+            cell: &str,
+            proof: &Proof,
+            current_binding_verified: bool,
+        ) -> Checked<()> {
+            self.validate()?;
+            let r = self.ledger()?.0.get(cell).ok_or("no numeric cell")?;
+            if !current_binding_verified || !proof.exact(r) {
+                return Err("unconfirmed current proof");
+            }
+            r.confirm_existing(&r.source, &r.descriptor_sha256, &proof.container_id_sha256)
+        }
+        // Retiring must be durable before an exact delete. Retiring does
+        // not authorize another delete after restart, nor lose the ID.
+        fn begin_retire(
+            &self,
+            cell: &str,
+            stopped: &Removed,
+            current_binding_verified: bool,
+        ) -> Checked<(Self, RetireLease)> {
+            self.validate()?;
+            let r = self.ledger()?.0.get(cell).ok_or("no numeric cell")?;
+            if !current_binding_verified || stopped.name != r.owner || stopped.status != "stopped" {
+                return Err("unconfirmed cleanup identity");
+            }
+            r.confirm_existing(
+                &r.source,
+                &r.descriptor_sha256,
+                &stopped.container_id_sha256,
+            )?;
+            let mut next = self.clone();
+            let mut exact = r.clone();
+            exact.state = Phase::Retiring {
+                stable_object_sha256: stopped.container_id_sha256.clone(),
+            };
+            next.registry
+                .numeric
+                .as_mut()
+                .unwrap()
+                .0
+                .insert(cell.into(), exact.clone());
+            next.validate()?;
+            Ok((next, RetireLease { exact }))
+        }
+        fn finish_retire(
+            &self,
+            lease: RetireLease,
+            removed: &Removed,
+            verified_empty: bool,
+            current_binding_verified: bool,
+        ) -> Checked<Self> {
+            self.validate()?;
+            let r = lease.exact;
+            if !verified_empty
+                || !current_binding_verified
+                || self.ledger()?.0.get(&r.cell) != Some(&r)
+                || !matches!(&r.state,Phase::Retiring{stable_object_sha256} if stable_object_sha256==&removed.container_id_sha256)
+                || removed.name != r.owner
+                || removed.status != "deleted"
+            {
+                return Err("retirement unconfirmed");
+            }
+            let mut next = self.clone();
+            let mut retired = r.clone();
+            retired.state = Phase::Retired {
+                object: RetiredObject::Known {
+                    stable_object_sha256: removed.container_id_sha256.clone(),
+                },
+            };
+            next.registry
+                .numeric
+                .as_mut()
+                .unwrap()
+                .0
+                .insert(r.cell.clone(), retired);
+            next.registry.workloads.remove(&r.owner);
+            next.registry.spec_hashes.remove(&r.owner);
+            let cell = next.registry.cells.get_mut(&r.cell).ok_or("missing cell")?;
+            cell.registered_count = 0;
+            cell.reserved_memory_mib = 0;
+            next.validate()?;
+            Ok(next)
+        }
+    }
+
+    fn proof_value(r: &Record, id: &str) -> serde_json::Value {
+        json!({"name":r.owner,"image":Candidate::HttpEcho1000.spec().0,
+            "status":"running","profile":"http_echo_numeric_v1","version":1,"container_id_sha256":id,
+            "manifest_digest":r.manifest_digest,"config_digest":r.config_digest,
+            "outer_uid_count":131072,"outer_gid_count":131072,"child_uid_base":65536,
+            "child_gid_base":65536,"child_uid_count":65536,"child_gid_count":65536,
+            "guest_uid":66536,"guest_gid":66536,"distinct_user_namespace":true,
+            "zero_capabilities":true,"no_new_privileges":true,"seccomp_filter":true,
+            "pids_limit":512,"no_ports":true})
+    }
+    fn proof(r: &Record, id: &str) -> Proof {
+        serde_json::from_value(proof_value(r, id)).unwrap()
+    }
+    fn stopped(r: &Record, id: &str) -> Removed {
+        Removed {
+            name: r.owner.clone(),
+            status: "stopped".into(),
+            container_id_sha256: id.into(),
+        }
+    }
+    fn restore(r: &ReleaseRegistry) -> ReleaseRegistry {
+        ReleaseRegistry::decode(&serde_json::to_vec(r).unwrap()).unwrap()
+    }
+    fn fixture() -> (Record, ReleaseRegistry, PostLease) {
+        let r = reserved(Candidate::HttpEcho1000, "echo");
+        let (s, permit) = ReleaseRegistry::empty()
+            .reserve(r.clone(), "10.77.0.10", DiskProjection::VerifiedNoSnapshots)
+            .unwrap();
+        let (posting, lease) = s.begin_post(permit, &r.source).unwrap();
+        (r, posting, lease)
+    }
+    #[test]
+    fn release_lifecycle_requires_live_leases_and_keeps_stable_identity() {
+        let r = reserved(Candidate::HttpEcho1000, "echo");
+        let e = ReleaseRegistry::empty();
+        assert!(
+            e.reserve(
+                reserved(Candidate::Nginx101, "wrong"),
+                "10.77.0.10",
+                DiskProjection::VerifiedNoSnapshots
+            )
+            .is_err()
+        );
+        let (s, permit) = e
+            .reserve(r.clone(), "10.77.0.10", DiskProjection::VerifiedNoSnapshots)
+            .unwrap();
+        assert!(
+            restore(&s)
+                .reserve(r.clone(), "10.77.0.10", DiskProjection::VerifiedNoSnapshots)
+                .is_err()
+        );
+        let (p, lease) = s.begin_post(permit, &r.source).unwrap();
+        let object = "a".repeat(64);
+        let exact = proof(&r, &object);
+        let recovered = restore(&p);
+        assert!(
+            recovered
+                .reserve(r.clone(), "10.77.0.11", DiskProjection::VerifiedNoSnapshots)
+                .is_err()
+        );
+        assert!(recovered.confirm_existing(&r.cell, &exact, true).is_err());
+        assert!(
+            recovered
+                .begin_retire(&r.cell, &stopped(&r, &object), true)
+                .is_err()
+        );
+        let a = p.register(lease, &exact, &exact, true).unwrap();
+        let a = restore(&a);
+        assert!(a.confirm_existing(&r.cell, &exact, true).is_ok());
+        assert!(
+            a.confirm_existing(&r.cell, &proof(&r, &"b".repeat(64)), true)
+                .is_err()
+        );
+        assert!(
+            a.begin_retire(&r.cell, &stopped(&r, &"b".repeat(64)), true)
+                .is_err()
+        );
+        let mut wrong_stop = stopped(&r, &object);
+        wrong_stop.status = "running".into();
+        assert!(a.begin_retire(&r.cell, &wrong_stop, true).is_err());
+        wrong_stop.status = "stopped".into();
+        wrong_stop.name = "foreign".into();
+        assert!(a.begin_retire(&r.cell, &wrong_stop, true).is_err());
+        let (t, lease) = a
+            .begin_retire(&r.cell, &stopped(&r, &object), true)
+            .unwrap();
+        let crashed = restore(&t);
+        assert!(
+            crashed
+                .begin_retire(&r.cell, &stopped(&r, &object), true)
+                .is_err()
+        );
+        assert!(crashed.confirm_existing(&r.cell, &exact, true).is_err());
+        assert!(
+            crashed
+                .reserve(r.clone(), "10.77.0.11", DiskProjection::VerifiedNoSnapshots)
+                .is_err()
+        );
+        let gone = Removed {
+            name: r.owner.clone(),
+            status: "deleted".into(),
+            container_id_sha256: object.clone(),
+        };
+        let retired = t.finish_retire(lease, &gone, true, true).unwrap();
+        assert!(retired.registry.workloads.is_empty());
+        assert_eq!(
+            retired.ledger().unwrap().0[&r.cell].state.stable_digest(),
+            Some(object.as_str())
+        );
+        assert!(
+            restore(&retired)
+                .reserve(r, "10.77.0.10", DiskProjection::VerifiedNoSnapshots)
+                .is_err()
+        );
+    }
+    #[test]
+    fn release_negative_proof_and_cleanup_keep_unknown_without_desired_or_retry() {
+        for (field, bad) in [
+            ("guest_uid", json!(65536)),
+            ("guest_gid", json!(1000)),
+            ("no_ports", json!(false)),
+            ("zero_capabilities", json!(false)),
+            ("version", json!(2)),
+            ("config_digest", json!("sha256:wrong")),
+            ("name", json!("foreign")),
+            ("seccomp_filter", json!(false)),
+        ] {
+            let (r, p, lease) = fixture();
+            let object = "a".repeat(64);
+            let mut v = proof_value(&r, &object);
+            v[field] = bad;
+            let bad: Proof = serde_json::from_value(v).unwrap();
+            assert!(p.register(lease, &bad, &bad, true).is_err());
+            assert!(p.registry.desired_workloads.is_empty());
+            assert!(
+                restore(&p)
+                    .reserve(r, "10.77.0.10", DiskProjection::VerifiedNoSnapshots)
+                    .is_err()
+            );
+        }
+        let (r, p, lease) = fixture();
+        let exact = proof(&r, &"a".repeat(64));
+        assert!(
+            p.register(lease, &exact, &proof(&r, &"b".repeat(64)), true)
+                .is_err()
+        );
+        let (r, p, lease) = fixture();
+        let exact = proof(&r, &"a".repeat(64));
+        assert!(p.register(lease, &exact, &exact, false).is_err());
+        let (r, p, lease) = fixture();
+        let object = "a".repeat(64);
+        let exact = proof(&r, &object);
+        let a = p.register(lease, &exact, &exact, true).unwrap();
+        let (t, lease) = a
+            .begin_retire(&r.cell, &stopped(&r, &object), true)
+            .unwrap();
+        let wrong = Removed {
+            name: r.owner.clone(),
+            status: "deleted".into(),
+            container_id_sha256: "b".repeat(64),
+        };
+        assert!(t.finish_retire(lease, &wrong, true, true).is_err());
+        assert!(
+            restore(&t)
+                .begin_retire(&r.cell, &stopped(&r, &object), true)
+                .is_err()
+        );
+        let (t, lease) = a
+            .begin_retire(&r.cell, &stopped(&r, &object), true)
+            .unwrap();
+        let good = Removed {
+            name: r.owner,
+            status: "deleted".into(),
+            container_id_sha256: object,
+        };
+        assert!(t.finish_retire(lease, &good, false, true).is_err());
+    }
+
+    #[test]
+    fn release_aliases_and_raw_duplicate_fields_refused() {
+        let r = reserved(Candidate::HttpEcho1000, "echo--owner");
+        let (s, _) = ReleaseRegistry::empty()
+            .reserve(r.clone(), "10.77.0.10", DiskProjection::VerifiedNoSnapshots)
+            .unwrap();
+        for (owner, cell, address) in [
+            (&r.owner[..], "foreign", None),
+            ("foreign", &r.cell[..], None),
+            ("echo-owner", "foreign", None),
+            ("foreign", "foreign", Some("10.77.0.10")),
+        ] {
+            assert!(s.ordinary_allowed(owner, cell, address).is_err());
+        }
+        assert!(
+            s.ordinary_allowed("foreign", "foreign", Some("10.77.0.11"))
+                .is_ok()
+        );
+        for active in [true, false] {
+            let mut rule = mislabeled_rule();
+            rule.active = active;
+            assert!(s.publish_allowed(&rule).is_err());
+            let mut corrupt = s.clone();
+            corrupt.registry.rules.push(rule);
+            assert!(corrupt.validate().is_err());
+        }
+        let mut bad = s.clone();
+        bad.registry.desired_cells.insert(r.cell.clone());
+        assert!(bad.validate().is_err());
+        let raw = serde_json::to_string(&s).unwrap();
+        for invalid in [raw.replace("\"phase\":\"reserved\"","\"phase\":\"reserved\",\"foreign\":true"),
+            raw.replace("\"variant\":\"disjoint_numeric_echo_release_v1\"","\"variant\":\"disjoint_numeric_echo_release_v1\",\"variant\":\"disjoint_numeric_echo_release_v1\""),
+            raw.replace("\"schema\":10","\"schema\":9")]{
+            assert_ne!(raw,invalid);assert!(ReleaseRegistry::decode(invalid.as_bytes()).is_err());
+        }
+        let p = proof_value(&r, &"a".repeat(64));
+        let raw = serde_json::to_string(&p).unwrap();
+        assert!(
+            serde_json::from_str::<Proof>(
+                &raw.replace("\"version\":1", "\"version\":1,\"version\":1")
+            )
+            .is_err()
+        );
+        assert!(
+            ReleaseRegistry::empty()
+                .reserve(r, "10.77.0.10", DiskProjection::SnapshotAlias)
+                .is_err()
+        );
+    }
 }

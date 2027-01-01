@@ -502,6 +502,9 @@ pub(crate) async fn verify_for_variant(cfg:&RuntimeConfig,variant:GuestVariant)-
 }
 
 #[cfg(test)]
+mod numeric_release;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{

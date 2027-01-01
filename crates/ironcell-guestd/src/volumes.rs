@@ -91,12 +91,41 @@ impl ManagedMount {
     }
 }
 
-// Dormant Memos debug fixture only; preserve normal volume creation and
-// inspection behavior. The caller bounds actual Podman output separately.
+// Fixture-only strict projected owner metadata; normal inspection is unchanged.
 #[cfg(feature="kvm-memos-object-binding")]
 pub(super) fn verify_memos_fixture_volume(bytes: &[u8]) -> Result<()> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Labels {
+        #[serde(rename="io.ironcell.volume.owner")]
+        owner: String,
+        #[serde(rename="io.ironcell.volume.claim")]
+        claim: String,
+        #[serde(rename="io.ironcell.volume.schema")]
+        schema: String,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct EmptyOptions {}
+    fn options<'de,D:Deserializer<'de>>(d:D)->Result<Option<EmptyOptions>,D::Error>{
+        Option::deserialize(d)
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all="PascalCase",deny_unknown_fields)]
+    struct Projected {
+        name: String, driver: String, scope: String, labels: Labels,
+        #[serde(rename="Options",deserialize_with="options")]
+        _options: Option<EmptyOptions>,
+    }
+    ensure!(bytes.len()<=8192,"fixture volume metadata bound");
+    let info:Projected=serde_json::from_slice(bytes)?;
     let claims = ironcell_core::volumes::parse_volume_claims(&["data:/var/opt/memos".into()])?;
-    ManagedMount::new("memos-binding-fixture", &claims[0])?.verify_volume(bytes)
+    let managed=ManagedMount::new("memos-binding-fixture",&claims[0])?;
+    ensure!(info.name==managed.storage && info.driver=="local" && info.scope=="local"
+        && managed.labels.get(OWNER)==Some(&info.labels.owner)
+        && managed.labels.get(CLAIM)==Some(&info.labels.claim)
+        && managed.labels.get(SCHEMA)==Some(&info.labels.schema),"fixture volume owner mismatch");
+    Ok(())
 }
 
 async fn inspect(args: &[&str]) -> Result<Vec<u8>> {

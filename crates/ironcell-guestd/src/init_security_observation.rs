@@ -431,6 +431,42 @@ async fn observe_live(name: &str) -> Result<InitSecurityObservation> {
     stable_receipt(&first, &before, &second, &after)
 }
 
+// Dormant Memos fixture: caller independently checks complete exact full-ID
+// inspect before and after this pinned procfd observation; ordinary name-based
+// observation remains byte-for-byte unchanged.
+#[cfg(feature="kvm-memos-object-binding")]
+pub(super) struct MemosFixtureSample {
+    identity: Identity,
+    proc: File,
+    before: Sample,
+}
+
+#[cfg(feature="kvm-memos-object-binding")]
+pub(super) fn memos_fixture_begin(id:&str,pid:u32)->Result<MemosFixtureSample>{
+    ensure!(id.len()==64 && id.bytes().all(|b| b.is_ascii_digit()||(b'a'..=b'f').contains(&b))
+        && id.bytes().any(|b|b!=b'0') && pid>1 && pid<=i32::MAX as u32,"fixture identity mismatch");
+    let identity=Identity{id:id.to_owned(),name:"memos-binding-fixture".into(),pid,running:true,
+        status:"running".into(),user:"10001:10001".into()};
+    let proc=directory(Path::new("/proc").join(pid.to_string()).as_path())?;
+    verify_filesystem(&proc,libc::PROC_SUPER_MAGIC)?;
+    let before=sample(&proc,&identity)?;
+    Ok(MemosFixtureSample{identity,proc,before})
+}
+
+#[cfg(feature="kvm-memos-object-binding")]
+impl MemosFixtureSample {
+    pub(super) fn finish(self,id:&str,pid:u32)->Result<()> {
+        ensure!(self.identity.id==id && self.identity.pid==pid,"fixture identity changed");
+        let after=sample(&self.proc,&self.identity)?;
+        let observed=stable_receipt(&self.identity,&self.before,&self.identity,&after)?;
+        ensure!(observed.configured_numeric_identity==ConfiguredNumericIdentity::Matches
+            && observed.guest_uid_nonzero && observed.guest_gid_nonzero && !observed.root_supplementary_group
+            && observed.all_capability_sets_zero && observed.no_new_privileges
+            && observed.seccomp_filter && observed.pids_limit_512,"fixture selected init facts mismatch");
+        Ok(())
+    }
+}
+
 fn response(r: Response) -> Response {
     let mut r = r;
     r.headers_mut().insert(

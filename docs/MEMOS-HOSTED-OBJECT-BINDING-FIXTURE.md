@@ -273,3 +273,48 @@ complete fresh/post inventory or selected-init/kernel proof, no actual
 image import, volume creation, launch decision, host guard, network,
 route/receipt publication or teardown implemented here. No actual
 Podman/Skopeo invocation is used by tests.
+
+### Dormant complete container inventory and selected-init sampling
+
+The fixture-private run primitive now checks a complete unfiltered local
+`podman ps --all --external --no-trunc --format '{{.ID}}'` projected inventory
+before run (exactly empty) and after run (exactly one captured full ID with
+LF), including another post-inspection sample. The existing actual seed
+and numeric proof use the same `--all --external` enumeration; this
+full-ID line projection is synthetic-tested, not yet exercised by actual
+Podman in this feature. No name filter, truncated ID, extra line, external
+or stopped sibling, or fallback. Independent inspect establishes the
+captured object's exact running status. The feature still must separately
+prove fresh image, volume and image-mount inventories and the host launch
+guard before use.
+
+The pre-existing selected-init observer's actual procfd and cgroup2 check
+is reused through a feature-only adapter for the already inspected full
+ID and PID: one pinned proc directory descriptor through the second
+independent full-ID inspection and complete inventory, stable PID start
+ticks, both full process credential/membership samples, exact
+`libpod_parent/libpod-<full ID>`, current cgroup device/inode and selected
+PID membership, all UID/GID values matching 10001, no supplementary GID
+zero, five zero capability masks, NNP, seccomp filter and the selected
+leaf pids.max=512. Unknown or changed data refuses. This is one selected
+init process, not all descendants or rootless/ancestor guarantees.
+The actual proc/cgroup reads are not exercised locally.
+
+All actual subprocess checks, including after capture, share a single
+240-second deadline and cancellation receiver, with tighter per-call
+bounds. A cancelled or expired operation cannot return a positive result;
+its owned child is killed and bounded reap attempted on interrupted
+subprocesses. Cleanup may take an additional bounded two seconds; no
+conmon/descendant/object cleanup claim. Synchronous kernel reads are
+byte-bounded and bracketed by deadline/cancellation checks; they do not
+provide a hard kernel I/O timeout. A dropping caller still relies on
+kill-on-drop and owned disposable VM teardown. No receipt is returned
+after cancellation or ambiguous result.
+
+Volume inspection now uses a feature-only fixed projected Name, Driver,
+Scope, Labels and Options rather than reading raw paths or accepting
+duplicate label map keys. Exactly generated owner/claim/schema labels
+and local driver/scope, missing/extra/duplicate keys or nonempty options
+refuse, null/empty options accepted. The fixed Go template is still
+unverified by actual Podman in this feature. Existing ordinary volume
+inspection and ordinary selected-init handler remain unchanged.

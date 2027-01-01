@@ -101,15 +101,30 @@ fn check_metadata(bytes:&[u8],selected:&str,requested:&str,claims:&[VolumeMount]
     ensure!(m.volumes.iter().all(|path|claims.iter().any(|c|c.target()==path)),"image declares an unmatched managed volume");
     Ok(m.digest)
 }
-async fn bounded_command(mut command:Command,deadline:Duration,limit:usize)->Result<Vec<u8>> {
+// The same bounded process exchange underlies every caller. Preserve the
+// existing anyhow error for legacy callers; sealed pull alone projects its
+// fixed local outcome class, never stderr, exit number or untrusted values.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum CommandOutcome { Timeout, Spawn, Io, OutputLimit, ExitNonzero, Signaled }
+type CommandError=(CommandOutcome,anyhow::Error);
+async fn bounded_command_classified(mut command:Command,deadline:Duration,limit:usize)->std::result::Result<Vec<u8>,CommandError> {
+    use CommandOutcome::*;
     tokio::time::timeout(deadline,async{
         let mut child=command.stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped())
-            .kill_on_drop(true).spawn()?;
+            .kill_on_drop(true).spawn().map_err(|e|(Spawn,e.into()))?;
         let mut bytes=Vec::new();
-        child.stdout.take().context("missing image selection output")?.take((limit+1) as u64).read_to_end(&mut bytes).await?;
-        ensure!(bytes.len()<=limit && child.wait().await?.success(),"image selection failed");
+        child.stdout.take().context("missing image selection output").map_err(|e|(Io,e))?
+            .take((limit+1) as u64).read_to_end(&mut bytes).await.map_err(|e|(Io,e.into()))?;
+        if bytes.len()>limit {return Err((OutputLimit,anyhow::anyhow!("image selection failed")));}
+        let status=child.wait().await.map_err(|e|(Io,e.into()))?;
+        if !status.success() {
+            return Err((if status.code().is_none(){Signaled}else{ExitNonzero},anyhow::anyhow!("image selection failed")));
+        }
         Ok(bytes)
-    }).await.context("image selection timed out")?
+    }).await.context("image selection timed out").map_err(|e|(Timeout,e))?
+}
+async fn bounded_command(command:Command,deadline:Duration,limit:usize)->Result<Vec<u8>> {
+    bounded_command_classified(command,deadline,limit).await.map_err(|(_,error)|error)
 }
 async fn command(args:&[&str],deadline:Duration,limit:usize)->Result<Vec<u8>> {
     let mut command=Command::new("podman");
@@ -155,14 +170,19 @@ pub(super) async fn select_numeric_release()->Result<SelectedImage>{
 }
 #[cfg(feature="guest-remap-numeric-echo-sealed-v1")]
 pub(super) enum SealedAcquireImageFailure {
-    PullCommand, PullId, InspectCommand, InspectMetadata, PinnedIdentity,
+    PullTimeout, PullSpawn, PullIo, PullOutputLimit, PullExitNonzero, PullSignaled,
+    PullId, InspectCommand, InspectMetadata, PinnedIdentity,
 }
 #[cfg(feature="guest-remap-numeric-echo-sealed-v1")]
 pub(super) async fn acquire_numeric_sealed()->std::result::Result<SelectedImage,SealedAcquireImageFailure>{
     use SealedAcquireImageFailure::*;
     const IMAGE:&str=ironcell_core::HTTP_ECHO_REMAP_IMAGE;
     const CONFIG:&str=ironcell_core::HTTP_ECHO_REMAP_CONFIG_DIGEST;
-    let raw=bounded_command(numeric_release_command(&["pull","--policy=always","--quiet","--retry=0","--",IMAGE]),Duration::from_secs(75),256).await.map_err(|_|PullCommand)?;
+    let raw=bounded_command_classified(numeric_release_command(&["pull","--policy=always","--quiet","--retry=0","--",IMAGE]),Duration::from_secs(75),256).await.map_err(|(outcome,_)|match outcome {
+        CommandOutcome::Timeout=>PullTimeout, CommandOutcome::Spawn=>PullSpawn,
+        CommandOutcome::Io=>PullIo, CommandOutcome::OutputLimit=>PullOutputLimit,
+        CommandOutcome::ExitNonzero=>PullExitNonzero, CommandOutcome::Signaled=>PullSignaled,
+    })?;
     let selected=pull_id(&raw).map_err(|_|PullId)?;
     let metadata=bounded_command(numeric_release_command(&["image","inspect","--format",IMAGE_FORMAT,&selected]),INSPECT_TIMEOUT,LIMIT).await.map_err(|_|InspectCommand)?;
     let manifest=check_metadata(&metadata,&selected,IMAGE,&[]).map_err(|_|InspectMetadata)?;
@@ -313,5 +333,34 @@ mod tests{
         assert_eq!(pull_id(format!("{}\n","a".repeat(64)).as_bytes()).unwrap(),digest('a'));
         for bad in ["warning\nabc\n", "a", "sha256:abcdef\n","\n"] {assert!(pull_id(bad.as_bytes()).is_err());}
         assert!(pull_id(format!("{}\n{}\n",digest('a'),digest('b')).as_bytes()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod classified_command_tests {
+    use super::*;
+    fn shell(script:&str)->Command {
+        let mut command=Command::new("/bin/sh");
+        command.args(["-c",script]);
+        command
+    }
+    #[tokio::test]
+    async fn fixed_command_outcomes_keep_legacy_behavior() {
+        let deadline=Duration::from_secs(2);
+        let exact=bounded_command_classified(shell("printf abcd"),deadline,4).await.unwrap();
+        assert_eq!(exact,b"abcd");
+        for (command,expected) in [
+            (shell("printf abcde"),CommandOutcome::OutputLimit),
+            (shell("exit 125"),CommandOutcome::ExitNonzero),
+            (shell("kill -TERM $$"),CommandOutcome::Signaled),
+            (Command::new("/nonexistent/ironcell-fixed-command"),CommandOutcome::Spawn),
+        ] {
+            let (category,_)=bounded_command_classified(command,deadline,4).await.unwrap_err();
+            assert_eq!(category,expected);
+        }
+        let (category,_)=bounded_command_classified(shell("exec sleep 2"),Duration::from_millis(100),4).await.unwrap_err();
+        assert_eq!(category,CommandOutcome::Timeout);
+        assert_eq!(bounded_command(shell("printf abcd"),deadline,4).await.unwrap(),b"abcd");
+        assert_eq!(bounded_command(shell("exit 125"),deadline,4).await.unwrap_err().to_string(),"image selection failed");
     }
 }

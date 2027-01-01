@@ -1,4 +1,4 @@
-# Held numeric Echo release guest lifecycle
+# Numeric Echo release guest lifecycle (host activation held)
 
 This branch is a release-buildable guest prerequisite, not host admission,
 an installed release, a general remap, or a rootless Podman engine.
@@ -54,7 +54,41 @@ public API has been activated by this change.
 All dedicated guest routes are authenticated, bounded, no-store;
 nonempty requests are denied except strict admit `{name}`. The guest
 returns only typed receipts or fixed, redacted failure, never raw IDs,
-PIDs, proc data or subprocess output. Real hosted release guest
-acquisition and positive lifecycle/boot re-observation on an isolated
-disposable VM are required before host integration. No production
-package or registry publication follows from these offline tests.
+PIDs, proc data or subprocess output. ## Source-pinned hosted runtime acceptance
+
+The separate hosted runtime-only gate passed at exact feature commit
+6009e40857517b64cceca684dd305ec0e7bed11e:
+[run 53088415654, attempt 1](https://github.com/Dantiox/ironcell/actions/runs/53088415654),
+job 164394097980. All mandatory stages succeeded; the other seven jobs
+were skipped. The exact KVM completion and independent receipt markers
+each occurred once with zero failure markers.
+
+The actual disposable Cloud Hypervisor v55.0 VM booted the independently
+built schema 4 release guest, acquired the exact canonical pinned HTTP
+Echo image through its fixed public IPv4 destination allowlist, and
+verified selected-init identity and security facts. The same object
+survived explicit stop/start and guest reboot after the uplink was
+revoked. Retirement/reboot denied readmission; 36 generic-route denials,
+five private-network guard probes and unsolicited inbound denial passed.
+No ports, local seed or image injection were used; the VMM was reaped
+and source disk hash remained unchanged. This is destination-IP allowlist
+evidence, not a hostname-exclusive firewall claim.
+
+[Bounded evidence artifact 18380109229](https://github.com/Dantiox/ironcell/actions/runs/53088415654/artifacts/18380109229)
+contains five files, ZIP 4465 bytes, archive SHA-256
+44941316b0fd2a2efeb5a3f32dac0889ca31569f805b7d4a54279adbb0dfd229.
+The closed NUMERIC-ECHO-RELEASE-CI.json receipt SHA-256 is
+b09a5d59dc59f5625d8c1f554d79012b4f9aff90ab904e45f56793cd0f0c8939;
+the complete asset manifest SHA-256 is
+f1f5385c4fc0df5f9a7399ea132ecbcc99179e66937c5548816f79ab83017c9d.
+Independent review verified the exact source/run/attempt, small file
+hashes, closed receipt, fixed VMM pins, init source hash and schema 4
+build evidence. Full rootfs/kernel bytes were verified on the hosted
+runner; the small artifact does not independently supply those bytes.
+
+This is acceptance of the fixed no-port guest profile and its selected
+init, not application HTTP behavior, all descendants, general rootless
+Podman, production host/API admission, installed host compatibility or
+migration. The host sticky ledger and host integration gates remain
+separate. No OCI/ISO package, signing or production publication followed
+from this runtime acceptance.

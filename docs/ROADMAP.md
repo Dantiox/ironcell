@@ -84,6 +84,17 @@ These are release blockers. Prioritize a correct single node over multi-node or 
 
 ### Implementation evidence (development branch)
 
+- IC-06 partial, numeric remap: the distinct production-shaped schema 4
+  guest passed its exact no-port HTTP Echo selected-init and durable
+  lifecycle hosted KVM gate ([6009e408 / run 53088415654](https://github.com/Dantiox/ironcell/actions/runs/53088415654)).
+  Read-only receipt and same-object stop/start/reboot after egress revoke,
+  retirement denial and teardown are documented in
+  [numeric Echo guest evidence](NUMERIC-ECHO-RELEASE-GUEST.md#source-pinned-hosted-runtime-acceptance).
+  This does not close IC-06: host variant selection and sticky owner
+  ledger, production host admission and packaging acceptance, general
+  non-root/rootless coverage and installed/signed-release gates remain
+  separate. No application HTTP or hostname-exclusive egress claim.
+
 - IC-01 partial: versioned legacy-compatible JSON, private atomic fsync/rename, malformed/unknown schema refusal, mutation serialization, fail-closed persistence error and duplicate VMM start guard. VMM shutdown uses persisted boot ID/start time and Linux pidfd; stale identity refusal tested against a disposable child. Durable operation journal, per-cell service ownership and reconciliation still open.
 - IC-03 partial: fresh remote management disabled, bounded TCP connection and rate-source admission, durable private credential writes and explicit malformed identity recovery. Role-scoped identities and mTLS still open.
 - IC-05 partial: isolated Linux bridge ports, closed host ingress, scoped nft forwarding and atomic publish/remove rule batches; startup denies mutation if network policy cannot initialize. Restart closes previous publications pending reconciliation. Real nftables/veth test in a disposable user+network namespace passed six allowed/denied packet paths and atomic rule installation/removal; vsock, per-cell anti-spoofing and real microVM packet tests remain open.

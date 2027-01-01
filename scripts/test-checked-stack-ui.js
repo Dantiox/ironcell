@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Test the production Stacks view with a deterministic DOM/API fixture.
 // No browser navigation, host access, storage, or real network requests.
-async function testCheckedStack(source, assert, Encoder) {
+async function testCheckedStack(source, assert, Encoder, Decoder = TextDecoder) {
     class Element {
         constructor(tag, attrs, children) {
             this.tag = tag; this.attrs = attrs; this.children = children; this.handlers = {};
@@ -46,9 +46,11 @@ async function testCheckedStack(source, assert, Encoder) {
 
     async function fixture(planReply, applyReply) {
         const calls = [], views = new Map(), confirmations = [], confirmationText=[];
+        let active = true;
         const IC = {
             el: (tag, attrs, ...children) => new Element(tag, attrs, children),
             view: (id, _title, _description, render) => views.set(id, render),
+            captureScope: () => () => active,
             confirm: async message => {confirmationText.push(message);return confirmations.length ? confirmations.shift() : true;},
             api: async (path, opts) => {
                 calls.push({path, opts});
@@ -58,7 +60,7 @@ async function testCheckedStack(source, assert, Encoder) {
                 return result;
             },
         };
-        new Function("window", "IC", "TextEncoder", source)({IC}, IC, Encoder);
+        new Function("window", "IC", "TextEncoder", "TextDecoder", source)({IC}, IC, Encoder, Decoder);
         const host = new Element("div", {}, []);
         await views.get("stacks")(host);
         const byId = id => nodes(host).find(element => element.id === id);
@@ -68,7 +70,14 @@ async function testCheckedStack(source, assert, Encoder) {
         const enter = (value = JSON.stringify(manifest)) => { input.value = value; input.handlers.input(); };
         const doPreview = async () => { await preview.handlers.click(); };
         const doApply = async () => { await apply.handlers.click(); };
-        return { calls, confirmations, confirmationText, input, preview, apply, status, output, enter, doPreview, doApply };
+        const selectFile = async (value, name="local.json", size=null, wait=null) => {
+            const bytes = typeof value==="string" ? new Encoder().encode(value) : value;
+            const field=byId("stack-local-file");
+            field.files=[{name,size:size??bytes.byteLength,arrayBuffer:async()=>{if(wait) await wait;return bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength);}}];
+            await field.handlers.change();
+        };
+        return { calls, confirmations, confirmationText, input, preview, apply, status, output, enter, doPreview, doApply, byId, selectFile,
+            expire:()=>{active=false;}, host };
     }
 
     // Older daemons cannot accidentally enable unguarded batch apply.
@@ -171,6 +180,53 @@ async function testCheckedStack(source, assert, Encoder) {
         f.enter(JSON.stringify({containers:[entry]}));
         assert.equal(f.status.attrs["data-state"],"invalid");
     }
+    assert.equal(f.calls.length,0);
+
+    // Visual draft remains local, explicit numeric and isolated; only the
+    // existing checked plan/apply can send a manifest.
+    f=await fixture(plan,complete);
+    const pin="docker.io/library/alpine@sha256:"+"a".repeat(64);
+    for(const [field,value] of [["name","app"],["image",pin],["user","1000:1000"],
+        ["cpu","1"],["memory","128"],["guest-port","18080"],["container-port","8080"]]) f.byId("stack-row-"+field).value=value;
+    f.byId("stack-row-save").handlers.click();
+    const local=JSON.parse(f.input.value);
+    assert.deepEqual(local,{containers:[{name:"app",image:pin,user:"1000:1000",identity_policy:"non_root_numeric",
+        placement:"isolated",vcpus:1,memory_mib:128,publication_scope:"guest_only",
+        ports:[{host_port:18080,container_port:8080,protocol:"tcp"}]}]});
+    assert.equal(f.calls.length,0);
+    assert.equal(f.apply.disabled,true);
+    const edit=nodes(f.host).find(n=>n.attrs["data-stack-edit"]==="0");
+    edit.handlers.click(); f.byId("stack-row-memory").value="256"; f.byId("stack-row-save").handlers.click();
+    assert.equal(JSON.parse(f.input.value).containers[0].memory_mib,256);
+    nodes(f.host).find(n=>n.attrs["data-stack-remove"]==="0").handlers.click();
+    assert.equal(f.input.value,"");
+    assert.equal(f.calls.length,0);
+    f.enter(JSON.stringify(manifest,null,2));
+    const advanced=f.input.value;
+    assert.equal(f.byId("stack-row-save").disabled,true);
+    f.byId("stack-row-save").handlers.click(); assert.equal(f.input.value,advanced);
+    // Local file replacement is explicit; preserves raw bytes as text,
+    // handles invalid/escaped-duplicate/oversized UTF-8/unknown without changes.
+    const raw=JSON.stringify(local,null,2)+"\n";
+    f.confirmations.push(false); await f.selectFile(raw);assert.equal(f.input.value,advanced);
+    f.confirmations.push(true); await f.selectFile(raw);assert.equal(f.input.value,raw);
+    for(const bad of [
+        '{"containers":[{"name":"app","name":"other","image":"alpine"}]}',
+        '{"containers":[{"name":"app","\\u006eame":"other","image":"alpine"}]}',
+        '{"containers":[{"name":"app","image":"alpine","bad":true}]}',
+        new Uint8Array([0xc3,0x28]),
+        new Uint8Array(256*1024+1),
+    ]) { await f.selectFile(bad);assert.equal(f.input.value,raw); }
+    await f.selectFile(raw,"wrong.txt");assert.equal(f.input.value,raw);
+    assert.equal(f.calls.length,0);
+    // Import completing after a new raw edit or session change is ignored.
+    let finish;
+    const pending=new Promise(resolve=>{finish=resolve;});
+    const opening=f.selectFile(JSON.stringify(local), "local.json",null,pending);
+    f.enter(JSON.stringify(manifest));finish();await opening;
+    assert.equal(f.input.value,JSON.stringify(manifest));
+    const opening2=f.selectFile(raw);f.expire();await opening2;
+    assert.equal(f.input.value,JSON.stringify(manifest));
     assert.equal(f.calls.length,0);
 
     // Rejected or malformed digest never enables apply.

@@ -329,6 +329,22 @@ up by this template.
 
 ### Stack deployment (Стэки)
 
+The local draft constructor adds, edits and removes supported rows before
+any API request. It accepts a pinned SHA-256 OCI reference, explicit
+nonzero numeric UID:GID, isolated placement and CPU/memory, optionally
+one TCP mapping scoped **guest_only** (no node DNAT or access tunnel).
+No added capabilities, environment, commands, volumes, sharing, or
+automatic deployment are generated. This is launch intent, not proof of
+non-root execution or rootless isolation. Advanced raw JSON remains
+available; rows with any unsupported field are not round-tripped by the
+visual constructor. Open a local .json file up to 256 KiB with strict
+UTF-8 and the same duplicate-key/field validation. It stays in the local
+draft (replacement requires confirmation), with no upload, persistence
+or automatic preview. Invalid/unknown/duplicate fields leave the existing
+draft unchanged. Editing a row only updates the raw draft when saved
+and invalidates any prior review. Apply remains the separate confirmed
+checked operation.
+
 The **Стэки** view previews and applies a typed JSON manifest using the
 authenticated checked stack endpoint. Preview and apply require separate
 explicit confirmations. The browser sends the exact reviewed opaque

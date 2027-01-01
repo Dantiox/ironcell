@@ -768,6 +768,44 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
         navigate("stacks", "#stack-batch-manifest")
         localized("#stack-batch-status", "localized independent stack workflow")
         assert cdp.evaluate("document.querySelector('#stack-batch-apply').disabled")
+        # Actual visual draft and native File/UTF-8 import remain entirely
+        # local; no API plan or mutation until the existing separate consent.
+        local_start = mark()
+        cdp.evaluate("""(() => {
+            for(const [name,value] of Object.entries({name:'web-visual',image:'docker.io/library/alpine@sha256:'+'a'.repeat(64),
+                user:'1000:1000',cpu:'1',memory:'128','guest-port':'18080','container-port':'8080'})) {
+                document.querySelector('#stack-row-'+name).value=value;
+            }
+        })()""")
+        click("#stack-row-save")
+        assert cdp.evaluate("""(() => {
+            const row=JSON.parse(document.querySelector('#stack-batch-manifest').value).containers[0];
+            return row.name==='web-visual' && row.identity_policy==='non_root_numeric' && row.placement==='isolated' &&
+                row.publication_scope==='guest_only' && row.ports[0].host_port===18080 && row.ports[0].container_port===8080 &&
+                !('env' in row) && !('command' in row) && !('volumes' in row) && !('cap_add' in row);
+        })()""")
+        assert mark() == local_start
+        click("#stack-batch-clear")
+        imported = '{"containers":[{"name":"web-import","image":"alpine","env":{"FIXTURE_ONLY":"value"}}]}'
+        cdp.evaluate("""(() => {
+            const file=document.querySelector('#stack-local-file');
+            const dt=new DataTransfer();
+            dt.items.add(new File(["""+json.dumps(imported)+"""],'local.json',{type:'application/json'}));
+            file.files=dt.files;file.dispatchEvent(new Event('change'));
+        })()""")
+        cdp.wait("document.querySelector('#stack-batch-manifest').value === "+json.dumps(imported), "local JSON import")
+        assert cdp.evaluate("document.querySelector('#stack-row-save').disabled")
+        assert mark() == local_start
+        cdp.evaluate("""(() => {
+            const file=document.querySelector('#stack-local-file');
+            const dt=new DataTransfer();
+            dt.items.add(new File([new Uint8Array([0xc3,0x28])],'bad.json',{type:'application/json'}));
+            file.files=dt.files;file.dispatchEvent(new Event('change'));
+        })()""")
+        cdp.wait("document.querySelector('#stack-composer-status').textContent.includes('Черновик не изменён')", "invalid UTF-8 refused")
+        assert cdp.evaluate("document.querySelector('#stack-batch-manifest').value === "+json.dumps(imported))
+        assert mark() == local_start
+        click("#stack-batch-clear")
         manifest = json.dumps({"containers": [{
             "name": "web-stack-preview", "image": "docker.io/library/alpine:latest", "user": "1000:1000",
         }]})

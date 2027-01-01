@@ -158,6 +158,46 @@
         return body;
     }
 
+    const pinnedImage = value => typeof value === "string" && value.length <= 256 &&
+        /^[a-z0-9][a-z0-9._:/-]*@sha256:[a-f0-9]{64}$/.test(value) && !/[\r\n]/.test(value);
+    const numericUser = value => typeof value === "string" &&
+        /^[1-9][0-9]{0,9}:[1-9][0-9]{0,9}$/.test(value) &&
+        value.split(":").every(part => whole(Number(part), 1, 4294967294));
+    const visualFields = new Set(["name", "image", "user", "identity_policy", "placement", "memory_mib",
+        "vcpus", "ports", "publication_scope"]);
+    // Only round-trip the exact small supported subset; do not normalize or
+    // silently remove any advanced field from an imported/raw draft.
+    function visualRow(item) {
+        return record(item) && Object.keys(item).every(key => visualFields.has(key)) &&
+            slug(item.name) && pinnedImage(item.image) && numericUser(item.user) &&
+            item.identity_policy === "non_root_numeric" && item.placement === "isolated" &&
+            whole(item.memory_mib, 16, 1048576) && whole(item.vcpus, 1, 64) &&
+            (!Object.hasOwn(item, "ports") && !Object.hasOwn(item, "publication_scope") ||
+                item.publication_scope === "guest_only" && Array.isArray(item.ports) && item.ports.length === 1 &&
+                Object.keys(item.ports[0]).length === 3 && item.ports[0].protocol === "tcp" &&
+                whole(item.ports[0].host_port, 1, 65535) && ![9443,9444].includes(item.ports[0].host_port) &&
+                whole(item.ports[0].container_port, 1, 65535) && item.ports[0].container_port !== 9444);
+    }
+    function visualDraft(raw) {
+        if (!raw) return [];
+        try {
+            const rows = validate(raw).containers;
+            return rows.every(visualRow) ? rows : null;
+        } catch (_) { return null; }
+    }
+
+    async function readLocalManifest(file) {
+        if (!file || typeof file.name !== "string" || !/\.json$/i.test(file.name) ||
+            !whole(file.size, 1, LIMIT)) throw new Error("Выберите локальный файл .json до 256 КиБ.");
+        const bytes = await file.arrayBuffer();
+        if (bytes.byteLength !== file.size || bytes.byteLength > LIMIT) throw new Error("Размер файла изменился.");
+        let raw;
+        try { raw = new TextDecoder("utf-8", {fatal:true, ignoreBOM:true}).decode(bytes); }
+        catch (_) { throw new Error("Требуется корректный UTF-8."); }
+        validate(raw);
+        return raw;
+    }
+
     function projectPlan(result, body) {
         if (!record(result) || result.mode !== "live_registered_preview" || result.live_guest_checked !== false ||
             typeof result.maintenance_enabled !== "boolean" || typeof result.persistence_healthy !== "boolean" ||
@@ -255,32 +295,149 @@
         const clear = el("button", { id: "stack-batch-clear", type: "button", className: "btn" }, "Очистить");
         const status = el("p", { id: "stack-batch-status", className: "muted", role: "status", "aria-live": "polite", "data-state": "draft" }, "Введите манифест JSON.");
         const output = el("div", { id: "stack-batch-result", className: "stack", "aria-live": "polite" });
+        const localFile = el("input", {id:"stack-local-file", type:"file"});
+        localFile.accept = ".json,application/json";
+        const composerStatus = el("p", {id:"stack-composer-status", className:"muted", role:"status", "aria-live":"polite"}, "");
+        const rowList = el("div", {id:"stack-composer-rows", className:"stack"});
+        const rowFields = {
+            name: el("input", {id:"stack-row-name", type:"text", maxlength:"48", autocomplete:"off", placeholder:"web"}),
+            image: el("input", {id:"stack-row-image", type:"text", maxlength:"256", autocomplete:"off", placeholder:"docker.io/library/image@sha256:…"}),
+            user: el("input", {id:"stack-row-user", type:"text", maxlength:"21", autocomplete:"off", value:"1000:1000"}),
+            vcpus: el("input", {id:"stack-row-cpu", type:"number", min:"1", max:"64", value:"1"}),
+            memory: el("input", {id:"stack-row-memory", type:"number", min:"16", max:"1048576", value:"128"}),
+            guestPort: el("input", {id:"stack-row-guest-port", type:"number", min:"1", max:"65535", placeholder:"Нет"}),
+            containerPort: el("input", {id:"stack-row-container-port", type:"number", min:"1", max:"65535", placeholder:"Нет"}),
+        };
+        const saveRow = el("button", {id:"stack-row-save", type:"button", className:"btn"}, "Добавить в черновик");
+        const cancelRow = el("button", {id:"stack-row-cancel", type:"button", className:"btn"}, "Отменить редактирование");
+        const editor = el("div", {className:"stack"},
+            el("h3", {}, "Конструктор черновика"),
+            el("p", {className:"muted"}, "Только изолированные нагрузки с закреплённым SHA-256 образа и явно ненулевыми числовыми UID:GID. Без дополнительных capabilities, env, команд, томов и общих ячеек. OCI USER может требовать другие параметры; проверка и запуск выполняются отдельно. Строка попадёт в JSON только после сохранения."),
+            el("div", {className:"form-grid"},
+                ...[["Имя",rowFields.name],["Образ с @sha256",rowFields.image],["UID:GID",rowFields.user],
+                    ["vCPU",rowFields.vcpus],["Память (МиБ)",rowFields.memory],
+                    ["TCP-порт внутри микроВМ (необязательно)",rowFields.guestPort],["TCP-порт контейнера (необязательно)",rowFields.containerPort]]
+                    .map(([label,field]) => el("label", {},label,field))),
+            el("p",{className:"muted"},"Оба порта либо пустые, либо задают guest_only TCP: без DNAT на узле, без туннеля доступа. Это намерение конфигурации, не доказательство non-root/rootless."),
+            el("div",{className:"toolbar"},saveRow,cancelRow),composerStatus,rowList);
         const panel = el("section", { className: "card stack" },
             el("h2", {}, "Проверяемое развёртывание группы"),
             el("p", { className: "muted" }, "1–128 нагрузок. До 256 КиБ JSON. Для плана и развёртывания требуется согласие на отправку всего манифеста, включая env и command, в этот узел по HTTPS. Значения не сохраняются панелью. Для проверки без передачи используйте offline CLI. По умолчанию нет дополнительных capabilities; USER образа может быть root. Указывайте только необходимые полномочия, включая NET_BIND_SERVICE для старых образов с низкими портами."),
             el("p", { className: "muted", id: "stack-volume-warning" }, window.ICVolumeClaims ?
                 "Тома: volumes — массив NAME:/абсолютный/путь, до 8 на нагрузку, только placement: isolated. " + window.ICVolumeClaims.retentionNotice :
                 "Проверка именованных томов недоступна; манифесты с томами заблокированы."),
-            el("label", {}, "Манифест", input),
+            el("label", {}, "Открыть локальный JSON (без отправки)", localFile),
+            editor,
+            el("label", {}, "Манифест JSON (расширенный редактор)", input),
             el("div", { className: "toolbar" }, preview, apply, clear), status, output);
         container.append(panel);
-        let busy = false, reviewed = null, generation = 0, denied = false;
-        const live = (captured, raw) => panel.isConnected && generation === captured && input.value === raw;
+        let busy = false, reviewed = null, generation = 0, denied = false, fileRead = 0, editing = null;
+        const scopeCurrent = IC.captureScope();
+        const current = () => scopeCurrent() && panel.isConnected;
+        const live = (captured, raw) => current() && generation === captured && input.value === raw;
+        const resetEditor = () => {
+            editing = null;
+            rowFields.name.value=""; rowFields.image.value="";
+            rowFields.user.value="1000:1000"; rowFields.vcpus.value="1"; rowFields.memory.value="128";
+            rowFields.guestPort.value=""; rowFields.containerPort.value="";
+            saveRow.textContent="Добавить в черновик";
+        };
+        function drawComposer() {
+            if (!current()) return;
+            const drawnRaw=input.value, rows=visualDraft(drawnRaw);
+            const blocked=busy || denied || rows===null;
+            for (const field of Object.values(rowFields)) field.disabled=blocked;
+            saveRow.disabled=blocked;
+            cancelRow.disabled=blocked || editing===null;
+            localFile.disabled=busy || denied;
+            if (rows===null) {
+                composerStatus.textContent="Черновик содержит расширенные или неподдерживаемые поля. Конструктор его не изменит; используйте исходный JSON.";
+                rowList.replaceChildren();
+                return;
+            }
+            composerStatus.textContent=rows.length ? "Записей в локальном черновике: "+rows.length : "Добавьте запись или откройте JSON.";
+            rowList.replaceChildren(...rows.map((entry,index) => {
+                const edit=el("button",{type:"button",className:"btn","data-stack-edit":String(index),disabled:blocked},"Изменить");
+                const remove=el("button",{type:"button",className:"btn","data-stack-remove":String(index),disabled:blocked},"Удалить из черновика");
+                edit.addEventListener("click",()=>{
+                    if (!current() || busy || denied || edit.disabled || input.value!==drawnRaw) return;
+                    editing=index;
+                    rowFields.name.value=entry.name; rowFields.image.value=entry.image;
+                    rowFields.user.value=entry.user; rowFields.vcpus.value=String(entry.vcpus); rowFields.memory.value=String(entry.memory_mib);
+                    rowFields.guestPort.value=entry.ports?String(entry.ports[0].host_port):"";
+                    rowFields.containerPort.value=entry.ports?String(entry.ports[0].container_port):"";
+                    saveRow.textContent="Сохранить строку";
+                    controls();
+                });
+                remove.addEventListener("click",()=>{
+                    if (!current() || busy || denied || remove.disabled || input.value!==drawnRaw) return;
+                    const rows=visualDraft(input.value);
+                    if (rows===null || !rows[index] || rows[index].name!==entry.name) return;
+                    rows.splice(index,1); input.value=rows.length?JSON.stringify({containers:rows},null,2):"";
+                    changed();
+                });
+                return el("div",{className:"card stack"},el("strong",{},entry.name),
+                    el("p",{className:"muted"},entry.image),
+                    el("p",{},entry.user+" · "+entry.vcpus+" vCPU · "+entry.memory_mib+" МиБ"+(entry.ports?" · TCP внутри microVM: "+entry.ports[0].host_port+" → "+entry.ports[0].container_port:"")),
+                    el("div",{className:"toolbar"},edit,remove));
+            }));
+        }
+        saveRow.addEventListener("click",()=>{
+            if (!current() || busy || denied || saveRow.disabled) return;
+            const rows=visualDraft(input.value);
+            if (rows===null) return;
+            const num=field=>/^[1-9][0-9]*$/.test(field.value)?Number(field.value):NaN;
+            const entry={name:rowFields.name.value,image:rowFields.image.value,user:rowFields.user.value,
+                identity_policy:"non_root_numeric",placement:"isolated",vcpus:num(rowFields.vcpus),memory_mib:num(rowFields.memory)};
+            if (rowFields.guestPort.value || rowFields.containerPort.value) {
+                entry.publication_scope="guest_only";
+                entry.ports=[{host_port:num(rowFields.guestPort),container_port:num(rowFields.containerPort),protocol:"tcp"}];
+            }
+            try {
+                if (!visualRow(entry)) throw new Error("Заполните имя, образ @sha256, UID:GID, ресурсы и оба порта (либо оставьте оба пустыми).");
+                if (editing===null) rows.push(entry); else rows[editing]=entry;
+                const raw=JSON.stringify({containers:rows},null,2);
+                validate(raw);
+                input.value=raw;
+                changed();
+            } catch(error) { composerStatus.textContent=error.message; }
+        });
+        cancelRow.addEventListener("click",()=>{ if (current() && !busy && !denied) { resetEditor(); controls(); } });
+        localFile.addEventListener("change",async()=>{
+            const file=localFile.files?.[0];
+            localFile.value="";
+            if (!file || !current() || busy || denied) return;
+            const sequence=++fileRead,captured=generation,previous=input.value;
+            try {
+                const raw=await readLocalManifest(file);
+                if (!live(captured,previous) || sequence!==fileRead || busy || denied) return;
+                if (previous && !await IC.confirm("Заменить текущий локальный черновик содержимым выбранного JSON? Ничего не отправляется на узел.")) return;
+                if (!live(captured,previous) || sequence!==fileRead || busy || denied) return;
+                input.value=raw; changed();
+            } catch(error) {
+                if (live(captured,previous) && sequence===fileRead && !busy && !denied) {
+                    composerStatus.textContent=error.message?.startsWith("Запись №")?"Файл содержит неподдерживаемое поле. Черновик не изменён.": "Не удалось открыть корректный манифест UTF-8 .json до 256 КиБ. Черновик не изменён.";
+                }
+            }
+        });
         function controls() {
-            if (!panel.isConnected) return;
+            if (!current()) return;
             let valid = false;
             try { validate(input.value); valid = true; } catch (_) {}
-            preview.disabled = busy || denied || !valid;
-            apply.disabled = busy || denied || !reviewed || reviewed.raw !== input.value || !reviewed.plan.allowed;
+            preview.disabled = busy || denied || editing!==null || !valid;
+            apply.disabled = busy || denied || editing!==null || !reviewed || reviewed.raw !== input.value || !reviewed.plan.allowed;
             clear.disabled = busy;
             input.disabled = busy;
+            drawComposer();
         }
         function setState(state, message) {
             status.setAttribute("data-state", state);
             status.textContent = message;
         }
         function changed() {
+            if (!current()) return;
             generation++;
+            resetEditor();
             reviewed = null;
             output.replaceChildren();
             if (denied) { setState("denied", "Требуются права оператора или администратора."); controls(); return; }
@@ -290,13 +447,13 @@
         }
         input.addEventListener("input", changed);
         clear.addEventListener("click", () => {
-            if (busy) return;
+            if (!current() || busy) return;
             input.value = "";
             changed();
             input.focus();
         });
         preview.addEventListener("click", async () => {
-            if (busy || denied || preview.disabled) return;
+            if (!current() || busy || denied || preview.disabled) return;
             let body;
             const raw = input.value;
             try { body = validate(raw); } catch (_) { changed(); return; }
@@ -329,7 +486,7 @@
             }
         });
         apply.addEventListener("click", async () => {
-            if (busy || denied || apply.disabled || !reviewed?.plan.allowed) return;
+            if (!current() || busy || denied || apply.disabled || !reviewed?.plan.allowed) return;
             const raw = input.value;
             if (reviewed.raw !== raw) { changed(); return; }
             let body;
@@ -363,7 +520,7 @@
                     ? "Сервер подтвердил создание или совпадение спецификации всех записей."
                     : "Применение завершилось не полностью. Последующие записи пропущены; проверьте состояние.");
             } catch (error) {
-                if (!panel.isConnected || error?.name === "AbortError") return;
+                if (!live(captured,raw) || error?.name === "AbortError") return;
                 if (error?.status === 403) denied = true;
                 if (error?.status === 409) {
                     // The checked API explicitly guarantees no entries were
@@ -380,12 +537,13 @@
                     output.replaceChildren();
                 }
             } finally {
-                if (attempted && panel.isConnected) {
+                if (attempted && live(captured,raw)) {
                     // Discard potentially sensitive request content even if
                     // the response was lost. Keep the redacted receipt only.
                     input.value = "";
                     reviewed = null;
                     generation++;
+                    resetEditor();
                 }
                 body = null;
                 busy = false;

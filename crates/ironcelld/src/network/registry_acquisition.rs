@@ -2,7 +2,7 @@
 //! Held, pure proposed acquisition policy. Not linked in production.
 //! No DNS resolver, kernel command, API, or live lease manager lives here.
 use super::{guest_address, mac_for_cell, tap_name_for_cell, valid_ifname, validate_network};
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use ironcell_core::NetworkConfig;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -163,11 +163,15 @@ impl ClosedFence {
             // Every packet requires a still-live timed set membership, even
             // once conntrack is established. Mark a new exact original flow
             // only; no related, DNAT, stale mark, or wildcard exception.
-            let orig=format!("meta oif {idx} oifname \"{uplink}\" fib daddr type unicast ct direction original ip saddr {ip} ip daddr @{tag}_{set} {proto} dport {port} ct original ip saddr {ip} ct original ip daddr @{tag}_{set} ct original proto-dst {port}");
+            let orig = format!(
+                "meta oif {idx} oifname \"{uplink}\" fib daddr type unicast ct direction original ip saddr {ip} ip daddr @{tag}_{set} {proto} dport {port} ct original ip saddr {ip} ct original ip daddr @{tag}_{set} ct original proto-dst {port}"
+            );
             out.push_str(&format!(
                 "add rule inet {t} {tag}_out {orig} ct state new{new_syn} ct mark 0 ct mark set {mark} counter accept\n\
                  add rule inet {t} {tag}_out {orig} ct state {{ new, established }} ct mark {mark} counter accept\n"));
-            let reply=format!("meta iif {idx} iifname \"{uplink}\" ct direction reply ct state established ip daddr {ip} ip saddr @{tag}_{set} {proto} sport {port} ct original ip saddr {ip} ct original ip daddr @{tag}_{set} ct original proto-dst {port} ct mark {mark}");
+            let reply = format!(
+                "meta iif {idx} iifname \"{uplink}\" ct direction reply ct state established ip daddr {ip} ip saddr @{tag}_{set} {proto} sport {port} ct original ip saddr {ip} ct original ip daddr @{tag}_{set} ct original proto-dst {port} ct mark {mark}"
+            );
             out.push_str(&format!(
                 "add rule inet {t} {tag}_in {reply} counter accept\n"
             ));
@@ -196,7 +200,8 @@ impl ClosedFence {
             "insert rule bridge {t} cell_ingress iifname \"{tap}\" meta iif != {idx} counter drop\n\
              insert rule bridge {t} cell_ingress iifname \"{tap}\" ether saddr != {mac} counter drop\n\
              insert rule bridge {t} cell_ingress iifname \"{tap}\" ether type ip ip saddr != {ip} counter drop\n\
-             insert rule bridge {t} cell_ingress iifname \"{tap}\" ether type != {{ ip, arp }} counter drop\n")
+             insert rule bridge {t} cell_ingress iifname \"{tap}\" ether type != {{ ip, arp }} counter drop\n"
+        )
     }
 
     fn lease(&self, answers: &BTreeMap<String, Vec<String>>, seconds: u32) -> Result<Lease> {
@@ -255,7 +260,7 @@ impl ClosedFence {
 }
 
 impl Lease {
-    fn render_open(&self) -> String {
+    fn render_tls_open(&self) -> String {
         let t = &self.fence.table;
         let tag = &self.fence.tag;
         let n = self.seconds;
@@ -265,6 +270,13 @@ impl Lease {
             .map(|ip| format!("{ip} timeout {n}s"))
             .collect::<Vec<_>>()
             .join(", ");
+        format!("add element inet {t} {tag}_tls {{ {tls} }}\n")
+    }
+
+    fn render_open(&self) -> String {
+        let t = &self.fence.table;
+        let tag = &self.fence.tag;
+        let n = self.seconds;
         let dns = DNS
             .iter()
             .map(|ip| format!("{ip} timeout {n}s"))
@@ -273,7 +285,10 @@ impl Lease {
         // One nft transaction, no DNS refresh or widening; kernel expiry
         // does not depend on a still-running daemon. Opening is single-use
         // by future lifecycle control, NOT a method which enforces that.
-        format!("add element inet {t} {tag}_tls {{ {tls} }}\nadd element inet {t} {tag}_dns {{ {dns} }}\n")
+        format!(
+            "{}add element inet {t} {tag}_dns {{ {dns} }}\n",
+            self.render_tls_open()
+        )
     }
 }
 
@@ -681,6 +696,70 @@ mod tests {
         b.mark = SEALED_MARK;
         b
     }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SealedMode {
+        Legacy,
+        PinnedPrepare,
+        PinnedRefresh,
+    }
+
+    impl SealedMode {
+        fn pinned(self) -> bool {
+            self != Self::Legacy
+        }
+
+        fn selector(self) -> &'static str {
+            match self {
+                Self::Legacy => "fixture-v1",
+                Self::PinnedPrepare => "fixture-pinned-dns-v2-prepare",
+                Self::PinnedRefresh => "fixture-pinned-dns-v2-refresh",
+            }
+        }
+    }
+
+    const PINNED_DNS_MODE: &str = "pinned_hosts_no_dns";
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PinnedLeaseInput {
+        version: u32,
+        kernel_seconds: u32,
+        dns_mode: String,
+    }
+
+    fn parse_pinned_lease(raw: &[u8]) -> Result<u32> {
+        ensure!(
+            !raw.is_empty() && raw.len() <= 256,
+            "invalid bounded pinned lease input"
+        );
+        let value: PinnedLeaseInput = serde_json::from_slice(raw)
+            .map_err(|_| anyhow::anyhow!("invalid pinned lease input"))?;
+        ensure!(
+            value.version == 1
+                && value.dns_mode == PINNED_DNS_MODE
+                && (1..=MAX_SECONDS).contains(&value.kernel_seconds),
+            "invalid pinned lease contract"
+        );
+        Ok(value.kernel_seconds)
+    }
+
+    fn validate_pinned_authorities(answers: &BTreeMap<String, Vec<String>>) -> Result<()> {
+        // The common Lease validator checks exact hosts, public addresses,
+        // cardinality, duplicates and guest overlap. The new receipt also
+        // has a single canonical numeric ordering per *individual* authority.
+        for entries in answers.values() {
+            let ips = entries
+                .iter()
+                .map(|text| public_ipv4(text))
+                .collect::<Result<Vec<_>>>()?;
+            ensure!(
+                ips.windows(2).all(|pair| pair[0] < pair[1]),
+                "noncanonical pinned authority ordering"
+            );
+        }
+        Ok(())
+    }
+
     /// Expected kernel facts for independent readback, not observed facts.
     /// No raw command/response/guest credential appears in this receipt.
     #[derive(serde::Serialize)]
@@ -707,7 +786,11 @@ mod tests {
         out_chain: String,
         in_chain: String,
         tls_ipv4: Vec<String>,
-        dns_ipv4: [&'static str; 2],
+        dns_ipv4: Vec<&'static str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        dns_mode: Option<&'static str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        authority_ipv4: Option<BTreeMap<String, Vec<String>>>,
         forward_scope_anchor_order: [&'static str; 2],
         out_rule_count: u32,
         in_rule_count: u32,
@@ -716,6 +799,15 @@ mod tests {
         tls_in_counter_rule_index: u32,
     }
     fn sealed_expected(source: &str, bridge_index: u32, lease: &Lease) -> Result<SealedExpected> {
+        sealed_expected_for(source, bridge_index, lease, None)
+    }
+
+    fn sealed_expected_for(
+        source: &str,
+        bridge_index: u32,
+        lease: &Lease,
+        pinned: Option<&BTreeMap<String, Vec<String>>>,
+    ) -> Result<SealedExpected> {
         ensure!(
             source_sha(source)
                 && bridge_index > 0
@@ -731,11 +823,19 @@ mod tests {
                 && f.table == SEALED_TABLE
                 && b.uplink == SEALED_UPLINK
                 && b.mark == SEALED_MARK
-                && lease.seconds == MAX_SECONDS,
+                && (1..=MAX_SECONDS).contains(&lease.seconds)
+                && (pinned.is_some() || lease.seconds == MAX_SECONDS),
             "unexpected sealed renderer binding"
         );
+        if let Some(answers) = pinned {
+            validate_pinned_authorities(answers)?;
+            ensure!(
+                lease.fence.lease(answers, lease.seconds)?.tls == lease.tls,
+                "pinned authority receipt differs from lease"
+            );
+        }
         Ok(SealedExpected {
-            version: 1,
+            version: if pinned.is_some() { 2 } else { 1 },
             source: source.into(),
             owner: b.owner.clone(),
             cell: b.cell.clone(),
@@ -757,7 +857,13 @@ mod tests {
             out_chain: format!("{}_out", f.tag),
             in_chain: format!("{}_in", f.tag),
             tls_ipv4: lease.tls.iter().map(ToString::to_string).collect(),
-            dns_ipv4: DNS,
+            dns_ipv4: if pinned.is_some() {
+                Vec::new()
+            } else {
+                DNS.to_vec()
+            },
+            dns_mode: pinned.map(|_| PINNED_DNS_MODE),
+            authority_ipv4: pinned.cloned(),
             forward_scope_anchor_order: ["in", "out"],
             out_rule_count: 8,
             in_rule_count: 5,
@@ -826,9 +932,116 @@ mod tests {
         )));
     }
 
+    #[test]
+    fn pinned_sealed_renderer_keeps_dns_closed_and_legacy_bytes() {
+        let answers = answers();
+        let fence = ClosedFence::checked(&sealed_config(), sealed_binding(17, 5)).unwrap();
+        let legacy = fence.lease(&answers, MAX_SECONDS).unwrap();
+        let original = legacy.render_open();
+        assert_eq!(
+            original,
+            concat!(
+                "add element inet ic_numseal ra_57957a827bb7c196_tls { 13.226.1.2 timeout 120s, 44.192.1.3 timeout 120s, 54.160.1.2 timeout 120s }\n",
+                "add element inet ic_numseal ra_57957a827bb7c196_dns { 1.1.1.1 timeout 120s, 8.8.8.8 timeout 120s }\n"
+            )
+        );
+        let v1 =
+            serde_json::to_value(sealed_expected(&"a".repeat(40), 9, &legacy).unwrap()).unwrap();
+        assert_eq!(v1["version"], 1);
+        assert_eq!(v1["dns_ipv4"], serde_json::json!(DNS));
+        assert!(v1.get("dns_mode").is_none());
+        assert!(v1.get("authority_ipv4").is_none());
+
+        for seconds in [1, 17, 120] {
+            let lease = fence.lease(&answers, seconds).unwrap();
+            let open = lease.render_tls_open();
+            assert_eq!(
+                open,
+                lease.render_open().lines().next().unwrap().to_owned() + "\n"
+            );
+            assert_eq!(open.lines().count(), 1);
+            assert!(!open.contains("_dns"));
+            assert_eq!(open.matches(&format!("timeout {seconds}s")).count(), 3);
+            // The common closed/physical rules and explicit two-set revoke
+            // are still the single actual renderer; nothing is omitted there.
+            let expected = serde_json::to_value(
+                sealed_expected_for(&"a".repeat(40), 9, &lease, Some(&answers)).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(expected["version"], 2);
+            assert_eq!(expected["dns_mode"], PINNED_DNS_MODE);
+            assert_eq!(expected["dns_ipv4"], serde_json::json!([]));
+            assert_eq!(expected["authority_ipv4"], serde_json::json!(answers));
+            assert_eq!(expected["lease_seconds"], seconds);
+            assert_eq!(
+                fence.render_revoke(),
+                "flush set inet ic_numseal ra_57957a827bb7c196_tls\nflush set inet ic_numseal ra_57957a827bb7c196_dns\n"
+            );
+            let mut projected = expected;
+            let fields = projected.as_object_mut().unwrap();
+            fields.remove("dns_mode");
+            fields.remove("authority_ipv4");
+            fields.insert("version".into(), serde_json::json!(1));
+            fields.insert("dns_ipv4".into(), serde_json::json!(DNS));
+            fields.insert("lease_seconds".into(), serde_json::json!(120));
+            assert_eq!(projected, v1);
+        }
+    }
+
+    #[test]
+    fn pinned_sealed_renderer_strict_duration_and_authority_inputs() {
+        for seconds in [1, 17, 120] {
+            let raw = serde_json::to_vec(&serde_json::json!({
+                "version":1,"kernel_seconds":seconds,"dns_mode":PINNED_DNS_MODE
+            }))
+            .unwrap();
+            assert_eq!(parse_pinned_lease(&raw).unwrap(), seconds);
+        }
+        for raw in [
+            br#"{"version":1,"kernel_seconds":0,"dns_mode":"pinned_hosts_no_dns"}"#.as_slice(),
+            br#"{"version":1,"kernel_seconds":121,"dns_mode":"pinned_hosts_no_dns"}"#,
+            br#"{"version":1,"kernel_seconds":-1,"dns_mode":"pinned_hosts_no_dns"}"#,
+            br#"{"version":1,"kernel_seconds":1.0,"dns_mode":"pinned_hosts_no_dns"}"#,
+            br#"{"version":1,"kernel_seconds":true,"dns_mode":"pinned_hosts_no_dns"}"#,
+            br#"{"version":1,"kernel_seconds":1,"kernel_seconds":2,"dns_mode":"pinned_hosts_no_dns"}"#,
+            br#"{"version":1,"kernel_seconds":1,"dns_mode":"dns_enabled"}"#,
+            br#"{"version":1,"kernel_seconds":1,"dns_mode":"pinned_hosts_no_dns","extra":0}"#,
+            br#"{"version":2,"kernel_seconds":1,"dns_mode":"pinned_hosts_no_dns"}"#,
+        ] {
+            assert!(parse_pinned_lease(raw).is_err());
+        }
+        assert!(parse_pinned_lease(&[b' '; 257]).is_err());
+        let fence = ClosedFence::checked(&sealed_config(), sealed_binding(17, 5)).unwrap();
+        let mut reordered = answers();
+        reordered.insert(HOSTS[0].into(), vec!["54.160.1.2".into(), "8.8.4.4".into()]);
+        assert!(fence.lease(&reordered, 17).is_ok()); // legacy unchanged
+        assert!(validate_pinned_authorities(&reordered).is_err());
+        let mut changed = answers();
+        let lease = fence.lease(&changed, 17).unwrap();
+        changed.insert(HOSTS[0].into(), vec!["8.8.4.4".into()]);
+        assert!(sealed_expected_for(&"a".repeat(40), 9, &lease, Some(&changed)).is_err());
+        assert!(sealed_expected(&"a".repeat(40), 9, &lease).is_err());
+    }
+
     #[tokio::test]
     #[ignore = "exclusive real sealed numeric Echo hosted registry renderer only"]
     async fn real_sealed_registry_acquisition_renderer() -> Result<()> {
+        render_sealed_fixture(SealedMode::Legacy).await
+    }
+
+    #[tokio::test]
+    #[ignore = "exclusive real sealed numeric Echo pinned DNS hosted renderer only"]
+    async fn real_sealed_registry_acquisition_pinned_dns_renderer() -> Result<()> {
+        let selector = std::env::var("IRONCELL_SEALED_REGISTRY_RENDERER")?;
+        let mode = match selector.as_str() {
+            "fixture-pinned-dns-v2-prepare" => SealedMode::PinnedPrepare,
+            "fixture-pinned-dns-v2-refresh" => SealedMode::PinnedRefresh,
+            _ => anyhow::bail!("unexpected sealed pinned renderer selector"),
+        };
+        render_sealed_fixture(mode).await
+    }
+
+    async fn render_sealed_fixture(mode: SealedMode) -> Result<()> {
         use anyhow::Context;
         use std::io::{Read, Write};
         use std::os::fd::AsRawFd;
@@ -842,7 +1055,7 @@ mod tests {
                 && std::env::var("GITHUB_REF").as_deref() == Ok("refs/heads/feat/ironcell-roadmap")
                 && std::env::var("GITHUB_REF_TYPE").as_deref() == Ok("branch")
                 && std::env::var("IRONCELL_SEALED_REGISTRY_RENDERER").as_deref()
-                    == Ok("fixture-v1"),
+                    == Ok(mode.selector()),
             "requires exclusive sealed hosted renderer"
         );
         let source = std::env::var("GITHUB_SHA")?;
@@ -885,27 +1098,45 @@ mod tests {
             "sealed fixture directory must be private root-owned"
         );
         let fd_path = std::path::PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
-        let entries = std::fs::read_dir(&fd_path)?.collect::<std::io::Result<Vec<_>>>()?;
-        ensure!(
-            entries.len() == 1 && entries[0].file_name() == "addresses.json",
-            "unexpected fixture inputs"
-        );
-        let input = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-            .open(fd_path.join("addresses.json"))?;
-        let meta = input.metadata()?;
-        ensure!(
-            meta.is_file()
-                && meta.uid() == 0
-                && meta.mode() & 0o7777 == 0o600
-                && meta.nlink() == 1
-                && meta.len() <= 8192,
-            "invalid private address input"
-        );
-        let mut raw = Vec::new();
-        input.take(8193).read_to_end(&mut raw)?;
-        let answers = parse_authorities(&raw)?;
+        let entries = std::fs::read_dir(&fd_path)?
+            .map(|entry| entry.map(|file| file.file_name()))
+            .collect::<std::io::Result<BTreeSet<_>>>()?;
+        let expected_inputs = if mode.pinned() {
+            ["addresses.json", "lease.json"].as_slice()
+        } else {
+            ["addresses.json"].as_slice()
+        };
+        let expected_entries: BTreeSet<_> = expected_inputs
+            .iter()
+            .map(|name| std::ffi::OsString::from(*name))
+            .collect();
+        ensure!(entries == expected_entries, "unexpected fixture inputs");
+        let read_input = |name: &str, limit: u64| -> Result<Vec<u8>> {
+            let input = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+                .open(fd_path.join(name))?;
+            let meta = input.metadata()?;
+            ensure!(
+                meta.is_file()
+                    && meta.uid() == 0
+                    && meta.mode() & 0o7777 == 0o600
+                    && meta.nlink() == 1
+                    && meta.len() <= limit,
+                "invalid private renderer input"
+            );
+            let mut raw = Vec::new();
+            input.take(limit + 1).read_to_end(&mut raw)?;
+            ensure!(raw.len() as u64 <= limit, "private renderer input bound");
+            Ok(raw)
+        };
+        let answers = parse_authorities(&read_input("addresses.json", 8192)?)?;
+        let seconds = if mode.pinned() {
+            validate_pinned_authorities(&answers)?;
+            parse_pinned_lease(&read_input("lease.json", 256)?)?
+        } else {
+            MAX_SECONDS
+        };
         let cfg = sealed_config();
         let mut b = sealed_binding(1, 2);
         let links = tokio::time::timeout(
@@ -969,7 +1200,22 @@ mod tests {
             ensure!(index > 0, "invalid interface index");
             Ok(index)
         };
-        b.tap_index = index(&b.tap, Some(SEALED_BRIDGE), true)?;
+        // The preboot mode still requires TAP down. The refresh mode emits
+        // only inert bytes after independent caller proof of the same VMM
+        // and closed policy; require an actually up TAP and bridge, never
+        // create/modify any topology or execute the rendered files here.
+        let refresh = mode == SealedMode::PinnedRefresh;
+        b.tap_index = index(&b.tap, Some(SEALED_BRIDGE), !refresh)?;
+        if refresh {
+            for value in [link(&b.tap)?, bridge] {
+                ensure!(
+                    value["flags"]
+                        .as_array()
+                        .is_some_and(|flags| flags.iter().any(|flag| flag == "UP")),
+                    "pinned refresh requires active exact topology"
+                );
+            }
+        }
         b.uplink_index = index(&b.uplink, None, false)?;
         let mut cmd = tokio::process::Command::new("ip");
         cmd.args(["-j", "-4", "addr", "show", "dev", SEALED_BRIDGE])
@@ -986,8 +1232,12 @@ mod tests {
             u64::from(bridge_index),
         )?;
         let fence = ClosedFence::checked(&cfg, b)?;
-        let lease = fence.lease(&answers, MAX_SECONDS)?;
-        let expected = sealed_expected(&source, bridge_index, &lease)?;
+        let lease = fence.lease(&answers, seconds)?;
+        let expected = if mode.pinned() {
+            sealed_expected_for(&source, bridge_index, &lease, Some(&answers))?
+        } else {
+            sealed_expected(&source, bridge_index, &lease)?
+        };
         let identities = super::super::identity_rules(
             &cfg,
             &fence.binding.tap,
@@ -1001,7 +1251,14 @@ mod tests {
             ("identities.nft", identities),
             ("closed.nft", fence.render_closed()),
             ("physical.nft", fence.render_physical()),
-            ("open.nft", lease.render_open()),
+            (
+                "open.nft",
+                if mode.pinned() {
+                    lease.render_tls_open()
+                } else {
+                    lease.render_open()
+                },
+            ),
             ("revoke.nft", fence.render_revoke()),
             ("expected.json", expected_json),
         ];

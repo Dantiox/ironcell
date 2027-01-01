@@ -191,8 +191,66 @@
     return result;
   }
 
+  const SNAPSHOT_IMPORT_POLICY = Symbol("snapshot import");
+  const SNAPSHOT_IMPORT_DEADLINE_MS = 240000;
+  function snapshotImportResponseError() {
+    const error = new ApiError(0, "Результат импорта не подтверждён. Проверьте реестр; не повторяйте запрос автоматически.");
+    error.name = "SnapshotImportResponseError";
+    return error;
+  }
+  // Exact bounded JSON receipt, including duplicate (escaped-equivalent)
+  // keys and raw numeric framing. Only root object + workloads array of
+  // objects is allowed; deeper arbitrary data is never accepted.
+  function parseSnapshotImport(raw) {
+    const result = JSON.parse(raw);
+    const stringToken = /"(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"/y;
+    const integerToken = /(?:0|[1-9]\d*)/y;
+    let offset = 0;
+    function space() { while (offset < raw.length && /[ \t\r\n]/.test(raw[offset])) offset++; }
+    function take(char) {
+      space(); if (raw[offset] !== char) throw snapshotImportResponseError(); offset++;
+    }
+    function token(pattern) {
+      space(); pattern.lastIndex = offset;
+      const match = pattern.exec(raw); if (!match) throw snapshotImportResponseError();
+      offset = pattern.lastIndex; return match[0];
+    }
+    function object(workload) {
+      take("{"); const keys = new Set(); space();
+      if (raw[offset] === "}") { offset++; return; }
+      while (true) {
+        const name = JSON.parse(token(stringToken));
+        if (keys.has(name)) throw snapshotImportResponseError();
+        keys.add(name); take(":"); space();
+        if (!workload && name === "workloads") {
+          take("["); space();
+          if (raw[offset] !== "]") {
+            while (true) {
+              object(true); space();
+              if (raw[offset] === "]") break;
+              take(",");
+            }
+          }
+          take("]");
+        } else if (!workload && name === "schema_version") {
+          if (token(integerToken) !== "1") throw snapshotImportResponseError();
+        } else if (!workload && name === "disk_bytes") {
+          const value = Number(token(integerToken));
+          if (!Number.isSafeInteger(value) || value < 1 || value > 1099511627776) throw snapshotImportResponseError();
+        } else token(stringToken);
+        space(); if (raw[offset] === "}") { offset++; return; } take(",");
+      }
+    }
+    object(false); space();
+    if (offset !== raw.length) throw snapshotImportResponseError();
+    return result;
+  }
+
   async function api(path, { method = "GET", body, responseLimit } = {}, observationPolicy = null) {
     const initObservation = observationPolicy?.marker === INIT_OBSERVATION_POLICY;
+    const snapshotImport = observationPolicy?.marker === SNAPSHOT_IMPORT_POLICY;
+    const strictReceipt = initObservation || snapshotImport;
+    const strictError = initObservation ? observationResponseError : snapshotImportResponseError;
     if (!token) throw new ApiError(401, "Подключитесь к узлу, прежде чем отправлять запрос.");
     if (typeof path !== "string" || !path.startsWith("/v1/") || /[\\\u0000-\u001f\u007f]/.test(path)) {
       throw new ApiError(0, "Недопустимый путь API управления.");
@@ -227,7 +285,7 @@
 
     const capturedSession = sessionVersion;
     const capturedView = viewVersion;
-    const signal = initObservation ? observationPolicy.signal : scope.signal;
+    const signal = strictReceipt ? observationPolicy.signal : scope.signal;
     const live = () => !signal.aborted && capturedSession === sessionVersion && capturedView === viewVersion;
     const headers = { "Accept": "application/json", "Authorization": "Bearer " + token };
     const options = {
@@ -246,10 +304,11 @@
     let response, raw;
     try {
       response = await fetch(url.pathname + url.search, options);
-      if (initObservation && response.ok && response.status !== 200) {
+      if (strictReceipt && response.ok && (response.status !== (initObservation ? 200 : 201) ||
+          (snapshotImport && response.headers.get("content-type") !== "application/json"))) {
         // Never accept another successful-looking status (e.g. partial 206).
         void response.body?.cancel().catch(() => {});
-        throw observationResponseError();
+        throw strictError();
       }
       if (response.status === 204 || response.status === 205 || verb === "HEAD") {
         raw = "";
@@ -257,7 +316,7 @@
         const reader = response.body.getReader();
         // Observation wire is canonical UTF-8 JSON: preserve an initial BOM
         // for the JSON parser to reject. Other endpoint behavior is unchanged.
-        const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: initObservation });
+        const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: strictReceipt });
         let received = 0;
         raw = "";
         try {
@@ -266,37 +325,38 @@
             if (done) break;
             received += value.byteLength;
             if (received > responseLimit) {
-              if (initObservation) {
+              if (strictReceipt) {
                 void reader.cancel().catch(() => {});
-                throw observationResponseError();
+                throw strictError();
               }
               await reader.cancel();
               throw new ApiError(0, "Размер ответа API управления превысил допустимый предел.");
             }
             try { raw += decoder.decode(value, { stream: true }); }
             catch (error) {
-              if (initObservation) {
+              if (strictReceipt) {
                 void reader.cancel().catch(() => {});
-                throw observationResponseError();
+                throw strictError();
               }
               throw error;
             }
           }
           try { raw += decoder.decode(); }
           catch (error) {
-            if (initObservation) {
+            if (strictReceipt) {
               void reader.cancel().catch(() => {});
-              throw observationResponseError();
+              throw strictError();
             }
             throw error;
           }
         } finally { reader.releaseLock(); }
       } else {
-        raw = initObservation ? "" : await response.text();
+        raw = strictReceipt ? "" : await response.text();
       }
     } catch (error) {
       if (!live()) throw interrupted();
-      if (initObservation && error?.name === "ObservationResponseError") throw error;
+      if ((initObservation && error?.name === "ObservationResponseError") ||
+          (snapshotImport && error?.name === "SnapshotImportResponseError")) throw error;
       setConnection(false);
       throw new ApiError(0, "Не удалось связаться с API управления. Проверьте подключение к узлу.");
     }
@@ -305,6 +365,8 @@
     let data = null;
     if (initObservation && response.status === 200) {
       try { data = parseInitObservation(raw); } catch { throw observationResponseError(); }
+    } else if (snapshotImport && response.status === 201) {
+      try { data = parseSnapshotImport(raw); } catch { throw snapshotImportResponseError(); }
     } else if (raw) {
       try { data = JSON.parse(raw); } catch {
         if (response.ok) throw new ApiError(response.status, "Узел вернул неожиданный ответ.");
@@ -358,6 +420,35 @@
       clearTimeout(timer);
       signal.removeEventListener("abort",cancelWait);
     }
+  }
+
+  // Fixed import route only. Timeout/cancellation does not establish that
+  // the daemon stopped an already-posted mutation; caller must reconcile.
+  async function importSnapshot(cell, id, disk, manifest) {
+    const slug = value => typeof value === "string" && /^[a-z0-9][a-z0-9-]{0,47}$/.test(value) && !/[\r\n]/.test(value);
+    const digest = value => typeof value === "string" && /^[0-9a-f]{64}$/.test(value) && !/[\r\n]/.test(value);
+    if (!slug(cell) || !slug(id) || !digest(disk) || !digest(manifest)) throw snapshotImportResponseError();
+    if (sessionIdentity?.role !== "admin" || (sessionIdentity.expires_at && Date.parse(sessionIdentity.expires_at) <= Date.now())) {
+      throw new ApiError(403, statusMessage(403));
+    }
+    const deadline = new AbortController();
+    const viewSignal = scope.signal;
+    const signal = AbortSignal.any([viewSignal, deadline.signal]);
+    if (signal.aborted) throw interrupted();
+    const timer = setTimeout(() => deadline.abort(), SNAPSHOT_IMPORT_DEADLINE_MS);
+    let cancelWait;
+    const interruptedWait = new Promise((_, reject) => {
+      cancelWait = () => reject(viewSignal.aborted ? interrupted() : snapshotImportResponseError());
+      signal.addEventListener("abort", cancelWait, {once:true});
+    });
+    try {
+      return await Promise.race([
+        api("/v1/cells/" + encodeURIComponent(cell) + "/snapshots/" + encodeURIComponent(id) + "/import",
+          {method:"POST",body:{expected_sha256:disk,expected_manifest_sha256:manifest},responseLimit:262144},
+          {marker:SNAPSHOT_IMPORT_POLICY,signal}),
+        interruptedWait,
+      ]);
+    } finally { clearTimeout(timer); signal.removeEventListener("abort",cancelWait); }
   }
 
   function routeGroup(id) {
@@ -792,7 +883,7 @@
   }
 
   window.IC = Object.freeze({
-    api, observeInitSecurity, el, view, notify, confirm: confirmAction, refresh, format, captureScope, openWorkload,
+    api, observeInitSecurity, importSnapshot, el, view, notify, confirm: confirmAction, refresh, format, captureScope, openWorkload,
     // Presentation hint only: server authorizes every request.
     currentRole: () => signedIn && sessionIdentity &&
       (!sessionIdentity.expires_at || Date.parse(sessionIdentity.expires_at) > Date.now()) ? sessionIdentity.role : null,

@@ -1299,8 +1299,106 @@
             && !workloads.some(item => item.cell_name === cell.name && item.state !== "stopped");
     }
 
+    const snapshotDigest = value => typeof value === "string" && /^[0-9a-f]{64}$/.test(value) && !/[\r\n]/.test(value);
+    const snapshotTimestamp = value => typeof value === "string" &&
+        /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/.test(value) && Number.isFinite(Date.parse(value));
+    const exactObjectKeys = (value, names) => value && typeof value === "object" && !Array.isArray(value) &&
+        Object.keys(value).sort().join(",") === names.slice().sort().join(",");
+    function snapshotImportReceipt(result, cell, id, digest, workloads) {
+        const expected = workloads.filter(item => item.cell_name === cell.name).slice().sort((a,b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+        if (!exactObjectKeys(result, ["schema_version","cell_name","snapshot_id","cell_created_at","created_at","disk_bytes","sha256","cell_config_sha256","workloads"]) ||
+            result.schema_version !== 1 || result.cell_name !== cell.name || result.snapshot_id !== id ||
+            result.cell_created_at !== cell.created_at || !snapshotTimestamp(result.cell_created_at) || !snapshotTimestamp(result.created_at) ||
+            !Number.isSafeInteger(result.disk_bytes) || result.disk_bytes < 1 || result.disk_bytes > 1099511627776 ||
+            result.sha256 !== digest || !snapshotDigest(result.sha256) || !snapshotDigest(result.cell_config_sha256) ||
+            !Array.isArray(result.workloads) || result.workloads.length !== expected.length ||
+            !result.workloads.every((item,index) => exactObjectKeys(item,["name","created_at"]) && validSlug(item.name) &&
+                item.name === expected[index].name && snapshotTimestamp(item.created_at) && item.created_at === expected[index].created_at &&
+                (index === 0 || result.workloads[index-1].name < item.name))) {
+            throw new Error("Узел не подтвердил точный зарегистрированный снимок.");
+        }
+    }
+    const snapshotImportAttempts = new Set();
+    function snapshotImportForm(cell, workloads, rules, p, snapshots, stillCurrent) {
+        if (IC.currentRole?.() !== "admin") return el("p",{className:"muted"},"Импорт подготовленного снимка доступен только подтверждённому администратору.");
+        const standard = cell && (cell.guest_variant === undefined || cell.guest_variant === "standard") &&
+            cell.guest_bundle_pin == null && cell.remap_owner == null;
+        const allowable = standard && snapshotTimestamp(cell.created_at) && snapshotAllowed(cell,workloads,rules,p);
+        const id = slugInput("import_snapshot","before-update"); id.id = "snapshot-import-id";
+        const digest = name => {
+            const input=textInput(name,{maxlength:"64",pattern:"[0-9a-f]{64}",placeholder:"64 строчных шестнадцатеричных символа"});
+            input.required=true; input.id="snapshot-import-"+name; return input;
+        };
+        const disk=digest("disk"), manifest=digest("manifest");
+        const submit=el("button",{type:"submit",className:"btn","data-action":"import-snapshot"},"Импортировать снимок");
+        const status=el("p",{id:"snapshot-import-status",className:"muted",role:"status","data-state":"ready"},
+            allowable ? "Сначала подготовьте копию локальной командой ironcellctl snapshot stage-import от имени root." :
+            "Импорт возможен только для существующей полностью остановленной стандартной микроВМ.");
+        const form=el("form",{id:"snapshot-import-form",className:"stack"},
+            el("p",{className:"muted"},"Перенесите заранее проверенную копию через локального администратора узла. Здесь нет загрузки файлов или выбора путей: импортируется только ранее подготовленный снимок этой же сохранившейся микроВМ."),
+            field("Имя подготовленного снимка",id,"Точный идентификатор из команды stage-import."),
+            field("SHA-256 диска",disk,"Независимо сохранённая контрольная сумма исходного диска."),
+            field("SHA-256 manifest.json",manifest,"Независимо сохранённая контрольная сумма исходного файла метаданных."),
+            el("p",{className:"muted"},"Импорт не заменяет текущий диск, не запускает микроВМ и не удаляет подготовленную копию. Восстановление — отдельное действие над опубликованным снимком. Перенос в другую или заново созданную микроВМ не поддерживается."),
+            el("div",{className:"toolbar"},submit),status);
+        const controls=[id,disk,manifest,submit];
+        const setDisabled=value=>controls.forEach(control=>{control.disabled=value;});
+        const say=(state,text)=>{status.dataset.state=state;status.textContent=text;status.className=state==="published"?"muted":"error";};
+        setDisabled(!allowable);
+        let pending=false;
+        form.addEventListener("submit",async event=>{
+            event.preventDefault();
+            if (pending || submit.disabled || !allowable || !stillCurrent() || !form.isConnected ||
+                IC.currentRole?.()!=="admin") return;
+            const name=id.value, diskHash=disk.value, manifestHash=manifest.value;
+            if (!validSlug(name) || !snapshotDigest(diskHash) || !snapshotDigest(manifestHash)) {
+                say("invalid","Введите точный идентификатор и обе контрольные суммы из доверенного независимого источника."); return;
+            }
+            if (snapshots.some(item=>item.snapshot_id===name)) {
+                say("conflict","Снимок с таким именем уже зарегистрирован. Импорт не перезаписывает существующие снимки."); return;
+            }
+            const key=cell.name+"/"+name;
+            if (snapshotImportAttempts.has(key)) {
+                say("uncertain","Запрос с этим именем уже отправлялся в текущем сеансе. Проверьте реестр и согласуйте результат с локальным администратором; повтор не выполняется."); return;
+            }
+            if (snapshotImportAttempts.size >= 128) {
+                say("uncertain","Достигнут предел запросов импорта в этом сеансе. Проверьте реестр через локального администратора."); return;
+            }
+            if (mutationInFlight) {say("busy","Уже выполняется другая операция.");return;}
+            pending=true;setDisabled(true);form.setAttribute("aria-busy","true");
+            let posted=false;
+            try {
+                const approved=await IC.confirm("Импортировать ранее подготовленный снимок "+name+" в ту же остановленную микроВМ "+cell.name+"? Узел проверит обе контрольные суммы и идентичность. Текущий диск не изменится. Восстановление потребует отдельного подтверждения.");
+                if (!approved || !stillCurrent() || !form.isConnected || IC.currentRole?.()!=="admin") return;
+                if (mutationInFlight) {say("busy","Уже выполняется другая операция.");return;}
+                snapshotImportAttempts.add(key);
+                posted=true;mutationInFlight=true;
+                say("pending","Проверка и копирование могут занять несколько минут. Не отправляйте запрос повторно.");
+                const result=await IC.importSnapshot(cell.name,name,diskHash,manifestHash);
+                if (!stillCurrent() || !form.isConnected) return;
+                snapshotImportReceipt(result,cell,name,diskHash,workloads);
+                say("published","Снимок опубликован. Текущий диск не менялся; восстановление доступно отдельным действием.");
+                IC.notify("Снимок "+name+" импортирован. Восстановление не выполнялось.","success");
+                try { await IC.refresh(); } catch (_) {
+                    if (stillCurrent() && form.isConnected) say("published","Импорт подтверждён. Не удалось обновить список; обновите раздел вручную. Восстановление не выполнялось.");
+                }
+            } catch (error) {
+                if (!stillCurrent() || !form.isConnected) return;
+                if (posted) {
+                    const statusText=error?.status===403?"Недостаточно прав. ":error?.status===404?"Узел не поддерживает импорт или запись отсутствует. ":"";
+                    say("uncertain",statusText+"Публикация не подтверждена. Проверьте обновлённый реестр и подготовленную копию через локального администратора. Повторный импорт не запускается.");
+                    IC.notify("Результат импорта не подтверждён. Не повторяйте запрос без проверки реестра.","error");
+                } else say("invalid","Импорт не выполнялся.");
+            } finally {
+                if (posted) {mutationInFlight=false;disk.value="";manifest.value="";}
+                if (!posted && form.isConnected) setDisabled(!allowable || IC.currentRole?.()!=="admin");
+                form.removeAttribute("aria-busy");pending=false;
+            }
+        });
+        return form;
+    }
     let selectedSnapshotCell = null;
-    document.addEventListener("ironcell:session-ended", () => { selectedSnapshotCell = null; });
+    document.addEventListener("ironcell:session-ended", () => { selectedSnapshotCell = null; snapshotImportAttempts.clear(); });
     view("snapshots", "Снимки", "Создание и восстановление проверенных автономных копий дисков остановленных микроВМ.", async container => {
         const [cells, workloads, rules, p] = await Promise.all([
             api("/v1/cells"), api("/v1/containers"), api("/v1/ports"), readPolicy(),
@@ -1396,6 +1494,9 @@
                             })),
                     ];
                 });
+                const scopeCurrent=IC.captureScope();
+                const stillCurrent=()=>scopeCurrent() && generation===sequence && panel.isConnected;
+                const importForm=snapshotImportForm(registered,workloads,rules,p,snapshots,stillCurrent);
                 contents.replaceChildren(
                     !registered ? el("p", { className: "muted" }, "МикроВМ с этим именем отсутствует в реестре. Доступны только просмотр и удаление снимков.") :
                         recoveryRequired(registered) ? el("p", { className: "error" }, recoveryNotice) :
@@ -1403,7 +1504,8 @@
                         el("p", { className: "muted" }, "Создание и восстановление требуют исправного хранилища состояния, полностью остановленной микроВМ и нагрузок, отсутствия незавершённых развёртываний и активных публикаций."),
                     table(["Снимок", "Создано", "Логический размер диска", "SHA-256", "Нагрузки", "Действия"],
                         rows, "Снимки для этой микроВМ не зарегистрированы."),
-                    el("h3", {}, "Создать снимок"), form);
+                    el("h3", {}, "Создать снимок"), form,
+                    el("h3", {}, "Импорт подготовленной резервной копии"), importForm);
             } catch (error) {
                 if (generation !== sequence) return;
                 contents.replaceChildren(el("p", { className: "error", role: "alert" }, errorText(error)));

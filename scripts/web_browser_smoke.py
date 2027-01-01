@@ -1082,6 +1082,30 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
         accept()
         wait_http(start, "POST", "/v1/cells/stack-frontend/stop", 200)
         cdp.wait("IC.api('/v1/cells').then(cells=>cells[0]?.state==='stopped')", "retained fixture cell stopped")
+    # Real Admin browser/API contract: import only an already staged
+    # same-incarnation backup. This synthetic stopped cell has no staged
+    # disk; expected 409 is intentional and must never trigger restore.
+    navigate("snapshots", "#snapshot-import-form")
+    cdp.wait("!document.querySelector('[data-action=import-snapshot]')?.disabled", "stopped standard snapshot import available")
+    cdp.evaluate("document.querySelector('#snapshot-import-id').value='web-import';"
+                 "document.querySelector('#snapshot-import-disk').value='a'.repeat(64);"
+                 "document.querySelector('#snapshot-import-manifest').value='b'.repeat(64)")
+    start = mark()
+    click("[data-action=import-snapshot]")
+    cdp.wait("document.querySelector('#confirm-dialog')?.open === true", "snapshot import confirmation")
+    click("#confirm-cancel")
+    cdp.wait("!document.querySelector('[data-action=import-snapshot]')?.disabled", "cancel preserves import form")
+    assert not writes_since(start), "cancel sent mutation"
+    start = mark()
+    click("[data-action=import-snapshot]")
+    accept()
+    wait_http(start,"POST","/v1/cells/stack-frontend/snapshots/web-import/import",409)
+    cdp.wait(exists('#snapshot-import-status[data-state="uncertain"]')+
+             " && document.querySelector('[data-action=import-snapshot]')?.disabled","missing staged import fails closed without retry")
+    localized("#snapshot-import-status","localized import uncertainty")
+    assert len(writes_since(start))==1 and writes_since(start)[0]["path"]=="/v1/cells/stack-frontend/snapshots/web-import/import"
+    assert cdp.evaluate("IC.api('/v1/cells/stack-frontend/snapshots').then(x=>Array.isArray(x)&&x.length===0)")
+    navigate("cells","#cell-create-form")
     delete = '#cell-list [data-cell-name="stack-frontend"] button[data-action=delete]'
     cdp.wait(exists(delete) + " && !document.querySelector(" + json.dumps(delete) + ")?.disabled", "retained stopped cell delete available")
     click(delete)

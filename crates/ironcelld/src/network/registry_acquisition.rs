@@ -616,6 +616,411 @@ mod tests {
         Ok(())
     }
 
+    // Separate sealed release fixture; reuses the actual reviewed planner,
+    // with an observed CH TAP rather than the synthetic veth packet test.
+    const SEALED_OWNER: &str = "numeric-echo-acceptance";
+    const SEALED_BRIDGE: &str = "icnumbr0";
+    const SEALED_TABLE: &str = "ic_numseal";
+    const SEALED_UPLINK: &str = "icnumup0";
+    const SEALED_MARK: u32 = 93;
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ResolvedAuthorities {
+        #[serde(rename = "auth.docker.io")]
+        auth: Vec<String>,
+        #[serde(rename = "registry-1.docker.io")]
+        registry: Vec<String>,
+        #[serde(rename = "production.cloudfront.docker.com")]
+        cdn: Vec<String>,
+    }
+    fn parse_authorities(raw: &[u8]) -> Result<BTreeMap<String, Vec<String>>> {
+        ensure!(
+            !raw.is_empty() && raw.len() <= 8192,
+            "invalid bounded authority input"
+        );
+        let value: ResolvedAuthorities =
+            serde_json::from_slice(raw).map_err(|_| anyhow::anyhow!("invalid authority input"))?;
+        Ok(HOSTS
+            .into_iter()
+            .zip([value.auth, value.registry, value.cdn])
+            .map(|(h, ips)| (h.into(), ips))
+            .collect())
+    }
+    fn safe_sealed_directory(path: &std::path::Path) -> bool {
+        let Some(name) = path.file_name().and_then(|x| x.to_str()) else {
+            return false;
+        };
+        let Some(suffix) = name.strip_prefix("ironcell-sealed-registry.") else {
+            return false;
+        };
+        path.as_os_str() == std::path::Path::new("/tmp").join(name).as_os_str()
+            && suffix.len() == 8
+            && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+    }
+    fn source_sha(value: &str) -> bool {
+        value.len() == 40
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+    fn sealed_config() -> NetworkConfig {
+        NetworkConfig {
+            bridge_name: SEALED_BRIDGE.into(),
+            nft_table: SEALED_TABLE.into(),
+            external_interface: SEALED_UPLINK.into(),
+            egress_policy: ironcell_core::EgressPolicy::Unrestricted,
+            ..Default::default()
+        }
+    }
+    fn sealed_binding(tap_index: u32, uplink_index: u32) -> Binding {
+        let mut b = binding(SEALED_OWNER);
+        b.tap_index = tap_index;
+        b.uplink = SEALED_UPLINK.into();
+        b.uplink_index = uplink_index;
+        b.mark = SEALED_MARK;
+        b
+    }
+    /// Expected kernel facts for independent readback, not observed facts.
+    /// No raw command/response/guest credential appears in this receipt.
+    #[derive(serde::Serialize)]
+    struct SealedExpected {
+        version: u32,
+        source: String,
+        owner: String,
+        cell: String,
+        image: String,
+        table: String,
+        bridge: String,
+        bridge_ifindex: u32,
+        tap: String,
+        tap_ifindex: u32,
+        guest_mac: String,
+        guest_ipv4: String,
+        host_ipv4: String,
+        uplink: String,
+        uplink_ifindex: u32,
+        mark: u32,
+        lease_seconds: u32,
+        tls_set: String,
+        dns_set: String,
+        out_chain: String,
+        in_chain: String,
+        tls_ipv4: Vec<String>,
+        dns_ipv4: [&'static str; 2],
+        forward_scope_anchor_order: [&'static str; 2],
+        out_rule_count: u32,
+        in_rule_count: u32,
+        physical_drop_rule_count: u32,
+        tls_out_counter_rule_indexes: [u32; 2],
+        tls_in_counter_rule_index: u32,
+    }
+    fn sealed_expected(source: &str, bridge_index: u32, lease: &Lease) -> Result<SealedExpected> {
+        ensure!(
+            source_sha(source)
+                && bridge_index > 0
+                && bridge_index != lease.fence.binding.tap_index
+                && bridge_index != lease.fence.binding.uplink_index,
+            "invalid expected renderer identity"
+        );
+        let f = &lease.fence;
+        let b = &f.binding;
+        ensure!(
+            b.owner == SEALED_OWNER
+                && f.bridge == SEALED_BRIDGE
+                && f.table == SEALED_TABLE
+                && b.uplink == SEALED_UPLINK
+                && b.mark == SEALED_MARK
+                && lease.seconds == MAX_SECONDS,
+            "unexpected sealed renderer binding"
+        );
+        Ok(SealedExpected {
+            version: 1,
+            source: source.into(),
+            owner: b.owner.clone(),
+            cell: b.cell.clone(),
+            image: b.image.clone(),
+            table: f.table.clone(),
+            bridge: f.bridge.clone(),
+            bridge_ifindex: bridge_index,
+            tap: b.tap.clone(),
+            tap_ifindex: b.tap_index,
+            guest_mac: b.mac.clone(),
+            guest_ipv4: f.guest.to_string(),
+            host_ipv4: "10.77.0.1".into(),
+            uplink: b.uplink.clone(),
+            uplink_ifindex: b.uplink_index,
+            mark: b.mark,
+            lease_seconds: lease.seconds,
+            tls_set: format!("{}_tls", f.tag),
+            dns_set: format!("{}_dns", f.tag),
+            out_chain: format!("{}_out", f.tag),
+            in_chain: format!("{}_in", f.tag),
+            tls_ipv4: lease.tls.iter().map(ToString::to_string).collect(),
+            dns_ipv4: DNS,
+            forward_scope_anchor_order: ["in", "out"],
+            out_rule_count: 8,
+            in_rule_count: 5,
+            physical_drop_rule_count: 4,
+            tls_out_counter_rule_indexes: [1, 2],
+            tls_in_counter_rule_index: 1,
+        })
+    }
+
+    #[test]
+    fn sealed_renderer_exact_expected_and_strict_addresses() {
+        let raw = serde_json::to_vec(&answers()).unwrap();
+        let parsed = parse_authorities(&raw).unwrap();
+        let fence = ClosedFence::checked(&sealed_config(), sealed_binding(17, 5)).unwrap();
+        let lease = fence.lease(&parsed, MAX_SECONDS).unwrap();
+        let e = serde_json::to_value(sealed_expected(&"a".repeat(40), 9, &lease).unwrap()).unwrap();
+        assert_eq!(e["owner"], SEALED_OWNER);
+        assert_eq!(e["tap"], "irtap-57957a82");
+        assert_eq!(e["guest_mac"], "02:49:43:57:95:7a");
+        assert_eq!(e["tls_set"], "ra_57957a827bb7c196_tls");
+        assert_eq!(e["out_chain"], "ra_57957a827bb7c196_out");
+        assert_eq!(e["lease_seconds"], 120);
+        assert_eq!(e["tls_out_counter_rule_indexes"], serde_json::json!([1, 2]));
+        assert_eq!(
+            e["forward_scope_anchor_order"],
+            serde_json::json!(["in", "out"])
+        );
+        assert_eq!(
+            e["tls_ipv4"],
+            serde_json::json!(["13.226.1.2", "44.192.1.3", "54.160.1.2"])
+        );
+        assert_eq!(
+            fence
+                .render_closed()
+                .lines()
+                .filter(|l| l.starts_with("add rule") && l.contains("_out "))
+                .count(),
+            8
+        );
+        assert_eq!(
+            fence
+                .render_closed()
+                .lines()
+                .filter(|l| l.starts_with("add rule") && l.contains("_in "))
+                .count(),
+            5
+        );
+        assert!(sealed_expected(&"A".repeat(40), 9, &lease).is_err());
+        assert!(sealed_expected(&"a".repeat(40), 17, &lease).is_err());
+        for malformed in [b"{}".as_slice(),b"[]",b"null",b"{\"auth.docker.io\":[],\"auth.docker.io\":[],\"registry-1.docker.io\":[],\"production.cloudfront.docker.com\":[]}",
+            b"{\"auth.docker.io\":[],\"registry-1.docker.io\":[],\"production.cloudfront.docker.com\":[],\"extra\":[]}"]{
+            assert!(parse_authorities(malformed).is_err());
+        }
+        let mut oversized = raw.clone();
+        oversized.resize(8193, b' ');
+        assert!(parse_authorities(&oversized).is_err());
+        use std::path::Path;
+        assert!(safe_sealed_directory(Path::new(
+            "/tmp/ironcell-sealed-registry.Abcd1234"
+        )));
+        assert!(!safe_sealed_directory(Path::new(
+            "/tmp/ironcell-registry-lease.Abcd1234"
+        )));
+        assert!(!safe_sealed_directory(Path::new(
+            "/tmp/../tmp/ironcell-sealed-registry.Abcd1234"
+        )));
+    }
+
+    #[tokio::test]
+    #[ignore = "exclusive real sealed numeric Echo hosted registry renderer only"]
+    async fn real_sealed_registry_acquisition_renderer() -> Result<()> {
+        use anyhow::Context;
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        use std::path::Path;
+        ensure!(
+            std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+                && std::env::var("GITHUB_EVENT_NAME").as_deref() == Ok("workflow_dispatch")
+                && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted")
+                && std::env::var("GITHUB_REPOSITORY").as_deref() == Ok("Dantiox/ironcell")
+                && std::env::var("GITHUB_REF").as_deref() == Ok("refs/heads/feat/ironcell-roadmap")
+                && std::env::var("GITHUB_REF_TYPE").as_deref() == Ok("branch")
+                && std::env::var("IRONCELL_SEALED_REGISTRY_RENDERER").as_deref()
+                    == Ok("fixture-v1"),
+            "requires exclusive sealed hosted renderer"
+        );
+        let source = std::env::var("GITHUB_SHA")?;
+        ensure!(
+            source_sha(&source)
+                && std::env::var("EXPECTED_SEALED_SOURCE").as_deref() == Ok(source.as_str()),
+            "unexpected sealed fixture source"
+        );
+        // SAFETY: geteuid has no pointer arguments.
+        ensure!(
+            unsafe { libc::geteuid() } == 0,
+            "requires disposable fixture root"
+        );
+        let outer = std::env::var("IRONCELL_SEALED_REGISTRY_OUTER_NETNS")?;
+        let current = std::fs::read_link("/proc/self/ns/net")?;
+        let current = current
+            .to_str()
+            .context("unexpected current network namespace")?;
+        let init = std::fs::read_link("/proc/1/ns/net")?;
+        ensure!(
+            safe_namespace(&outer)
+                && safe_namespace(current)
+                && current != outer
+                && init.to_str() != Some(current),
+            "refusing outer network namespace"
+        );
+        let dir_path = std::env::var("IRONCELL_SEALED_REGISTRY_DIR")?;
+        let path = Path::new(&dir_path);
+        ensure!(
+            safe_sealed_directory(path),
+            "invalid fixed sealed directory"
+        );
+        let directory = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+        let metadata = directory.metadata()?;
+        ensure!(
+            metadata.uid() == 0 && metadata.mode() & 0o7777 == 0o700,
+            "sealed fixture directory must be private root-owned"
+        );
+        let fd_path = std::path::PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
+        let entries = std::fs::read_dir(&fd_path)?.collect::<std::io::Result<Vec<_>>>()?;
+        ensure!(
+            entries.len() == 1 && entries[0].file_name() == "addresses.json",
+            "unexpected fixture inputs"
+        );
+        let input = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(fd_path.join("addresses.json"))?;
+        let meta = input.metadata()?;
+        ensure!(
+            meta.is_file()
+                && meta.uid() == 0
+                && meta.mode() & 0o7777 == 0o600
+                && meta.nlink() == 1
+                && meta.len() <= 8192,
+            "invalid private address input"
+        );
+        let mut raw = Vec::new();
+        input.take(8193).read_to_end(&mut raw)?;
+        let answers = parse_authorities(&raw)?;
+        let cfg = sealed_config();
+        let mut b = sealed_binding(1, 2);
+        let links = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::super::inspect_links(),
+        )
+        .await
+        .context("sealed link observation timed out")??;
+        let expected: BTreeSet<_> = [
+            "lo",
+            cfg.bridge_name.as_str(),
+            b.tap.as_str(),
+            b.uplink.as_str(),
+        ]
+        .into_iter()
+        .collect();
+        let actual: BTreeSet<_> = links.iter().filter_map(|x| x["ifname"].as_str()).collect();
+        ensure!(actual == expected, "unexpected sealed namespace interfaces");
+        let link = |name: &str| {
+            links
+                .iter()
+                .find(|x| x["ifname"].as_str() == Some(name))
+                .context("missing fixed interface")
+        };
+        let bridge = link(SEALED_BRIDGE)?;
+        ensure!(
+            bridge["linkinfo"]["info_kind"] == "bridge" && bridge["master"].is_null(),
+            "invalid sealed bridge"
+        );
+        let bridge_index =
+            u32::try_from(bridge["ifindex"].as_u64().context("missing bridge index")?)?;
+        let bridge_mac = bridge["address"]
+            .as_str()
+            .and_then(super::super::parsed_mac)
+            .context("invalid bridge MAC")?;
+        ensure!(
+            bridge_mac != [0; 6] && bridge_mac[0] & 1 == 0 && bridge_mac[..3] != [0x02, 0x49, 0x43],
+            "invalid sealed bridge MAC"
+        );
+        let index = |name: &str, master: Option<&str>, down: bool| -> Result<u32> {
+            let value = link(name)?;
+            ensure!(
+                value["linkinfo"]["info_kind"] == "tun"
+                    && value["linkinfo"]["info_data"]["type"] == "tap"
+                    && value["link_type"] == "ether"
+                    && value["master"].as_str() == master,
+                "invalid sealed TAP identity"
+            );
+            ensure!(
+                !down
+                    || value["flags"]
+                        .as_array()
+                        .is_some_and(|flags| !flags.iter().any(|flag| flag == "UP")),
+                "guest TAP must be down before rendering"
+            );
+            let index = u32::try_from(
+                value["ifindex"]
+                    .as_u64()
+                    .context("missing interface index")?,
+            )?;
+            ensure!(index > 0, "invalid interface index");
+            Ok(index)
+        };
+        b.tap_index = index(&b.tap, Some(SEALED_BRIDGE), true)?;
+        b.uplink_index = index(&b.uplink, None, false)?;
+        let mut cmd = tokio::process::Command::new("ip");
+        cmd.args(["-j", "-4", "addr", "show", "dev", SEALED_BRIDGE])
+            .kill_on_drop(true);
+        let address =
+            tokio::time::timeout(std::time::Duration::from_secs(5), cmd.output()).await??;
+        ensure!(
+            address.status.success() && address.stdout.len() <= 65536,
+            "bridge address observation failed"
+        );
+        super::super::validate_existing_bridge_gateway(
+            &cfg,
+            &address.stdout,
+            u64::from(bridge_index),
+        )?;
+        let fence = ClosedFence::checked(&cfg, b)?;
+        let lease = fence.lease(&answers, MAX_SECONDS)?;
+        let expected = sealed_expected(&source, bridge_index, &lease)?;
+        let identities = super::super::identity_rules(
+            &cfg,
+            &fence.binding.tap,
+            fence.binding.tap_index,
+            &fence.binding.guest,
+            &fence.binding.mac,
+        )?;
+        let expected_json = serde_json::to_string(&expected)?;
+        let files = [
+            ("base.nft", super::super::base_rules(&cfg, false, false)?),
+            ("identities.nft", identities),
+            ("closed.nft", fence.render_closed()),
+            ("physical.nft", fence.render_physical()),
+            ("open.nft", lease.render_open()),
+            ("revoke.nft", fence.render_revoke()),
+            ("expected.json", expected_json),
+        ];
+        for (name, contents) in files {
+            ensure!(contents.len() <= 16384, "sealed renderer output bound");
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(fd_path.join(name))?;
+            file.write_all(contents.as_bytes())?;
+            file.sync_all()?;
+        }
+        directory.sync_all()?;
+        // Never run nft, CH, DNS, shell, or print binding/addresses.
+        Ok(())
+    }
+
     #[test]
     fn exact_owner_and_physical_binding() {
         let cfg = NetworkConfig::default();

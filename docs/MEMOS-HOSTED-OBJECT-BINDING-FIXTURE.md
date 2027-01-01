@@ -513,8 +513,11 @@ and actual RPM set (not a reproducibility claim), and permits only its
 five private declared outputs. No global runner storage configuration
 or repair is performed; an unavailable runner fails. The stock build
 is the only privileged build step, fixed to the reviewed standard
-builder and isolated disposable GitHub runner. Ownership is transferred
-only for those five files and their directory. No stock or image output
+builder and isolated disposable GitHub runner. The runner precreates both private 0700 directories and pins their
+device, inode, owner, group and mode before the root build. The same
+identity is required before and after ownership transfer of only the
+five declared files. No directory ownership or permissions are changed.
+No stock or image output
 is published or uploaded.
 
 The signed Skopeo stage rechecks the independently recorded stock

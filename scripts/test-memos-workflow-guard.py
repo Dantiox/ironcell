@@ -85,6 +85,45 @@ class Guard(unittest.TestCase):
         self.assertIn("scripts/memos-prerequisite-evidence.py capture",STEPS[9]["run"])
         self.assertIn("scripts/memos-prerequisite-evidence.py verify",STEPS[9]["run"])
 
+    def test_stock_directory_ownership_boundary_without_builder_or_sudo(self):
+        script=STEPS[7]["run"]
+        setup=script.split("# The fixed builder must be fresh",1)[0]
+        check=script.split("bash scripts/build-guest.sh dist/guest target/memos-prerequisite-stock/release/ironcell-guestd standard\n",1)[1].split("# Transfer ownership only",1)[0]
+        self.assertNotIn("sudo",setup)
+        self.assertNotIn("sudo",check)
+        transfer=script.split("# Transfer ownership only",1)[1].split("python3 -B scripts/verify-guest-assets.py",1)[0]
+        self.assertIn('sudo -n chown --no-dereference "$(id -u):$(id -g)" '+chr(92),transfer.splitlines())
+        self.assertNotIn('chown --no-dereference "$(id -u):$(id -g)" dist/guest ',transfer)
+        self.assertEqual(transfer.count('pin_stock_directory'),2)
+        names=("GUEST-BUILD.txt","GUEST-RPMS.txt","SHA256SUMS.txt","rootfs.ext4","vmlinux")
+        outputs='\n'.join('printf x >dist/guest/'+name for name in names)+'\n'
+        mutations={
+            "unchanged":"",
+            "guest-mode":"chmod 0755 dist/guest",
+            "parent-mode":"chmod 0755 dist",
+            "guest-replaced":"mv dist/guest dist/old; mkdir -m700 dist/guest; cp dist/old/* dist/guest/",
+            "parent-replaced":"mv dist old-dist; mkdir -m700 dist; mv old-dist/guest dist/guest",
+            "guest-symlink":"mv dist/guest dist/old; ln -s old dist/guest",
+            "wrong-owner-or-group":'id() { printf 4294967294; }',
+            "extra":"touch dist/guest/extra",
+            "missing":"rm dist/guest/GUEST-RPMS.txt",
+            "hardlink":"ln dist/guest/GUEST-RPMS.txt linked",
+            "symlink":"mv dist/guest/GUEST-RPMS.txt original; ln -s ../../original dist/guest/GUEST-RPMS.txt",
+            "fifo":"rm dist/guest/GUEST-RPMS.txt; mkfifo dist/guest/GUEST-RPMS.txt",
+        }
+        for label,mutation in mutations.items():
+            with self.subTest(label=label),tempfile.TemporaryDirectory() as work:
+                folder=Path(work).resolve()
+                temp=folder/"runner";temp.mkdir(mode=0o700)
+                env=dict(os.environ,RUNNER_TEMP=str(temp))
+                result=run(setup+outputs+mutation+"\n"+check,env,folder)
+                self.assertEqual(result.returncode==0,label=="unchanged",result.stderr)
+                if label=="unchanged":
+                    for directory in (folder/"dist",folder/"dist/guest"):
+                        info=directory.stat()
+                        self.assertEqual(info.st_mode&0o777,0o700)
+                        self.assertEqual(info.st_uid,os.geteuid())
+
     def test_precheckout_exclusivity_and_hosted_identity(self):
         sha="a"*40
         valid={"PATH":"/usr/bin:/bin",**spent.HOSTED,**dict.fromkeys(spent.COMPETITORS,"false"),"MEMOS_SEED_PREREQUISITE_ONLY":"true",

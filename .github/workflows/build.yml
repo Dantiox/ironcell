@@ -197,10 +197,23 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          test ! -e dist && test ! -L dist
+          [[ ! -e dist && ! -L dist ]]
           work="$RUNNER_TEMP/ironcell-memos-prerequisites"
-          test ! -e "$work" && test ! -L "$work"
+          [[ ! -e "$work" && ! -L "$work" ]]
           mkdir -m700 "$work" dist
+          [[ ! -e dist/guest && ! -L dist/guest ]]
+          mkdir -m700 dist/guest
+          # Keep both directories runner-owned and traversable (0700).
+          # The root builder may create only the five children.
+          pin_stock_directory() {
+            [[ -d "$1" && ! -L "$1" ]] || return 1
+            local stamp
+            stamp="$(stat -c '%d:%i:%u:%g:%a' -- "$1")" || return 1
+            [[ "$stamp" == *:"$(id -u)":"$(id -g)":700 ]] || return 1
+            printf '%s\n' "$stamp"
+          }
+          parent_stamp="$(pin_stock_directory dist)"
+          guest_stamp="$(pin_stock_directory dist/guest)"
           printf '{"auths":{}}\n' >"$work/registry-auth.json"
           # The fixed builder must be fresh in the disposable root Podman store.
           set +e
@@ -211,15 +224,19 @@ jobs:
           timeout --kill-after=60 1200 sudo -n env -i PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C HOME=/root \
             REGISTRY_AUTH_FILE="$work/registry-auth.json" IRONCELL_BUILD_COMMIT="$GITHUB_SHA" ROOTFS_SIZE_MB=768 \
             bash scripts/build-guest.sh dist/guest target/memos-prerequisite-stock/release/ironcell-guestd standard
-          test -d dist/guest && test ! -L dist/guest
+          [[ "$(pin_stock_directory dist)" = "$parent_stamp" &&
+             "$(pin_stock_directory dist/guest)" = "$guest_stamp" ]]
           test "$(find dist/guest -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort)" = "$(printf '%s\n' GUEST-BUILD.txt GUEST-RPMS.txt SHA256SUMS.txt rootfs.ext4 vmlinux)"
           for name in GUEST-BUILD.txt GUEST-RPMS.txt SHA256SUMS.txt rootfs.ext4 vmlinux; do
-            test -f "dist/guest/$name" && test ! -L "dist/guest/$name"
+            [[ -f "dist/guest/$name" && ! -L "dist/guest/$name" ]]
             test "$(stat -c %h "dist/guest/$name")" = 1
           done
-          # Transfer ownership only for these five new declared files and their directory.
-          sudo -n chown --no-dereference "$(id -u):$(id -g)" dist/guest \
+          # Transfer ownership only for the five declared files. Both
+          # runner-owned directories must remain unchanged.
+          sudo -n chown --no-dereference "$(id -u):$(id -g)" \
             dist/guest/GUEST-BUILD.txt dist/guest/GUEST-RPMS.txt dist/guest/SHA256SUMS.txt dist/guest/rootfs.ext4 dist/guest/vmlinux
+          [[ "$(pin_stock_directory dist)" = "$parent_stamp" &&
+             "$(pin_stock_directory dist/guest)" = "$guest_stamp" ]]
           python3 -B scripts/verify-guest-assets.py dist/guest --production-variant standard --expected-source "$GITHUB_SHA"
           builder="$(sudo -n env -i PATH=/usr/bin:/bin LC_ALL=C podman image inspect --format '{{.Id}}' localhost/ironcell-guest-builder:beta)"
           [[ "$builder" =~ ^(sha256:)?[0-9a-f]{64}$ ]]

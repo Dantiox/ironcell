@@ -75,23 +75,104 @@ async fn verified_cache() -> Result<super::super::image_policy::SelectedImage> {
     empty_verified(ImageInventory::Pinned).await?;
     Ok(selected)
 }
-async fn acquire_inner(state: &AppState, name: &str) -> Result<serde_json::Value> {
-    ready(state)?;
-    let secret = session()?;
-    ensure!(Journal::load()?.is_none(), "guest already owned");
-    let mut journal = Journal::begin_acquire(name, &session_hash(secret))?;
-    empty_verified(ImageInventory::Fresh).await?;
-    known_auth_absent()?;
+// Closed authenticated diagnostic for the acquire attempt only. Never
+// serialize anyhow errors, Podman output, paths, credentials or IDs.
+#[derive(Clone, Copy)]
+enum AcquireFailure {
+    Readiness,
+    Session,
+    JournalRead,
+    Owned,
+    JournalBegin,
+    FreshInventory,
+    CredentialGuard,
+    PullCommand,
+    PullId,
+    InspectCommand,
+    InspectMetadata,
+    PinnedIdentity,
+    PostInventory,
+    JournalPersist,
+    Deadline,
+}
+impl From<super::super::image_policy::SealedAcquireImageFailure> for AcquireFailure {
+    fn from(value: super::super::image_policy::SealedAcquireImageFailure) -> Self {
+        use super::super::image_policy::SealedAcquireImageFailure as I;
+        match value {
+            I::PullCommand => Self::PullCommand,
+            I::PullId => Self::PullId,
+            I::InspectCommand => Self::InspectCommand,
+            I::InspectMetadata => Self::InspectMetadata,
+            I::PinnedIdentity => Self::PinnedIdentity,
+        }
+    }
+}
+impl AcquireFailure {
+    fn category(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Readiness => "readiness",
+            Self::Session => "session",
+            Self::JournalRead => "journal_read",
+            Self::Owned => return None,
+            Self::JournalBegin => "journal_begin",
+            Self::FreshInventory => "fresh_inventory",
+            Self::CredentialGuard => "credential_guard",
+            Self::PullCommand => "pull_command",
+            Self::PullId => "pull_id",
+            Self::InspectCommand => "inspect_command",
+            Self::InspectMetadata => "inspect_metadata",
+            Self::PinnedIdentity => "pinned_identity",
+            Self::PostInventory => "post_inventory",
+            Self::JournalPersist => "journal_persist",
+            Self::Deadline => "deadline",
+        })
+    }
+    fn response(self) -> Response {
+        let Some(category) = self.category() else {
+            return unavailable();
+        };
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error":"numeric Echo owner or proof unavailable; no retry or fallback",
+                "category":category,
+            })),
+        )
+            .into_response()
+    }
+}
+async fn acquire_inner(
+    state: &AppState,
+    name: &str,
+) -> std::result::Result<serde_json::Value, AcquireFailure> {
+    use AcquireFailure as F;
+    ready(state).map_err(|_| F::Readiness)?;
+    let secret = session().map_err(|_| F::Session)?;
+    if Journal::load().map_err(|_| F::JournalRead)?.is_some() {
+        return Err(F::Owned);
+    }
+    let mut journal =
+        Journal::begin_acquire(name, &session_hash(secret)).map_err(|_| F::JournalBegin)?;
+    empty_verified(ImageInventory::Fresh)
+        .await
+        .map_err(|_| F::FreshInventory)?;
+    known_auth_absent().map_err(|_| F::CredentialGuard)?;
     let selected = super::super::image_policy::acquire_numeric_sealed().await?;
-    selected.verify_exact(IMAGE, CONFIG)?;
+    selected
+        .verify_exact(IMAGE, CONFIG)
+        .map_err(|_| F::PinnedIdentity)?;
     // Post-pull no create, mount, volume or foreign image.
-    empty_verified(ImageInventory::Pinned).await?;
+    empty_verified(ImageInventory::Pinned)
+        .await
+        .map_err(|_| F::PostInventory)?;
     let receipt = cache_hash(secret, name);
-    journal.advance(Phase::Acquired {
-        owner: name.into(),
-        session_sha256: session_hash(secret),
-        cache_receipt_sha256: receipt.clone(),
-    })?;
+    journal
+        .advance(Phase::Acquired {
+            owner: name.into(),
+            session_sha256: session_hash(secret),
+            cache_receipt_sha256: receipt.clone(),
+        })
+        .map_err(|_| F::JournalPersist)?;
     Ok(cache_receipt(name, &receipt))
 }
 async fn cache_proof_inner(state: &AppState, name: &str) -> Result<serde_json::Value> {
@@ -158,7 +239,8 @@ pub(super) async fn acquire(
     };
     match tokio::time::timeout(Duration::from_secs(105), acquire_inner(&state, &req.name)).await {
         Ok(Ok(value)) => Json(value).into_response(),
-        _ => unavailable(),
+        Ok(Err(failure)) => failure.response(),
+        Err(_) => AcquireFailure::Deadline.response(),
     }
 }
 pub(super) async fn cache_proof(
@@ -226,6 +308,61 @@ pub(super) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn acquire_failure_categories_are_exact_and_owned_denial_is_unchanged() {
+        use AcquireFailure as F;
+        for (failure, category) in [
+            (F::Readiness, "readiness"),
+            (F::Session, "session"),
+            (F::JournalRead, "journal_read"),
+            (F::JournalBegin, "journal_begin"),
+            (F::FreshInventory, "fresh_inventory"),
+            (F::CredentialGuard, "credential_guard"),
+            (F::PullCommand, "pull_command"),
+            (F::PullId, "pull_id"),
+            (F::InspectCommand, "inspect_command"),
+            (F::InspectMetadata, "inspect_metadata"),
+            (F::PinnedIdentity, "pinned_identity"),
+            (F::PostInventory, "post_inventory"),
+            (F::JournalPersist, "journal_persist"),
+            (F::Deadline, "deadline"),
+        ] {
+            let response = failure.response();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let bytes = axum::body::to_bytes(response.into_body(), 512)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                serde_json::json!({
+                    "error":"numeric Echo owner or proof unavailable; no retry or fallback",
+                    "category":category,
+                })
+            );
+        }
+        let response = F::Owned.response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = axum::body::to_bytes(response.into_body(), 512)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            serde_json::json!({
+                "error":"numeric Echo owner or proof unavailable; no retry or fallback",
+            })
+        );
+        use super::super::super::image_policy::SealedAcquireImageFailure as I;
+        for (image, category) in [
+            (I::PullCommand, "pull_command"),
+            (I::PullId, "pull_id"),
+            (I::InspectCommand, "inspect_command"),
+            (I::InspectMetadata, "inspect_metadata"),
+            (I::PinnedIdentity, "pinned_identity"),
+        ] {
+            assert_eq!(F::from(image).category(), Some(category));
+        }
+    }
+
     #[test]
     fn acquisition_is_owner_session_and_receipt_bound() {
         let session = "test secret";

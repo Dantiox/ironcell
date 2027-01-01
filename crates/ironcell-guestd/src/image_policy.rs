@@ -154,9 +154,21 @@ pub(super) async fn select_numeric_release()->Result<SelectedImage>{
     inspect_numeric_release(pull_id(&raw)?).await
 }
 #[cfg(feature="guest-remap-numeric-echo-sealed-v1")]
-pub(super) async fn acquire_numeric_sealed()->Result<SelectedImage>{
-    let raw=bounded_command(numeric_release_command(&["pull","--policy=always","--quiet","--retry=0","--",ironcell_core::HTTP_ECHO_REMAP_IMAGE]),Duration::from_secs(75),256).await?;
-    inspect_numeric_release(pull_id(&raw)?).await
+pub(super) enum SealedAcquireImageFailure {
+    PullCommand, PullId, InspectCommand, InspectMetadata, PinnedIdentity,
+}
+#[cfg(feature="guest-remap-numeric-echo-sealed-v1")]
+pub(super) async fn acquire_numeric_sealed()->std::result::Result<SelectedImage,SealedAcquireImageFailure>{
+    use SealedAcquireImageFailure::*;
+    const IMAGE:&str=ironcell_core::HTTP_ECHO_REMAP_IMAGE;
+    const CONFIG:&str=ironcell_core::HTTP_ECHO_REMAP_CONFIG_DIGEST;
+    let raw=bounded_command(numeric_release_command(&["pull","--policy=always","--quiet","--retry=0","--",IMAGE]),Duration::from_secs(75),256).await.map_err(|_|PullCommand)?;
+    let selected=pull_id(&raw).map_err(|_|PullId)?;
+    let metadata=bounded_command(numeric_release_command(&["image","inspect","--format",IMAGE_FORMAT,&selected]),INSPECT_TIMEOUT,LIMIT).await.map_err(|_|InspectCommand)?;
+    let manifest=check_metadata(&metadata,&selected,IMAGE,&[]).map_err(|_|InspectMetadata)?;
+    let selected=SelectedImage{id:selected,manifest};
+    selected.verify_exact(IMAGE,CONFIG).map_err(|_|PinnedIdentity)?;
+    Ok(selected)
 }
 #[cfg(feature="guest-remap-numeric-echo-sealed-v1")]
 pub(super) async fn select_numeric_sealed_cache()->Result<SelectedImage>{

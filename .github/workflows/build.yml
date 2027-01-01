@@ -33,6 +33,11 @@ on:
         type: boolean
         required: false
         default: false
+      registry_packet_fixture_only:
+        description: "Run only the isolated registry acquisition planner packet fixture (no guest, KVM, OCI or ISO)"
+        type: boolean
+        required: false
+        default: false
       expected_numeric_source:
         description: "Exact reviewed 40-character source SHA for an exclusive numeric guest mode"
         type: string
@@ -48,9 +53,154 @@ env:
   CHANNEL: ${{ github.ref == 'refs/heads/beta' && 'home-beta' || 'latest' }}
 
 jobs:
+  registry-packet-fixture-only:
+    name: Disposable registry acquisition planner packet evidence
+    if: github.event_name == 'workflow_dispatch' && inputs.registry_packet_fixture_only == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Require exact registry packet-only dispatch and source
+        env:
+          NUMERIC_BUILD_ONLY: ${{ inputs.numeric_guest_build_only }}
+          NUMERIC_HEALTH_ONLY: ${{ inputs.numeric_guest_health_only }}
+          NUMERIC_ECHO_PROOF_ONLY: ${{ inputs.numeric_echo_proof_only }}
+          NUMERIC_ECHO_RELEASE_BUILD_ONLY: ${{ inputs.numeric_echo_release_build_only }}
+          NUMERIC_ECHO_RELEASE_ONLY: ${{ inputs.numeric_echo_release_runtime_only }}
+          REGISTRY_PACKET_ONLY: ${{ inputs.registry_packet_fixture_only }}
+          EXPECTED_NUMERIC_SOURCE: ${{ inputs.expected_numeric_source }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_ACTIONS" = true && "$RUNNER_ENVIRONMENT" = github-hosted &&
+             "$GITHUB_EVENT_NAME" = workflow_dispatch && "$GITHUB_REPOSITORY" = Dantiox/ironcell &&
+             "$GITHUB_REF" = refs/heads/feat/ironcell-roadmap && "$GITHUB_REF_TYPE" = branch &&
+             "$NUMERIC_BUILD_ONLY" = false && "$NUMERIC_HEALTH_ONLY" = false &&
+             "$NUMERIC_ECHO_PROOF_ONLY" = false && "$NUMERIC_ECHO_RELEASE_BUILD_ONLY" = false &&
+             "$NUMERIC_ECHO_RELEASE_ONLY" = false && "$REGISTRY_PACKET_ONLY" = true &&
+             "$EXPECTED_NUMERIC_SOURCE" =~ ^[0-9a-f]{40}$ && "$GITHUB_SHA" = "$EXPECTED_NUMERIC_SOURCE" ]]
+          [[ "$(uname -m)" = x86_64 && "$(git rev-parse HEAD)" = "$GITHUB_SHA" && "$(id -u)" != 0 ]]
+          git show "$GITHUB_SHA:Cargo.lock" | cmp -s Cargo.lock
+          test -z "$(git status --porcelain --untracked-files=no)"
+          printf '%s\n' 'Exact feature registry packet-only source verified'
+
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --component clippy
+          rustup override set 1.99.1
+          rustc -Vv
+
+      - name: Install disposable packet runner tools
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends nftables iproute2 util-linux python3-yaml
+          command -v nft
+          command -v ip
+          command -v unshare
+
+      - name: Verify pure registry fixture and routing contracts
+        run: |
+          python3 -B scripts/test-registry-acquisition-packet-fixture.py
+          python3 -B scripts/test-numeric-guest-build-gate.py
+          bash -n scripts/test-registry-acquisition-namespace.sh
+          cargo test --locked -p ironcelld network::registry_acquisition::tests -- --test-threads=1
+          cargo clippy --locked -p ironcelld --all-targets -- -D warnings
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git show "$GITHUB_SHA:Cargo.lock" | cmp -s Cargo.lock
+
+      - name: Run dedicated registry acquisition kernel packet fixture
+        id: registry_packets
+        env:
+          IRONCELL_REGISTRY_PACKET_FIXTURE: fixture-v1
+          EXPECTED_NUMERIC_SOURCE: ${{ inputs.expected_numeric_source }}
+        run: |
+          set -euo pipefail
+          umask 077
+          ulimit -c 0
+          work="$RUNNER_TEMP/ironcell-registry-packet-ci"
+          test ! -e "$work" && test ! -L "$work"
+          mkdir -m 700 "$work"
+          status=0
+          timeout --foreground --kill-after=20 900 bash scripts/test-registry-acquisition-namespace.sh >"$work/result" 2>/dev/null || status=$?
+          python3 -B - "$work/result" "$status" <<'PY'
+          import os,re,stat,sys
+          from pathlib import Path
+          failure=b"Registry acquisition packet fixture failed at (preflight|topology|renderer|closed|open|tuple-mark-dnat|physical-spoof|physical-ipv6|established|revoke|expiry|same-name-index|sibling|cleanup)\n"
+          success=b"Registry acquisition packet fixture completed\n"
+          path=Path(sys.argv[1])
+          data=b""
+          try:
+              before=path.lstat()
+              if stat.S_ISREG(before.st_mode) and before.st_nlink==1 and before.st_size<=256:
+                  fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
+                  with os.fdopen(fd,"rb") as stream:
+                      after=os.fstat(stream.fileno())
+                      if (before.st_dev,before.st_ino,before.st_size)==(after.st_dev,after.st_ino,after.st_size):
+                          data=stream.read(257)
+          except OSError:
+              pass
+          if sys.argv[2]=="0" and data==success:
+              print(success.decode("ascii").strip())
+          else:
+              if re.fullmatch(failure,data):print(data.decode("ascii").strip())
+              print("Dedicated registry packet fixture did not produce one verified success marker")
+              raise SystemExit(1)
+          PY
+
+      - name: Independently verify exact packet singleton and write bounded CI receipt
+        env:
+          EXPECTED_NUMERIC_SOURCE: ${{ inputs.expected_numeric_source }}
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import json,os,re,stat
+          from pathlib import Path
+          assert re.fullmatch(r"[a-f0-9]{40}",os.environ["GITHUB_SHA"]) and os.environ["GITHUB_SHA"]==os.environ["EXPECTED_NUMERIC_SOURCE"]
+          assert os.environ["GITHUB_REF"]=="refs/heads/feat/ironcell-roadmap"
+          assert re.fullmatch(r"[1-9][0-9]{0,19}",os.environ["GITHUB_RUN_ID"]) and re.fullmatch(r"[1-9][0-9]{0,9}",os.environ["GITHUB_RUN_ATTEMPT"])
+          work=Path(os.environ["RUNNER_TEMP"])/"ironcell-registry-packet-ci"
+          source=work/"result"
+          info=source.lstat()
+          assert stat.S_ISREG(info.st_mode) and info.st_nlink==1 and 0<info.st_size<=256
+          fd=os.open(source,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
+          with os.fdopen(fd,"rb") as stream:
+              actual=os.fstat(stream.fileno())
+              assert (info.st_dev,info.st_ino,info.st_size)==(actual.st_dev,actual.st_ino,actual.st_size)
+              data=stream.read(257)
+          assert data==b"Registry acquisition packet fixture completed\n"
+          receipt={"schema":1,"kind":"ironcell_registry_packet_fixture_ci_v1",
+                   "source_commit":os.environ["GITHUB_SHA"],"source_ref":os.environ["GITHUB_REF"],
+                   "run_id":os.environ["GITHUB_RUN_ID"],"run_attempt":os.environ["GITHUB_RUN_ATTEMPT"],
+                   "positive_markers":1,"failure_markers":0,"phases":["revoke","expiry"],"disposable_namespaces_only":True,"external_traffic":False,
+                   "no_guest_or_vmm":True}
+          raw=(json.dumps(receipt,sort_keys=True,separators=(",",":"))+"\n").encode("ascii")
+          assert 0<len(raw)<=4096
+          out=work/"REGISTRY-PACKET-CI.json"
+          fd=os.open(out,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
+          with os.fdopen(fd,"wb") as stream:
+              stream.write(raw);stream.flush();os.fsync(stream.fileno())
+          print("Verified bounded registry packet fixture CI receipt")
+          PY
+
+      - name: Upload bounded registry packet fixture evidence (no packet or raw logs)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: registry-packet-fixture-evidence-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ironcell-registry-packet-ci/REGISTRY-PACKET-CI.json
+          if-no-files-found: error
+          retention-days: 14
+
   numeric-echo-release-runtime-only:
     name: Disposable KVM numeric Echo release lifecycle evidence
-    if: github.event_name == 'workflow_dispatch' && inputs.numeric_echo_release_runtime_only == true
+    if: github.event_name == 'workflow_dispatch' && inputs.registry_packet_fixture_only != true && inputs.numeric_echo_release_runtime_only == true
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     permissions:
@@ -199,7 +349,7 @@ jobs:
 
   numeric-echo-release-build-only:
     name: Build-only distinct numeric Echo release guest evidence
-    if: github.event_name == 'workflow_dispatch' && inputs.numeric_echo_release_runtime_only != true && inputs.numeric_echo_release_build_only == true
+    if: github.event_name == 'workflow_dispatch' && inputs.registry_packet_fixture_only != true && inputs.numeric_echo_release_runtime_only != true && inputs.numeric_echo_release_build_only == true
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     permissions:
@@ -298,7 +448,7 @@ jobs:
 
   numeric-guest-build-only:
     name: Build-only distinct numeric-remap guest evidence
-    if: github.event_name == 'workflow_dispatch' && inputs.numeric_echo_release_runtime_only != true && inputs.numeric_echo_release_build_only != true && inputs.numeric_echo_proof_only != true && (inputs.numeric_guest_build_only == true || (inputs.numeric_guest_health_only != true && inputs.expected_numeric_source != ''))
+    if: github.event_name == 'workflow_dispatch' && inputs.registry_packet_fixture_only != true && inputs.numeric_echo_release_runtime_only != true && inputs.numeric_echo_release_build_only != true && inputs.numeric_echo_proof_only != true && (inputs.numeric_guest_build_only == true || (inputs.numeric_guest_health_only != true && inputs.expected_numeric_source != ''))
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     permissions:
@@ -386,7 +536,7 @@ jobs:
 
   numeric-guest-health-only:
     name: Disposable KVM numeric-remap guest health-only evidence
-    if: github.event_name == 'workflow_dispatch' && inputs.numeric_echo_release_runtime_only != true && inputs.numeric_echo_release_build_only != true && inputs.numeric_echo_proof_only != true && inputs.numeric_guest_health_only == true && inputs.numeric_guest_build_only != true
+    if: github.event_name == 'workflow_dispatch' && inputs.registry_packet_fixture_only != true && inputs.numeric_echo_release_runtime_only != true && inputs.numeric_echo_release_build_only != true && inputs.numeric_echo_proof_only != true && inputs.numeric_guest_health_only == true && inputs.numeric_guest_build_only != true
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -521,7 +671,7 @@ jobs:
 
   numeric-echo-proof-only:
     name: Disposable KVM fixed numeric Echo selected-init evidence
-    if: github.event_name == 'workflow_dispatch' && inputs.numeric_echo_release_runtime_only != true && inputs.numeric_echo_release_build_only != true && inputs.numeric_echo_proof_only == true
+    if: github.event_name == 'workflow_dispatch' && inputs.registry_packet_fixture_only != true && inputs.numeric_echo_release_runtime_only != true && inputs.numeric_echo_release_build_only != true && inputs.numeric_echo_proof_only == true
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -669,7 +819,7 @@ jobs:
           retention-days: 14
 
   rust-build:
-    if: github.event_name != 'workflow_dispatch' || (inputs.numeric_guest_build_only != true && inputs.numeric_guest_health_only != true && inputs.numeric_echo_proof_only != true && inputs.numeric_echo_release_build_only != true && inputs.numeric_echo_release_runtime_only != true && inputs.expected_numeric_source == '')
+    if: github.event_name != 'workflow_dispatch' || (inputs.numeric_guest_build_only != true && inputs.numeric_guest_health_only != true && inputs.numeric_echo_proof_only != true && inputs.numeric_echo_release_build_only != true && inputs.numeric_echo_release_runtime_only != true && inputs.registry_packet_fixture_only != true && inputs.expected_numeric_source == '')
     name: Build & Test Rust Workspace (x86_64)
     runs-on: ubuntu-24.04
     steps:
@@ -763,7 +913,7 @@ jobs:
           retention-days: 7
 
   build-image-and-iso:
-    if: github.event_name != 'workflow_dispatch' || (inputs.numeric_guest_build_only != true && inputs.numeric_guest_health_only != true && inputs.numeric_echo_proof_only != true && inputs.numeric_echo_release_build_only != true && inputs.numeric_echo_release_runtime_only != true && inputs.expected_numeric_source == '')
+    if: github.event_name != 'workflow_dispatch' || (inputs.numeric_guest_build_only != true && inputs.numeric_guest_health_only != true && inputs.numeric_echo_proof_only != true && inputs.numeric_echo_release_build_only != true && inputs.numeric_echo_release_runtime_only != true && inputs.registry_packet_fixture_only != true && inputs.expected_numeric_source == '')
     name: Build secureblue OCI Image & Anaconda ISO
     needs: rust-build
     runs-on: ubuntu-24.04
@@ -1069,7 +1219,7 @@ jobs:
   publish-release:
     name: Publish verified installer release
     needs: build-image-and-iso
-    if: (github.event_name != 'workflow_dispatch' || (inputs.numeric_guest_build_only != true && inputs.numeric_guest_health_only != true && inputs.numeric_echo_proof_only != true && inputs.numeric_echo_release_build_only != true && inputs.numeric_echo_release_runtime_only != true && inputs.expected_numeric_source == '')) && github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    if: (github.event_name != 'workflow_dispatch' || (inputs.numeric_guest_build_only != true && inputs.numeric_guest_health_only != true && inputs.numeric_echo_proof_only != true && inputs.numeric_echo_release_build_only != true && inputs.numeric_echo_release_runtime_only != true && inputs.registry_packet_fixture_only != true && inputs.expected_numeric_source == '')) && github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-24.04
     permissions:
       contents: write

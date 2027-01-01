@@ -252,3 +252,19 @@ semantics; that is a different project, not delivered by this mapping.
    secret and multi-workload mapping. Do not make it universal/default
    or advertise rootless, data migration, portable backup, all registry
    compatibility or stronger all-process security.
+
+## Held ledger validation model
+
+The separate [host integration plan](NUMERIC-REMAP-HOST-INTEGRATION.md)
+is complemented by the standalone test-only
+`crates/ironcelld/tests/numeric_remap_ledger_design.rs`. It validates a
+closed prospective record and strict cell-keyed map, bound exact candidate,
+canonical owner, mapping and opaque source pin, monotonic phase transitions,
+same-object confirmation, retirement and duplicate/collision refusal. Its
+synthetic source pins and deletion confirmations are **not** guest evidence.
+It neither allows schema 10 nor reads/writes installed state, registers a
+workload or starts a process. A future host implementation must additionally
+derive verified inputs, provide a crash-safe transaction under the mutation
+lock, verify external cell/container/pending/port invariants, bound all
+persistent input and prove lifecycle behavior; a successful model test
+establishes none of those runtime properties.

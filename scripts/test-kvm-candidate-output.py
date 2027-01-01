@@ -16,6 +16,24 @@ gate=importlib.util.module_from_spec(spec);spec.loader.exec_module(gate)
 class Gate(unittest.TestCase):
     def execute(self,mode,text,status):
         return subprocess.run([sys.executable,"-B",str(GATE),mode,"--",sys.executable,"-c","import sys; sys.stdout.write(sys.argv[1]);sys.stderr.write('private stderr');sys.exit(int(sys.argv[2]))",text,str(status)],capture_output=True,text=True,timeout=10)
+    def test_sealed_pull_network_bits_are_exact_failure_only(self):
+        _,failure=gate.SPECS["numeric-echo-sealed"]
+        pattern=re.compile(failure,re.ASCII)
+        heading="Numeric Echo sealed KVM acceptance failed at acquire-guest-pull-"
+        for subtype in ("command","timeout","spawn","io","output-limit","exit-nonzero","signaled"):
+            prefix=heading+subtype+"-net-"
+            for bits in [f"{n:04b}" for n in range(16)]+["unknown"]:
+                for closed in ("verified","unknown"):
+                    self.assertIsNotNone(pattern.fullmatch(prefix+bits+"-close-"+closed))
+        self.assertIsNone(pattern.fullmatch(heading+"raw-private-net-1111-close-verified"))
+        prefix=heading+"exit-nonzero-net-"
+        for suffix in ("11111-close-verified","01-close-verified","raw-close-verified","1111-close-true",
+                       "1111-close-verified RAW_PRIVATE"):
+            self.assertIsNone(pattern.fullmatch(prefix+suffix))
+        marker=prefix+"1001-close-verified"
+        result=self.execute("numeric-echo-sealed",marker+"\n",0)
+        self.assertNotEqual(result.returncode,0)
+        self.assertIn(marker,result.stdout)
     def test_exact_singleton_each_mode_and_failure_conditions(self):
         for mode,(success,_) in gate.SPECS.items():
             other=next(mark for key,(mark,_) in gate.SPECS.items() if key!=mode)
@@ -110,7 +128,8 @@ class Gate(unittest.TestCase):
         mode="numeric-echo-sealed"
         success,allowed=gate.SPECS[mode]
         prefix="Numeric Echo sealed KVM acceptance failed at "
-        self.assertEqual(allowed,prefix+"("+"|".join(declared)+")")
+        diagnostic="acquire-guest-pull-(?:command|timeout|spawn|io|output-limit|exit-nonzero|signaled)-net-(?:[01]{4}|unknown)-close-(?:verified|unknown)"
+        self.assertEqual(allowed,prefix+"("+"|".join((*declared,diagnostic))+")")
         for stage in declared:
             label=prefix+stage
             for status,body in ((1,label+"\n"),(0,label+"\n"+success+"\n")):

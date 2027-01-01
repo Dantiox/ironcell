@@ -59,9 +59,19 @@ HOSTS=prior.HOSTS
 LEASE=120
 MAX_DISK=8<<30
 STAGES=("preflight","bundle","vmm-pins","dns-allowlist","namespace","topology","renderer",
-        "closed-guard","disk-clone","boot","health","route-denial","lease-open","acquire","acquire-window","acquire-health-transport","acquire-health-response","acquire-post-transport","acquire-post-503","acquire-post-non200","acquire-guest-readiness","acquire-guest-session","acquire-guest-journal-read","acquire-guest-journal-begin","acquire-guest-fresh-inventory","acquire-guest-credential-guard","acquire-guest-pull-command","acquire-guest-pull-id","acquire-guest-inspect-command","acquire-guest-inspect-metadata","acquire-guest-pinned-identity","acquire-guest-post-inventory","acquire-guest-journal-persist","acquire-guest-deadline","acquire-receipt","acquire-deadline","outer-result-read","outer-result-decode","outer-child-exit","outer-slirp-exit",
+        "closed-guard","disk-clone","boot","health","route-denial","lease-open","acquire","acquire-window","acquire-health-transport","acquire-health-response","acquire-post-transport","acquire-post-503","acquire-post-non200","acquire-guest-readiness","acquire-guest-session","acquire-guest-journal-read","acquire-guest-journal-begin","acquire-guest-fresh-inventory","acquire-guest-credential-guard","acquire-guest-pull-command","acquire-guest-pull-timeout","acquire-guest-pull-spawn","acquire-guest-pull-io","acquire-guest-pull-output-limit","acquire-guest-pull-exit-nonzero","acquire-guest-pull-signaled","acquire-guest-pull-id","acquire-guest-inspect-command","acquire-guest-inspect-metadata","acquire-guest-pinned-identity","acquire-guest-post-inventory","acquire-guest-journal-persist","acquire-guest-deadline","acquire-receipt","acquire-deadline","outer-result-read","outer-result-decode","outer-child-exit","outer-slirp-exit",
         "lease-revoke","cache-proof","run","identity","stop-start","reboot","retire",
         "retired-reboot","shutdown","cleanup","receipt")
+# Only authenticated exact pull-command failure subtypes get this
+# diagnostic. Four presence bits: DNS original/reply, TLS original/reply.
+PULL_FAILURE_PREFIXES=("acquire-guest-pull-command","acquire-guest-pull-timeout","acquire-guest-pull-spawn",
+                       "acquire-guest-pull-io","acquire-guest-pull-output-limit","acquire-guest-pull-exit-nonzero",
+                       "acquire-guest-pull-signaled")
+NET_BITS=tuple(f"{n:04b}" for n in range(16))+("unknown",)
+NET_CLOSE=("verified","unknown")
+PULL_FAILURE_STAGES=tuple(prefix+"-net-"+bits+"-close-"+closed
+                          for prefix in PULL_FAILURE_PREFIXES for bits in NET_BITS for closed in NET_CLOSE)
+STAGES=STAGES+PULL_FAILURE_STAGES
 STAGE=STAGES[0]
 CI_KEYS=("GITHUB_ACTIONS","RUNNER_ENVIRONMENT","GITHUB_EVENT_NAME","GITHUB_REPOSITORY",
          "GITHUB_REF","GITHUB_REF_TYPE","GITHUB_SHA","GITHUB_RUN_ID","GITHUB_RUN_ATTEMPT",
@@ -287,14 +297,32 @@ def checked_rules(rows):
         check_tuple(inc[1+i],group,proto,port,"reply")
     return out,inc
 
+def bounded_packets(rule):
+    counters=[x["counter"] for x in rule["expr"] if "counter" in x]
+    require(len(counters)==1 and type(counters[0]) is dict
+            and type(counters[0].get("packets")) is int
+            and 0<=counters[0]["packets"]<1<<40,"bounded packet counter")
+    return counters[0]["packets"]
+
 def registry_packets(rows):
-    out,_=checked_rules(rows);total=0
-    for rule in out[1:3]:
-        counters=[x["counter"] for x in rule["expr"] if "counter" in x]
-        require(len(counters)==1 and type(counters[0].get("packets")) is int
-                and 0<=counters[0]["packets"]<1<<40,"TLS packet counter")
-        total+=counters[0]["packets"]
-    return total
+    out,_=checked_rules(rows)
+    return sum(bounded_packets(rule) for rule in out[1:3])
+
+def failure_packet_presence(rows):
+    # Evaluate every exact accept counter even when one already has
+    # packets, so an invalid sibling counter never yields a valid bit.
+    out,inc=checked_rules(rows)
+    groups=(out[3:7],inc[2:4],out[1:3],inc[1:2])
+    bits="".join("1" if sum(bounded_packets(rule) for rule in group)>0 else "0" for group in groups)
+    require(bits in NET_BITS,"fixed packet presence")
+    return bits
+
+def failure_network_stage(acquire_stage,bits,closed):
+    require(acquire_stage in PULL_FAILURE_PREFIXES and bits in NET_BITS and closed in NET_CLOSE,
+            "fixed pull failure diagnostic")
+    result=acquire_stage+"-net-"+bits+"-close-"+closed
+    require(result in PULL_FAILURE_STAGES,"fixed combined stage")
+    return result
 
 def verify_control(rows):
     for name in ("input","output"):
@@ -328,7 +356,7 @@ class Fence:
         self.check_manifest()
         for name in ("base.nft","identities.nft","closed.nft","physical.nft"):apply(directory,name)
         run(["nft","-f","-"],control_rules())
-        self.opened=False;self.explicit=False;self.registry=None;self.deadline=None
+        self.opened=False;self.explicit=False;self.failed=False;self.registry=None;self.deadline=None
         rows=nft_table("inet",TABLE);checked_rules(rows)
         set_values(rows,"tls",False,addresses);set_values(rows,"dns",False,addresses)
         require(registry_packets(rows)==0,"unexpected pre-lease traffic")
@@ -353,19 +381,22 @@ class Fence:
                   "out_rule_count":8,"in_rule_count":5,"physical_drop_rule_count":4,
                   "tls_out_counter_rule_indexes":[1,2],"tls_in_counter_rule_index":1}
         require(health.canonical_equal(expected,manifest),"renderer manifest mismatch")
-    def assert_policy(self,opened):
+    def policy_rows(self):
         require(assert_interfaces()==self.indices and read_link(BRIDGE)["ifindex"]==self.bridge_index,"interface drift")
         rows=nft_table("inet",TABLE);checked_rules(rows)
         require(health.canonical_equal(normalized(rows),self.base),"forward rule drift")
         bridge=nft_table("bridge",TABLE);control=nft_table("inet",CONTROL);verify_control(control)
         require(health.canonical_equal(normalized(bridge),self.bridge)
                 and health.canonical_equal(normalized(control),self.control),"physical/control rule drift")
+        return rows
+    def assert_policy(self,opened):
+        rows=self.policy_rows()
         for group in ("tls","dns"):set_values(rows,group,opened,self.addresses)
         return registry_packets(rows)
     def bind(self,process):
         return self.contract.GuardBinding(self.indices[0],self.indices[1],process.pid,pid_start(process))
     def open(self):
-        require(not self.opened and not self.explicit and self.assert_policy(False)==0,"one lease")
+        require(not self.opened and not self.explicit and not self.failed and self.assert_policy(False)==0,"one lease")
         # Conservative clock begins before atomic kernel timeout installation.
         start=time.monotonic();self.deadline=start+LEASE;apply(self.directory,"open.nft");self.opened=True
         self.assert_policy(True)
@@ -375,7 +406,7 @@ class Fence:
         Path("/proc/sys/net/ipv4/ip_forward").write_text("1\n")
         return start,self.deadline
     def revoke(self,binding,process):
-        require(self.opened and not self.explicit and self.bind(process)==binding
+        require(self.opened and not self.explicit and not self.failed and self.bind(process)==binding
                 and self.deadline is not None and time.monotonic()<self.deadline,"exact current live lease binding")
         # The set flush must actually execute even if kernel timeout already
         # removed entries. Never substitute expiry for explicit revocation.
@@ -390,9 +421,44 @@ class Fence:
         run(["ip","route","del","default","via","10.0.2.2","dev",UPLINK])
         run(["ip","link","set",UPLINK,"down"])
         self.explicit=True
+    def failed_pull(self,binding,process):
+        # Failure-only cleanup, never a successful revoke receipt. The
+        # caller will discard the VM and slirp even if these checks pass.
+        require(self.opened and not self.explicit and not self.failed,"single failure cleanup")
+        self.failed=True
+        bits="unknown"
+        try:
+            require(self.bind(process)==binding,"failure VMM identity")
+            bits=failure_packet_presence(self.policy_rows())
+        except Exception:
+            pass
+        # Explicitly revoke even if no TLS packet passed or the timer
+        # expired. Attempt physical closure independently of set-flush
+        # outcome. All commands are the existing fixed disposable paths.
+        actions=(lambda:apply(self.directory,"revoke.nft"),
+                 lambda:Path("/proc/sys/net/ipv4/ip_forward").write_text("0\n"),
+                 lambda:run(["ip","route","del","default","via","10.0.2.2","dev",UPLINK]),
+                 lambda:run(["ip","link","set",UPLINK,"down"]))
+        completed=True
+        for action in actions:
+            try:action()
+            except Exception:completed=False
+        closed="unknown"
+        try:
+            require(completed and self.bind(process)==binding,"failure cleanup binding")
+            self.assert_policy(False)
+            require(Path("/proc/sys/net/ipv4/ip_forward").read_text()=="0\n","failure forwarding closure")
+            link=read_link(UPLINK)
+            require(type(link.get("flags")) is list and "UP" not in link["flags"],"failure uplink closure")
+            direct.no_uplink({"lo",BRIDGE,TAP,UPLINK})
+            require(self.bind(process)==binding,"failure binding drift")
+            closed="verified"
+        except Exception:
+            pass
+        return bits,closed
     def read_closed(self,binding,process):
         observed=self.bind(process)
-        require(self.explicit and observed==binding and self.assert_policy(False)==self.registry,"closed policy drift")
+        require(self.explicit and not self.failed and observed==binding and self.assert_policy(False)==self.registry,"closed policy drift")
         require(Path("/proc/sys/net/ipv4/ip_forward").read_text()=="0\n","forwarding not disabled")
         link=read_link(UPLINK);require(type(link.get("flags")) is list and "UP" not in link["flags"],"uplink still up")
         direct.no_uplink({"lo",BRIDGE,TAP,UPLINK})
@@ -447,6 +513,9 @@ def exercise(contract,call,boot,shutdown,fence,process,token):
         sequence.acquire(call,session,opened,deadline)
     except (Exception, KeyboardInterrupt):
         stage(sequence.acquire_stage)
+        if sequence.acquire_stage in PULL_FAILURE_PREFIXES:
+            bits,closed=fence.failed_pull(binding,process())
+            stage(failure_network_stage(sequence.acquire_stage,bits,closed))
         raise
     # No extra mutation/probe while acquired. Lost response is never
     # authorized by a subsequent cache GET; exceptions fence permanently.

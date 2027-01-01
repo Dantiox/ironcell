@@ -6,6 +6,7 @@ import json
 import time
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 spec=importlib.util.spec_from_file_location("driver",Path(__file__).with_name("kvm-numeric-echo-sealed.py"))
 d=importlib.util.module_from_spec(spec);spec.loader.exec_module(d)
@@ -82,6 +83,58 @@ class SealedDriverContractTests(unittest.TestCase):
         self.assertEqual(d.normalized(before),d.normalized(after))
         d.rules(after,d.TAG+"_out")[1]["expr"][-1]={"drop":None}
         self.assertNotEqual(d.normalized(before),d.normalized(after))
+    def test_closed_failure_packet_presence_and_invalid_counters(self):
+        rows=table()
+        self.assertEqual(d.failure_packet_presence(rows),"1111")
+        out=d.rules(rows,d.TAG+"_out");inc=d.rules(rows,d.TAG+"_in")
+        def set_count(rule,value):
+            next(x["counter"] for x in rule["expr"] if "counter" in x)["packets"]=value
+        for rule in out[1:3]+inc[2:4]:set_count(rule,0)
+        self.assertEqual(d.failure_packet_presence(rows),"1001")
+        for rule in out[3:7]+inc[1:2]:set_count(rule,0)
+        self.assertEqual(d.failure_packet_presence(rows),"0000")
+        set_count(out[3],2)
+        for bad in (True,-1,1<<40,"RAW_PRIVATE"):
+            set_count(out[4],bad)
+            with self.assertRaises(ValueError):d.failure_packet_presence(rows)
+        self.assertEqual(len(d.PULL_FAILURE_STAGES),238)
+        for prefix in d.PULL_FAILURE_PREFIXES:
+            for bits in d.NET_BITS:
+                for close in d.NET_CLOSE:
+                    self.assertIn(d.failure_network_stage(prefix,bits,close),d.STAGES)
+        for stage,bits,close in (("other","1111","verified"),("acquire-guest-pull-command","00000","verified"),
+                                 ("acquire-guest-pull-command","1001","raw")):
+            with self.assertRaises(ValueError):d.failure_network_stage(stage,bits,close)
+
+    def test_failed_pull_explicit_cleanup_is_failure_only_even_on_drift_or_apply_error(self):
+        for bad_snapshot,bad_apply in ((False,False),(True,False),(False,True)):
+            fence=object.__new__(d.Fence);fence.opened=True;fence.explicit=False;fence.failed=False
+            fence.directory=object();binding=object();process=object();calls=[]
+            def current(_):return binding
+            fence.bind=current
+            def snapshot():
+                if bad_snapshot:raise ValueError("RAW_PRIVATE")
+                return table()
+            fence.policy_rows=snapshot
+            fence.assert_policy=lambda opened: self.assertFalse(opened) or 0
+            class Sysctl:
+                def write_text(self,value):calls.append(("sysctl",value));return len(value)
+                def read_text(self):return "0\n"
+            def apply(directory,name):
+                self.assertIs(directory,fence.directory);calls.append(("apply",name))
+                if bad_apply:raise ValueError("RAW_PRIVATE")
+            def run(args):calls.append(("run",args))
+            with patch.object(d,"apply",apply),patch.object(d,"Path",lambda name:Sysctl()),patch.object(d,"run",run),\
+                 patch.object(d,"read_link",lambda name:{"flags":[]}),patch.object(d.direct,"no_uplink",lambda links:None):
+                bits,closed=fence.failed_pull(binding,process)
+                self.assertTrue(fence.failed);self.assertFalse(fence.explicit)
+                self.assertEqual(bits,"unknown" if bad_snapshot else "1111")
+                self.assertEqual(closed,"unknown" if bad_apply else "verified")
+                self.assertEqual(calls,[( "apply","revoke.nft"),("sysctl","0\n"),
+                    ("run",["ip","route","del","default","via","10.0.2.2","dev",d.UPLINK]),
+                    ("run",["ip","link","set",d.UPLINK,"down"])])
+                with self.assertRaises(ValueError):fence.failed_pull(binding,process)
+                with self.assertRaises(ValueError):fence.read_closed(binding,process)
     def test_receipt_limits_and_no_packet_or_http_claim(self):
         checks=d.expect_checks("a"*64)
         receipt=d.receipt({"schema":1},{"version":"v55.0"},checks)
@@ -98,7 +151,7 @@ class DriverSequenceIntegration(unittest.TestCase):
         if not (Path(__file__).with_name("kvm-numeric-echo-sealed-wire.py")).is_file():
             self.skipTest("held guest wire prerequisite not yet integrated")
         m=d.load("test_exact_sealed_wire","kvm-numeric-echo-sealed-wire.py")
-        token="secret";cache="b"*64;obj="c"*64;events=[];state=["fresh"]
+        token="secret";cache="b"*64;obj="c"*64;events=[];state=["fresh"];fail_pull=[None]
         binding=m.GuardBinding(3,4,50,1234)
         def reply(status,value):return status,["no-store"],json.dumps(value,separators=(",",":")).encode()
         def proof():
@@ -114,6 +167,10 @@ class DriverSequenceIntegration(unittest.TestCase):
             def bind(self,_):return binding
             def open(self):
                 events.append("lease");now=time.monotonic();return now,now+120
+            def failed_pull(self,actual,_):
+                assert actual==binding
+                events.append("failure-revoke");self.closed=True
+                return "1001","verified"
             def revoke(self,actual,_):
                 assert actual==binding
                 events.append("revoke");self.closed=True
@@ -133,7 +190,11 @@ class DriverSequenceIntegration(unittest.TestCase):
             if path==d.BASE+"/acquire":
                 if body!={"name":d.NAME} and body!={"name":d.OTHER}:return reply(400,{})
                 if state[0]!="fresh":return reply(503,d.prior.ERROR)
-                events.append("acquire");state[0]="acquired";return reply(200,m._acquire_expected(cache))
+                events.append("acquire")
+                if fail_pull[0]:
+                    state[0]="failed"
+                    return reply(503,{**d.prior.ERROR,"category":fail_pull[0]})
+                state[0]="acquired";return reply(200,m._acquire_expected(cache))
             if path==prefix+"/cache-proof":
                 assert fence.closed and state[0]=="acquired";events.append("cache-proof")
                 return reply(200,m._acquire_expected(cache))
@@ -164,6 +225,17 @@ class DriverSequenceIntegration(unittest.TestCase):
         self.assertEqual(events[events.index("run")-1],"readback")
         self.assertEqual(events.count("boot"),3)
         self.assertEqual(events.count("shutdown"),3)
+        # On the combined held wire, exercise every exact subtype against
+        # the real sequence. On the prior wire, only legacy pull_command exists.
+        for category,prefix in m.ACQUIRE_FAILURE_STAGES.items():
+            if prefix not in d.PULL_FAILURE_PREFIXES:continue
+            events.clear();state[0]="fresh";fail_pull[0]=category;fence=Fence()
+            with self.assertRaises(ValueError):d.exercise(m,call,boot,shutdown,fence,lambda:None,token)
+            self.assertEqual(d.STAGE,prefix+"-net-1001-close-verified")
+            self.assertEqual(events.count("acquire"),1)
+            self.assertEqual(events.count("failure-revoke"),1)
+            self.assertNotIn("cache-proof",events);self.assertNotIn("run",events)
+            self.assertNotIn("revoke",events)
 
 
 if __name__=="__main__":unittest.main()

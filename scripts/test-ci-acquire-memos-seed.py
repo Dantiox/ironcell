@@ -182,6 +182,7 @@ class AcquisitionTests(unittest.TestCase):
              "GITHUB_WORKFLOW_REF":acquire.WORKFLOW_REF,"MEMOS_OBJECT_BINDING_ONLY":"true","GITHUB_SHA":sha,
              "EXPECTED_MEMOS_SOURCE":sha,"GITHUB_WORKFLOW_SHA":sha,"GITHUB_RUN_ATTEMPT":"1","GITHUB_RUN_ID":"12",
              "GITHUB_WORKSPACE":str(acquire.ROOT),"RUNNER_TEMP":str(self.temp),
+             "MEMOS_SEED_PREREQUISITE_ONLY":"true","MEMOS_RUNTIME_ONLY":"false",
              **dict.fromkeys(acquire.COMPETITORS,"false")}
         with patch.object(acquire.os,"geteuid",return_value=1000),patch.object(acquire.platform,"system",return_value="Linux"),patch.object(acquire.platform,"machine",return_value="x86_64"):
             for key in env:
@@ -196,18 +197,35 @@ class AcquisitionTests(unittest.TestCase):
                             candidate[key] = invalid
                         acquire.hosted(candidate)
                     git.assert_not_called()
-            for flags in product(("false","true"),repeat=len(acquire.COMPETITORS)):
-                candidate={**env,**dict(zip(acquire.COMPETITORS,flags))}
-                if all(value=="false" for value in flags):
-                    with patch.object(acquire.subprocess,"run",side_effect=[
-                            subprocess.CompletedProcess([],0,stdout=(sha+"\n").encode()),
-                            subprocess.CompletedProcess([],0,stdout=b"")]) as git:
-                        self.assertEqual(acquire.hosted(candidate),self.temp)
-                        self.assertEqual(git.call_count,2)
-                else:
-                    with patch.object(acquire.subprocess,"run") as git,self.assertRaises(ValueError):
-                        acquire.hosted(candidate)
-                    git.assert_not_called()
+            for mode in ({"MEMOS_SEED_PREREQUISITE_ONLY":"true","MEMOS_RUNTIME_ONLY":"false"},
+                         {"MEMOS_SEED_PREREQUISITE_ONLY":"false","MEMOS_RUNTIME_ONLY":"true"}):
+                for flags in product(("false","true"),repeat=len(acquire.COMPETITORS)):
+                    candidate={**env,**mode,**dict(zip(acquire.COMPETITORS,flags))}
+                    if all(value=="false" for value in flags):
+                        with patch.object(acquire.subprocess,"run",side_effect=[
+                                subprocess.CompletedProcess([],0,stdout=(sha+"\n").encode()),
+                                subprocess.CompletedProcess([],0,stdout=b"")]) as git:
+                            self.assertEqual(acquire.hosted(candidate),self.temp)
+                            self.assertEqual(git.call_count,2)
+                    else:
+                        with patch.object(acquire.subprocess,"run") as git,self.assertRaises(ValueError):
+                            acquire.hosted(candidate)
+                        git.assert_not_called()
+            for source_mode,runtime_mode in product(("false","true","",None,"True","0"),repeat=2):
+                if (source_mode,runtime_mode) in (("true","false"),("false","true")):
+                    continue
+                candidate=dict(env)
+                for key,value in (("MEMOS_SEED_PREREQUISITE_ONLY",source_mode),("MEMOS_RUNTIME_ONLY",runtime_mode)):
+                    if value is None:
+                        del candidate[key]
+                    else:
+                        candidate[key]=value
+                # A separately present alias/ambient environment may not
+                # fill a missing exact key in the supplied hosted context.
+                candidate["MEMOS_SEED_ONLY"]="true"
+                with patch.dict(os.environ,env),patch.object(acquire.subprocess,"run") as git,self.assertRaises(ValueError):
+                    acquire.hosted(candidate)
+                git.assert_not_called()
             for candidate in ({**env,"EXPECTED_MEMOS_SOURCE":"2"*40},
                               {**env,"GITHUB_WORKFLOW_SHA":"2"*40},
                               {**env,"GITHUB_SHA":"0"*40,"EXPECTED_MEMOS_SOURCE":"0"*40,"GITHUB_WORKFLOW_SHA":"0"*40},

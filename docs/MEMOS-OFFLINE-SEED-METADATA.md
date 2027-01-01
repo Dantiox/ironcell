@@ -163,8 +163,13 @@ is restricted to a GitHub-hosted Linux/amd64 unprivileged first-attempt
 manual run of the exact feature source in the canonical checkout,
 `MEMOS_OBJECT_BINDING_ONLY=true` and matching
 `EXPECTED_MEMOS_SOURCE` and `GITHUB_WORKFLOW_SHA` equal to the exact
-checkout SHA. All ten competing mode environment variables must exist
-and be literal `false`, matching the hosted generation guard. The future
+checkout SHA. Acquisition also directly requires the exact exclusive
+prerequisite mode tuple: `MEMOS_SEED_PREREQUISITE_ONLY=true` with
+`MEMOS_RUNTIME_ONLY=false` for source-only, or the inverse for the
+reserved runtime prerequisite stage. Missing, dual, parent-only or
+malformed mode values refuse before git or any acquisition. All ten
+competing mode environment variables must exist and be literal
+`false`, matching the hosted generation guard. The future
 workflow must also independently enforce exclusivity before provisioning;
 this commit does
 not add any workflow or activate acquisition. No local invocation can

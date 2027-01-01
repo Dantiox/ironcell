@@ -61,6 +61,10 @@ def hosted(env):
             and re.fullmatch(r"[1-9][0-9]{0,19}", env.get("GITHUB_RUN_ID", "")) is not None
             and platform.system() == "Linux" and platform.machine() == "x86_64" and os.geteuid() != 0
             and env.get("GITHUB_WORKSPACE") == str(ROOT) and Path.cwd() == ROOT)
+    # Exact same closed prerequisite modes as the receipt producer.
+    # No parent-only, dual, omitted or alternative/ambient mode.
+    require((env.get("MEMOS_SEED_PREREQUISITE_ONLY"), env.get("MEMOS_RUNTIME_ONLY"))
+            in (("true", "false"), ("false", "true")))
     # No inherited credential helper or git/transport override; these are local reads.
     def git(*args):
         return subprocess.run(["/usr/bin/git", "-C", str(ROOT), *args], check=True,

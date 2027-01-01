@@ -94,7 +94,7 @@ stage=publish-receipt
 # executable version succeeded. Separate image-seed verification remains.
 receipt_sha="$(python3 -B scripts/memos-skopeo-staging.py publish "$builder")"
 [[ "$receipt_sha" =~ ^[0-9a-f]{64}$ ]]
-if [[ "${MEMOS_SEED_PREREQUISITE_ONLY:-}" == true ]]; then
-  printf 'skopeo_receipt_sha=%s\n' "$receipt_sha" >>"$GITHUB_OUTPUT"
-fi
+# The exact Python hosted preflight permits either mutually exclusive
+# prerequisite stage, both require the independently selected digest.
+printf 'skopeo_receipt_sha=%s\n' "$receipt_sha" >>"$GITHUB_OUTPUT"
 printf 'Verified fixed Memos signed fixture Skopeo provenance\n' >&3

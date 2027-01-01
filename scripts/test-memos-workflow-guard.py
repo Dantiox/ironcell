@@ -68,7 +68,7 @@ class Guard(unittest.TestCase):
             subprocess.run(["bash","-n"],input=script,text=True,check=True)
         self.assertIn("exit 1",STEPS[2]["run"])
         for step in STEPS[3:]:
-            self.assertEqual(step["if"],"inputs.memos_seed_prerequisite_only == true")
+            self.assertEqual(step["if"],"inputs.memos_seed_prerequisite_only == true || inputs.memos_runtime_only == true")
             script=step["run"]
             subprocess.run(["bash","-n"],input=script,text=True,check=True)
             for forbidden in ("upload-artifact","/dev/kvm","cloud-hypervisor","podman push","podman login","repair-ci-podman-storage","chown -R","--features kvm-memos","kvm-memos-runtime","bootc-image-builder","/etc/containers/storage.conf"):

@@ -291,6 +291,19 @@ def hosted_identity(env):
     return source, run_id
 
 
+SOURCE_PREREQUISITE_SCOPE = "offline_memos_seed_prerequisites_only"
+RUNTIME_PREREQUISITE_SCOPE = "offline_memos_runtime_prerequisites_only"
+
+
+def prerequisite_scope(env):
+    # The same immutable hosted identity is required for either stage.
+    # No missing/default flag, dual mode, or source-only impersonation.
+    hosted_identity(env)
+    modes=(env.get("MEMOS_SEED_PREREQUISITE_ONLY"),env.get("MEMOS_RUNTIME_ONLY"))
+    require(modes in (("true","false"),("false","true")))
+    return SOURCE_PREREQUISITE_SCOPE if modes==("true","false") else RUNTIME_PREREQUISITE_SCOPE
+
+
 def reserve(env):
     """Only hosted exact-source feature branch, first attempt, root fixture."""
     require(os.geteuid() == 0)

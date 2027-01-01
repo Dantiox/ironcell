@@ -554,8 +554,10 @@ requires the parent Memos flag true and the source-only prerequisite flag
 false; a true submode by itself or both submodes together routes only to
 the Memos job and refuses before checkout. The fourteen prior jobs,
 including both Vikunja caller jobs and publication, all exclude this
-manual route. The existing seven source-only effect steps remain
-unchanged. Valid first-attempt runtime context verifies the clean exact
+manual route. The existing seven source-only effect step bodies remain
+unchanged; their explicit selector now also admits the reserved runtime
+flag, but implicit step-success gating cannot reach them after the
+intentional failure below. Valid first-attempt runtime context verifies the clean exact
 checkout and Cargo.lock, then **intentionally fails** with
 `Memos object binding dedicated runtime disabled; reviewed launcher not wired`.
 There is no enabled path from this flag to acquisition, package tools,
@@ -568,11 +570,17 @@ contract, not an available execution command:
 1. Repeat the accepted prerequisite algorithm in the **same hosted
    source/ref/run/attempt** as the runtime. Do not reuse files or
    receipts from the earlier successful source-only run, and do not set
-   the source-only submode true to bypass a producer gate. Extend the
-   producer/reader mode guard explicitly to admit only the reviewed
-   runtime mode with `MEMOS_RUNTIME_ONLY=true`,
-   `MEMOS_OBJECT_BINDING_ONLY=true`,
+   the source-only submode true to bypass a producer gate. The held
+   producer/reader mode guard now admits only the exact mutually
+   exclusive source-only or runtime prerequisite mode. Runtime requires
+   `MEMOS_RUNTIME_ONLY=true`, `MEMOS_OBJECT_BINDING_ONLY=true`,
    `MEMOS_SEED_PREREQUISITE_ONLY=false` and all ten competing false.
+   It derives the distinct exact combined receipt scope
+   `offline_memos_runtime_prerequisites_only` from that verified
+   environment, never a caller-supplied label. Source-only retains
+   `offline_memos_seed_prerequisites_only` and an unchanged receipt
+   shape and output; even a rehashed old-scope receipt cannot satisfy
+   the runtime check. The acquisition's original clean-check is unchanged.
    Preserve the actual three independently selected step digests
    `MEMOS_EXPECTED_STOCK_RECEIPT_SHA`,
    `MEMOS_EXPECTED_SKOPEO_RECEIPT_SHA`, and
@@ -598,9 +606,10 @@ contract, not an available execution command:
    staged copy at
    `target/memos-object-binding-fixture/staged/ironcell-guestd`.
    It rejects wrong markers, ELF, symlinks, unsafe source modes,
-   changed identity, oversize and preexisting stage. The expected
-   fixture hash `MEMOS_EXPECTED_FIXTURE_SHA` must be separately recorded
-   by the runner. Required positive markers and forbidden ordinary,
+   changed identity, oversize and preexisting stage. The inert exact
+   `DEBUG_BUILD_ARGV` and `stage_fixture` contract are tested without
+   compilation. The expected fixture hash `MEMOS_EXPECTED_FIXTURE_SHA`
+   must be separately recorded by the runner. Required positive markers and forbidden ordinary,
    observer and other variant markers are checked by the existing
    preboot helper. Never supply this binary to `build-guest.sh` or the
    ordinary bundle verifier as a normal agent.
@@ -611,7 +620,11 @@ contract, not an available execution command:
 4. Future launcher interface proposed by the network worker is
    `scripts/kvm-memos-object-binding.py --inner`, inside
    `/usr/bin/unshare --net -- /usr/bin/python3 -I -B` with
-   `MEMOS_OUTER_NETNS` independently read before entry. Use a sanitized
+   `MEMOS_OUTER_NETNS` independently read before entry. The inert
+   `outer_namespace` seam requires the exact same initial
+   /proc/self/ns/net and /proc/1/ns/net identity, and
+   `runtime_command_plan` validates that pin and constructs only the
+   closed argv, without subprocess execution. Use a sanitized
    `env -i` **before** `/usr/bin/sudo -n` and explicitly preserve
    only the reviewed nonsecret names listed in the pure
    `memos-runtime-ci-contract.py:SUDO_PRESERVE` projection: exact

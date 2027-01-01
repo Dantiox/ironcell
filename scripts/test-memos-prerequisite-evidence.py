@@ -69,8 +69,8 @@ class Evidence(unittest.TestCase):
 
     def test_exact_capture_and_independent_verify(self):
         e.capture_stock(self.temp,SOURCE,RUN,BUILDER)
-        digest=e.finish(self.temp,SOURCE,RUN,BUILDER,False,*self.pins())
-        self.assertEqual(e.finish(self.temp,SOURCE,RUN,BUILDER,True,*self.pins()),digest)
+        digest=e.finish(self.temp,SOURCE,RUN,BUILDER,False,*self.pins(),p.spent.SOURCE_PREREQUISITE_SCOPE)
+        self.assertEqual(e.finish(self.temp,SOURCE,RUN,BUILDER,True,*self.pins(),p.spent.SOURCE_PREREQUISITE_SCOPE),digest)
         self.assertEqual(p.stock_evidence.call_count,3)
         self.assertEqual(e.seed.verify.call_count,2)
         value=json.loads((self.directory/e.RESULT).read_bytes())
@@ -82,17 +82,60 @@ class Evidence(unittest.TestCase):
         self.assertEqual(value["source_commit"],SOURCE)
         self.assertEqual(value["run_id"],RUN)
         with self.assertRaises((ValueError,FileExistsError)):
-            e.finish(self.temp,SOURCE,RUN,BUILDER,False,*self.pins())
+            e.finish(self.temp,SOURCE,RUN,BUILDER,False,*self.pins(),p.spent.SOURCE_PREREQUISITE_SCOPE)
+
+    def test_prerequisite_scope_requires_exact_hosted_and_mutually_exclusive_flags(self):
+        base={**p.spent.HOSTED,**dict.fromkeys(p.spent.COMPETITORS,"false"),
+              "GITHUB_SHA":SOURCE,"GITHUB_WORKFLOW_SHA":SOURCE,"EXPECTED_MEMOS_SOURCE":SOURCE,
+              "GITHUB_RUN_ID":RUN}
+        for seed in ("false","true","",None,"True"):
+            for runtime in ("false","true","",None,"True"):
+                env=dict(base)
+                if seed is not None:env["MEMOS_SEED_PREREQUISITE_ONLY"]=seed
+                if runtime is not None:env["MEMOS_RUNTIME_ONLY"]=runtime
+                if (seed,runtime)==("true","false"):
+                    self.assertEqual(p.spent.prerequisite_scope(env),p.spent.SOURCE_PREREQUISITE_SCOPE)
+                elif (seed,runtime)==("false","true"):
+                    self.assertEqual(p.spent.prerequisite_scope(env),p.spent.RUNTIME_PREREQUISITE_SCOPE)
+                else:
+                    with self.assertRaises(ValueError):
+                        p.spent.prerequisite_scope(env)
+        for key in (*p.spent.COMPETITORS,"GITHUB_WORKFLOW_SHA","EXPECTED_MEMOS_SOURCE",
+                    "MEMOS_OBJECT_BINDING_ONLY","GITHUB_RUN_ATTEMPT"):
+            for mode in ({"MEMOS_SEED_PREREQUISITE_ONLY":"true","MEMOS_RUNTIME_ONLY":"false"},
+                         {"MEMOS_SEED_PREREQUISITE_ONLY":"false","MEMOS_RUNTIME_ONLY":"true"}):
+                with self.assertRaises(ValueError):
+                    p.spent.prerequisite_scope({**base,**mode,key:"invalid"})
+
+    def test_runtime_scope_distinct_and_never_accepted_as_source_only(self):
+        e.capture_stock(self.temp,SOURCE,RUN,BUILDER)
+        pins=self.pins()
+        runtime=p.spent.RUNTIME_PREREQUISITE_SCOPE
+        source=p.spent.SOURCE_PREREQUISITE_SCOPE
+        digest=e.finish(self.temp,SOURCE,RUN,BUILDER,False,*pins,runtime)
+        self.assertEqual(e.finish(self.temp,SOURCE,RUN,BUILDER,True,*pins,runtime),digest)
+        value=json.loads((self.directory/e.RESULT).read_bytes())
+        self.assertEqual(value["scope"],"offline_memos_runtime_prerequisites_only")
+        with self.assertRaises(ValueError):
+            e.finish(self.temp,SOURCE,RUN,BUILDER,True,*pins,source)
+        with self.assertRaises(ValueError):
+            e.finish(self.temp,SOURCE,RUN,BUILDER,True,*pins,"invented")
+        # A rehashed source-only receipt still cannot satisfy the runtime
+        # reader: canonical recomputation is scoped by actual mode.
+        value["scope"]=source
+        (self.directory/e.RESULT).write_bytes(p.canonical_json(value))
+        with self.assertRaises(ValueError):
+            e.finish(self.temp,SOURCE,RUN,BUILDER,True,*pins,runtime)
 
     def test_missing_provenance_no_seed_verification_or_combined_result(self):
         with self.assertRaises(OSError):
-            e.finish(self.temp,SOURCE,RUN,BUILDER,False,*self.pins())
+            e.finish(self.temp,SOURCE,RUN,BUILDER,False,*self.pins(),p.spent.SOURCE_PREREQUISITE_SCOPE)
         e.seed.verify.assert_not_called()
         self.assertFalse((self.directory/e.RESULT).exists())
         e.capture_stock(self.temp,SOURCE,RUN,BUILDER)
         (self.tool/"SEED-PROVENANCE.json").unlink()
         with self.assertRaises((OSError,ValueError)):
-            e.finish(self.temp,SOURCE,RUN,BUILDER,False,*self.pins())
+            e.finish(self.temp,SOURCE,RUN,BUILDER,False,*self.pins(),p.spent.SOURCE_PREREQUISITE_SCOPE)
         e.seed.verify.assert_not_called()
         self.assertFalse((self.directory/e.RESULT).exists())
 
@@ -102,33 +145,33 @@ class Evidence(unittest.TestCase):
                          {"run_id":"999"},{"run_attempt":"2"},{"unknown":True}):
             self.signed_receipt(**mutation)
             with self.assertRaises(ValueError):
-                e.finish(self.temp,SOURCE,RUN,BUILDER,False,*self.pins())
+                e.finish(self.temp,SOURCE,RUN,BUILDER,False,*self.pins(),p.spent.SOURCE_PREREQUISITE_SCOPE)
         self.signed_receipt()
         (self.tool/"skopeo").write_bytes(b"bad")
         with self.assertRaises(ValueError):
-            e.finish(self.temp,SOURCE,RUN,BUILDER,False,*self.pins())
+            e.finish(self.temp,SOURCE,RUN,BUILDER,False,*self.pins(),p.spent.SOURCE_PREREQUISITE_SCOPE)
         e.seed.verify.assert_not_called()
         self.assertFalse((self.directory/e.RESULT).exists())
 
     def test_reverify_detects_changed_stock_receipt_seed_result_or_tool(self):
         e.capture_stock(self.temp,SOURCE,RUN,BUILDER)
         pins=self.pins()
-        e.finish(self.temp,SOURCE,RUN,BUILDER,False,*pins)
+        e.finish(self.temp,SOURCE,RUN,BUILDER,False,*pins,p.spent.SOURCE_PREREQUISITE_SCOPE)
         for path in (self.directory/e.STOCK,self.directory/e.SEED,self.directory/e.RESULT):
             original=path.read_bytes();path.write_bytes(original+b"x")
             with self.assertRaises((ValueError,UnicodeError)):
-                e.finish(self.temp,SOURCE,RUN,BUILDER,True,*pins)
+                e.finish(self.temp,SOURCE,RUN,BUILDER,True,*pins,p.spent.SOURCE_PREREQUISITE_SCOPE)
             path.write_bytes(original)
         self.signed_receipt(builder_image_id="sha256:"+"d"*64)
         with self.assertRaises(ValueError):
-            e.finish(self.temp,SOURCE,RUN,BUILDER,True,*pins)
+            e.finish(self.temp,SOURCE,RUN,BUILDER,True,*pins,p.spent.SOURCE_PREREQUISITE_SCOPE)
         self.signed_receipt()
         self.assertEqual(self.pins(),pins)
-        e.finish(self.temp,SOURCE,RUN,BUILDER,True,*pins)
+        e.finish(self.temp,SOURCE,RUN,BUILDER,True,*pins,p.spent.SOURCE_PREREQUISITE_SCOPE)
         for index in range(3):
             wrong=list(pins);wrong[index]="f"*64
             with self.assertRaises(ValueError):
-                e.finish(self.temp,SOURCE,RUN,BUILDER,True,*wrong)
+                e.finish(self.temp,SOURCE,RUN,BUILDER,True,*wrong,p.spent.SOURCE_PREREQUISITE_SCOPE)
 
 
 if __name__=="__main__":

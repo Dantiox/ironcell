@@ -90,7 +90,8 @@ def stock_receipt(temp,source,run_id,builder,expected_sha=None):
     return hashes,digest
 
 
-def observed(temp,source,run_id,builder,expected_stock,expected_tool,expected_seed):
+def observed(temp,source,run_id,builder,expected_stock,expected_tool,expected_seed,scope):
+    require(scope in (p.spent.SOURCE_PREREQUISITE_SCOPE,p.spent.RUNTIME_PREREQUISITE_SCOPE))
     require(all(p.spent.sha(value) for value in (expected_stock,expected_tool,expected_seed)))
     hashes,stock_digest=stock_receipt(temp,source,run_id,builder,expected_stock)
     tool=temp/p.TOOL_DIR
@@ -111,7 +112,7 @@ def observed(temp,source,run_id,builder,expected_stock,expected_tool,expected_se
     seed_receipt=seed.verify(temp/p.SEED_DIR)
     raw=p.canonical_json(seed_receipt)
     require(sha(raw)==expected_seed)
-    result={**identity(source,run_id),"scope":"offline_memos_seed_prerequisites_only",
+    result={**identity(source,run_id),"scope":scope,
             "builder_image_id":builder,"stock_receipt_sha256":stock_digest,
             "stock_rpms_sha256":hashes["GUEST-RPMS.txt"],"signed_skopeo_receipt_sha256":tool_digest,
             "seed_receipt_sha256":sha(raw),"memos_manifest_digest":seed.MANIFEST,
@@ -121,8 +122,8 @@ def observed(temp,source,run_id,builder,expected_stock,expected_tool,expected_se
     return raw,p.canonical_json(result)
 
 
-def finish(temp,source,run_id,builder,verify,expected_stock,expected_tool,expected_seed):
-    raw,result=observed(temp,source,run_id,builder,expected_stock,expected_tool,expected_seed)
+def finish(temp,source,run_id,builder,verify,expected_stock,expected_tool,expected_seed,scope):
+    raw,result=observed(temp,source,run_id,builder,expected_stock,expected_tool,expected_seed,scope)
     directory=temp/EVIDENCE
     fd=p.spent.open_dir(directory)
     try:
@@ -141,7 +142,7 @@ def finish(temp,source,run_id,builder,verify,expected_stock,expected_tool,expect
 
 
 def main():
-    require(os.environ.get("MEMOS_SEED_PREREQUISITE_ONLY")=="true")
+    scope=p.spent.prerequisite_scope(os.environ)
     source,run_id=p.spent.hosted_identity(os.environ)
     require(os.getuid()==os.geteuid()!=0 and platform.system()=="Linux" and platform.machine()=="x86_64"
             and os.environ.get("GITHUB_WORKSPACE")==str(ROOT) and Path.cwd()==ROOT)
@@ -176,10 +177,10 @@ def main():
         stock_receipt(temp,source,run_id,builder,expected_stock)
         print("Verified unchanged same-run stock Memos prerequisite inventory")
     elif mode=="capture":
-        finish(temp,source,run_id,builder,False,expected_stock,expected_tool,expected_seed)
+        finish(temp,source,run_id,builder,False,expected_stock,expected_tool,expected_seed,scope)
         print("Verified fixed Memos seed and signed Skopeo prerequisite handoff")
     elif mode=="verify":
-        digest=finish(temp,source,run_id,builder,True,expected_stock,expected_tool,expected_seed)
+        digest=finish(temp,source,run_id,builder,True,expected_stock,expected_tool,expected_seed,scope)
         print("Verified same-run Memos offline prerequisite receipt sha256:"+digest)
     else:
         require(False)

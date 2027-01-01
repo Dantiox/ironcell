@@ -19,6 +19,9 @@ TARGET = "target/memos-object-binding-fixture"
 CARGO_BINARY = TARGET+"/debug/ironcell-guestd"
 STAGED_BINARY = TARGET+"/staged/ironcell-guestd"
 MAX_BINARY = 128 << 20
+DEBUG_BUILD_ARGV = ("cargo","build","--locked","-p","ironcell-guestd","--features",FEATURE,
+                    "--target-dir",TARGET)
+LAUNCHER = "scripts/kvm-memos-object-binding.py"
 require(STAGED_BINARY == preboot.AGENT_REL)
 DIGEST_INPUTS = ("MEMOS_EXPECTED_STOCK_RECEIPT_SHA", "MEMOS_EXPECTED_SKOPEO_RECEIPT_SHA",
                  "MEMOS_EXPECTED_SEED_RECEIPT_SHA", "MEMOS_EXPECTED_PREREQUISITES_SHA",
@@ -33,8 +36,7 @@ SUDO_PRESERVE = tuple(sorted(set(spent.HOSTED)|set(spent.COMPETITORS)|set(DIGEST
 
 def runtime_handoff(env):
     """Pure closed input projection, not a command, privilege grant or live verifier."""
-    spent.hosted_identity(env)
-    require(env.get("MEMOS_RUNTIME_ONLY")=="true" and env.get("MEMOS_SEED_PREREQUISITE_ONLY")=="false")
+    require(spent.prerequisite_scope(env)==spent.RUNTIME_PREREQUISITE_SCOPE)
     require(all(spent.sha(env.get(name)) and env[name]!="0"*64 for name in DIGEST_INPUTS))
     builder=env.get("MEMOS_EXPECTED_BUILDER_ID","")
     require(re.fullmatch(r"sha256:[a-f0-9]{64}",builder) and builder!="sha256:"+"0"*64)
@@ -45,6 +47,26 @@ def runtime_handoff(env):
                 and str(spent.canonical(path))==path and path!="/")
     require(env["RUNNER_TEMP"]!=env["GITHUB_WORKSPACE"])
     return {name:env[name] for name in SUDO_PRESERVE}
+
+
+def outer_namespace(readlink=os.readlink):
+    """Fixed initial namespace observation; never creates or modifies a namespace."""
+    current=readlink("/proc/self/ns/net")
+    initial=readlink("/proc/1/ns/net")
+    require(current==initial and re.fullmatch(r"net:\[[1-9][0-9]{0,19}\]",current))
+    return current
+
+
+def runtime_command_plan(env, readlink=os.readlink):
+    """Construct only the proposed closed argv; no subprocess or sudo execution."""
+    handoff=runtime_handoff(env)
+    require(handoff["MEMOS_OUTER_NETNS"]==outer_namespace(readlink))
+    # Clear ambient state before sudo, not after. sudo generates its own
+    # SUDO_UID/GID/USER; none may come from the caller or preserve list.
+    return ("/usr/bin/env","-i","PATH=/usr/bin:/bin","LC_ALL=C",
+            *(key+"="+handoff[key] for key in SUDO_PRESERVE),
+            "/usr/bin/sudo","-n","--preserve-env="+",".join(SUDO_PRESERVE),"--",
+            "/usr/bin/unshare","--net","--","/usr/bin/python3","-I","-B",LAUNCHER,"--inner")
 
 
 def hash_fd(fd, size):

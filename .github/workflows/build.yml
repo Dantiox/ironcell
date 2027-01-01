@@ -155,7 +155,7 @@ jobs:
           fi
 
       - name: Check pure Memos prerequisite and source contracts
-        if: inputs.memos_seed_prerequisite_only == true
+        if: inputs.memos_seed_prerequisite_only == true || inputs.memos_runtime_only == true
         run: |
           set -euo pipefail
           python3 -B scripts/test-ci-acquire-memos-seed.py
@@ -166,7 +166,7 @@ jobs:
           test -z "$(git status --porcelain --untracked-files=normal)"
 
       - name: Acquire and independently verify fixed anonymous Memos seed only
-        if: inputs.memos_seed_prerequisite_only == true
+        if: inputs.memos_seed_prerequisite_only == true || inputs.memos_runtime_only == true
         id: seed
         run: |
           set -euo pipefail
@@ -179,7 +179,7 @@ jobs:
           printf 'seed_receipt_sha=%s\n' "$digest" >>"$GITHUB_OUTPUT"
 
       - name: Install only disposable stock build and signed package verification tools
-        if: inputs.memos_seed_prerequisite_only == true
+        if: inputs.memos_seed_prerequisite_only == true || inputs.memos_runtime_only == true
         run: |
           set -euo pipefail
           rustup toolchain install 1.99.1 --profile minimal
@@ -190,7 +190,7 @@ jobs:
           sudo -n env -i PATH=/usr/bin:/bin LC_ALL=C podman info >/dev/null 2>&1
 
       - name: Build exact ordinary stock guest agent for signed dependency provenance
-        if: inputs.memos_seed_prerequisite_only == true
+        if: inputs.memos_seed_prerequisite_only == true || inputs.memos_runtime_only == true
         run: |
           set -euo pipefail
           cargo build --locked --release -p ironcell-guestd --target-dir target/memos-prerequisite-stock
@@ -204,7 +204,7 @@ jobs:
           fi
 
       - name: Build private stock schema1 bundle and capture exact builder provenance
-        if: inputs.memos_seed_prerequisite_only == true
+        if: inputs.memos_seed_prerequisite_only == true || inputs.memos_runtime_only == true
         id: stock
         run: |
           set -euo pipefail
@@ -259,7 +259,7 @@ jobs:
           printf 'builder_id=%s\nstock_receipt_sha=%s\n' "$builder" "$digest" >>"$GITHUB_OUTPUT"
 
       - name: Verify unchanged stock inventory then stage exact signed Fedora45 Skopeo
-        if: inputs.memos_seed_prerequisite_only == true
+        if: inputs.memos_seed_prerequisite_only == true || inputs.memos_runtime_only == true
         id: signed
         env:
           MEMOS_EXPECTED_BUILDER_ID: ${{ steps.stock.outputs.builder_id }}
@@ -270,7 +270,7 @@ jobs:
           bash scripts/ci-prepare-memos-skopeo.sh
 
       - name: Capture and independently verify bounded prerequisite-only handoff
-        if: inputs.memos_seed_prerequisite_only == true
+        if: inputs.memos_seed_prerequisite_only == true || inputs.memos_runtime_only == true
         env:
           MEMOS_EXPECTED_BUILDER_ID: ${{ steps.stock.outputs.builder_id }}
           MEMOS_EXPECTED_STOCK_RECEIPT_SHA: ${{ steps.stock.outputs.stock_receipt_sha }}

@@ -25,14 +25,17 @@ class Contract(unittest.TestCase):
         self.source.write_bytes(self.data)
         self.source.chmod(0o700)
 
-    def test_exact_runtime_handoff_only_closed_nonsecret_inputs(self):
+    def hosted_env(self):
         sha="a"*40
-        env={**p.spent.HOSTED,**dict.fromkeys(p.spent.COMPETITORS,"false"),
+        return {**p.spent.HOSTED,**dict.fromkeys(p.spent.COMPETITORS,"false"),
              "MEMOS_RUNTIME_ONLY":"true","MEMOS_SEED_PREREQUISITE_ONLY":"false",
              "MEMOS_EXPECTED_BUILDER_ID":"sha256:"+"b"*64,"MEMOS_OUTER_NETNS":"net:[1234]",
              "GITHUB_WORKSPACE":"/home/runner/work/ironcell/ironcell",
              "RUNNER_TEMP":"/home/runner/work/_temp","GITHUB_SHA":sha,"EXPECTED_MEMOS_SOURCE":sha,
              "GITHUB_WORKFLOW_SHA":sha,"GITHUB_RUN_ID":"12",**dict.fromkeys(c.DIGEST_INPUTS,"c"*64)}
+
+    def test_exact_runtime_handoff_only_closed_nonsecret_inputs(self):
+        env=self.hosted_env()
         projected=c.runtime_handoff({**env,"SUDO_UID":"9999","SUDO_GID":"9999","SUDO_USER":"fake",
                                      "GITHUB_TOKEN":"synthetic","HTTP_PROXY":"synthetic"})
         self.assertEqual(projected,env)
@@ -52,6 +55,31 @@ class Contract(unittest.TestCase):
                          {"MEMOS_EXPECTED_BUILDER_ID":"sha256:"+"0"*64}):
             with self.assertRaises(ValueError):
                 c.runtime_handoff({**env,**conflict})
+
+    def test_outer_namespace_pin_and_sudo_argv_stays_inert(self):
+        env=self.hosted_env()
+        calls=[]
+        def fixed(path):
+            calls.append(path)
+            return "net:[1234]"
+        argv=c.runtime_command_plan({**env,"SUDO_UID":"9999","SUDO_GID":"9999","SUDO_USER":"fake",
+                                      "GITHUB_TOKEN":"synthetic"},fixed)
+        self.assertEqual(calls,["/proc/self/ns/net","/proc/1/ns/net"])
+        self.assertEqual(argv[:4],("/usr/bin/env","-i","PATH=/usr/bin:/bin","LC_ALL=C"))
+        start=argv.index("/usr/bin/sudo")
+        self.assertEqual(argv[4:start],tuple(key+"="+env[key] for key in c.SUDO_PRESERVE))
+        self.assertEqual(argv[start:],("/usr/bin/sudo","-n","--preserve-env="+",".join(c.SUDO_PRESERVE),"--",
+                     "/usr/bin/unshare","--net","--","/usr/bin/python3","-I","-B",
+                     "scripts/kvm-memos-object-binding.py","--inner"))
+        self.assertFalse(any("SUDO_UID" in arg or "SUDO_GID" in arg or "SUDO_USER" in arg
+                             or "GITHUB_TOKEN" in arg for arg in argv))
+        for own,initial in (("net:[9]","net:[8]"),("net:[0]","net:[0]"),
+                            ("net:[5678]","net:[5678]")):
+            with self.assertRaises(ValueError):
+                c.runtime_command_plan(env,lambda path:own if path=="/proc/self/ns/net" else initial)
+        self.assertEqual(c.DEBUG_BUILD_ARGV,("cargo","build","--locked","-p","ironcell-guestd","--features",
+                         "kvm-memos-object-binding","--target-dir","target/memos-object-binding-fixture"))
+        self.assertNotIn("--release",c.DEBUG_BUILD_ARGV)
 
     def test_fixed_private_target_hardlink_producer_and_single_link_copy(self):
         sibling=self.source.with_name("cargo-output")

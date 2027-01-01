@@ -28,6 +28,7 @@ KEY = "4F50A6114CD5C6976A7F1179655A4B02F577861E"
 
 
 def hosted():
+    spent.prerequisite_scope(os.environ)
     source,run_id = spent.hosted_identity(os.environ)
     require(os.geteuid() == os.getuid() != 0 and platform.machine() == "x86_64")
     require(spent.canonical(os.environ.get("GITHUB_WORKSPACE","")) == ROOT and Path.cwd() == ROOT)

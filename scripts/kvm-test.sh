@@ -161,9 +161,64 @@ fi
 benchmark_log=""
 volume_fixture_dir=""
 candidate_home=""
+backup_dir=""
+snapshot_incoming_owned=0
 daemon=""
+# Delete only the two known private fixture files, never recurse into
+# ambiguous staging content, symlink paths or the live/recovery directory.
+remove_fixture_backup_pair() {
+  local pair=$1 file mode parent
+  if [[ "$pair" = /var/lib/ironcell/snapshot-incoming/iso-db/data-test ]]; then
+    [[ "$snapshot_incoming_owned" = 1 ]] || return 1
+    test -d /var/lib/ironcell && test ! -L /var/lib/ironcell || return 1
+    test "$(stat -c '%u' -- /var/lib/ironcell)" = 0 || return 1
+    for parent in /var/lib/ironcell/snapshot-incoming /var/lib/ironcell/snapshot-incoming/iso-db; do
+      test -d "$parent" && test ! -L "$parent" || return 1
+      test "$(stat -c '%u:%a' -- "$parent")" = 0:700 || return 1
+    done
+  elif [[ "$pair" = "$backup_dir/iso-db__data-test" && "$backup_dir" =~ ^/tmp/ironcell-exports\.[A-Za-z0-9]{6}$ ]]; then
+    test -d "$backup_dir" && test ! -L "$backup_dir" || return 1
+    test "$(stat -c '%u:%a' -- "$backup_dir")" = 0:700 || return 1
+  else
+    return 1
+  fi
+  test -d "$pair" && test ! -L "$pair" || return 1
+  test "$(stat -c '%u:%a' -- "$pair")" = 0:700 || return 1
+  for file in manifest.json rootfs.ext4; do
+    test -f "$pair/$file" && test ! -L "$pair/$file" || return 1
+    mode=$(stat -c '%u:%a:%h' -- "$pair/$file")
+    test "$mode" = 0:600:1 || return 1
+  done
+  rm -- "$pair/manifest.json" "$pair/rootfs.ext4" && rmdir -- "$pair"
+}
+cleanup_snapshot_plaintext() {
+  if [[ "$snapshot_incoming_owned" = 1 ]]; then
+    local incoming=/var/lib/ironcell/snapshot-incoming
+    if [[ -d "$incoming" && ! -L "$incoming" && -d "$incoming/iso-db" && ! -L "$incoming/iso-db" ]] &&
+       [[ "$(stat -c '%u:%a' -- "$incoming")" = 0:700 && "$(stat -c '%u:%a' -- "$incoming/iso-db")" = 0:700 ]]; then
+      remove_fixture_backup_pair "$incoming/iso-db/data-test" || true
+      rmdir -- "$incoming/iso-db" "$incoming" 2>/dev/null || true
+    fi
+  fi
+  if [[ "$backup_dir" =~ ^/tmp/ironcell-exports\.[A-Za-z0-9]{6}$ &&
+        -d "$backup_dir" && ! -L "$backup_dir" && "$(stat -c '%u:%a' -- "$backup_dir")" = 0:700 ]]; then
+    remove_fixture_backup_pair "$backup_dir/iso-db__data-test" || true
+    rmdir -- "$backup_dir" 2>/dev/null || true
+  fi
+}
 cleanup() {
-  if [[ -n "$daemon" ]]; then kill "$daemon" 2>/dev/null || true; fi
+  if [[ -n "$daemon" ]]; then
+    kill "$daemon" 2>/dev/null || true
+    # A timed-out Admin request may still be completing synchronous I/O.
+    # Do not unlink its input until the owned daemon is actually gone.
+    for _ in {1..20}; do
+      kill -0 "$daemon" 2>/dev/null || break
+      sleep 0.1
+    done
+  fi
+  if [[ -z "$daemon" ]] || ! kill -0 "$daemon" 2>/dev/null; then
+    cleanup_snapshot_plaintext
+  fi
   if [[ -n "$benchmark_log" ]]; then rm -f -- "$benchmark_log"; fi
   if [[ -n "$volume_fixture_dir" ]]; then rm -rf -- "$volume_fixture_dir"; fi
   if [[ -n "$candidate_home" ]]; then rm -rf -- "$candidate_home"; fi
@@ -368,10 +423,27 @@ fi
 grep -q '409' /tmp/ironcell-snapshot-limit.err
 ctl snapshot list iso-db | jq -e 'length == 1 and .[0].snapshot_id == "data-test"'
 # Explicit local, offline export; no daemon path write or network transfer.
+set +x
 backup_dir=$(mktemp -d /tmp/ironcell-exports.XXXXXX)
-snapshot_digest=$(ctl snapshot list iso-db | jq -er '.[0].sha256')
+test "$EUID" = 0
+test "$(stat -c '%u:%a' -- "$backup_dir")" = 0:700
+[[ "$backup_dir" =~ ^/tmp/ironcell-exports\.[A-Za-z0-9]{6}$ ]]
+snapshot_digest=$(ctl snapshot list iso-db | jq -er '.[0].sha256 | select(test("^[a-f0-9]{64}$"))')
+fixture_file_digest() {
+  local path=$1 value
+  test -f "$path" && test ! -L "$path" || return 1
+  value=$(timeout --foreground 180 sha256sum -- "$path" 2>/dev/null) || return 1
+  value=${value%% *}
+  [[ "$value" =~ ^[a-f0-9]{64}$ ]] || return 1
+  printf '%s' "$value"
+}
+# The two trusted digests are recorded from the original named snapshot
+# BEFORE exporting; not derived from the incoming backup itself.
+snapshot_manifest_digest=$(fixture_file_digest /var/lib/ironcell/snapshots/iso-db/data-test/manifest.json)
 ctl snapshot export iso-db data-test --destination "$backup_dir" --confirm |
   jq -e --arg digest "$snapshot_digest" '.verified and .exported and .snapshot_id == "data-test" and .sha256 == $digest'
+test "$(fixture_file_digest "$backup_dir/iso-db__data-test/manifest.json")" = "$snapshot_manifest_digest"
+test "$(fixture_file_digest "$backup_dir/iso-db__data-test/rootfs.ext4")" = "$snapshot_digest"
 db_existing_started=$(benchmark_now)
 ctl cell start iso-db
 benchmark_finish db_existing_disk_start "$db_existing_started"
@@ -384,9 +456,43 @@ benchmark_finish db_existing_disk_verified "$db_existing_started"
 db_query 'UPDATE recovery_test SET value = 43'
 db_query 'SELECT value FROM recovery_test' | grep -x 43
 ctl cell stop iso-db
+# Real local-root CLI + daemon round-trip of the exact exported backup.
+# All additional copy/hash work is OUTSIDE the existing restore timing.
+current_db_digest=$(fixture_file_digest /var/lib/ironcell/vms/iso-db/rootfs.ext4)
+test "$current_db_digest" != "$snapshot_digest"
+ctl snapshot delete iso-db data-test --confirm | jq -e '.deleted == true' >/dev/null
+ctl snapshot list iso-db | jq -e 'length == 0' >/dev/null
+ctl snapshot verify "$backup_dir/iso-db__data-test" --expected-sha256 "$snapshot_digest" |
+  jq -e --arg digest "$snapshot_digest" '.verified and (.exported | not) and .snapshot_id == "data-test" and .sha256 == $digest' >/dev/null
+test ! -e /var/lib/ironcell/snapshot-incoming
+test ! -L /var/lib/ironcell/snapshot-incoming
+snapshot_incoming_owned=1
+# One bounded attempt per operation. Do not retry an uncertain stage or
+# daemon publication; the disposable test exits on any failure.
+reimport_ctl() {
+  timeout --foreground --kill-after=5 240 target/debug/ironcellctl --json "$@" 2>/dev/null
+}
+reimport_ctl snapshot stage-import "$backup_dir/iso-db__data-test" \
+  --expected-sha256 "$snapshot_digest" --expected-manifest-sha256 "$snapshot_manifest_digest" --confirm |
+  jq -e --arg disk "$snapshot_digest" --arg manifest "$snapshot_manifest_digest" '
+    .staged == true and .restore_authorized == false and .cell_name == "iso-db" and .snapshot_id == "data-test"
+    and .sha256 == $disk and .manifest_sha256 == $manifest and (.disk_bytes | type == "number" and . > 0)' >/dev/null
+reimport_ctl snapshot import iso-db data-test --expected-sha256 "$snapshot_digest" \
+  --expected-manifest-sha256 "$snapshot_manifest_digest" --confirm |
+  jq -e --arg digest "$snapshot_digest" '.schema_version == 1 and .cell_name == "iso-db" and .snapshot_id == "data-test" and .sha256 == $digest' >/dev/null
+ctl snapshot list iso-db | jq -e --arg digest "$snapshot_digest" 'length == 1 and .[0].snapshot_id == "data-test" and .[0].sha256 == $digest' >/dev/null
+test "$(fixture_file_digest /var/lib/ironcell/snapshots/iso-db/data-test/manifest.json)" = "$snapshot_manifest_digest"
+test "$(fixture_file_digest /var/lib/ironcell/snapshot-incoming/iso-db/data-test/manifest.json)" = "$snapshot_manifest_digest"
+test "$(fixture_file_digest /var/lib/ironcell/vms/iso-db/rootfs.ext4)" = "$current_db_digest"
+# Existing restore begins here, exactly as before; the imported named
+# snapshot is indistinguishable from an original verified snapshot.
 snapshot_restore_started=$(benchmark_now)
-ctl snapshot restore iso-db data-test --confirm | jq -e '.snapshot_id == "data-test" and (.restored_sha256 | length == 64)'
+snapshot_restore_receipt=$(ctl snapshot restore iso-db data-test --confirm)
+jq -e --arg digest "$snapshot_digest" '.snapshot_id == "data-test" and .restored_sha256 == $digest' <<<"$snapshot_restore_receipt" >/dev/null
 benchmark_finish snapshot_restore "$snapshot_restore_started"
+snapshot_recovery_id=$(jq -er '.recovery_id | select(test("^recovery-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"))' <<<"$snapshot_restore_receipt")
+unset snapshot_restore_receipt
+test "$(fixture_file_digest "/var/lib/ironcell/vms/iso-db/$snapshot_recovery_id/rootfs.ext4")" = "$current_db_digest"
 db_restored_started=$(benchmark_now)
 ctl cell start iso-db
 benchmark_finish db_restored_disk_start "$db_restored_started"
@@ -404,9 +510,16 @@ ctl snapshot list iso-db | jq -e 'length == 0'
 # The independently staged offline copy still verifies after original deletion.
 ctl snapshot verify "$backup_dir/iso-db__data-test" --expected-sha256 "$snapshot_digest" |
   jq -e --arg digest "$snapshot_digest" '.verified and (.exported | not) and .snapshot_id == "data-test" and .sha256 == $digest'
-rm -r -- "$backup_dir"
-test -f /var/lib/ironcell/vms/iso-db/recovery-*/rootfs.ext4
+test "$(fixture_file_digest "$backup_dir/iso-db__data-test/manifest.json")" = "$snapshot_manifest_digest"
+remove_fixture_backup_pair /var/lib/ironcell/snapshot-incoming/iso-db/data-test
+rmdir -- /var/lib/ironcell/snapshot-incoming/iso-db /var/lib/ironcell/snapshot-incoming
+snapshot_incoming_owned=0
+remove_fixture_backup_pair "$backup_dir/iso-db__data-test"
+rmdir -- "$backup_dir"
+backup_dir=""
+test -f "/var/lib/ironcell/vms/iso-db/$snapshot_recovery_id/rootfs.ext4"
 db_query 'SELECT value FROM recovery_test' | grep -x 42
+echo "Verified same-incarnation exported PostgreSQL snapshot re-import and explicit restore"
 ctl metrics | jq -e '.allocation.cells.used == 3 and .cells.running == 3 and .containers.running == 4 and .ports.active == 4'
 ctl diagnostics | jq -e '(.ready_for_workloads | type == "boolean") and (.checks | length > 0)'
 replay_digest=$(checked_plan /tmp/stack.toml match 4 /tmp/ironcell-stack-replay-plan.json)

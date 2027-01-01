@@ -108,6 +108,40 @@ The known HTTP Echo root remap proves one image/runtime mapping, **not**
 stock nonroot layer ownership or different application identities. The
 new variant must independently prove image ownership and actual UID/GID.
 
+## Held executable descriptor design oracle
+
+The prospective first slice is deliberately constrained in
+`crates/ironcell-core/tests/numeric_remap_design.rs`, an integration-test
+target only. It adds no release binary code, exported policy type, wire
+field, route, guest variant or state schema. The test exercises the
+existing strict `DeployContainerRequest` shape and a private, explicitly
+selected prospective namespace choice. A future production path must
+still independently establish image metadata and real fresh-cell/durable
+identity facts; the test does not perform those operations or establish
+trusted image authenticity.
+
+The two candidate descriptors are fixed, not a generic allowlist endpoint:
+
+| Candidate | Immutable linux/amd64 child manifest | Config digest | Explicit UID:GID | Guest-visible UID:GID |
+| --- | --- | --- | --- | --- |
+| HTTP Echo | sha256:2c213d6c05a0f68adfe9c7fe1a78a314e5c4fee783e2ee8592d49f10d0c4513f | sha256:04fa556e62bddac2a783622a3cccc35d6d5c599199eecf75b6b4f2bc76c8c825 | 1000:1000 | 66536:66536 |
+| NGINX unprivileged | sha256:eacb615ec4fa54e6b5d0781606f43b015fcee40016a309be63f22b41464d0ec8 | sha256:005e8888e201134b2cc14026d226638eb1ff8e3f011360b3cdd707c4c66cf4f1 | 101:101 | 65637:65637 |
+
+Both model exact stock command, explicit nonroot numeric identity,
+sensitive isolated placement, one vCPU, 128 MiB, no publication scope,
+no ports, volumes, environment, stack, devices, custom arguments,
+privileged/host networking or added capabilities. Explicit projected
+metadata must match the canonical reference, manifest, config, selected
+local image ID, linux/amd64 and no declared VOLUME. Unknown metadata,
+cross-image pins, other USER or resource values, existing/retired/
+orphaned/unknown cells, noncanonical placement and absent or legacy
+namespace choice are rejected. Numeric mapping tests cover both
+mathematical boundaries 1 and 65535, invalid zero/overflow and
+supplementary groups; actual app identities remain narrower than the
+representable interval. Unknown new wire fields/enum values still fail
+current production deserialization, by design. Actual KVM identity,
+app/layer compatibility, state and lifecycle proof remain prerequisites.
+
 ## Durable mapping and lifecycle boundary
 
 The current state persists `spec_hashes`, not full original request

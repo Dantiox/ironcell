@@ -40,3 +40,27 @@ test substitutes an explicit failing fake curl, not a network request.
 Actual optimized guest release binary marker matrix and hosted asset build
 remain separate acceptance steps after the matching guest code is reviewed.
 No manual CI dispatch route is introduced in this slice.
+
+## Held manual hosted build-only lane
+
+A separate optional numeric_echo_release_build_only input on the existing
+build.yml selects only the schema4 guest build job. It requires the exact
+reviewed feature branch/source SHA and all three previous numeric options
+false; wrong branch/incomplete/multiple selection fails the preflight
+before tool installation or guest downloads. All existing ordinary,
+build-only, health-only and offline Echo paths retain their prior payloads
+and guards when this flag is false. No new standalone workflow or default
+branch change is required, but the new dispatch must be separately reviewed
+and authorized; none was executed by this slice.
+
+The hosted amd64 job builds the genuine release binary in an isolated
+target with locked Rust dependencies, tests/Clippy and exact marker gates.
+The full schema4 guest verifier runs during and after asset construction,
+then a small numeric-echo-release-build-evidence-attempt-N artifact
+contains only GUEST-BUILD.txt, GUEST-RPMS.txt, SHA256SUMS.txt and
+NUMERIC-ECHO-RELEASE-BUILD-CI.json. That closed receipt binds schema4,
+source/ref/run/attempt, manifest and all four asset hashes. The ordinary
+schema3 build evidence script and fixture receipts remain unchanged.
+External readers can independently validate small evidence bytes and
+metadata, not re-extract full rootfs/kernel from this artifact alone.
+No VM, runtime admission, OCI/ISO package, signing or publication.

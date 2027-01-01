@@ -13,9 +13,11 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 PREFLIGHT = ROOT / "scripts/ci-numeric-guest-build-preflight.sh"
+HEALTH_PREFLIGHT = ROOT / "scripts/ci-numeric-guest-health-preflight.sh"
 WORKFLOW = ROOT / ".github/workflows/build.yml"
-NUMERIC = "github.event_name == 'workflow_dispatch' && (inputs.numeric_guest_build_only == true || inputs.expected_numeric_source != '')"
-ORDINARY = "github.event_name != 'workflow_dispatch' || (inputs.numeric_guest_build_only != true && inputs.expected_numeric_source == '')"
+NUMERIC = "github.event_name == 'workflow_dispatch' && (inputs.numeric_guest_build_only == true || (inputs.numeric_guest_health_only != true && inputs.expected_numeric_source != ''))"
+HEALTH = "github.event_name == 'workflow_dispatch' && inputs.numeric_guest_health_only == true && inputs.numeric_guest_build_only != true"
+ORDINARY = "github.event_name != 'workflow_dispatch' || (inputs.numeric_guest_build_only != true && inputs.numeric_guest_health_only != true && inputs.expected_numeric_source == '')"
 PUBLICATION = "github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))"
 
 
@@ -25,10 +27,14 @@ class NumericGateTest(unittest.TestCase):
         dispatch = workflow["on"]["workflow_dispatch"]["inputs"]
         self.assertEqual(dispatch["numeric_guest_build_only"]["type"], "boolean")
         self.assertEqual(dispatch["numeric_guest_build_only"]["default"], "false")
+        self.assertEqual(set(dispatch), {"numeric_guest_build_only", "numeric_guest_health_only", "expected_numeric_source"})
+        self.assertEqual(dispatch["numeric_guest_health_only"]["type"], "boolean")
+        self.assertEqual(dispatch["numeric_guest_health_only"]["default"], "false")
+        self.assertTrue(all(i["required"] == "false" for i in dispatch.values()))
         self.assertEqual(dispatch["expected_numeric_source"]["type"], "string")
         self.assertEqual(dispatch["expected_numeric_source"]["default"], "")
         jobs = workflow["jobs"]
-        self.assertEqual(set(jobs), {"numeric-guest-build-only", "rust-build", "build-image-and-iso", "publish-release"})
+        self.assertEqual(set(jobs), {"numeric-guest-build-only", "numeric-guest-health-only", "rust-build", "build-image-and-iso", "publish-release"})
         for name in ("rust-build", "build-image-and-iso"):
             self.assertEqual(jobs[name]["if"], ORDINARY)
         self.assertEqual(jobs["build-image-and-iso"]["needs"], "rust-build")
@@ -46,7 +52,7 @@ class NumericGateTest(unittest.TestCase):
         self.assertEqual(steps[0]["with"], {"ref": "$"+"{{ github.sha }}", "persist-credentials": "false"})
         self.assertEqual(steps[0]["uses"], "actions/checkout@11d5960a326750d5838078e36cf38b85af677262")
         self.assertEqual(steps[1]["run"], "bash scripts/ci-numeric-guest-build-preflight.sh")
-        self.assertEqual(set(steps[1]["env"]), {"NUMERIC_BUILD_ONLY", "EXPECTED_NUMERIC_SOURCE"})
+        self.assertEqual(set(steps[1]["env"]), {"NUMERIC_BUILD_ONLY", "NUMERIC_HEALTH_ONLY", "EXPECTED_NUMERIC_SOURCE"})
         self.assertEqual(steps[-1]["uses"], "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02")
         self.assertEqual(steps[-1]["with"]["if-no-files-found"], "error")
         self.assertEqual(steps[-1]["with"]["path"].splitlines(), [
@@ -63,28 +69,88 @@ class NumericGateTest(unittest.TestCase):
                 self.assertNotIn("podman push", run)
                 self.assertNotIn("podman login", run)
                 self.assertNotIn("kvm-test", run)
+                self.assertNotIn("kvm-numeric-guest-health.py", run)
+                self.assertNotIn("/dev/kvm", run)
+                subprocess.run(["bash", "-n"], input=run, text=True, check=True)
+
+    def test_distinct_health_only_job_scope(self):
+        workflow = yaml.load(WORKFLOW.read_text(), Loader=yaml.BaseLoader)
+        gate = workflow["jobs"]["numeric-guest-health-only"]
+        self.assertEqual(gate["if"], HEALTH)
+        self.assertEqual(gate["permissions"], {"contents": "read"})
+        self.assertNotIn("needs", gate)
+        self.assertEqual(gate["runs-on"], "ubuntu-24.04")
+        self.assertEqual(gate["defaults"]["run"]["shell"], "bash")
+        steps = gate["steps"]
+        self.assertEqual(steps[0]["with"], {"ref": "$"+"{{ github.sha }}", "persist-credentials": "false"})
+        self.assertEqual(steps[1]["run"], "bash scripts/ci-numeric-guest-health-preflight.sh")
+        self.assertEqual(set(steps[1]["env"]), {"NUMERIC_BUILD_ONLY", "NUMERIC_HEALTH_ONLY", "EXPECTED_NUMERIC_SOURCE"})
+        names = [step.get("name", "") for step in steps]
+        ordered = ["Build separate numeric guest release binary", "Build and verify distinct numeric guest bundle before KVM",
+                   "Prepare exact pinned VMM and disposable hardware", "Run dedicated numeric guest health-only KVM probe",
+                   "Independently verify bounded numeric health-only receipt", "Upload numeric health-only evidence (no rootfs or kernel)"]
+        positions = [names.index(name) for name in ordered]
+        self.assertEqual(positions, sorted(positions))
+        offline = steps[names.index("Verify exclusive numeric gate and asset contracts")]["run"]
+        self.assertIn("scripts/test-kvm-candidate-output.py", offline)
+        self.assertIn("scripts/test-kvm-numeric-guest-health.py", offline)
+        build = steps[positions[1]]["run"]
+        self.assertIn("dist/guest-remap-numeric-v1 target/numeric-health-guest-release/release/ironcell-guestd disjoint_numeric_v1", build)
+        self.assertIn('--production-variant disjoint_numeric_v1 --expected-source "$GITHUB_SHA"', build)
+        self.assertIn("scripts/numeric-guest-ci-evidence.py", build)
+        vmm = steps[positions[2]]["run"]
+        self.assertIn("cloud-hypervisor:CH_SHA256 ch-remote:CH_REMOTE_SHA256", vmm)
+        self.assertIn("sha256sum -c -", vmm)
+        probe = steps[positions[3]]
+        self.assertEqual(set(probe["env"]), {"NUMERIC_HEALTH_ONLY", "EXPECTED_NUMERIC_SOURCE"})
+        self.assertIn("scripts/kvm-candidate-output.py numeric-health --", probe["run"])
+        self.assertIn("timeout --foreground --kill-after=60 600 unshare --net -- python3 -B scripts/kvm-numeric-guest-health.py", probe["run"])
+        self.assertIn("ulimit -c 0", probe["run"])
+        self.assertIn("set -o pipefail", probe["run"])
+        self.assertEqual(steps[positions[4]]["run"], "python3 -B scripts/kvm-numeric-guest-health.py --verify-receipt")
+        self.assertEqual(steps[-1]["uses"], "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02")
+        self.assertEqual(steps[-1]["with"]["if-no-files-found"], "error")
+        self.assertEqual(steps[-1]["with"]["path"].splitlines(), [
+            "dist/guest-remap-numeric-v1/GUEST-BUILD.txt",
+            "dist/guest-remap-numeric-v1/GUEST-RPMS.txt",
+            "dist/guest-remap-numeric-v1/SHA256SUMS.txt",
+            "dist/guest-remap-numeric-v1/NUMERIC-BUILD-CI.json",
+            "dist/guest-remap-numeric-v1/NUMERIC-HEALTH-CI.json",
+        ])
+        for step in steps:
+            if "run" in step:
+                run = step["run"]
+                for forbidden in ("$"+"{{", "secrets.", "GITHUB_TOKEN", "podman push", "podman login", "scripts/kvm-test.sh", "target/debug/ironcelld", "bootc-image-builder"):
+                    self.assertNotIn(forbidden, run)
                 subprocess.run(["bash", "-n"], input=run, text=True, check=True)
 
     def test_route_truth_table_preserves_ordinary_and_denies_incomplete_opt_in(self):
-        # Expressions above are pinned exactly; this independently enumerates
-        # their reciprocal logical conditions and narrow publication guard.
-        for event, ref, flag, source, expected in [
-            ("push", "refs/heads/main", False, "", (False, True, True)),
-            ("push", "refs/tags/v1", False, "", (False, True, True)),
-            ("pull_request", "refs/pull/1/merge", False, "", (False, True, False)),
-            ("workflow_dispatch", "refs/heads/feat/ironcell-roadmap", False, "", (False, True, False)),
-            ("workflow_dispatch", "refs/heads/main", False, "", (False, True, True)),
-            ("workflow_dispatch", "refs/heads/beta", False, "", (False, True, False)),
-            ("workflow_dispatch", "refs/heads/feat/ironcell-roadmap", True, "", (True, False, False)),
-            ("workflow_dispatch", "refs/heads/main", True, "a"*40, (True, False, False)),
-            ("workflow_dispatch", "refs/heads/feat/ironcell-roadmap", False, "a"*40, (True, False, False)),
-            ("workflow_dispatch", "refs/heads/feat/ironcell-roadmap", True, "a"*40, (True, False, False)),
+        # The exact selectors are checked above. For dual true, only
+        # build-only preflight runs and fails before build/KVM; source-only
+        # is similarly routed to the closed build-only refusal.
+        for event, ref, build, health, source, expected in [
+            ("push", "refs/heads/main", False, False, "", (False, False, True, True)),
+            ("push", "refs/tags/v1", False, False, "", (False, False, True, True)),
+            ("pull_request", "refs/pull/1/merge", False, False, "", (False, False, True, False)),
+            ("workflow_dispatch", "refs/heads/feat/ironcell-roadmap", False, False, "", (False, False, True, False)),
+            ("workflow_dispatch", "refs/heads/main", False, False, "", (False, False, True, True)),
+            ("workflow_dispatch", "refs/heads/beta", False, False, "", (False, False, True, False)),
+            ("workflow_dispatch", "refs/heads/feat/ironcell-roadmap", True, False, "", (True, False, False, False)),
+            ("workflow_dispatch", "refs/heads/main", True, False, "a"*40, (True, False, False, False)),
+            ("workflow_dispatch", "refs/heads/feat/ironcell-roadmap", False, False, "a"*40, (True, False, False, False)),
+            ("workflow_dispatch", "refs/heads/feat/ironcell-roadmap", True, False, "a"*40, (True, False, False, False)),
+            ("workflow_dispatch", "refs/heads/feat/ironcell-roadmap", False, True, "", (False, True, False, False)),
+            ("workflow_dispatch", "refs/heads/main", False, True, "a"*40, (False, True, False, False)),
+            ("workflow_dispatch", "refs/heads/feat/ironcell-roadmap", False, True, "a"*40, (False, True, False, False)),
+            ("workflow_dispatch", "refs/heads/feat/ironcell-roadmap", True, True, "a"*40, (True, False, False, False)),
+            ("workflow_dispatch", "refs/heads/main", True, True, "", (True, False, False, False)),
         ]:
-            with self.subTest(event=event, ref=ref, flag=flag, source=source):
-                numeric = event == "workflow_dispatch" and (flag or source != "")
-                ordinary = event != "workflow_dispatch" or (not flag and source == "")
+            with self.subTest(event=event, ref=ref, build=build, health=health, source=source):
+                build_lane = event == "workflow_dispatch" and (build or (not health and source != ""))
+                health_lane = event == "workflow_dispatch" and health and not build
+                ordinary = event != "workflow_dispatch" or (not build and not health and source == "")
                 publish = ordinary and event != "pull_request" and (ref == "refs/heads/main" or ref.startswith("refs/tags/v"))
-                self.assertEqual((numeric, ordinary, publish), expected)
+                self.assertEqual((build_lane, health_lane, ordinary, publish), expected)
 
     def test_bounded_same_run_evidence_metadata_is_not_a_payload_proof(self):
         spec = importlib.util.spec_from_file_location("receipt", ROOT / "scripts/numeric-guest-ci-evidence.py")
@@ -143,13 +209,13 @@ class NumericGateTest(unittest.TestCase):
             env = dict(os.environ, GITHUB_ACTIONS="true", RUNNER_ENVIRONMENT="github-hosted",
                        GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REPOSITORY="Dantiox/ironcell",
                        GITHUB_REF="refs/heads/feat/ironcell-roadmap", GITHUB_REF_TYPE="branch",
-                       NUMERIC_BUILD_ONLY="true", EXPECTED_NUMERIC_SOURCE=sha, GITHUB_SHA=sha)
-            def attempt(overrides=None, ok=False):
-                result = subprocess.run(["bash", str(PREFLIGHT)], cwd=directory, env=env | (overrides or {}),
+                       NUMERIC_BUILD_ONLY="true", NUMERIC_HEALTH_ONLY="false", EXPECTED_NUMERIC_SOURCE=sha, GITHUB_SHA=sha)
+            def attempt(overrides=None, ok=False, script=PREFLIGHT):
+                result = subprocess.run(["bash", str(script)], cwd=directory, env=env | (overrides or {}),
                                         capture_output=True, timeout=5, check=False)
                 self.assertEqual(result.returncode == 0, ok)
                 if not ok:
-                    self.assertIn(b"Numeric guest build-only dispatch/source refused", result.stderr)
+                    self.assertIn(b"Numeric guest build-only dispatch/source refused" if script == PREFLIGHT else b"Numeric guest health-only dispatch/source refused", result.stderr)
             attempt(ok=True)
             for key, value in [
                 ("GITHUB_ACTIONS", "false"), ("RUNNER_ENVIRONMENT", "self-hosted"),
@@ -165,6 +231,16 @@ class NumericGateTest(unittest.TestCase):
             # A syntactically valid but different source and SHA still fails
             # against the checked-out git object.
             attempt({"EXPECTED_NUMERIC_SOURCE": "b"*40, "GITHUB_SHA": "b"*40})
+            attempt({"NUMERIC_HEALTH_ONLY": "true"})
+            attempt({"NUMERIC_HEALTH_ONLY": ""})
+            health = {"NUMERIC_BUILD_ONLY": "false", "NUMERIC_HEALTH_ONLY": "true"}
+            attempt(health, ok=True, script=HEALTH_PREFLIGHT)
+            for overrides in ({"NUMERIC_BUILD_ONLY": "true"}, {"NUMERIC_HEALTH_ONLY": "false"},
+                              {"NUMERIC_BUILD_ONLY": ""}, {"EXPECTED_NUMERIC_SOURCE": ""},
+                              {"GITHUB_REF": "refs/heads/main"}, {"GITHUB_EVENT_NAME": "push"},
+                              {"RUNNER_ENVIRONMENT": "self-hosted"}, {"GITHUB_REPOSITORY": "untrusted/fork"},
+                              {"GITHUB_SHA": "b"*40}):
+                attempt(health | overrides, script=HEALTH_PREFLIGHT)
             (directory / "Cargo.lock").write_text("changed lock\n")
             attempt()
 

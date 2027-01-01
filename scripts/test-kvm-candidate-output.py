@@ -43,6 +43,7 @@ class Gate(unittest.TestCase):
                   "interrupted-launch":"Interrupted launch KVM acceptance failed at preflight",
                   "guest-only":"Guest-only KVM acceptance failed at preflight",
                   "kuma":"HOLD: Uptime Kuma acceptance failed at preflight",
+                  "numeric-health":"Numeric guest health-only KVM acceptance failed at preflight",
                   "memos-phase2":"Memos private phase-two KVM acceptance failed at preflight",
                   "memos-phase1":"Memos private phase-one KVM acceptance failed at preflight",
                   "public-catalog":"Public catalog KVM acceptance failed at preflight",
@@ -54,6 +55,27 @@ class Gate(unittest.TestCase):
                 self.assertNotEqual(p.returncode,0)
                 self.assertIn(marker+"\n",p.stdout)
                 self.assertNotIn(gate.SPECS[mode][0],p.stdout)
+    def test_numeric_health_closed_stage_and_exact_success(self):
+        mode = "numeric-health"
+        success, allowed = gate.SPECS[mode]
+        prefix = "Numeric guest health-only KVM acceptance failed at "
+        stages = {"preflight", "bundle", "vmm-pins", "disk-clone", "network-guard", "boot",
+                  "authenticated-health", "authentication-denial", "route-denial", "shutdown", "cleanup", "receipt"}
+        for stage in stages:
+            label = prefix + stage
+            self.assertIsNotNone(re.fullmatch(allowed, label))
+            for status, output in ((1, label+"\n"), (0, label+"\n"+success+"\n")):
+                result = self.execute(mode, output, status)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, label+"\nDedicated KVM acceptance did not produce one verified success marker\n")
+                self.assertEqual(result.stderr, "")
+        for raw in ("unknown", "route-denial token", "boot raw-secret"):
+            label = prefix + raw
+            result = self.execute(mode, label+"\n", 1)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn(label, result.stdout)
+            self.assertEqual(result.stderr, "")
+
     def test_typed_start_closed_stage_markers_linked_to_fixture(self):
         fixture=(ROOT/"scripts/kvm-container-start-candidate.sh").read_text()
         # Explicit expectations are independent of the gate regex. Derive the

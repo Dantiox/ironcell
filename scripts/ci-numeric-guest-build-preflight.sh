@@ -13,6 +13,7 @@ refuse() {
    "${GITHUB_REF:-}" == refs/heads/feat/ironcell-roadmap &&
    "${GITHUB_REF_TYPE:-}" == branch &&
    "${NUMERIC_BUILD_ONLY:-}" == true &&
+   "${NUMERIC_HEALTH_ONLY:-}" == false &&
    "${EXPECTED_NUMERIC_SOURCE:-}" =~ ^[0-9a-f]{40}$ &&
    "${GITHUB_SHA:-}" == "$EXPECTED_NUMERIC_SOURCE" ]] || refuse
 [[ "$(uname -m)" == x86_64 ]] || refuse

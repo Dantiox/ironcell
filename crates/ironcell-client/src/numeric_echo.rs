@@ -17,6 +17,8 @@ const HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
 const OP_TIMEOUT: Duration = Duration::from_secs(65);
 const ADMIT_TIMEOUT: Duration = Duration::from_secs(245);
 
+pub mod sealed;
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct NumericEchoObjectId(String);
 impl NumericEchoObjectId {
@@ -110,10 +112,13 @@ impl NumericEchoProof {
         &self.container_id_sha256
     }
     fn valid(&self, name: &str, expected: Option<&NumericEchoObjectId>) -> bool {
+        self.valid_for(name, expected, "http_echo_numeric_v1")
+    }
+    fn valid_for(&self, name: &str, expected: Option<&NumericEchoObjectId>, profile: &str) -> bool {
         self.name == name
             && self.image == IMAGE
             && self.status == NumericEchoStatus::Running
-            && self.profile == "http_echo_numeric_v1"
+            && self.profile == profile
             && self.version == 1
             && expected.is_none_or(|id| self.object_id() == id)
             && self.manifest_digest == MANIFEST
@@ -416,21 +421,21 @@ mod tests {
         net::TcpListener,
     };
     const OWNER: &str = "echo";
-    fn object() -> NumericEchoObjectId {
+    pub(super) fn object() -> NumericEchoObjectId {
         NumericEchoObjectId::parse(&"a".repeat(64)).unwrap()
     }
     fn health_json() -> Value {
         json!({"status":"ok","agent":"ironcell-guestd","guest_variant":VARIANT,"numeric_echo_profile":1})
     }
-    fn inventory_json(status: &str) -> Value {
+    pub(super) fn inventory_json(status: &str) -> Value {
         json!([{"name":OWNER,"image":IMAGE,"status":status,"container_id_sha256":object().as_str()}])
     }
-    fn proof_json() -> Value {
+    pub(super) fn proof_json() -> Value {
         json!({"name":OWNER,"image":IMAGE,"status":"running","profile":"http_echo_numeric_v1","version":1,"container_id_sha256":object().as_str(),"manifest_digest":MANIFEST,"config_digest":CONFIG,
             "outer_uid_count":131072,"outer_gid_count":131072,"child_uid_base":65536,"child_gid_base":65536,"child_uid_count":65536,"child_gid_count":65536,
             "guest_uid":66536,"guest_gid":66536,"distinct_user_namespace":true,"zero_capabilities":true,"no_new_privileges":true,"seccomp_filter":true,"pids_limit":512,"no_ports":true})
     }
-    fn response(value: Value) -> String {
+    pub(super) fn response(value: Value) -> String {
         let data = value.to_string();
         format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\n\r\n{}",
@@ -439,7 +444,7 @@ mod tests {
         )
     }
     // Real loopback TCP; require exactly the listed requests and no retries.
-    async fn server(
+    pub(super) async fn server(
         script: Vec<(&str, &str, String)>,
     ) -> (NumericEchoClient, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

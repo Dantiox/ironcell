@@ -35,7 +35,8 @@ async function snapshotImportTests(workloads, app) {
   const nodes=el=>[el,...el.children.flatMap(x=>x instanceof Element?nodes(x):[])];
   const byId=(host,id)=>nodes(host).find(x=>x.id===id);
   const make=async options=>{
-    const views=new Map(),calls=[],notices=[],confirmations=[];
+    const views=new Map(),calls=[],notices=[],confirmations=[],reads=[];
+    let cellReads=0;
     let generation=0,refresh=0;
     const cfg={name:"alpha",state:options.state??"stopped",created_at:timestamp,guest_variant:options.variant,
       pid:null,process_identity:null,pending_deployments:[],disk_gib:8};
@@ -44,7 +45,12 @@ async function snapshotImportTests(workloads, app) {
       currentRole:()=>options.role??"admin",captureScope:()=>{const current=generation;return ()=>generation===current;},
       confirm:async text=>{confirmations.push(text);if(options.onConfirm)options.onConfirm(()=>generation++);return options.confirm!==false;},
       notify:(message,kind)=>notices.push({message,kind}),refresh:async()=>{refresh++;},
-      api:async(path)=>{if(path==="/v1/cells")return [cfg];if(path==="/v1/containers")return [];
+      api:async(path)=>{reads.push(path);if(path==="/v1/cells"){
+          cellReads++;
+          if (options.invalidateAt===cellReads) generation++;
+          if (options.cellsAt) return options.cellsAt(cellReads,cfg);
+          return [cfg];
+        }if(path==="/v1/containers")return [];
         if(path==="/v1/ports")return [];if(path==="/v1/maintenance")return {enabled:false,persistence_healthy:true};
         if(path==="/v1/cells/alpha/snapshots")return options.snapshots??[];throw new Error("unexpected request");},
       importSnapshot:async(...args)=>{calls.push(args);if(options.error)throw options.error;return options.result??receipt;},
@@ -53,14 +59,35 @@ async function snapshotImportTests(workloads, app) {
     new Function("window","IC","document","TextEncoder",workloads)(window,IC,document,globalThis.TextEncoder);
     async function render() {
       const host=new Element("div",{},[]);
-      await views.get("snapshots")(host);
+      await views.get("snapshots")(host,options.target??null);
       const form=byId(host,"snapshot-import-form");
       if(form){byId(host,"snapshot-import-id").value="saved";byId(host,"snapshot-import-disk").value=hash;byId(host,"snapshot-import-manifest").value=manifest;}
       return {host,form};
     }
     const initial=await render();
-    return {...initial,calls,notices,confirmations,refresh:()=>refresh,render};
+    return {...initial,calls,notices,confirmations,reads,refresh:()=>refresh,render};
   };
+  const target={name:"alpha",createdAt:timestamp};
+  let exact=await make({target});
+  assert(exact.form && exact.calls.length===0 &&
+    exact.reads.filter(p=>p==="/v1/cells").length===2 &&
+    exact.reads.filter(p=>p.endsWith("/snapshots")).join(",")==="/v1/cells/alpha/snapshots","exact targeted read only");
+  for (const options of [
+    {target:{...target,createdAt:"2026-01-02T00:00:00Z"}},
+    {target:{...target,name:"missing"}},
+    {target,cellsAt:(_n,c)=>[c,{...c}]},
+    {target,cellsAt:(_n,c)=>[{...c,name:"other"}]},
+    {target,role:"viewer"}, {target,invalidateAt:1}
+  ]) {
+    exact=await make(options);
+    assert(!exact.form && exact.calls.length===0 && !exact.reads.some(p=>p.endsWith("/snapshots")),"target stale/missing/duplicate/role/scope never falls back");
+  }
+  exact=await make({target,cellsAt:(n,c)=>n===1?[c]:[{...c,created_at:"2026-01-02T00:00:00Z"}]});
+  assert(!exact.form && exact.calls.length===0 && exact.reads.filter(p=>p.endsWith("/snapshots")).length===1,"replacement between reads refuses actions");
+  exact=await make({target,cellsAt:(n,c)=>n<=2?[c]:[{...c,created_at:"2026-01-02T00:00:00Z"}]});
+  await exact.form.trigger("submit");
+  assert(exact.calls.length===0 && exact.reads.filter(p=>p==="/v1/cells").length===3,"replacement after confirmation refuses targeted import");
+
   let f=await make({role:"viewer"});
   assert(!f.form && f.calls.length===0,"viewer no action");
   f=await make({state:"running"});assert(f.form.elements.every(x=>x.disabled),"running blocked");

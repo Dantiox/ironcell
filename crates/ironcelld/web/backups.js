@@ -20,13 +20,14 @@
     function parse(v) {
         const bad = () => { throw new Error("Инвентаризация снимков недоступна или содержит несогласованные сведения."); };
         if (!exact(v,["schema_version","snapshot_count","logical_bytes","recovery_copies","staged_imports","cells"])
-            || v.schema_version !== 1 || !whole(v.snapshot_count) || v.snapshot_count > 1024 || !whole(v.logical_bytes)
+            || v.schema_version !== 2 || !whole(v.snapshot_count) || v.snapshot_count > 1024 || !whole(v.logical_bytes)
             || v.recovery_copies !== "excluded_unknown" || v.staged_imports !== "excluded_unknown"
             || !Array.isArray(v.cells) || v.cells.length > 256) bad();
         let count = 0, bytes = 0, previous = "";
         for (const c of v.cells) {
-            if (!exact(c,["cell_name","registered","snapshot_count","logical_bytes","newest_at","snapshots"])
+            if (!exact(c,["cell_name","registered","cell_created_at","snapshot_count","logical_bytes","newest_at","snapshots"])
                 || !slug(c.cell_name) || c.cell_name <= previous || typeof c.registered !== "boolean"
+                || (c.registered ? timestampKey(c.cell_created_at) === null : c.cell_created_at !== null)
                 || !whole(c.snapshot_count) || !whole(c.logical_bytes) || !Array.isArray(c.snapshots)
                 || c.snapshots.length !== c.snapshot_count || c.snapshot_count > 1024) bad();
             previous = c.cell_name;
@@ -57,12 +58,18 @@
             el("thead",{},el("tr",{},...headers.map(h=>el("th",{scope:"col"},h)))),
             el("tbody",{},...rows.map(r=>el("tr",{},...r.map(cell=>el("td",{},cell)))))));
     }
-    function cellCard(c) {
+    function cellCard(c, current, container) {
         const empty = c.registered ? "У зарегистрированной микроВМ нет именованных локальных снимков." :
             "У отсутствующей в реестре микроВМ нет учтённых именованных снимков.";
         const status = c.registered ? "МикроВМ есть в реестре" : "МикроВМ отсутствует в реестре";
         return el("section",{className:"card stack","data-backup-cell":c.cell_name},
             el("h2",{},c.cell_name),el("p",{className:"muted"},status),
+            c.registered ? el("button",{type:"button",className:"btn","data-action":"open-snapshot-cell",
+                onClick:event=>{
+                    if (event.currentTarget.disabled || !current() || !container.isConnected || currentRole() !== "admin") return;
+                    event.currentTarget.disabled = true;
+                    void IC.openSnapshotCell(c.cell_name,c.cell_created_at);
+                }},"Открыть снимки этой микроВМ") : null,
             el("p",{},number(c.snapshot_count)+" снимков · "+size(c.logical_bytes)+" логически · "+
                 (c.newest_at === null?"Нет времени последнего снимка":"Самое позднее время создания: "+c.newest_at)),
             c.snapshots.length ? table(["Имя снимка","Время создания (UTC)","Логический размер","Связь с текущей микроВМ"],
@@ -84,7 +91,7 @@
             if (!current() || !container.isConnected || currentRole() !== "admin") return;
             const needle = filter.value.trim().toLowerCase();
             const groups = data.cells.filter(c=>!needle || c.cell_name.includes(needle) || c.snapshots.some(s=>s.snapshot_id.includes(needle)));
-            list.replaceChildren(...(groups.length ? groups.map(cellCard) :
+            list.replaceChildren(...(groups.length ? groups.map(c=>cellCard(c,current,container)) :
                 [el("p",{className:"muted"},needle?"Подходящих микроВМ и снимков нет.":"В инвентаризации нет микроВМ и именованных снимков.")]));
         }
         filter.addEventListener("input",render);
@@ -93,7 +100,7 @@
             table(["Именованные снимки","Суммарный логический размер","МикроВМ в сводке"],
                 [[number(data.snapshot_count),size(data.logical_bytes),number(data.cells.length)]]),
             el("p",{className:"muted"},"Восстановительные копии и подготовленные импорты не учтены: их объём неизвестен. Сводка не подтверждает шифрование, вынос с узла, защиту данных или пригодность к восстановлению. Совпадение времени создания микроВМ не подтверждает возможность восстановления."),
-            el("p",{className:"muted"},"Для явного управления выберите точное имя микроВМ в разделе «Снимки». Здесь данные не создаются, не восстанавливаются и не удаляются."),
+            el("p",{className:"muted"},"Для зарегистрированной микроВМ можно открыть её снимки с повторной проверкой времени создания. Отсутствие именованных снимков не означает отсутствие других копий. Здесь данные не создаются, не восстанавливаются и не удаляются."),
             el("label",{htmlFor:"backup-center-filter"},"Фильтр по имени (итоги по всему узлу не меняются)"),filter),list);
         render();
     });

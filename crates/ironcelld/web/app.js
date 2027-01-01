@@ -23,6 +23,7 @@
   let sessionVersion = 0;
   let viewVersion = 0;
   let activeView = "dashboard";
+  let snapshotTarget = null;
   let scope = new AbortController();
   let pendingConfirm = null;
   let sessionIdentity = null;
@@ -129,6 +130,7 @@
 
   function replaceToken(value) {
     token = value;
+    snapshotTarget = null;
     displayIdentity(null);
     sessionVersion++;
     resetScope();
@@ -525,7 +527,7 @@
     });
     try {
       return await Promise.race([
-        api("/v1/snapshots/inventory", {method:"GET",responseLimit:262144},
+        api("/v1/snapshots/inventory?schema=2", {method:"GET",responseLimit:262144},
           {marker:BACKUP_INVENTORY_POLICY,signal}),
         interruptedWait,
       ]);
@@ -720,13 +722,14 @@
     dom.content.replaceChildren();
   }
 
-  async function renderView(id, focus = false, workloadName = null) {
+  async function renderView(id, focus = false, target = null) {
     if (!signedIn || !initialized || !views.has(id)) return;
     closeConfirm(false);
     resetScope();
     const version = ++viewVersion;
     const session = sessionVersion;
     activeView = id;
+    snapshotTarget = id === "snapshots" ? target : null;
     const entry = views.get(id);
 
     // Every render owns a new detached-on-navigation node. A slow component
@@ -743,9 +746,8 @@
     if (focus) dom.title.focus();
 
     try {
-      // A workload name is passed directly to this render only; there is no
-      // shared route, persisted intent, or cross-session selection.
-      await entry.renderFn(host, id === "containers" ? workloadName : null);
+      // Exact snapshot target stays inside this active view; no URL or saved intent.
+      await entry.renderFn(host, id === "containers" || id === "snapshots" ? target : null);
       if (!signedIn || version !== viewVersion || session !== sessionVersion || !host.isConnected) return;
       const loading = host.querySelector(":scope > .loading");
       if (loading) loading.remove();
@@ -764,13 +766,27 @@
     }
   }
 
-  function refresh() { return renderView(activeView); }
+  function refresh() { return renderView(activeView, false, activeView === "snapshots" ? snapshotTarget : null); }
 
   function openWorkload(name) {
     if (!signedIn || !initialized || typeof name !== "string" ||
         name.length < 1 || name.length > 48 || !/^[a-z0-9][a-z0-9-]*$/.test(name) ||
         /[^a-z0-9-]/.test(name)) return Promise.resolve();
     return renderView("containers", true, name);
+  }
+
+  function openSnapshotCell(name, createdAt) {
+    if (!signedIn || !initialized || window.IC.currentRole() !== "admin" || activeView !== "backup-center" ||
+        typeof name !== "string" || !/^[a-z0-9][a-z0-9-]{0,47}$/.test(name) || /[^a-z0-9-]/.test(name) ||
+        typeof createdAt !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/.test(createdAt) ||
+        /[\r\n]/.test(createdAt) || !Number.isFinite(Date.parse(createdAt))) return Promise.resolve();
+    return renderView("snapshots", true, Object.freeze({name, createdAt}));
+  }
+
+  function showAllSnapshotCells() {
+    if (signedIn && initialized && activeView === "snapshots" && window.IC.currentRole() === "admin")
+      return renderView("snapshots", true);
+    return Promise.resolve();
   }
 
   function loginError(message) {
@@ -786,6 +802,7 @@
     displayIdentity(null);
     loginBusy = false;
     activeView = "dashboard";
+    snapshotTarget = null;
     clearNotifications();
     document.dispatchEvent(new Event("ironcell:session-ended"));
     if (!dom) return;
@@ -964,7 +981,7 @@
   }
 
   window.IC = Object.freeze({
-    api, observeInitSecurity, importSnapshot, readBackupInventory, el, view, notify, confirm: confirmAction, refresh, format, captureScope, openWorkload,
+    api, observeInitSecurity, importSnapshot, readBackupInventory, el, view, notify, confirm: confirmAction, refresh, format, captureScope, openWorkload, openSnapshotCell, showAllSnapshotCells,
     // Presentation hint only: server authorizes every request.
     currentRole: () => signedIn && sessionIdentity &&
       (!sessionIdentity.expires_at || Date.parse(sessionIdentity.expires_at) > Date.now()) ? sessionIdentity.role : null,

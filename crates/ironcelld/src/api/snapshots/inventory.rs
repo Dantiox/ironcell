@@ -42,6 +42,8 @@ struct Inventory {
 struct Group {
     cell_name: String,
     registered: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cell_created_at: Option<Option<DateTime<Utc>>>,
     snapshot_count: usize,
     logical_bytes: u64,
     newest_at: Option<DateTime<Utc>>,
@@ -49,10 +51,11 @@ struct Group {
 }
 
 impl Group {
-    fn new(cell_name: String, registered: bool) -> Self {
+    fn new(cell_name: String, created_at: Option<DateTime<Utc>>, schema: u32) -> Self {
         Self {
             cell_name,
-            registered,
+            registered: created_at.is_some(),
+            cell_created_at: (schema == 2).then_some(created_at),
             snapshot_count: 0,
             logical_bytes: 0,
             newest_at: None,
@@ -100,12 +103,12 @@ fn checked_bytes(total: u64, amount: u64) -> Result<u64> {
     Ok(sum)
 }
 
-fn scan(cfg: &Config, registered: &BTreeMap<String, DateTime<Utc>>) -> Result<Inventory> {
+fn scan(cfg: &Config, registered: &BTreeMap<String, DateTime<Utc>>, schema: u32) -> Result<Inventory> {
     ensure!(registered.len() <= MAX_GROUPS, "registered cell count limit");
     let mut groups = BTreeMap::new();
-    for name in registered.keys() {
+    for (name, created_at) in registered {
         validate_cell_name(name)?;
-        groups.insert(name.clone(), Group::new(name.clone(), true));
+        groups.insert(name.clone(), Group::new(name.clone(), Some(*created_at), schema));
     }
     let mut count = 0usize;
     let mut logical = 0u64;
@@ -125,7 +128,7 @@ fn scan(cfg: &Config, registered: &BTreeMap<String, DateTime<Utc>>) -> Result<In
             validate_cell_name(&name)?;
             if !groups.contains_key(&name) {
                 ensure!(groups.len() < MAX_GROUPS, "cell group limit");
-                groups.insert(name.clone(), Group::new(name.clone(), false));
+                groups.insert(name.clone(), Group::new(name.clone(), None, schema));
             }
             let group = groups.get_mut(&name).context("missing group")?;
             let dir = parent.child(&name, true)?;
@@ -171,7 +174,7 @@ fn scan(cfg: &Config, registered: &BTreeMap<String, DateTime<Utc>>) -> Result<In
     }
     ensure!(metadata_unchanged(&state_stat, &state.0.metadata()?), "state root changed");
     Ok(Inventory {
-        schema_version: 1,
+        schema_version: schema,
         snapshot_count: count,
         logical_bytes: logical,
         recovery_copies: "excluded_unknown",
@@ -182,6 +185,12 @@ fn scan(cfg: &Config, registered: &BTreeMap<String, DateTime<Utc>>) -> Result<In
 
 pub(in crate::api) async fn get(State(state): State<AppState>, req: Request) -> Response {
     let meta = meta_of(req.extensions());
+    // Existing unversioned consumers retain the exact v1 shape.
+    let schema = match req.uri().query() {
+        None => 1,
+        Some("schema=2") => 2,
+        _ => return json_err(StatusCode::BAD_REQUEST, "unsupported snapshot inventory schema", &meta.request_id),
+    };
     // Do not queue behind a destructive action or another inventory scan.
     let Ok(_guard) = state.mutation_lock.try_lock() else {
         return json_err(StatusCode::SERVICE_UNAVAILABLE, "snapshot inventory unavailable while node busy", &meta.request_id);
@@ -196,7 +205,7 @@ pub(in crate::api) async fn get(State(state): State<AppState>, req: Request) -> 
     }
     let registered = store.cells.iter().map(|(name, cell)| (name.clone(), cell.created_at)).collect();
     let result = tokio::task::block_in_place(|| {
-        let result = scan(&state.cfg, &registered)?;
+        let result = scan(&state.cfg, &registered, schema)?;
         let bytes = serde_json::to_vec(&result)?;
         ensure!(bytes.len() <= MAX_RESPONSE, "response limit");
         Ok::<_, anyhow::Error>(bytes)

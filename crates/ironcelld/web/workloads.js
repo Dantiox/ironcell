@@ -1319,7 +1319,7 @@
         }
     }
     const snapshotImportAttempts = new Set();
-    function snapshotImportForm(cell, workloads, rules, p, snapshots, stillCurrent) {
+    function snapshotImportForm(cell, workloads, rules, p, snapshots, stillCurrent, verifyTarget=null) {
         if (IC.currentRole?.() !== "admin") return el("p",{className:"muted"},"Импорт подготовленного снимка доступен только подтверждённому администратору.");
         const standard = cell && (cell.guest_variant === undefined || cell.guest_variant === "standard") &&
             cell.guest_bundle_pin == null && cell.remap_owner == null;
@@ -1370,6 +1370,8 @@
             try {
                 const approved=await IC.confirm("Импортировать ранее подготовленный снимок "+name+" в ту же остановленную микроВМ "+cell.name+"? Узел проверит обе контрольные суммы и идентичность. Текущий диск не изменится. Восстановление потребует отдельного подтверждения.");
                 if (!approved || !stillCurrent() || !form.isConnected || IC.currentRole?.()!=="admin") return;
+                if (verifyTarget && !(await verifyTarget())) return;
+                if (!stillCurrent() || !form.isConnected || IC.currentRole?.()!=="admin") return;
                 if (mutationInFlight) {say("busy","Уже выполняется другая операция.");return;}
                 snapshotImportAttempts.add(key);
                 posted=true;mutationInFlight=true;
@@ -1399,51 +1401,87 @@
     }
     let selectedSnapshotCell = null;
     document.addEventListener("ironcell:session-ended", () => { selectedSnapshotCell = null; snapshotImportAttempts.clear(); });
-    view("snapshots", "Снимки", "Создание и восстановление проверенных автономных копий дисков остановленных микроВМ.", async container => {
+    function exactSnapshotCell(cells, target) {
+        if (!Array.isArray(cells) || !target || !validSlug(target.name) || !snapshotTimestamp(target.createdAt)) return null;
+        const matches = cells.filter(cell => cell?.name === target.name);
+        return matches.length === 1 && matches[0].created_at === target.createdAt ? matches[0] : null;
+    }
+    view("snapshots", "Снимки", "Создание и восстановление проверенных автономных копий дисков остановленных микроВМ.", async (container, target=null) => {
+        const current = IC.captureScope();
+        const targetLive = () => current() && container.isConnected && IC.currentRole() === "admin";
+        const showAll = () => el("button",{type:"button",className:"btn","data-action":"show-all-snapshot-cells",
+            onClick:()=>{if (targetLive()) void IC.showAllSnapshotCells();}},"Показать все микроВМ");
+        const unavailable = () => el("section",{className:"card stack","data-snapshot-target":"unavailable"},
+            el("p",{className:"error",role:"alert"},"Выбранная микроВМ отсутствует или её экземпляр изменился. Другие микроВМ не выбраны."),showAll());
+        if (target && !targetLive()) return;
         const [cells, workloads, rules, p] = await Promise.all([
             api("/v1/cells"), api("/v1/containers"), api("/v1/ports"), readPolicy(),
         ]);
+        const exact = target ? exactSnapshotCell(cells,target) : null;
+        if (target && !targetLive()) return;
+        if (target && !exact) { container.append(unavailable()); return; }
         const manual = "__known_name__";
-        const selector = select("cell", [...cells.map(cell => [cell.name, cell.name + " (" + stateLabel(cell.state) + ")"]),
+        const selector = select("cell", target ? [[exact.name,exact.name+" ("+stateLabel(exact.state)+")"]] :
+            [...cells.map(cell => [cell.name, cell.name + " (" + stateLabel(cell.state) + ")"]),
             [manual, "Найти снимки по известному имени микроВМ"]]);
         selector.id = "snapshot-cell-select";
         const chosen = cells.find(cell => cell.name === selectedSnapshotCell)
             || cells.find(cell => snapshotAllowed(cell, workloads, rules, p)) || cells[0];
-        selector.value = selectedSnapshotCell && !cells.some(cell => cell.name === selectedSnapshotCell) ? manual : chosen?.name ?? manual;
+        selector.value = target ? exact.name : selectedSnapshotCell && !cells.some(cell => cell.name === selectedSnapshotCell) ? manual : chosen?.name ?? manual;
         const lookup = slugInput("known_cell", "previous-cell");
         lookup.id = "snapshot-known-cell";
-        if (selector.value === manual && selectedSnapshotCell) lookup.value = selectedSnapshotCell;
+        if (!target && selector.value === manual && selectedSnapshotCell) lookup.value = selectedSnapshotCell;
         const find = button("Найти", async () => renderCellSnapshots());
         const lookupPanel = el("div", { className: "toolbar" }, field("Известное имя микроВМ", lookup, "Снимки удалённых микроВМ доступны по точному имени. API не перечисляет имена удалённых микроВМ."), find);
         lookupPanel.hidden = selector.value !== manual;
         const contents = el("div", { className: "stack" });
         const panel = card("Автономные снимки микроВМ",
             "Только для администратора. Локальные копии дисков могут содержать учётные данные или данные нагрузок. Они не зашифрованы, не вынесены с узла, не создаются на ходу и не являются полной резервной копией узла.",
-            field("МикроВМ", selector), lookupPanel, contents);
+            field("МикроВМ", selector), target ? showAll() : null, lookupPanel, contents);
         container.append(admissionPanel(p), panel);
         let sequence = 0;
         async function renderCellSnapshots() {
             const generation = ++sequence;
             lookupPanel.hidden = selector.value !== manual;
-            const requested = selector.value === manual ? lookup.value : selector.value;
+            const requested = target ? target.name : selector.value === manual ? lookup.value : selector.value;
             if (!validSlug(requested)) {
                 contents.replaceChildren(empty("Вставьте известное имя микроВМ для просмотра снимков."));
                 return;
             }
-            const registered = cells.find(item => item.name === requested);
+            const registered = target ? exact : cells.find(item => item.name === requested);
             const cell = registered || { name: requested };
-            selectedSnapshotCell = cell.name;
+            if (!target) selectedSnapshotCell = cell.name;
             selector.disabled = true;
             lookup.disabled = true;
             find.disabled = true;
             contents.replaceChildren(empty("Загрузка снимков…"));
             try {
+                if (target && !targetLive()) return;
                 const snapshots = await api(cellPath(cell.name) + "/snapshots");
-                if (generation !== sequence || !panel.isConnected) return;
+                if (generation !== sequence || !panel.isConnected || (target && !targetLive())) return;
+                // Recheck the registered incarnation after the snapshot list,
+                // before mounting any actions. Never fall back by name.
+                if (target) {
+                    const fresh = await api("/v1/cells");
+                    if (generation !== sequence || !panel.isConnected || !targetLive()) return;
+                    if (!exactSnapshotCell(fresh,target)) { contents.replaceChildren(unavailable()); return; }
+                }
                 if (!Array.isArray(snapshots) || snapshots.some(snapshot => snapshot?.cell_name !== cell.name ||
                     !validSlug(snapshot.snapshot_id) || typeof snapshot.sha256 !== "string" ||
                     !/^[0-9a-f]{64}$/.test(snapshot.sha256) || !Array.isArray(snapshot.workloads))) {
                     throw new Error("Недопустимый ответ реестра снимков.");
+                }
+                async function verifyTarget() {
+                    if (!target) return true;
+                    if (!targetLive() || generation !== sequence || !panel.isConnected) return false;
+                    const fresh = await api("/v1/cells");
+                    if (!targetLive() || generation !== sequence || !panel.isConnected) return false;
+                    if (exactSnapshotCell(fresh,target)) return true;
+                    contents.replaceChildren(unavailable()); return false;
+                }
+                async function targetMutate(...args) {
+                    if (target && !(await verifyTarget())) return;
+                    return mutate(...args);
                 }
                 const allowable = snapshotAllowed(registered, workloads, rules, p);
                 const name = slugInput("snapshot", "before-update");
@@ -1458,7 +1496,7 @@
                     const id = identifier(name.value, "Идентификатор снимка");
                     if (snapshots.some(snapshot => snapshot.snapshot_id === id)) throw new Error("Снимок с таким идентификатором уже существует.");
                     if (!(await IC.confirm("Создать автономную копию остановленной микроВМ " + cell.name + " под именем " + id + "? Операция может занять несколько минут и потребовать места на диске."))) return;
-                    await mutate(snapshotPath(cell.name, id), "POST", undefined, result => {
+                    await targetMutate(snapshotPath(cell.name, id), "POST", undefined, result => {
                         if (result?.cell_name !== cell.name || result?.snapshot_id !== id ||
                             !/^[0-9a-f]{64}$/.test(result.sha256 || "")) throw new Error("Создание снимка не подтверждено.");
                         return "Снимок " + id + " создан и проверен.";
@@ -1471,7 +1509,7 @@
                         el("code", {}, snapshot.sha256),
                         String((snapshot.workloads || []).length),
                         el("div", { className: "toolbar", "data-cell-name": cell.name, "data-snapshot-id": snapshot.snapshot_id },
-                            button("Восстановить", () => mutate(snapshotPath(cell.name, snapshot.snapshot_id) + "/restore", "POST", undefined,
+                            button("Восстановить", () => targetMutate(snapshotPath(cell.name, snapshot.snapshot_id) + "/restore", "POST", undefined,
                                 result => {
                                     if (result?.cell_name !== cell.name || result?.snapshot_id !== snapshot.snapshot_id ||
                                         result?.restored_sha256 !== snapshot.sha256 || typeof result.recovery_id !== "string") {
@@ -1484,7 +1522,7 @@
                                 title: recoveryRequired(registered) ? recoveryNotice : !sameIncarnation ? "Снимок относится к другому экземпляру микроВМ" :
                                     !allowable ? "Полностью остановите микроВМ перед восстановлением" : "Требуются права администратора",
                             }),
-                            button("Удалить снимок", () => mutate(snapshotPath(cell.name, snapshot.snapshot_id), "DELETE", undefined,
+                            button("Удалить снимок", () => targetMutate(snapshotPath(cell.name, snapshot.snapshot_id), "DELETE", undefined,
                                 "Снимок " + snapshot.snapshot_id + " удалено."), {
                                 danger: true, disabled: !p.mutable || recoveryRequired(registered),
                                 action: "delete-snapshot",
@@ -1496,7 +1534,7 @@
                 });
                 const scopeCurrent=IC.captureScope();
                 const stillCurrent=()=>scopeCurrent() && generation===sequence && panel.isConnected;
-                const importForm=snapshotImportForm(registered,workloads,rules,p,snapshots,stillCurrent);
+                const importForm=snapshotImportForm(registered,workloads,rules,p,snapshots,stillCurrent,target?verifyTarget:null);
                 contents.replaceChildren(
                     !registered ? el("p", { className: "muted" }, "МикроВМ с этим именем отсутствует в реестре. Доступны только просмотр и удаление снимков.") :
                         recoveryRequired(registered) ? el("p", { className: "error" }, recoveryNotice) :
@@ -1510,10 +1548,10 @@
                 if (generation !== sequence) return;
                 contents.replaceChildren(el("p", { className: "error", role: "alert" }, errorText(error)));
             } finally {
-                if (generation === sequence) { selector.disabled = false; lookup.disabled = false; find.disabled = false; }
+                if (generation === sequence && !target) { selector.disabled = false; lookup.disabled = false; find.disabled = false; }
             }
         }
-        selector.addEventListener("change", renderCellSnapshots);
+        if (!target) selector.addEventListener("change", renderCellSnapshots);
         await renderCellSnapshots();
     });
 })();

@@ -1922,6 +1922,19 @@ mod tests {
         assert_eq!(empty["snapshot_count"], 0);
         assert_eq!(empty["cells"][0]["cell_name"], "alpha");
         assert!(empty["cells"][0]["newest_at"].is_null());
+        assert!(empty["cells"][0].get("cell_created_at").is_none());
+        let v2_path = "/v1/snapshots/inventory?schema=2";
+        let get_v2 = || call(app.clone(), "GET", v2_path, "admin-test", "");
+        let v2 = get_v2().await;
+        check_headers(&v2);
+        let v2 = response_json(v2).await;
+        assert_eq!(v2["schema_version"], 2);
+        assert_eq!(v2["cells"][0]["cell_created_at"], serde_json::json!(f.cell.created_at));
+        assert_eq!(v2["cells"][0]["snapshot_count"], 0);
+        let invalid_version = call(app.clone(), "GET", "/v1/snapshots/inventory?schema=2&schema=2", "admin-test", "").await;
+        assert_eq!(invalid_version.status(), StatusCode::BAD_REQUEST);
+        check_headers(&invalid_version);
+
         for role in ["viewer", "operator"] {
             let body = serde_json::json!({"label": role, "role": role, "ttl_seconds": 3600});
             let token = response_json(call(app.clone(), "POST", "/v1/auth/credentials", "admin-test", &body.to_string()).await)
@@ -1929,6 +1942,9 @@ mod tests {
             let denied = call(app.clone(), "GET", path, &token, "").await;
             assert_eq!(denied.status(), StatusCode::FORBIDDEN);
             check_headers(&denied);
+            let denied_v2 = call(app.clone(), "GET", v2_path, &token, "").await;
+            assert_eq!(denied_v2.status(), StatusCode::FORBIDDEN);
+            check_headers(&denied_v2);
         }
         let denied = call(app.clone(), "GET", path, "invalid", "").await;
         assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
@@ -1961,6 +1977,10 @@ mod tests {
         state.store.write().await.cells.get_mut("alpha").unwrap().created_at =
             f.cell.created_at + chrono::Duration::seconds(1);
         assert_eq!(response_json(get().await).await["cells"][0]["snapshots"][0]["incarnation"], "previous");
+        let changed = response_json(get_v2().await).await;
+        assert_eq!(changed["cells"][0]["cell_created_at"], serde_json::json!(f.cell.created_at + chrono::Duration::seconds(1)));
+        assert_eq!(changed["cells"][0]["snapshots"][0]["incarnation"], "previous");
+
         state.store.write().await.cells.get_mut("alpha").unwrap().created_at =
             f.cell.created_at - chrono::Duration::seconds(1);
         assert_eq!(response_json(get().await).await["cells"][0]["snapshots"][0]["incarnation"], "unknown");
@@ -1968,6 +1988,10 @@ mod tests {
         let orphan = response_json(get().await).await;
         assert_eq!(orphan["cells"][0]["registered"], false);
         assert_eq!(orphan["cells"][0]["snapshots"][0]["incarnation"], "unknown");
+        let orphan_v2 = response_json(get_v2().await).await;
+        assert!(orphan_v2["cells"][0].as_object().unwrap().contains_key("cell_created_at"));
+        assert!(orphan_v2["cells"][0]["cell_created_at"].is_null());
+
 
         // A concurrent mutation or unhealthy persistence never yields a
         // positive or partial receipt.

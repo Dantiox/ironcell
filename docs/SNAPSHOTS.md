@@ -54,6 +54,13 @@ time matches the registered cell, `previous` when strictly older, and
 This label does not prove restore eligibility; allocation, workload identity,
 runtime stop state and actual disk checksum are still checked separately.
 
+The no-query endpoint retains the exact version-1 response. Explicit
+`?schema=2` requests schema version 2, adding `cell_created_at` to each
+group (the current registered creation time from the same locked inventory
+read, or null for an unregistered name). Other query shapes return 400.
+This is selection identity, not proof of restore eligibility or a new
+mutation precondition; existing action authorization and checks are unchanged.
+
 The inventory reads only the fixed private published snapshot tree. It checks
 exact manifest identity, bounded manifest size, fixed regular singly linked
 files and matching logical disk length. It does not open guest disk contents

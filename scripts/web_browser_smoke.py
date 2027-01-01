@@ -1193,6 +1193,34 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     cdp.wait("document.querySelector('#backup-center-groups').innerText.includes('Подходящих микроВМ и снимков нет')", "local backup inventory filter")
     assert cdp.evaluate(f"window.__smokeHttp.slice({start}).filter(r=>r.method==='GET' && r.path==='/v1/snapshots/inventory').length===1")
     assert not writes_since(start), "backup inventory triggered a mutation"
+    cdp.evaluate("document.querySelector('#backup-center-filter').value=''; document.querySelector('#backup-center-filter').dispatchEvent(new Event('input',{bubbles:true}))")
+    open_snapshot = '[data-backup-cell="stack-frontend"] [data-action="open-snapshot-cell"]'
+    start = mark()
+    click(open_snapshot)
+    wait_http(start, "GET", "/v1/cells/stack-frontend/snapshots", 200)
+    cdp.wait("document.querySelector('#snapshot-cell-select')?.value==='stack-frontend' && document.querySelector('#snapshot-import-form')", "exact backup navigation")
+    assert not writes_since(start), "backup navigation triggered a mutation"
+    # Synthetic read-only replacement of the selected cell's creation time,
+    # after genuine inventory, before targeted view. Never read a sibling.
+    navigate("backup-center", "#backup-center-groups")
+    cdp.evaluate("""
+        (()=>{window.__backupPreviousFetch=window.fetch;
+        window.fetch=async (input,options)=>{
+            const r=await window.__backupPreviousFetch(input,options);
+            if(new URL(typeof input==='string'?input:input.url,location.href).pathname!=='/v1/cells') return r;
+            const cells=await r.json();
+            return new Response(JSON.stringify(cells.map(c=>c.name==='stack-frontend'?{...c,created_at:'2000-01-01T00:00:00Z'}:c)),
+                {status:r.status,headers:r.headers});
+        };})()
+    """)
+    start = mark()
+    click(open_snapshot)
+    cdp.wait(exists('[data-snapshot-target="unavailable"]'), "changed snapshot incarnation refused")
+    assert cdp.evaluate(f"!window.__smokeHttp.slice({start}).some(r=>r.path.endsWith('/snapshots'))")
+    assert not writes_since(start), "stale backup navigation triggered a mutation"
+    cdp.evaluate("window.fetch=window.__backupPreviousFetch; delete window.__backupPreviousFetch")
+    click('[data-action="show-all-snapshot-cells"]')
+    cdp.wait(exists("#snapshot-import-form"), "explicit all-cell navigation")
     # Real Admin browser/API contract: import only an already staged
     # same-incarnation backup. This synthetic stopped cell has no staged
     # disk; expected 409 is intentional and must never trigger restore.

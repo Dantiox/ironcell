@@ -50,7 +50,7 @@ for phase in revoke expiry; do
       timeout --foreground --kill-after=15 150 python3 -B scripts/registry-acquisition-packet-fixture.py "$binary" "$phase" \
       >"$work/$phase.log" 2>/dev/null; then
     # Only a single exact closed failure marker is public, never raw logs.
-    grep -Ex 'Registry acquisition packet fixture failed at (preflight|topology|renderer|closed|open|tuple-mark-dnat|physical-spoof|physical-ipv6|established|revoke|expiry|same-name-index|sibling|cleanup)' "$work/$phase.log" >"$work/failure" || true
+    grep -Ex 'Registry acquisition packet fixture failed at (preflight|topology|renderer|renderer-invoke|renderer-output|render-base|render-identities|render-closed|render-physical|network-setup|witness|service-ready|closed|open|tuple-mark-dnat|physical-spoof|physical-ipv6|established|revoke|expiry|same-name-index|sibling|cleanup)' "$work/$phase.log" >"$work/failure" || true
     if [[ "$(wc -l < "$work/failure")" = 1 ]]; then cat "$work/failure"; else printf '%s\n' 'Registry acquisition packet fixture failed at preflight'; fi
     exit 1
   fi

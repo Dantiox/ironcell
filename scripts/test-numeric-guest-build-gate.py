@@ -307,6 +307,13 @@ class NumericGateTest(unittest.TestCase):
                 self.assertEqual(p.returncode==0,ok)
                 self.assertEqual(marker.decode() in p.stdout,ok)
                 self.assertNotIn("raw-secret",p.stdout)
+            for stage in ("renderer-invoke","renderer-output","render-base","render-identities",
+                          "render-closed","render-physical","network-setup","witness","service-ready"):
+                failure=("Registry acquisition packet fixture failed at "+stage+"\n").encode()
+                result.write_bytes(failure)
+                rejected=subprocess.run(["python3","-B","-",str(result),"1"],input=check,text=True,capture_output=True,timeout=5)
+                self.assertNotEqual(rejected.returncode,0)
+                self.assertIn(failure.decode(),rejected.stdout)
             env=dict(os.environ,RUNNER_TEMP=work,GITHUB_SHA="a"*40,EXPECTED_NUMERIC_SOURCE="a"*40,
                      GITHUB_REF="refs/heads/feat/ironcell-roadmap",GITHUB_RUN_ID="1",GITHUB_RUN_ATTEMPT="1")
             result.write_bytes(marker)

@@ -253,7 +253,7 @@ jobs:
           python3 -B - "$work/result" "$status" <<'PY'
           import os,re,stat,sys
           from pathlib import Path
-          failure=b"Registry acquisition packet fixture failed at (preflight|topology|renderer|closed|open|tuple-mark-dnat|physical-spoof|physical-ipv6|established|revoke|expiry|same-name-index|sibling|cleanup)\n"
+          failure=b"Registry acquisition packet fixture failed at (preflight|topology|renderer|renderer-invoke|renderer-output|render-base|render-identities|render-closed|render-physical|network-setup|witness|service-ready|closed|open|tuple-mark-dnat|physical-spoof|physical-ipv6|established|revoke|expiry|same-name-index|sibling|cleanup)\n"
           success=b"Registry acquisition packet fixture completed\n"
           path=Path(sys.argv[1])
           data=b""

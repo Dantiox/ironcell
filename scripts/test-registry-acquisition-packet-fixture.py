@@ -63,6 +63,24 @@ class PacketFixtureTest(unittest.TestCase):
             self.assertNotIn("counter accept",raw)
             self.assertNotIn("masquerade",raw)
             self.assertNotIn("dnat ip to",raw)
+            self.assertIn("add chain inet acq_witness acq_nat_probe { type nat hook prerouting priority dstnat - 5; policy accept; }",raw)
+            self.assertNotIn("add chain inet acq_witness dnat ",raw)
+            dnat=m.dnat_witness_rules().decode().splitlines()
+            self.assertEqual(len(dnat),2)
+            self.assertTrue(all(x.startswith("add rule inet acq_witness acq_nat_probe ") for x in dnat))
+            self.assertIn("counter name dnat_out dnat ip to "+m.ALLOWED+":443",dnat[0])
+            self.assertIn("counter name dnat_in dnat ip to "+m.TARGET+":9000",dnat[1])
+    def test_closed_stages_match_both_filters(self):
+        pattern="|".join(m.STAGES)
+        for path in (ROOT/"scripts/test-registry-acquisition-namespace.sh",ROOT/".github/workflows/build.yml"):
+            self.assertIn("Registry acquisition packet fixture failed at ("+pattern+")",path.read_text())
+        self.assertIn("renderer-invoke",m.STAGES)
+        self.assertIn("renderer-output",m.STAGES)
+        for name in ("base","identities","closed","physical"):
+            self.assertIn("render-"+name,m.STAGES)
+        for name in ("network-setup","witness","service-ready"):
+            self.assertIn(name,m.STAGES)
+        with self.assertRaises(ValueError):m.stage("raw-secret arbitrary")
     def test_partial_positive_receipt_is_not_denial(self):
         class Fake:
             def __init__(self,steps):self.steps=iter(steps)

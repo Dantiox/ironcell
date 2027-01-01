@@ -41,8 +41,9 @@ BRIDGE_MAC="02:4a:43:99:00:01"
 PORT=443
 FILES=("base.nft","identities.nft","closed.nft","physical.nft","open.nft","revoke.nft")
 TEST="network::registry_acquisition::tests::real_registry_acquisition_packet_planner"
-STAGES=("preflight","topology","renderer","closed","open","tuple-mark-dnat","physical-spoof","physical-ipv6",
-        "established","revoke","expiry","same-name-index","sibling","cleanup")
+STAGES=("preflight","topology","renderer","renderer-invoke","renderer-output","render-base","render-identities",
+        "render-closed","render-physical","network-setup","witness","service-ready","closed","open","tuple-mark-dnat",
+        "physical-spoof","physical-ipv6","established","revoke","expiry","same-name-index","sibling","cleanup")
 STAGE=STAGES[0]
 PROCS=[]
 def require(ok,msg="fixed fixture gate"):
@@ -153,9 +154,11 @@ def renderer(binary,phase,directory):
     require(binary.is_absolute() and binary.resolve()==binary and binary.is_file() and not binary.is_symlink()
             and binary.parent==ROOT/"target/debug/deps" and re.fullmatch(r"ironcelld-[a-f0-9]+",binary.name),"exact test binary")
     env={**os.environ,"IRONCELL_REGISTRY_PACKET_PHASE":phase,"IRONCELL_REGISTRY_PACKET_DIR":str(directory)}
+    stage("renderer-invoke")
     result=subprocess.run([str(binary),"--ignored","--nocapture","--exact",TEST],env=env,
                           stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=20)
     require(result.returncode==0 and len(result.stdout)<=65536,"renderer test failed")
+    stage("renderer-output")
     require({x.name for x in directory.iterdir()}==set(FILES),"renderer files")
     for name in FILES:
         path=directory/name;info=path.lstat()
@@ -177,12 +180,17 @@ def witness(mark):
     lines.extend(["add chain inet acq_witness before { type filter hook forward priority -1; policy accept; }",
                   "add chain inet acq_witness after { type filter hook forward priority 1; policy accept; }",
                   "add chain inet acq_witness mark_old { type filter hook prerouting priority mangle; policy accept; }",
-                  "add chain inet acq_witness dnat { type nat hook prerouting priority dstnat - 5; policy accept; }",
+                  # "dnat" is a reserved lexer token, not a chain identifier in nft
+                  # 1.0.9 scanner.l:464 / parser_bison.y:2770,2829.
+                  "add chain inet acq_witness acq_nat_probe { type nat hook prerouting priority dstnat - 5; policy accept; }",
                   f'add rule inet acq_witness mark_old iifname "{BRIDGE}" ip saddr {TARGET} ip daddr {ALLOWED} tcp sport 34343 tcp dport 443 ct direction original ct state new ct mark set 99 counter name stale'])
     for where,prefix,mark_clause in (("before","pre",""),("after","post",f"ct mark {mark} ")):
         lines.append(f'add rule inet acq_witness {where} iifname "{BRIDGE}" ip saddr {TARGET} ip daddr {SESSION} tcp dport 443 ct direction original {mark_clause}counter name {prefix}_orig')
         lines.append(f'add rule inet acq_witness {where} oifname "{BRIDGE}" ip daddr {TARGET} ip saddr {SESSION} tcp sport 443 ct direction reply {mark_clause}counter name {prefix}_reply')
     return ("\n".join(lines)+"\n").encode()
+def dnat_witness_rules():
+    return (f'add rule inet acq_witness acq_nat_probe iifname "{BRIDGE}" ip daddr {OTHER} tcp dport 443 counter name dnat_out dnat ip to {ALLOWED}:443\n'
+            f'add rule inet acq_witness acq_nat_probe iifname "{EXT}" ip daddr {HOST} tcp dport 23456 counter name dnat_in dnat ip to {TARGET}:9000\n').encode()
 def counters():
     return tuple(counter(x) for x in ("pre_orig","pre_reply","post_orig","post_reply"))
 def parse_physical_counts(rules):
@@ -377,7 +385,9 @@ def fixture(binary,phase):
             run(["ip","link","set",peer,"netns",str(process.pid)])
         require(linknames()=={"lo",BRIDGE,TAP,SIBTAP,EXT},"exact outer topology")
         stage("renderer");renderer(binary,phase,directory)
-        for name in ("base.nft","identities.nft","closed.nft","physical.nft"):apply(directory,name)
+        for name in ("base","identities","closed","physical"):
+            stage("render-"+name);apply(directory,name+".nft")
+        stage("network-setup")
         for family in ("inet","bridge"):run(["nft","add","table",family,"acq_unrelated"])
         before_unrelated=snapshots()
         Path("/proc/sys/net/ipv4/ip_forward").write_text("1\n")
@@ -387,8 +397,8 @@ def fixture(binary,phase):
         for tap in (TAP,SIBTAP):run(["ip","link","set",tap,"up"])
         attach_external(external)
         mark=91 if phase=="revoke" else 92
-        run(["nft","-f","-"],input_data=witness(mark))
-        script=str(Path(__file__).resolve())
+        stage("witness");run(["nft","-f","-"],input_data=witness(mark))
+        stage("service-ready");script=str(Path(__file__).resolve())
         echos=create_process(inside(external,sys.executable,"-B",script,"--server","external"))
         require(line(echos)==b"READY")
         target_server=create_process(inside(guest,sys.executable,"-B",script,"--server","target"))
@@ -405,9 +415,7 @@ def fixture(binary,phase):
             for key in ("wrong-port","wrong-dest","private","wrong-dns-tcp","wrong-dns-udp","wrong-proto"):probe(None,key,True);probe(guest,key,False)
             probe(external,"target-service",False)
             probe(guest,"stale",False);require(counter("stale")>0)
-            rules=(f'add rule inet acq_witness dnat iifname "{BRIDGE}" ip daddr {OTHER} tcp dport 443 counter name dnat_out dnat ip to {ALLOWED}:443\n'
-                   f'add rule inet acq_witness dnat iifname "{EXT}" ip daddr {HOST} tcp dport 23456 counter name dnat_in dnat ip to {TARGET}:9000\n')
-            run(["nft","-f","-"],input_data=rules.encode())
+            run(["nft","-f","-"],input_data=dnat_witness_rules())
             probe(guest,"dnat-out",False);require(counter("dnat_out")>0)
             probe(external,"inbound-dnat",False);require(counter("dnat_in")>0)
             stage("physical-spoof");physical_probe(guest,"wrong-mac");physical_probe(guest,"wrong-source")

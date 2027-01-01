@@ -4,6 +4,8 @@
 use super::{exact_map, exact_outer_map, field, MAX_MAP};
 use anyhow::{ensure, Result};
 
+mod lifecycle_fixture;
+
 const CHILD_BASE: u32 = 65536;
 const CHILD_COUNT: u32 = 65536;
 const MAX_STATUS: usize = 65536;

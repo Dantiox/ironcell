@@ -34,6 +34,15 @@ impl SelectedImage {
 }
 #[cfg(test)]
 impl SelectedImage {pub(super) fn fixture()->Self{Self{id:format!("sha256:{}", "a".repeat(64)),manifest:format!("sha256:{}", "b".repeat(64))}}}
+// Test seam for the exact existing bounded pull-ID and inspect metadata
+// parsers, without invoking Podman or accepting caller-supplied receipts.
+#[cfg(all(test, feature="guest-remap-v1"))]
+pub(super) fn select_numeric_fixture(pull:&[u8],metadata:&[u8],requested:&str)->Result<SelectedImage>{
+    ensure!(pull.len()<=256 && metadata.len()<=LIMIT,"fixture output exceeds bound");
+    let selected=pull_id(pull)?;
+    let manifest=check_metadata(metadata,&selected,requested,&[])?;
+    Ok(SelectedImage{id:selected,manifest})
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

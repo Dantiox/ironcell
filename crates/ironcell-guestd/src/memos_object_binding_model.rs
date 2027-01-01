@@ -119,6 +119,154 @@ async fn memos_object_actual_child_timeout_and_cancel_reap_without_receipt() {
     assert!(child.id().is_none(), "cancelled fixture child was not reaped");
 }
 
+// Only fields already projected by checked_start and selected-init inspect;
+// mounts are explicitly restricted to the four fields used by volumes.rs.
+const FULL_ID_INSPECT_FORMAT: &str = r#"{"id":{{json .ID}},"name":{{json .Name}},"digest":{{json .ImageDigest}},"image_id":{{json .Image}},"pid":{{.State.Pid}},"running":{{json .State.Running}},"status":{{json .State.Status}},"user":{{json .Config.User}},"path":{{json .Path}},"args":{{json .Args}},"mounts":[{{range $i,$m := .Mounts}}{{if $i}},{{end}}{"Type":{{json $m.Type}},"Name":{{json $m.Name}},"Destination":{{json $m.Destination}},"RW":{{json $m.RW}}}{{end}}],"ports":{{json .HostConfig.PortBindings}}}"#;
+
+fn inspect_args(id: &str) -> Option<[&str; 6]> {
+    full_id(id).then_some(["--remote=false", "container", "inspect", "--format", FULL_ID_INSPECT_FORMAT, id])
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct InspectMount {
+    #[serde(rename = "Type")]
+    kind: String,
+    #[serde(rename = "Name")]
+    name: String,
+    #[serde(rename = "Destination")]
+    destination: String,
+    #[serde(rename = "RW")]
+    writable: bool,
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct InspectPort {
+    #[serde(rename = "HostIp")]
+    host_ip: String,
+    #[serde(rename = "HostPort")]
+    host_port: String,
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct InspectPorts {
+    #[serde(rename = "5230/tcp")]
+    bindings: Vec<InspectPort>,
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct InspectIdentity {
+    id: String,
+    name: String,
+    digest: String,
+    image_id: String,
+    pid: u32,
+    running: bool,
+    status: String,
+    user: String,
+    path: String,
+    args: Vec<String>,
+    mounts: Vec<InspectMount>,
+    ports: InspectPorts,
+}
+
+fn parse_full_id_inspection(id: &str, bytes: &[u8]) -> Option<InspectIdentity> {
+    if inspect_args(id).is_none() || bytes.len() > MAX_SAMPLE {
+        return None;
+    }
+    let i: InspectIdentity = serde_json::from_slice(bytes).ok()?;
+    let image_id = i.image_id.strip_prefix("sha256:").unwrap_or(&i.image_id);
+    if i.id != id || i.id == image_id || i.name != NAME || i.digest != MANIFEST
+        || image_id != CONFIG.strip_prefix("sha256:")?
+        || i.pid <= 1 || i.pid > i32::MAX as u32 || !i.running || i.status != "running"
+        || i.user != "10001:10001" || i.path != "/usr/local/memos/memos"
+        || !i.args.iter().map(String::as_str).eq(ARGS)
+        || i.mounts.as_slice() != [InspectMount { kind: "volume".into(), name: volume_name(),
+            destination: "/var/opt/memos".into(), writable: true }]
+        || i.ports.bindings.len() != 1
+        || !matches!(i.ports.bindings[0].host_ip.as_str(), "" | "0.0.0.0")
+        || i.ports.bindings[0].host_port != "5230" {
+        return None;
+    }
+    Some(i)
+}
+
+fn same_full_id_inspection(id: &str, first: &[u8], second: &[u8]) -> bool {
+    parse_full_id_inspection(id, first).zip(parse_full_id_inspection(id, second))
+        .is_some_and(|(first, second)| first == second)
+}
+
+fn inspect_fixture(id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id":id, "name":NAME, "digest":MANIFEST, "image_id":CONFIG.strip_prefix("sha256:").unwrap(),
+        "pid":123, "running":true, "status":"running", "user":"10001:10001",
+        "path":"/usr/local/memos/memos", "args":ARGS,
+        "mounts":[{"Type":"volume","Name":volume_name(),"Destination":"/var/opt/memos","RW":true}],
+        "ports":{"5230/tcp":[{"HostIp":"","HostPort":"5230"}]}
+    })
+}
+
+#[test]
+fn memos_full_id_inspect_argv_and_stable_projection() {
+    let id = "a".repeat(64);
+    assert_eq!(inspect_args(&id).unwrap(),
+        ["--remote=false","container","inspect","--format",FULL_ID_INSPECT_FORMAT,&id]);
+    for invalid in [NAME, "abc", "--all", "sha256:aaaa", &"0".repeat(64), &"A".repeat(64)] {
+        assert!(inspect_args(invalid).is_none());
+    }
+    let valid = inspect_fixture(&id).to_string();
+    assert!(same_full_id_inspection(&id,valid.as_bytes(),valid.as_bytes()));
+    let mut prefixed = inspect_fixture(&id);
+    prefixed["image_id"] = serde_json::json!(CONFIG);
+    let prefixed = prefixed.to_string();
+    assert!(same_full_id_inspection(&id,prefixed.as_bytes(),prefixed.as_bytes()));
+    assert!(!same_full_id_inspection(&id,valid.as_bytes(),prefixed.as_bytes()));
+    let mut moved = inspect_fixture(&id);
+    moved["pid"] = serde_json::json!(124);
+    assert!(!same_full_id_inspection(&id,valid.as_bytes(),moved.to_string().as_bytes()));
+}
+
+#[test]
+fn memos_full_id_inspect_rejects_malformed_and_wrong_identity() {
+    use serde_json::json;
+    let id = "a".repeat(64);
+    let original = inspect_fixture(&id);
+    let raw = original.to_string();
+    for (field, invalid) in [
+        ("id", json!("b".repeat(64))), ("name", json!("other")), ("digest", json!(CONFIG)),
+        ("image_id", json!(MANIFEST)), ("pid", json!(0)), ("running", json!(false)),
+        ("status", json!("exited")), ("user", json!("0:0")), ("path", json!("/bin/sh")),
+        ("args", json!([])), ("mounts", json!([])), ("mounts", json!(null)), ("ports", json!(null)),
+        ("ports", json!({"5230/tcp":[{"HostIp":"","HostPort":"80"}]})),
+        ("ports", json!({"5230/tcp":[{"HostIp":"127.0.0.1","HostPort":"5230"}]})),
+        ("ports", json!({"5230/tcp":[{"HostIp":"","HostPort":"5230"}],"80/tcp":[]})),
+        ("mounts", json!([{"Type":"bind","Name":volume_name(),"Destination":"/var/opt/memos","RW":true}])),
+        ("mounts", json!([{"Type":"volume","Name":"unmanaged","Destination":"/var/opt/memos","RW":true}])),
+        ("mounts", json!([{"Type":"volume","Name":volume_name(),"Destination":"/var/opt/memos","RW":false}])),
+    ] {
+        let mut bad = original.clone();
+        bad[field] = invalid;
+        assert!(parse_full_id_inspection(&id,bad.to_string().as_bytes()).is_none());
+    }
+    for malformed in [
+        raw.replace("\"pid\":123", "\"pid\":123,\"pid\":123"),
+        raw.replace("\"pid\":123", "\"unknown\":1,\"pid\":123"),
+        raw.replace("\"HostIp\":\"\"", "\"HostIp\":\"\",\"HostIp\":\"\""),
+        raw.replace("\"5230/tcp\":", "\"5230/tcp\":[],\"5230/tcp\":"),
+        raw.replace("\"RW\":true", "\"RW\":true,\"Source\":\"private\""),
+        format!("{raw}{raw}"),
+    ] {
+        assert!(parse_full_id_inspection(&id,malformed.as_bytes()).is_none());
+    }
+    assert!(parse_full_id_inspection(&id,b"\xff").is_none());
+    assert!(parse_full_id_inspection(&id,&vec![b' '; MAX_SAMPLE+1]).is_none());
+    assert!(parse_full_id_inspection(CONFIG.strip_prefix("sha256:").unwrap(),
+        inspect_fixture(CONFIG.strip_prefix("sha256:").unwrap()).to_string().as_bytes()).is_none());
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Mount {
@@ -206,7 +354,8 @@ fn parse_sample(bytes: &[u8]) -> Option<Sample> {
 }
 
 fn volume_name() -> String {
-    format!("ironcell-vol-{}", hash_token(&format!("ironcell-workload-volume-v1\0{NAME}\0data")))
+    ironcell_core::volumes::parse_volume_claims(&["data:/var/opt/memos".into()])
+        .unwrap()[0].storage_name(NAME).unwrap()
 }
 
 fn valid_sample(sample: &Sample, id: &str) -> bool {

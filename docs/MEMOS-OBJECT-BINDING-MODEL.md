@@ -76,3 +76,23 @@ This does not prove cleanup of Podman/conmon, descendants, or any object
 created before timeout. ID syntax alone cannot distinguish image IDs from
 container IDs; only trusted command provenance and independent inspection
 of the exact object can establish that distinction.
+
+
+A subsequent synthetic full-ID inspect fixture uses only projected Podman
+v6.2.1 fields already used in IronCell: `checked_start.rs::FORMAT` and
+`init_security_observation.rs::FORMAT` for the object ID, name, image digest,
+image ID, process status/PID, user and argv; `volumes.rs::verify_mounts_policy`
+for Type/Name/Destination/RW; and the checked-start HostIp/HostPort mapping.
+Its planned fixed argv is `podman --remote=false container inspect --format
+<fixed projection> <captured full ID>`. It merely tests construction and
+strict decoding of synthetic bytes, not Go-template execution or an actual
+Podman object. Only the exact single owner-derived named mount and guest
+5230/TCP binding are accepted, using the existing volume name helper.
+Unknown or duplicate JSON fields and malformed, mismatched, oversized, or
+unstable outputs fail closed, including alternate port/mount metadata.
+The mount projection does NOT prove owner label/driver/options, actual
+write access, complete inventory, host firewall/no DNAT, or application
+identity. Those require separate observations. The source of exact Go
+template semantics and any different real guest response still needs
+review or actual disposable KVM verification; no parser loosening based
+on this synthetic test. Nothing invokes Podman or inspects a live process.

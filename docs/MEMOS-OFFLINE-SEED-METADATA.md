@@ -162,14 +162,19 @@ The separate `python3 -B scripts/ci-acquire-memos-seed.py` entrypoint
 is restricted to a GitHub-hosted Linux/amd64 unprivileged first-attempt
 manual run of the exact feature source in the canonical checkout,
 `MEMOS_OBJECT_BINDING_ONLY=true` and matching
-`EXPECTED_NUMERIC_SOURCE`. The future workflow must also independently
-enforce all competing modes false before provisioning; this commit does
+`EXPECTED_MEMOS_SOURCE` and `GITHUB_WORKFLOW_SHA` equal to the exact
+checkout SHA. All ten competing mode environment variables must exist
+and be literal `false`, matching the hosted generation guard. The future
+workflow must also independently enforce exclusivity before provisioning;
+this commit does
 not add any workflow or activate acquisition. No local invocation can
 claim acceptance. The script exclusively claims
 `$RUNNER_TEMP/ironcell-memos-seed` before the first network request;
 that directory is never repaired, reused or removed by the acquisition
-script, even on failure. Writers must be isolated under the runner's
-own UID; the local claim is not a global cross-run replay fence.
+script, even on failure. The newly claimed private directory must have no other writer, including
+any concurrent process running as the same UID. Its permissions are not
+a seal against that UID and the local claim is not a global cross-run
+replay fence.
 
 The anonymous fixed repository pull token stays only in memory. All
 requests use HTTPS with fixed hosted system CA, no ambient proxy or

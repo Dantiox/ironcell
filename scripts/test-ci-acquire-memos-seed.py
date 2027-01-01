@@ -15,6 +15,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import urllib.error
+from itertools import product
 
 spec = importlib.util.spec_from_file_location("acquire", Path(__file__).with_name("ci-acquire-memos-seed.py"))
 acquire = importlib.util.module_from_spec(spec)
@@ -179,14 +180,40 @@ class AcquisitionTests(unittest.TestCase):
         env={"GITHUB_ACTIONS":"true","RUNNER_ENVIRONMENT":"github-hosted","GITHUB_EVENT_NAME":"workflow_dispatch",
              "GITHUB_REPOSITORY":acquire.REPO,"GITHUB_REF":acquire.REF,"GITHUB_REF_TYPE":"branch",
              "GITHUB_WORKFLOW_REF":acquire.WORKFLOW_REF,"MEMOS_OBJECT_BINDING_ONLY":"true","GITHUB_SHA":sha,
-             "EXPECTED_NUMERIC_SOURCE":sha,"GITHUB_RUN_ATTEMPT":"1","GITHUB_RUN_ID":"12",
-             "GITHUB_WORKSPACE":str(acquire.ROOT),"RUNNER_TEMP":str(self.temp)}
+             "EXPECTED_MEMOS_SOURCE":sha,"GITHUB_WORKFLOW_SHA":sha,"GITHUB_RUN_ATTEMPT":"1","GITHUB_RUN_ID":"12",
+             "GITHUB_WORKSPACE":str(acquire.ROOT),"RUNNER_TEMP":str(self.temp),
+             **dict.fromkeys(acquire.COMPETITORS,"false")}
         with patch.object(acquire.os,"geteuid",return_value=1000),patch.object(acquire.platform,"system",return_value="Linux"),patch.object(acquire.platform,"machine",return_value="x86_64"):
             for key in env:
                 if key=="RUNNER_TEMP":
                     continue
+                for invalid in ("wrong", "", None):
+                    with patch.object(acquire.subprocess,"run") as git,self.assertRaises(ValueError):
+                        candidate = dict(env)
+                        if invalid is None:
+                            del candidate[key]
+                        else:
+                            candidate[key] = invalid
+                        acquire.hosted(candidate)
+                    git.assert_not_called()
+            for flags in product(("false","true"),repeat=len(acquire.COMPETITORS)):
+                candidate={**env,**dict(zip(acquire.COMPETITORS,flags))}
+                if all(value=="false" for value in flags):
+                    with patch.object(acquire.subprocess,"run",side_effect=[
+                            subprocess.CompletedProcess([],0,stdout=(sha+"\n").encode()),
+                            subprocess.CompletedProcess([],0,stdout=b"")]) as git:
+                        self.assertEqual(acquire.hosted(candidate),self.temp)
+                        self.assertEqual(git.call_count,2)
+                else:
+                    with patch.object(acquire.subprocess,"run") as git,self.assertRaises(ValueError):
+                        acquire.hosted(candidate)
+                    git.assert_not_called()
+            for candidate in ({**env,"EXPECTED_MEMOS_SOURCE":"2"*40},
+                              {**env,"GITHUB_WORKFLOW_SHA":"2"*40},
+                              {**env,"GITHUB_SHA":"0"*40,"EXPECTED_MEMOS_SOURCE":"0"*40,"GITHUB_WORKFLOW_SHA":"0"*40},
+                              {k:v for k,v in {**env,"EXPECTED_NUMERIC_SOURCE":sha}.items() if k!="EXPECTED_MEMOS_SOURCE"}):
                 with patch.object(acquire.subprocess,"run") as git,self.assertRaises(ValueError):
-                    acquire.hosted({**env,key:"wrong"})
+                    acquire.hosted(candidate)
                 git.assert_not_called()
 
 

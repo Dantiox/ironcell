@@ -30,6 +30,11 @@ CDN = "production.cloudfront.docker.com"
 REPO = "Dantiox/ironcell"
 REF = "refs/heads/feat/ironcell-roadmap"
 WORKFLOW_REF = REPO + "/.github/workflows/build.yml@" + REF
+# Exact same closed environment contract as the hosted generation guard.
+COMPETITORS = ("NUMERIC_BUILD_ONLY", "NUMERIC_HEALTH_ONLY", "NUMERIC_ECHO_PROOF_ONLY",
+               "NUMERIC_ECHO_RELEASE_BUILD_ONLY", "NUMERIC_ECHO_RELEASE_ONLY", "REGISTRY_PACKET_ONLY",
+               "NUMERIC_ECHO_SEALED_BUILD_ONLY", "NUMERIC_ECHO_SEALED_RUNTIME_ONLY",
+               "NUMERIC_ECHO_SEALED_PINNED_HOSTS_ONLY", "VIKUNJA_ONLY")
 OUT_NAME = "ironcell-memos-seed"
 TOKEN_CAP = 16384
 TOTAL_TIMEOUT = 180
@@ -50,11 +55,12 @@ def hosted(env):
             and env.get("GITHUB_REF_TYPE") == "branch" and env.get("GITHUB_WORKFLOW_REF") == WORKFLOW_REF
             and env.get("MEMOS_OBJECT_BINDING_ONLY") == "true"
             and re.fullmatch(r"[0-9a-f]{40}", source) is not None and source != "0"*40
-            and env.get("EXPECTED_NUMERIC_SOURCE") == source
+            and env.get("EXPECTED_MEMOS_SOURCE") == source and env.get("GITHUB_WORKFLOW_SHA") == source
+            and all(env.get(key) == "false" for key in COMPETITORS)
             and env.get("GITHUB_RUN_ATTEMPT") == "1"
             and re.fullmatch(r"[1-9][0-9]{0,19}", env.get("GITHUB_RUN_ID", "")) is not None
             and platform.system() == "Linux" and platform.machine() == "x86_64" and os.geteuid() != 0
-            and env.get("GITHUB_WORKSPACE") == str(ROOT))
+            and env.get("GITHUB_WORKSPACE") == str(ROOT) and Path.cwd() == ROOT)
     # No inherited credential helper or git/transport override; these are local reads.
     def git(*args):
         return subprocess.run(["/usr/bin/git", "-C", str(ROOT), *args], check=True,

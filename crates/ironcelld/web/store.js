@@ -1682,6 +1682,108 @@
         sync(); return panel;
     }
 
+    // Explicit, read-only snapshot of the existing workload registry. An
+    // image/profile match is not proof of installation through this store,
+    // publisher trust, an immutable resolved ID for a tag, or live readiness.
+    function matchingCatalogInstances(items) {
+        const invalid = () => { throw new Error("invalid registered inventory"); };
+        if (!Array.isArray(items) || items.length > 1024) invalid();
+        const seen = new Set(), rows = [];
+        for (const item of items) {
+            if (!record(item) || !slug(item.name) || seen.has(item.name) ||
+                !slug(item.cell_name) || typeof item.image !== "string" ||
+                item.image.length < 1 || item.image.length > 256) invalid();
+            seen.add(item.name);
+            const template = catalog.find(t => t.image === item.image &&
+                (t.runtimeProfile ?? null) === (item.runtime_profile ?? null));
+            if (!template) continue;
+            // Only project fields needed to identify an existing candidate.
+            // Legacy omitted volumes mean no declared claims in ContainerInfo.
+            const volumes = item.volumes === undefined ? [] : item.volumes;
+            const scope = item.publication_scope ?? null;
+            if (!Array.isArray(volumes) || volumes.length > 8 ||
+                !volumes.every(v => typeof v === "string" && v.length <= 384) ||
+                !Array.isArray(item.ports) || item.ports.length > 128 ||
+                !item.ports.every(p => record(p) && whole(p.host_port,1,65535) &&
+                    whole(p.container_port,1,65535) && ["tcp","udp"].includes(p.protocol)) ||
+                ![null,"guest_only"].includes(scope)) invalid();
+            const required = template.advancedPrivate ? ["data:/var/opt/memos"] :
+                template.stateful ? template.volumes : [];
+            const volumesMatch = volumes.length === required.length &&
+                volumes.every((v,n) => v === required[n]);
+            const portsMatch = template.advancedPrivate ?
+                scope === "guest_only" && item.ports.length === 1 &&
+                    item.ports[0].host_port === 5230 && item.ports[0].container_port === 5230 &&
+                    item.ports[0].protocol === "tcp" :
+                scope === null && item.ports.length <= 1 &&
+                    item.ports.every(p => p.container_port === template.port && p.protocol === "tcp");
+            // Do not hide a matching reference with different claim/port
+            // declarations: distinguish it instead of claiming template match.
+            rows.push({template:template.id,name:item.name,cell:item.cell_name,
+                state:registeredStates.has(item.state)?item.state:"unknown",
+                configurationMatches:volumesMatch && portsMatch,
+                portMode:item.ports.length===0?"none":scope==="guest_only"?"guest_only":"host_intent",
+                portCount:item.ports.length,volumeCount:volumes.length});
+        }
+        return rows.sort((a,b)=>a.template.localeCompare(b.template)||a.name.localeCompare(b.name));
+    }
+
+    function catalogInstancesPanel() {
+        const stateLabels=Object.freeze({running:"Работает",stopped:"Остановлен",configured:"Настроен",
+            exited:"Завершён",created:"Создан",degraded:"Нарушена работа",unknown:"Неизвестно"});
+        const portLabels=Object.freeze({none:"Нет заявленных портов",guest_only:"Только внутри гостя",
+            host_intent:"Заявлена публикация на хосте"});
+        const refresh=el("button",{id:"store-instances-refresh",type:"button",className:"btn"},"Найти экземпляры");
+        const select=el("select",{id:"store-instances-filter",disabled:true},
+            el("option",{value:""},"Все шаблоны"),...catalog.map(t=>el("option",{value:t.id},t.name)));
+        const status=el("p",{id:"store-instances-status",className:"muted",role:"status","aria-live":"polite","data-state":"idle"},
+            "По запросу можно найти зарегистрированные экземпляры с совпадающими ссылками на образы и профилями.");
+        const output=el("div",{id:"store-instances-result",className:"stack","aria-live":"polite"});
+        const panel=el("section",{id:"store-instances",className:"card stack"},
+            el("h2",{},"Развёрнутые экземпляры"),
+            el("p",{className:"muted"},"Совпадение ссылки на образ и профиля не подтверждает происхождение из магазина, установленный digest изменяемого тега, безопасность или доступность приложения. Отдельные ручные развёртывания также могут совпадать. Управление нагрузками доступно на страницах «Контейнеры» и «Проекты». Незавершённые развёртывания и удерживаемые владельцы данных проверяйте отдельно в «Проекты»: отсутствие совпадений не разрешает повторное развёртывание."),
+            el("div",{className:"toolbar"},refresh,field("Фильтр по шаблону",select)),status,output);
+        const scopeCurrent=IC.captureScope();
+        const live=()=>scopeCurrent()&&panel.isConnected;
+        let snapshot=null, busy=false;
+        function state(value,message) { status.dataset.state=value; status.textContent=message; }
+        function render() {
+            if (!snapshot) { output.replaceChildren(); return; }
+            const rows=snapshot.filter(row=>!select.value||row.template===select.value);
+            if (!rows.length) {
+                state("empty","В последнем снимке реестра нет экземпляров с выбранной точной ссылкой и профилем.");
+                output.replaceChildren();
+                return;
+            }
+            state("ready","Совпадений: "+rows.length+". Снимок реестра на момент последнего ручного запроса; не обновляется автоматически.");
+            output.replaceChildren(el("div",{className:"table-wrap"},el("table",{},
+                el("thead",{},el("tr",{},...["Шаблон / ссылка","Нагрузка","МикроВМ","Состояние реестра","Заявки","Порты","Сравнение заявок"].map(h=>el("th",{scope:"col"},h)))),
+                el("tbody",{},...rows.map(row=>el("tr",{"data-store-instance":row.name},
+                    el("td",{},catalog.find(t=>t.id===row.template).name),el("td",{},row.name),
+                    el("td",{},row.cell),el("td",{},stateLabels[row.state]),el("td",{},String(row.volumeCount)),
+                    el("td",{},portLabels[row.portMode]+" ("+row.portCount+")"),
+                    el("td",{},row.configurationMatches?"Тома и режим портов соответствуют шаблону":"Заявки отличаются от шаблона")))))));
+        }
+        select.addEventListener("change",()=>{if(live())render();});
+        refresh.addEventListener("click",async()=>{
+            if(busy||!live())return;
+            busy=true;refresh.disabled=true;select.disabled=true;snapshot=null;
+            output.replaceChildren();state("loading","Читаем реестр нагрузок…");
+            try {
+                const rows=matchingCatalogInstances(await api("/v1/containers",{responseLimit:1024*1024}));
+                if(!live())return;
+                snapshot=rows;select.disabled=false;render();
+            } catch(error) {
+                if(!live()||error?.name==="AbortError")return;
+                state("error","Реестр недоступен или ответ не подтверждён. Существование экземпляров неизвестно; повторите чтение вручную.");
+                output.replaceChildren();
+            } finally {
+                if(live()){busy=false;refresh.disabled=false;}
+            }
+        });
+        return panel;
+    }
+
     view("store", "Магазин приложений", "Публичные метаданные Docker Hub и Quay, проверка manifest Quay/GHCR и отдельный каталог подготовленных шаблонов.", async container => {
         const list = el("div", { id: "store-catalog", className: "store-catalog" });
         const panel = el("section", { id: "store-config", className: "card stack" },
@@ -1727,6 +1829,6 @@
             el("p", { id: "store-persistence-notice", className: "muted" },
                 "Постоянные тома не поддерживаются в шести обычных шаблонах и в отдельных профилях Read-only. Uptime Kuma и приватный Memos используют по одному фиксированному именованному тому гостя; удаление microVM уничтожает данные. Произвольные подключения к хосту, устройства и сокеты не поддерживаются. Для важных данных храните отдельную резервную копию. Каталог ничего не загружает и не запускает при просмотре. Создание требует точного проверенного плана, без переиспользования существующих ячеек."),
             el("p", { className: "muted" }, "Все приложения запрашивают изолированную microVM. У обычных шаблонов пользователь определяется OCI-образом и может иметь UID 0 внутри контейнера; только явно указанные capabilities запрашиваются дополнительно. Для обычных шаблонов нужны права оператора или администратора. Приватный Memos требует администратора IronCell и отдельно разрешённого доступа администратора узла. Без публикации порт не открывается на узле.")),
-            list, panel);
+            catalogInstancesPanel(), list, panel);
     });
 })();

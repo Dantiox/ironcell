@@ -45,7 +45,7 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
             registered_cell:await expected(body.name),registered_state:"running",pending_cell:null,failure_status:null,
         }]};
     }
-    async function fixture(planReply = plan, applyReply = success, publicReply = null, role = "admin") {
+    async function fixture(planReply = plan, applyReply = success, publicReply = null, role = "admin", inventoryReply = null) {
         const calls = [], confirms = [], views = new Map(), confirmationText = [], clipboardWrites = [];
         let scope = 0;
         const IC = {
@@ -56,6 +56,7 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
             currentRole:()=>role,
             api:async(path,opts)=>{
                 calls.push({path,opts});
+                if(path === "/v1/containers" && inventoryReply) return inventoryReply();
                 if(path === "/v1/containers/plan") return planReply(opts.body.containers[0]);
                 if(path === "/v1/containers/apply") return applyReply(opts.body.containers[0]);
                 if(path === "/v1/catalog/uptime-kuma/plan") return planReply(opts.body);
@@ -81,6 +82,54 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
         async function review() { await byId("store-deploy-form").handlers.submit({preventDefault(){}}); }
         async function deploy() { await byAction("deploy-template").handlers.click(); }
         return {host,calls,confirms,confirmationText,clipboardWrites,byId,byAction,select,acknowledgeImage,change,review,deploy,invalidateScope:()=>scope++,setRole:value=>{role=value;},state:()=>byId("store-deploy-form").dataset.state};
+    }
+
+    // Explicit, nonmutating registered matching. A mutable tag/reference does
+    // not imply a pulled digest, and a manual same-profile instance can match.
+    {
+        const nginx="docker.io/nginx/nginx-unprivileged:stable-alpine";
+        const readOnly="docker.io/nginx/nginx-unprivileged@sha256:eacb615ec4fa54e6b5d0781606f43b015fcee40016a309be63f22b41464d0ec8";
+        const kuma="docker.io/louislam/uptime-kuma:2.5.13-slim-rootless@sha256:095cd15bbd8cb5dee65bdfa52456eabbe0e6b8985341250d6632769b08ba30b2";
+        const memos="docker.io/neosmemo/memos@sha256:5466b9cc0b652b7f93bba3a3e5f4d77fd8552420c6e98ea07508a04d4bcef86a";
+        const item=(name,image,extra={})=>({name,image,cell_name:"iso-"+name,state:"running",ports:[],...extra});
+        const data=[item("web",nginx,{last_error:"PRIVATE-RAW",state:"PRIVATE-STATE"}),
+            item("wrong-profile",readOnly),item("nginx-ro",readOnly,{runtime_profile:"nginx_readonly_v1"}),
+            item("different-tag",nginx.replace("stable-alpine","latest")),
+            item("kuma",kuma,{volumes:["data:/app/data"],state:"stopped"}),
+            item("memos",memos,{volumes:["data:/var/opt/memos"],publication_scope:"guest_only",
+                ports:[{host_port:5230,container_port:5230,protocol:"tcp"}]}),
+            item("memos-other",memos,{volumes:["secret:/PRIVATE-VOLUME"],ports:[{host_port:5230,container_port:5230,protocol:"tcp"}]})];
+        let f=await fixture(plan,success,null,"viewer",async()=>data);
+        assert.equal(f.calls.length,0);
+        f.select("nginx");assert.equal(f.calls.length,0);
+        await f.byId("store-instances-refresh").handlers.click();
+        assert.equal(f.calls.length,1);
+        assert.deepEqual(f.calls[0],{path:"/v1/containers",opts:{responseLimit:1024*1024}});
+        const result=f.byId("store-instances-result");
+        const rows=nodes(result).filter(n=>n.attrs["data-store-instance"]).map(n=>n.attrs["data-store-instance"]).sort();
+        assert.deepEqual(rows,["kuma","memos","memos-other","nginx-ro","web"]);
+        const output=visible(result);
+        assert.ok(output.includes("Неизвестно")&&output.includes("Остановлен")&&output.includes("Только внутри гостя"));
+        assert.ok(output.includes("Заявки отличаются"));
+        assert.ok(!output.includes("PRIVATE")&&!output.includes("wrong-profile")&&!output.includes("different-tag"));
+        const filter=f.byId("store-instances-filter");filter.value="uptime-kuma";filter.handlers.change();
+        assert.equal(f.calls.length,1);
+        assert.ok(visible(result).includes("kuma")&&!visible(result).includes("memos"));
+        filter.value="it-tools";filter.handlers.change();
+        assert.equal(f.byId("store-instances-status").dataset.state,"empty");
+        f=await fixture(plan,success,null,"admin",async()=>[item("duplicate",nginx),item("duplicate",nginx)]);
+        await f.byId("store-instances-refresh").handlers.click();
+        assert.equal(f.byId("store-instances-status").dataset.state,"error");
+        assert.ok(!visible(f.byId("store-instances-status")).includes("duplicate"));
+        f=await fixture(plan,success,null,"admin",async()=>{throw new Error("PRIVATE-error");});
+        await f.byId("store-instances-refresh").handlers.click();
+        assert.equal(f.byId("store-instances-status").dataset.state,"error");
+        let resolve;
+        f=await fixture(plan,success,null,"admin",()=>new Promise(r=>{resolve=r;}));
+        const request=f.byId("store-instances-refresh").handlers.click();
+        f.invalidateScope();resolve(data);await request;
+        assert.equal(f.byId("store-instances-result").children.length,0);
+        assert.equal(f.calls.length,1);
     }
 
     // Preserve all six fixed template inputs, including unpublished defaults

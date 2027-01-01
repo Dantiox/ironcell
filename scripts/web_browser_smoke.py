@@ -372,6 +372,18 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
             allocation: metrics.allocation,
         }))""")
 
+    def exercise_store_instances():
+        start=mark()
+        navigate("store", "#store-instances-refresh")
+        assert cdp.evaluate(f"window.__smokeHttp.slice({start}).filter(r=>r.path==='/v1/containers').length===0")
+        start=mark()
+        click("#store-instances-refresh")
+        wait_http(start,"GET","/v1/containers",200)
+        cdp.wait(exists('#store-instances-status[data-state="empty"]'),"empty registered catalog instance snapshot")
+        localized("#store-instances-status","Russian instance lookup status")
+        assert cdp.evaluate(f"window.__smokeHttp.slice({start}).filter(r=>r.path==='/v1/containers').length===1")
+        assert writes_since(start)==[]
+
     def exercise_store(viewer):
         baseline = store_inventory()
         start = mark()
@@ -890,6 +902,7 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     exercise_individual_start(cdp,navigate,click,mark,writes_since,wait_http,viewer=True)
     from web_init_security_browser_smoke import exercise_init_security
     exercise_init_security(cdp,navigate,click,mark,writes_since)
+    exercise_store_instances()
     exercise_store(viewer=True)
     exercise_readonly_store(viewer=True)
     exercise_readonly_store(viewer=True, template="whoami")
@@ -942,6 +955,7 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     exercise_named_volume_panel(cdp, navigate, click, mark, writes_since, wait_http)
     exercise_individual_start(cdp,navigate,click,mark,writes_since,wait_http,viewer=False)
     exercise_projects()
+    exercise_store_instances()
     exercise_store(viewer=False)
     exercise_readonly_store(viewer=False)
     exercise_readonly_store(viewer=False, template="whoami")

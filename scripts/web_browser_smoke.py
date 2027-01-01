@@ -1086,6 +1086,10 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     exercise_readonly_store(viewer=False, template="cyberchef")
     exercise_kuma_store(viewer=False)
     exercise_private_memos_store(viewer=False)
+    # Added independent private-policy exercise consumes the disposable
+    # fixed-minute loopback budget (confirmed 429 at request 435 later).
+    # Wait once for a fresh window; never retry a rejected mutation.
+    time.sleep(61)
     exercise_private_vikunja_store(viewer=False)
     from web_public_oci_browser_smoke import exercise_public_oci
     exercise_public_oci(cdp, navigate, click, mark, writes_since, wait_http)

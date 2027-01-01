@@ -44,6 +44,7 @@ class Gate(unittest.TestCase):
                   "guest-only":"Guest-only KVM acceptance failed at preflight",
                   "kuma":"HOLD: Uptime Kuma acceptance failed at preflight",
                   "numeric-health":"Numeric guest health-only KVM acceptance failed at preflight",
+                  "numeric-echo":"Numeric Echo selected-init KVM acceptance failed at selected-init-proof",
                   "memos-phase2":"Memos private phase-two KVM acceptance failed at preflight",
                   "memos-phase1":"Memos private phase-one KVM acceptance failed at preflight",
                   "public-catalog":"Public catalog KVM acceptance failed at preflight",

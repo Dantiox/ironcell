@@ -40,7 +40,7 @@ cmp "$work/builder-rpms" "$bundle/GUEST-RPMS.txt"
 for dep in containers-common glibc gpgme sqlite-libs; do
   test "$(grep -c "^$dep"$'\t' "$work/builder-rpms")" = 1
 done
-if grep -q '^skopeo'$'\t' "$work/builder-rpms"; then exit 1; fi
+if grep -q '^skopeo'$'\t' "$work/builder-rpms"; then false; fi
 
 stage=fedora-key
 sudo -n podman run --rm --network=none --pull=never --read-only --entrypoint /bin/cat "$builder" \

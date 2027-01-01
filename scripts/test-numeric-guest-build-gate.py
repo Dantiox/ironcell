@@ -16,9 +16,9 @@ ROOT = Path(__file__).resolve().parents[1]
 PREFLIGHT = ROOT / "scripts/ci-numeric-guest-build-preflight.sh"
 HEALTH_PREFLIGHT = ROOT / "scripts/ci-numeric-guest-health-preflight.sh"
 WORKFLOW = ROOT / ".github/workflows/build.yml"
-NUMERIC = "github.event_name == 'workflow_dispatch' && (inputs.numeric_guest_build_only == true || (inputs.numeric_guest_health_only != true && inputs.expected_numeric_source != ''))"
-HEALTH = "github.event_name == 'workflow_dispatch' && inputs.numeric_guest_health_only == true && inputs.numeric_guest_build_only != true"
-ORDINARY = "github.event_name != 'workflow_dispatch' || (inputs.numeric_guest_build_only != true && inputs.numeric_guest_health_only != true && inputs.expected_numeric_source == '')"
+NUMERIC = "github.event_name == 'workflow_dispatch' && inputs.numeric_echo_proof_only != true && (inputs.numeric_guest_build_only == true || (inputs.numeric_guest_health_only != true && inputs.expected_numeric_source != ''))"
+HEALTH = "github.event_name == 'workflow_dispatch' && inputs.numeric_echo_proof_only != true && inputs.numeric_guest_health_only == true && inputs.numeric_guest_build_only != true"
+ORDINARY = "github.event_name != 'workflow_dispatch' || (inputs.numeric_guest_build_only != true && inputs.numeric_guest_health_only != true && inputs.numeric_echo_proof_only != true && inputs.expected_numeric_source == '')"
 PUBLICATION = "github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))"
 
 
@@ -28,14 +28,14 @@ class NumericGateTest(unittest.TestCase):
         dispatch = workflow["on"]["workflow_dispatch"]["inputs"]
         self.assertEqual(dispatch["numeric_guest_build_only"]["type"], "boolean")
         self.assertEqual(dispatch["numeric_guest_build_only"]["default"], "false")
-        self.assertEqual(set(dispatch), {"numeric_guest_build_only", "numeric_guest_health_only", "expected_numeric_source"})
+        self.assertEqual(set(dispatch), {"numeric_guest_build_only", "numeric_guest_health_only", "numeric_echo_proof_only", "expected_numeric_source"})
         self.assertEqual(dispatch["numeric_guest_health_only"]["type"], "boolean")
         self.assertEqual(dispatch["numeric_guest_health_only"]["default"], "false")
         self.assertTrue(all(i["required"] == "false" for i in dispatch.values()))
         self.assertEqual(dispatch["expected_numeric_source"]["type"], "string")
         self.assertEqual(dispatch["expected_numeric_source"]["default"], "")
         jobs = workflow["jobs"]
-        self.assertEqual(set(jobs), {"numeric-guest-build-only", "numeric-guest-health-only", "rust-build", "build-image-and-iso", "publish-release"})
+        self.assertEqual(set(jobs), {"numeric-guest-build-only", "numeric-guest-health-only", "numeric-echo-proof-only", "rust-build", "build-image-and-iso", "publish-release"})
         for name in ("rust-build", "build-image-and-iso"):
             self.assertEqual(jobs[name]["if"], ORDINARY)
         self.assertEqual(jobs["build-image-and-iso"]["needs"], "rust-build")
@@ -124,6 +124,38 @@ class NumericGateTest(unittest.TestCase):
                 for forbidden in ("$"+"{{", "secrets.", "GITHUB_TOKEN", "podman push", "podman login", "scripts/kvm-test.sh", "target/debug/ironcelld", "bootc-image-builder"):
                     self.assertNotIn(forbidden, run)
                 subprocess.run(["bash", "-n"], input=run, text=True, check=True)
+
+    def test_echo_lane_exclusive_and_private(self):
+        workflow=yaml.load(WORKFLOW.read_text(),Loader=yaml.BaseLoader)
+        gate=workflow["jobs"]["numeric-echo-proof-only"]
+        self.assertEqual(gate["if"],"github.event_name == 'workflow_dispatch' && inputs.numeric_echo_proof_only == true")
+        self.assertEqual(gate["permissions"],{"contents":"read"})
+        self.assertEqual(gate["runs-on"],"ubuntu-24.04")
+        self.assertEqual(gate["defaults"]["run"]["shell"],"bash")
+        self.assertEqual(workflow["on"]["workflow_dispatch"]["inputs"]["numeric_echo_proof_only"]["default"],"false")
+        steps=gate["steps"]
+        self.assertEqual(steps[0]["with"],{"ref":"$"+"{{ github.sha }}","persist-credentials":"false"})
+        self.assertEqual(steps[1]["run"],"bash scripts/ci-numeric-echo-proof-preflight.sh")
+        self.assertEqual(set(steps[1]["env"]),{"NUMERIC_BUILD_ONLY","NUMERIC_HEALTH_ONLY","NUMERIC_ECHO_PROOF_ONLY","EXPECTED_NUMERIC_SOURCE"})
+        names=[s.get("name","") for s in steps]
+        self.assertLess(names.index("Prepare fixed signed Skopeo and anonymous offline image seed"),
+                        names.index("Run dedicated numeric Echo selected-init KVM proof"))
+        self.assertIn("scripts/kvm-candidate-output.py numeric-echo --",steps[names.index("Run dedicated numeric Echo selected-init KVM proof")]["run"])
+        self.assertEqual(steps[-1]["with"]["path"].splitlines()[-1],"dist/guest-remap-numeric-v1/NUMERIC-ECHO-CI.json")
+        for item in steps:
+            if "run" in item:
+                self.assertNotIn("$"+"{{",item["run"])
+                for forbidden in ("podman push","podman login","bootc-image-builder","scripts/kvm-test.sh","secrets."):
+                    self.assertNotIn(forbidden,item["run"])
+                subprocess.run(["bash","-n"],input=item["run"],text=True,check=True)
+        for build in (False,True):
+            for health in (False,True):
+                for echo in (False,True):
+                    for source in ("","a"*40):
+                        ordinary=not build and not health and not echo and not source
+                        build_lane=not echo and (build or (not health and bool(source)))
+                        health_lane=not echo and health and not build
+                        self.assertEqual(sum((ordinary,build_lane,health_lane,echo)),1)
 
     def test_health_parent_created_unprivileged_before_privileged_build(self):
         workflow = yaml.load(WORKFLOW.read_text(), Loader=yaml.BaseLoader)

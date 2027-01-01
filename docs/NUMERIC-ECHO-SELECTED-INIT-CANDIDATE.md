@@ -1,0 +1,68 @@
+# Held fixed numeric Echo selected-init candidate
+
+This is a distinct disposable CI-only acceptance proposal after the
+successful separate health-only KVM gate. The production-shaped schema3
+guest, image/runtime admission, store and host installation are unchanged.
+No actual numeric workload run, OCI pull or boot of this fixture has
+occurred while preparing this slice.
+
+The sole immutable Docker Hub Http Echo amd64 child is
+sha256:2c213d6c05a0f68adfe9c7fe1a78a314e5c4fee783e2ee8592d49f10d0c4513f,
+config sha256:04fa556e62bddac2a783622a3cccc35d6d5c599199eecf75b6b4f2bc76c8c825.
+Bounded anonymous manifest metadata was independently verified: Docker
+schema2, config 3087 bytes, ten distinct gzip layer descriptors totaling
+4,625,474 compressed bytes. OCI archive conversion would change the
+schema/media type and therefore digest; see the containers/image
+maintainer explanation https://github.com/podman-container-tools/skopeo/issues/1692 .
+Use fixed dir transport and preserve-digests only; independently hash
+manifest, config, compressed blobs and gzip uncompressed diffIDs, reject
+undeclared files, symlinks, unknown media types, VOLUME, excessive
+expansion or any mismatch. Dir transport has no intrinsic Docker
+repository reference; see
+https://github.com/containers/image/blob/main/directory/directory_transport.go .
+This fixture verifies exact *offline content*, not a manufactured
+RepoDigest association or authentication of the image publisher.
+
+The signed fixture tool candidate is Fedora45 x86_64 Skopeo
+1:1.25.1-2.fc45, official stable package
+https://packages.fedoraproject.org/pkgs/skopeo/skopeo/fedora-45-updates.html .
+The fixed public RPM URL returned 200 with Content-Length 8955739 on
+metadata-only HEAD; signature verification of actual bytes remains a
+required hosted step, not a result of that HEAD. The exact Fedora45
+primary key fingerprint is 4F50A6114CD5C6976A7F1179655A4B02F577861E
+(https://fedoraproject.org/security/). The verified health-only guest
+RPM inventory already includes all declared package dependencies.
+Require exact same local builder inventory, sole-key private RPM
+database, valid RPM signature/header/payload digest, exact NEVRA and
+signed executable hash/mode, then extract solely /usr/bin/skopeo (never
+install the RPM). Validate dynamic dependencies and tool version inside
+the same disposable exact builder. No global installation or trust
+change, no production rootfs package modification, no alternate
+version or unsigned fallback.
+
+The manual build.yml route selects exclusively numeric_echo_proof_only
+and exact expected_numeric_source. Existing ordinary, build-only and
+health-only paths remain unchanged when this flag is false. Wrong
+branch, incomplete/dual selection, source mismatch or absent tools
+fail before actual KVM. Anonymous fixed image preparation takes place on
+the disposable GitHub runner outside the guest; no credential or
+network proxy is supplied to the VM. The verified source schema3 disk
+is preserved. A private detached clone receives only the distinct debug
+fixture agent, signed Skopeo executable and verified directory files,
+using exact root-owned metadata, independent extraction/hash checks and
+read-only fsck. No mount, no host platform daemon and no changed init.
+The guest fixture performs fixed local import and independently hashes
+raw local storage manifest/config, then starts the sole fixed no-port
+container with exact positive UID/GID and disjoint mapped IDs, zero caps,
+NNP, seccomp and pids512. Missing local raw hash or any mismatch denies
+the whole test. No registry network fallback or tag-only proof.
+
+Actual direct KVM would require fixed authenticated fixture health,
+anonymous/wrong-bearer and prohibited-route denials, exact one-shot
+selected-init receipt, no uplink/guard counter and reaped owned VMM.
+It does not prove a workload HTTP response, all descendants, universal
+user namespace policy, automatic deployment, rootless Podman or signed
+release. The bounded result contains only small build/evidence files
+and exact typed receipt, source and same-run manifest/tool/seed/clone
+hashes, no full payloads or credentials. Clone hash is an observed
+hosted value, not externally rehashable from the small artifact.

@@ -55,6 +55,7 @@ mod security_observation;
 mod stack_plan;
 mod inert_schema;
 mod numeric_ledger;
+mod sealed_ledger;
 mod public_hub;
 mod public_quay;
 mod quay_search;
@@ -76,17 +77,18 @@ const GUEST_ONLY_STATE_SCHEMA_VERSION:u32=9;
 // Parser/writer foundation only. Populated ledgers are refused at startup
 // before recovery or network effects. No path creates a numeric record.
 const NUMERIC_REMAP_STATE_SCHEMA_VERSION:u32=10;
+const SEALED_NUMERIC_STATE_SCHEMA_VERSION:u32=11;
 fn supported_state_schema(version:u32)->bool{
     version==STATE_SCHEMA_VERSION || schema_allows_named_volumes(version)
 }
 fn schema_allows_active_remap(version:u32)->bool{
-    matches!(version,REMAP_PROFILE_STATE_SCHEMA_VERSION|CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION|GUEST_ONLY_STATE_SCHEMA_VERSION|NUMERIC_REMAP_STATE_SCHEMA_VERSION)
+    matches!(version,REMAP_PROFILE_STATE_SCHEMA_VERSION|CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION|GUEST_ONLY_STATE_SCHEMA_VERSION|NUMERIC_REMAP_STATE_SCHEMA_VERSION|SEALED_NUMERIC_STATE_SCHEMA_VERSION)
 }
 /// Exact supported schemas with the durable named-volume downgrade fence.
 /// Do not infer support from a numerically higher unknown version.
 fn schema_allows_named_volumes(version: u32) -> bool {
     matches!(version, VOLUME_STATE_SCHEMA_VERSION | RUNTIME_PROFILE_STATE_SCHEMA_VERSION
-        | REMAP_STATE_SCHEMA_VERSION | COLOCATION_STATE_SCHEMA_VERSION | WHOAMI_PROFILE_STATE_SCHEMA_VERSION | REMAP_PROFILE_STATE_SCHEMA_VERSION | CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION | GUEST_ONLY_STATE_SCHEMA_VERSION|NUMERIC_REMAP_STATE_SCHEMA_VERSION)
+        | REMAP_STATE_SCHEMA_VERSION | COLOCATION_STATE_SCHEMA_VERSION | WHOAMI_PROFILE_STATE_SCHEMA_VERSION | REMAP_PROFILE_STATE_SCHEMA_VERSION | CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION | GUEST_ONLY_STATE_SCHEMA_VERSION|NUMERIC_REMAP_STATE_SCHEMA_VERSION|SEALED_NUMERIC_STATE_SCHEMA_VERSION)
 }
 
 
@@ -100,6 +102,8 @@ pub struct PersistedState {
     pub schema_version: u32,
     #[serde(default,skip_serializing_if="Option::is_none",deserialize_with="numeric_ledger::present")]
     numeric_remap_ledger: Option<numeric_ledger::Ledger>,
+    #[serde(default,skip_serializing_if="Option::is_none",deserialize_with="sealed_ledger::present")]
+    sealed_numeric_echo_ledger: Option<sealed_ledger::Ledger>,
     pub cells: BTreeMap<String, CellInfo>,
     pub containers: BTreeMap<String, ContainerInfo>,
     pub port_forwards: Vec<PortForwardRule>,
@@ -135,6 +139,7 @@ impl Default for PersistedState {
         Self {
             schema_version: STATE_SCHEMA_VERSION,
             numeric_remap_ledger:None,
+            sealed_numeric_echo_ledger:None,
             cells: BTreeMap::new(),
             containers: BTreeMap::new(),
             port_forwards: Vec::new(),
@@ -152,14 +157,19 @@ impl Default for PersistedState {
 impl PersistedState {
     fn validate_schema_marker(&self)->anyhow::Result<()> {
         anyhow::ensure!(supported_state_schema(self.schema_version),"unsupported persisted state schema");
-        anyhow::ensure!((self.schema_version==NUMERIC_REMAP_STATE_SCHEMA_VERSION)==self.numeric_remap_ledger.is_some(),
+        anyhow::ensure!(matches!(self.schema_version,NUMERIC_REMAP_STATE_SCHEMA_VERSION|SEALED_NUMERIC_STATE_SCHEMA_VERSION)==self.numeric_remap_ledger.is_some(),
             "numeric remap ledger requires exact schema and explicit marker");
+        anyhow::ensure!((self.schema_version==SEALED_NUMERIC_STATE_SCHEMA_VERSION)==self.sealed_numeric_echo_ledger.is_some(),
+            "sealed numeric ledger requires exact schema and explicit marker");
+        anyhow::ensure!(self.schema_version!=SEALED_NUMERIC_STATE_SCHEMA_VERSION || self.numeric_remap_ledger.as_ref().is_some_and(numeric_ledger::Ledger::is_empty),
+            "sealed schema cannot migrate or coexist with unsealed numeric records");
         Ok(())
     }
 
     fn validate_startup_numeric_inert(&self)->anyhow::Result<()> {
         self.validate_schema_marker()?;
-        anyhow::ensure!(self.numeric_remap_ledger.as_ref().is_none_or(numeric_ledger::Ledger::is_empty),
+        anyhow::ensure!(self.numeric_remap_ledger.as_ref().is_none_or(numeric_ledger::Ledger::is_empty)
+            && self.sealed_numeric_echo_ledger.as_ref().is_none_or(sealed_ledger::Ledger::is_empty),
             "numeric workload ledger is reserved; host lifecycle not supported");
         Ok(())
     }
@@ -326,13 +336,14 @@ fn read_state(path: &std::path::Path) -> anyhow::Result<PersistedState> {
     let state: PersistedState = serde_json::from_slice(&bytes)
         .context("invalid persisted IronCell state; refusing to initialize empty state")?;
     state.validate_schema_marker()?;
-    if state.schema_version==NUMERIC_REMAP_STATE_SCHEMA_VERSION {
+    if matches!(state.schema_version,NUMERIC_REMAP_STATE_SCHEMA_VERSION|SEALED_NUMERIC_STATE_SCHEMA_VERSION) {
         // Match semantic canonical typed JSON, not whitespace/key ordering.
         // This rejects repeated keys and ignored future metadata without
         // making the historical schemas' deserialization stricter.
         inert_schema::check_canonical(&bytes,&state)?;
     }
     numeric_ledger::validate(&state)?;
+    sealed_ledger::validate(&state)?;
     validate_guest_only(&state)?;
     validate_runtime_profiles(&state)?;
     validate_remap_reservations(&state)?;
@@ -468,7 +479,7 @@ fn check_guest_only_owner(store:&PersistedState,cell:&CellInfo,name:&str,scope:O
 fn validate_guest_only(state:&PersistedState)->anyhow::Result<()>{
     let marked=state.containers.values().any(|i|i.publication_scope.is_some())
         || state.pending_deployments.values().any(|p|p.publication_scope.is_some()) || !state.guest_only_owners.is_empty();
-    anyhow::ensure!(!marked || matches!(state.schema_version,GUEST_ONLY_STATE_SCHEMA_VERSION|NUMERIC_REMAP_STATE_SCHEMA_VERSION),"guest-only scope requires durable schema fence");
+    anyhow::ensure!(!marked || matches!(state.schema_version,GUEST_ONLY_STATE_SCHEMA_VERSION|NUMERIC_REMAP_STATE_SCHEMA_VERSION|SEALED_NUMERIC_STATE_SCHEMA_VERSION),"guest-only scope requires durable schema fence");
     let mut owners=BTreeSet::new();
     for (cell_name,owner) in &state.guest_only_owners{
         let cell=state.cells.get(cell_name).ok_or_else(||anyhow::anyhow!("guest-only cell missing"))?;
@@ -499,10 +510,10 @@ fn validate_guest_only(state:&PersistedState)->anyhow::Result<()>{
 
 fn profile_schema_allowed(version:u32,profile:ironcell_core::RuntimeProfile)->bool {
     match profile {
-        ironcell_core::RuntimeProfile::NginxReadonlyV1=>matches!(version,RUNTIME_PROFILE_STATE_SCHEMA_VERSION|REMAP_STATE_SCHEMA_VERSION|COLOCATION_STATE_SCHEMA_VERSION|WHOAMI_PROFILE_STATE_SCHEMA_VERSION|REMAP_PROFILE_STATE_SCHEMA_VERSION|CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION|GUEST_ONLY_STATE_SCHEMA_VERSION|NUMERIC_REMAP_STATE_SCHEMA_VERSION),
-        ironcell_core::RuntimeProfile::WhoamiReadonlyV1=>matches!(version,WHOAMI_PROFILE_STATE_SCHEMA_VERSION|REMAP_PROFILE_STATE_SCHEMA_VERSION|CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION|GUEST_ONLY_STATE_SCHEMA_VERSION|NUMERIC_REMAP_STATE_SCHEMA_VERSION),
+        ironcell_core::RuntimeProfile::NginxReadonlyV1=>matches!(version,RUNTIME_PROFILE_STATE_SCHEMA_VERSION|REMAP_STATE_SCHEMA_VERSION|COLOCATION_STATE_SCHEMA_VERSION|WHOAMI_PROFILE_STATE_SCHEMA_VERSION|REMAP_PROFILE_STATE_SCHEMA_VERSION|CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION|GUEST_ONLY_STATE_SCHEMA_VERSION|NUMERIC_REMAP_STATE_SCHEMA_VERSION|SEALED_NUMERIC_STATE_SCHEMA_VERSION),
+        ironcell_core::RuntimeProfile::WhoamiReadonlyV1=>matches!(version,WHOAMI_PROFILE_STATE_SCHEMA_VERSION|REMAP_PROFILE_STATE_SCHEMA_VERSION|CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION|GUEST_ONLY_STATE_SCHEMA_VERSION|NUMERIC_REMAP_STATE_SCHEMA_VERSION|SEALED_NUMERIC_STATE_SCHEMA_VERSION),
         ironcell_core::RuntimeProfile::HttpEchoRemapV1=>schema_allows_active_remap(version),
-        ironcell_core::RuntimeProfile::CyberchefReadonlyV1=>matches!(version,CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION|GUEST_ONLY_STATE_SCHEMA_VERSION|NUMERIC_REMAP_STATE_SCHEMA_VERSION),
+        ironcell_core::RuntimeProfile::CyberchefReadonlyV1=>matches!(version,CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION|GUEST_ONLY_STATE_SCHEMA_VERSION|NUMERIC_REMAP_STATE_SCHEMA_VERSION|SEALED_NUMERIC_STATE_SCHEMA_VERSION),
     }
 }
 fn validate_runtime_profiles(state:&PersistedState)->anyhow::Result<()> {
@@ -547,7 +558,7 @@ fn validate_runtime_profiles(state:&PersistedState)->anyhow::Result<()> {
 fn validate_remap_reservations(state:&PersistedState)->anyhow::Result<()> {
     use ironcell_core::RuntimeProfile::HttpEchoRemapV1;
     for cell in state.cells.values() {
-        if cell.guest_variant==ironcell_core::GuestVariant::DisjointNumericEchoReleaseV1 {
+        if matches!(cell.guest_variant,ironcell_core::GuestVariant::DisjointNumericEchoReleaseV1|ironcell_core::GuestVariant::DisjointNumericEchoSealedV1) {
             // Independent closed ledger validator owns this variant.
             continue;
         }
@@ -557,7 +568,7 @@ fn validate_remap_reservations(state:&PersistedState)->anyhow::Result<()> {
         }
         let owner=cell.remap_owner.as_ref().filter(|owner|validate_container_name(owner).is_ok())
             .ok_or_else(||anyhow::anyhow!("invalid remap owner"))?;
-        anyhow::ensure!(matches!(state.schema_version,REMAP_STATE_SCHEMA_VERSION|COLOCATION_STATE_SCHEMA_VERSION|WHOAMI_PROFILE_STATE_SCHEMA_VERSION|REMAP_PROFILE_STATE_SCHEMA_VERSION|CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION|GUEST_ONLY_STATE_SCHEMA_VERSION|NUMERIC_REMAP_STATE_SCHEMA_VERSION)
+        anyhow::ensure!(matches!(state.schema_version,REMAP_STATE_SCHEMA_VERSION|COLOCATION_STATE_SCHEMA_VERSION|WHOAMI_PROFILE_STATE_SCHEMA_VERSION|REMAP_PROFILE_STATE_SCHEMA_VERSION|CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION|GUEST_ONLY_STATE_SCHEMA_VERSION|NUMERIC_REMAP_STATE_SCHEMA_VERSION|SEALED_NUMERIC_STATE_SCHEMA_VERSION)
             && cell.kind==ironcell_core::CellKind::Isolated
             && cell.guest_bundle_pin.as_ref().is_some_and(ironcell_core::GuestBundlePin::valid)
             && cell.volume_owner.is_none(),"invalid remap reservation");
@@ -598,7 +609,7 @@ fn validate_remap_reservations(state:&PersistedState)->anyhow::Result<()> {
 
 fn validate_colocation_markers(state:&PersistedState)->anyhow::Result<()>{
     for item in state.containers.values().filter(|item|item.colocation_verified){
-        anyhow::ensure!(matches!(state.schema_version,COLOCATION_STATE_SCHEMA_VERSION|WHOAMI_PROFILE_STATE_SCHEMA_VERSION|REMAP_PROFILE_STATE_SCHEMA_VERSION|CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION|GUEST_ONLY_STATE_SCHEMA_VERSION|NUMERIC_REMAP_STATE_SCHEMA_VERSION)
+        anyhow::ensure!(matches!(state.schema_version,COLOCATION_STATE_SCHEMA_VERSION|WHOAMI_PROFILE_STATE_SCHEMA_VERSION|REMAP_PROFILE_STATE_SCHEMA_VERSION|CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION|GUEST_ONLY_STATE_SCHEMA_VERSION|NUMERIC_REMAP_STATE_SCHEMA_VERSION|SEALED_NUMERIC_STATE_SCHEMA_VERSION)
             && item.runtime_profile.is_none() && item.volumes.is_empty()
             && state.cells.get(&item.cell_name).is_some_and(|cell|cell.guest_variant.is_standard()
                 && matches!(cell.kind,ironcell_core::CellKind::Shared|ironcell_core::CellKind::Stack)),
@@ -627,6 +638,7 @@ impl std::io::Write for BoundedStateBuffer {
 fn write_state_with_limit(path: &std::path::Path, state: &PersistedState, limit: usize) -> anyhow::Result<()> {
     state.validate_schema_marker()?;
     numeric_ledger::validate(state)?;
+    sealed_ledger::validate(state)?;
     validate_remap_reservations(state)?;
     validate_colocation_markers(state)?;
     anyhow::ensure!(!state.has_named_volume_state() || schema_allows_named_volumes(state.schema_version),
@@ -4602,6 +4614,20 @@ mod persistence_tests {
     }
 
     #[tokio::test]
+    async fn sealed_populated_runtime_save_fails_closed_and_preserves_existing_bytes(){
+        let dir=TestDir::new();
+        let state=fixture_state(&dir);
+        state.save_state().await.unwrap();
+        let path=state.cfg.state_dir.join("state.json");
+        let before=std::fs::read(&path).unwrap();
+        *state.store.write().await=sealed_ledger::reserved_fixture();
+        assert!(state.save_state().await.is_err());
+        assert!(state.persistence_failed.load(Ordering::Acquire));
+        assert_eq!(std::fs::read(&path).unwrap(),before);
+        assert_eq!(AppState::load_state(&state.cfg).unwrap().schema_version,STATE_SCHEMA_VERSION);
+    }
+
+    #[tokio::test]
     async fn numeric_populated_runtime_save_fails_closed_and_preserves_existing_bytes(){
         let dir=TestDir::new();
         let state=fixture_state(&dir);
@@ -4762,6 +4788,16 @@ mod persistence_tests {
         write_private_file(&path,&original).unwrap();
         write_state(&path,&loaded).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(),original);
+        // Explicit fixture only; no automatic schema11 migration. All old
+        // typed profiles, guest-only volume and shared marker coexist.
+        let mut sealed=loaded;
+        sealed.schema_version=SEALED_NUMERIC_STATE_SCHEMA_VERSION;
+        sealed.sealed_numeric_echo_ledger=Some(sealed_ledger::Ledger::default());
+        write_state(&path,&sealed).unwrap();
+        let before=std::fs::read(&path).unwrap();
+        let roundtrip=AppState::load_state(&cfg).unwrap();
+        assert_eq!(serde_json::to_value(&roundtrip).unwrap(),serde_json::to_value(&sealed).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(),before);
     }
 
     #[test]

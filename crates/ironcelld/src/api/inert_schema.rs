@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Strict canonical semantic schema-10 decoder.
+//! Strict canonical semantic fenced schema decoder.
 use serde::de::{DeserializeSeed, Error, MapAccess, SeqAccess, Visitor};
 use serde::Deserializer;
 use serde_json::Value;
@@ -23,14 +23,14 @@ impl Expected {
         if self.0 == observed {
             Ok(())
         } else {
-            Err(E::custom("noncanonical schema-10 state"))
+            Err(E::custom("noncanonical fenced schema state"))
         }
     }
 }
 impl<'de> Visitor<'de> for Expected {
     type Value = ();
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the canonical typed schema-10 state")
+        f.write_str("the canonical typed fenced schema state")
     }
     fn visit_bool<E: Error>(self, v: bool) -> Result<(), E> {
         self.equal(Value::Bool(v))
@@ -49,7 +49,7 @@ impl<'de> Visitor<'de> for Expected {
         if self.0.as_str() == Some(v) {
             Ok(())
         } else {
-            Err(E::custom("noncanonical schema-10 string"))
+            Err(E::custom("noncanonical fenced schema string"))
         }
     }
     fn visit_unit<E: Error>(self) -> Result<(), E> {
@@ -87,14 +87,14 @@ impl<'de> Visitor<'de> for Expected {
 }
 pub(super) fn check_canonical(bytes: &[u8], state: &super::PersistedState) -> anyhow::Result<()> {
     let canonical = serde_json::to_value(state)
-        .map_err(|_| anyhow::anyhow!("could not project canonical schema-10 state"))?;
+        .map_err(|_| anyhow::anyhow!("could not project canonical fenced schema state"))?;
     let mut de = serde_json::Deserializer::from_slice(bytes);
     Expected(canonical)
         .deserialize(&mut de)
         .and_then(|_| de.end())
         .map_err(|_| {
             anyhow::anyhow!(
-                "schema-10 state is not canonical or contains duplicate or unknown metadata"
+                "fenced schema state is not canonical or contains duplicate or unknown metadata"
             )
         })
 }

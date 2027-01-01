@@ -807,6 +807,7 @@ fn snapshot(store: &PersistedState) -> Option<PersistedState> {
     Some(PersistedState {
         schema_version: store.schema_version,
         numeric_remap_ledger: store.numeric_remap_ledger.clone(),
+        sealed_numeric_echo_ledger:store.sealed_numeric_echo_ledger.clone(),
         cells: store.cells.clone(),
         containers: store.containers.clone(),
         port_forwards: store.port_forwards.clone(),
@@ -1320,4 +1321,15 @@ fn inert_schema10_snapshot_preserves_fence_without_promoting_legacy() {
     assert!(snapshot(&invalid).is_none());
     invalid.schema_version=11;
     assert!(snapshot(&invalid).is_none());
+    let sealed=PersistedState{
+        schema_version:super::SEALED_NUMERIC_STATE_SCHEMA_VERSION,
+        numeric_remap_ledger:Some(super::numeric_ledger::Ledger::default()),
+        sealed_numeric_echo_ledger:Some(super::sealed_ledger::Ledger::default()),
+        ..Default::default()
+    };
+    let preview=snapshot(&sealed).unwrap();
+    assert_eq!(preview.schema_version,11);
+    assert!(preview.sealed_numeric_echo_ledger.is_some());
+    assert!(preview.validate_schema_marker().is_ok());
+    assert!(snapshot(&super::sealed_ledger::reserved_fixture()).is_none());
 }

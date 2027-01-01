@@ -607,11 +607,13 @@ mod tests {
         let old = constrain(&state, ready.clone()).await;
         assert!(old.can_check && old.can_stage && old.maintenance_enabled);
         assert_eq!(old.reason, "ok");
-        for version in [2,super::super::NUMERIC_REMAP_STATE_SCHEMA_VERSION] {
+        for version in [2,super::super::NUMERIC_REMAP_STATE_SCHEMA_VERSION,super::super::SEALED_NUMERIC_STATE_SCHEMA_VERSION] {
             let mut registry=state.store.write().await;
             registry.schema_version=version;
-            registry.numeric_remap_ledger=(version==super::super::NUMERIC_REMAP_STATE_SCHEMA_VERSION)
+            registry.numeric_remap_ledger=(version>=super::super::NUMERIC_REMAP_STATE_SCHEMA_VERSION)
                 .then_some(super::super::numeric_ledger::Ledger::default());
+            registry.sealed_numeric_echo_ledger=(version==super::super::SEALED_NUMERIC_STATE_SCHEMA_VERSION)
+                .then_some(super::super::sealed_ledger::Ledger::default());
             drop(registry);
             let new=constrain(&state,ready.clone()).await;
             assert!(new.can_check && !new.can_stage && !new.can_rollback);

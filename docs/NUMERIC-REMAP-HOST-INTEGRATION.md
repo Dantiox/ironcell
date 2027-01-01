@@ -576,3 +576,62 @@ transport results, no-portal/network lease policy, and safe control-only
 restart/reconciliation. Do not lift the startup fence merely because
 these tests pass. The separate proposed sealed acquisition/run lease will
 require its own closed variant/phases and actual packet/runtime acceptance.
+## Held sealed schema-11 persistence (base 1dd7fae)
+
+The sealed release uses the distinct `disjoint_numeric_echo_sealed_v1`
+stored cell identity and `sealed_numeric_echo_ledger` marker only at
+exact schema11. Schema11 also requires the old `numeric_remap_ledger:{}`
+marker empty: no migration/coexistence with an unsealed populated ledger.
+Schemas1–9 retain absence of both markers; schema10 retains its exact
+previous empty-or-validated-populated-but-startup-refused behavior.
+Both empty markers may round-trip at11 with old ordinary/guest-only
+records. Any populated sealed record refuses startup before any effects;
+runtime save latches unhealthy and planner/asset dispatch refuse. No
+promotion or production constructor, no route/API, no actual lease or
+network command.
+
+The typed record binds immutable exact sealed Echo descriptor, build
+evidence schema5 separate from old schema4, source/init/agent/bundle
+pins, owner (literal acquire refused), canonical cell, /24 subnet/gateway
+and allocator range, private token hash and one-shot session fingerprint.
+Physical binding is absent only in Reserved, then exact TAP/MAC and
+bridge/uplink name+index, table, nonzero unique lease mark and installed
+guard hash. Lease fields exist from LeaseOpening onward: immutable unique
+generation, same historical host boot/VMM PID/start ticks, bounded
+planned boottime interval (<=120s), three fixed authority A sets (1–16
+each, <=48 total, public canonical IPv4, no duplicate/guest overlap) and
+TTLs at least planned duration. These are stored binding *metadata*, not
+actual DNS provenance, kernel readback or proof of current expiry.
+
+Phases Reserved, ClosedFenceInstalled, LeaseOpening, Acquiring, Acquired,
+LeaseRevocationUncertain, LeaseRevokedVerified, RunPosted, Registered,
+Starting, Stopping, Retiring and Retired have closed typed shape.
+Acquired stores exact cache receipt SHA; uncertainty may retain known
+receipt or explicit null; revoked/run/registered history binds both
+receipt and closed-readback hash; registered/lifecycle/retired preserve
+stable object SHA. LeaseOpening burns a future one-shot intent before
+kernel mutation; through RunPosted requires matching durable pending
+row, no registered item, desired intent or host publication. Revocation
+uncertainty can retain historical VMM identity even after a verified
+stop; it cannot grant retry. Typed registered/transitional rows bind
+exact descriptor and fixed resources, no profile/port/volume/stack,
+transitional unknown and desired false. Retired has no live workload
+rows and retains immutable source/network/lease/object history. The
+parser rejects owner/cell/IP aliases, duplicate stable/session/mark/lease
+generation/receipt identifiers, guest-only/old remap/volume and any
+mislabeled public or pending DNAT to the actual numeric IP, plus duplicate
+or unknown canonical fields.
+
+The actual disposable file tests exercise all phase shapes, schema1–10
+and future unknown floors, mixed old registry, wrong source/physical/
+TTL/receipt or port identities, duplicate keys, unchanged failed bounded
+writes and refused restarts. A future host transaction must still
+independently verify physical disk/snapshot/config allocation and source,
+permanent guard before TAP-up, exact packet/readback/expiry and mark
+uniqueness beyond the stored ledger, pre-acquire guest capability, one
+live session permit and AcquirePosted intent, then verified revoke and
+same cache-proof **after** revoke before RunPosted. No reopening on
+restart, failure or maintenance; no inference that these stored hashes are
+current proofs. Existing combined release schema4 KVM evidence is not
+sealed host evidence. Lift the startup fence only after all independently
+reviewed lifecycle/control-only cleanup and actual hosted gates succeed.

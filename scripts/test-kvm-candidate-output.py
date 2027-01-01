@@ -46,6 +46,7 @@ class Gate(unittest.TestCase):
                   "numeric-health":"Numeric guest health-only KVM acceptance failed at preflight",
                   "numeric-echo":"Numeric Echo selected-init KVM acceptance failed at selected-init-proof",
                   "numeric-echo-release":"Numeric Echo release KVM acceptance failed at egress-revoke",
+                  "numeric-echo-sealed":"Numeric Echo sealed KVM acceptance failed at lease-revoke",
                   "memos-phase2":"Memos private phase-two KVM acceptance failed at preflight",
                   "memos-phase1":"Memos private phase-one KVM acceptance failed at preflight",
                   "public-catalog":"Public catalog KVM acceptance failed at preflight",
@@ -98,6 +99,29 @@ class Gate(unittest.TestCase):
             result=self.execute(mode,output,status)
             self.assertEqual(result.returncode==0,status==0 and output==success+"\n")
         for raw in ("unknown","network-guard token","boot raw-secret"):
+            result=self.execute(mode,prefix+raw+"\n",1)
+            self.assertNotEqual(result.returncode,0);self.assertNotIn(raw,result.stdout)
+
+    def test_numeric_sealed_closed_stage_and_exact_success(self):
+        import ast
+        tree=ast.parse((ROOT/"scripts/kvm-numeric-echo-sealed.py").read_text())
+        declared=next(ast.literal_eval(n.value) for n in tree.body if isinstance(n,ast.Assign)
+                      and any(isinstance(t,ast.Name) and t.id=="STAGES" for t in n.targets))
+        mode="numeric-echo-sealed"
+        success,allowed=gate.SPECS[mode]
+        prefix="Numeric Echo sealed KVM acceptance failed at "
+        self.assertEqual(allowed,prefix+"("+"|".join(declared)+")")
+        for stage in declared:
+            label=prefix+stage
+            for status,body in ((1,label+"\n"),(0,label+"\n"+success+"\n")):
+                result=self.execute(mode,body,status)
+                self.assertNotEqual(result.returncode,0)
+                self.assertEqual(result.stdout,label+"\nDedicated KVM acceptance did not produce one verified success marker\n")
+                self.assertEqual(result.stderr,"")
+        for status,output in ((0,success+"\n"),(1,success+"\n"),(0,success+"\n"+success+"\n")):
+            result=self.execute(mode,output,status)
+            self.assertEqual(result.returncode==0,status==0 and output==success+"\n")
+        for raw in ("unknown","lease-revoke token","acquire raw-secret"):
             result=self.execute(mode,prefix+raw+"\n",1)
             self.assertNotEqual(result.returncode,0);self.assertNotIn(raw,result.stdout)
 

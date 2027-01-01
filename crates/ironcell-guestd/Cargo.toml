@@ -16,6 +16,7 @@ kvm-app-prefetch = []
 guest-remap-v1 = []
 # Separate build-only positive numeric remap identity; no workload routes.
 guest-remap-numeric-v1 = []
+kvm-numeric-echo-proof = ["dep:sha2"]
 
 [dependencies]
 anyhow.workspace = true
@@ -27,6 +28,7 @@ ironcell-core = { path = "../ironcell-core" }
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2 = { workspace = true, optional = true }
 tokio.workspace = true
 tower-http.workspace = true
 tracing.workspace = true

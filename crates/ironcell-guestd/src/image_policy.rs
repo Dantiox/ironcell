@@ -127,6 +127,14 @@ pub(super) async fn select(requested:&str,claims:&[VolumeMount])->Result<Selecte
     let manifest=check_metadata(&metadata,&selected,requested,claims)?;
     Ok(SelectedImage{id:selected,manifest})
 }
+// Disposable numeric echo offline content verification ONLY. No asserted
+// registry association; fixture independently hashes local raw manifest.
+#[cfg(feature="kvm-numeric-echo-proof")]
+pub(super) fn offline_numeric_selected(bytes:&[u8],config:&str,manifest:&str)->Result<SelectedImage>{
+    ensure!(bytes.len()<=LIMIT && full_digest(config) && full_digest(manifest),"offline image receipt invalid");
+    ensure!(check_metadata(bytes,config,config,&[])?==manifest,"offline stored manifest mismatch");
+    Ok(SelectedImage{id:config.into(),manifest:manifest.into()})
+}
 // Disposable seed only: the preparation VM has no uplink. The only TLS
 // route is a fixed private CONNECT proxy configured by its hosted harness.
 // Never inherit ambient proxy configuration or change ordinary image pulls.

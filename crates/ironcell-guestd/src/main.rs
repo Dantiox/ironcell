@@ -65,10 +65,16 @@ mod remap_variant;
 compile_error!("numeric remap guest must be built independently of every other variant and fixture");
 #[cfg(feature = "guest-remap-numeric-v1")]
 mod numeric_remap_variant;
+#[cfg(all(feature="kvm-numeric-echo-proof",not(debug_assertions)))]
+compile_error!("numeric echo proof fixture cannot be built in a release profile");
+#[cfg(all(feature="kvm-numeric-echo-proof",any(feature="guest-remap-v1",feature="guest-remap-numeric-v1",feature="kvm-app-prefetch",feature="kvm-readonly-observer",feature="kvm-remap-observer",feature="kvm-whoami-readonly-observer",feature="kvm-cyberchef-readonly-observer")))]
+compile_error!("numeric echo proof fixture must be built independently");
+#[cfg(feature="kvm-numeric-echo-proof")]
+mod kvm_numeric_echo_proof;
 mod volumes;
 mod image_policy;
 mod checked_start;
-#[cfg(not(any(feature="guest-remap-v1",feature="guest-remap-numeric-v1",feature="kvm-remap-observer",feature="kvm-app-prefetch")))]
+#[cfg(not(any(feature="guest-remap-v1",feature="guest-remap-numeric-v1",feature="kvm-numeric-echo-proof",feature="kvm-remap-observer",feature="kvm-app-prefetch")))]
 mod init_security_observation;
 
 #[derive(Parser, Debug)]
@@ -119,6 +125,8 @@ async fn main() -> Result<()> {
     remap_variant::outer_ready()?;
     #[cfg(feature = "guest-remap-numeric-v1")]
     numeric_remap_variant::outer_ready()?;
+    #[cfg(feature="kvm-numeric-echo-proof")]
+    kvm_numeric_echo_proof::outer_ready()?;
     let token_hash = load_token_hash(&args.token_hash_file, &args.cmdline_file);
     if token_hash.is_none() {
         warn!("no guest token hash configured; all mutating endpoints will reject requests");
@@ -145,6 +153,13 @@ async fn main() -> Result<()> {
 }
 
 fn guest_router(state: AppState) -> Router {
+    #[cfg(feature="kvm-numeric-echo-proof")]
+    if cfg!(feature="kvm-numeric-echo-proof") {
+        return Router::new()
+            .route("/guest/v1/health",get(kvm_numeric_echo_proof::health))
+            .route("/guest/v1/kvm/numeric-echo-proof",post(kvm_numeric_echo_proof::run))
+            .layer(RequestBodyLimitLayer::new(1)).with_state(state);
+    }
     // Build-only identity variant has no workload routes. It cannot fall
     // through to ordinary or root-remap handlers.
     #[cfg(feature = "guest-remap-numeric-v1")]
@@ -190,7 +205,7 @@ fn guest_router(state: AppState) -> Router {
         .route("/guest/v1/containers/{name}", delete(remove_container))
         .route("/guest/v1/containers/{name}/logs", get(container_logs))
         .route("/guest/v1/containers/{name}/volumes/observe", post(observe_volumes).layer(RequestBodyLimitLayer::new(4096)));
-    #[cfg(not(any(feature="guest-remap-v1",feature="guest-remap-numeric-v1",feature="kvm-remap-observer",feature="kvm-app-prefetch")))]
+    #[cfg(not(any(feature="guest-remap-v1",feature="guest-remap-numeric-v1",feature="kvm-numeric-echo-proof",feature="kvm-remap-observer",feature="kvm-app-prefetch")))]
     let app=app.route("/guest/v1/containers/{name}/security/observe",get(init_security_observation::observe));
     #[cfg(feature = "kvm-readonly-observer")]
     let app = app.route(
@@ -283,7 +298,7 @@ fn pids_controller_ready() -> bool {
 async fn health(headers: HeaderMap, State(state): State<AppState>) -> Response {
     if let Err(response) = check_auth(&headers, &state) { return response; }
     let mut report = serde_json::json!({"status": "ok", "agent": "ironcell-guestd", "admission_inventory": 1, "minimal_capabilities": ironcell_core::MINIMAL_CAPABILITIES_VERSION, "named_volume_mounts": ironcell_core::volumes::NAMED_VOLUME_CAPABILITY, "volume_observation": VOLUME_OBSERVATION_CAPABILITY});
-    #[cfg(not(any(feature="guest-remap-v1",feature="guest-remap-numeric-v1",feature="kvm-remap-observer",feature="kvm-app-prefetch")))]
+    #[cfg(not(any(feature="guest-remap-v1",feature="guest-remap-numeric-v1",feature="kvm-numeric-echo-proof",feature="kvm-remap-observer",feature="kvm-app-prefetch")))]
     {report["init_security_observation"]=serde_json::json!(ironcell_core::security_observation::INIT_SECURITY_OBSERVATION_CAPABILITY);}
     report["managed_image_volume_policy"] = serde_json::json!(1);
     report["explicit_identity_policy"] = serde_json::json!(ironcell_core::EXPLICIT_IDENTITY_POLICY_VERSION);

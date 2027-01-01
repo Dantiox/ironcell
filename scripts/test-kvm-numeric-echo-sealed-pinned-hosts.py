@@ -53,6 +53,23 @@ class TestPinnedDriver(unittest.TestCase):
         self.assertEqual(events,["nft","explicit-close"])
         self.assertTrue(f.opened)
 
+    def test_drift_or_pipe_failure_cannot_emit_or_open(self):
+        for bad_pipe in (False,True):
+            f=object.__new__(d.Fence);f.opened=False;f.explicit=False;f.failed=False
+            f.prepared=object();f.addresses={host:["8.8.4.4"] for host in d.HOSTS}
+            f.assert_policy=lambda opened:0
+            binding=object();f.bind=lambda _:binding
+            read=ValueError("pipe") if bad_pipe else b"wire"
+            with patch.object(d.prior,"read_line",side_effect=read if bad_pipe else None,
+                              return_value=b"wire"), \
+                 patch.object(d.dns_transport,"decode_wire",return_value=object()), \
+                 patch.object(d.dns_transport.proof,"fresh_lease",side_effect=ValueError("drift")), \
+                 patch.object(d,"emit") as emit,patch.object(d.subprocess,"run") as nft, \
+                 patch.object(d.Path,"write_text") as forward,patch("builtins.print"):
+                with self.assertRaises(ValueError):f.open(binding,object())
+                emit.assert_not_called();nft.assert_not_called();forward.assert_not_called()
+            self.assertFalse(f.opened)
+
     def test_distinct_closed_receipt_has_no_normal_dns_claim(self):
         checks=d.expect_checks("a"*64,"b"*64,31)
         result=d.receipt({"schema":1},{"version":"v55.0"},checks)

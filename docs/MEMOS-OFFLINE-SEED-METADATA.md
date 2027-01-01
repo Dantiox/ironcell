@@ -126,3 +126,32 @@ single expected VOLUME instead of loosening that helper or production.
 Then actual volume metadata, fixed-ID selected init and one-shot durable
 proof remain mandatory. No source compatibility claim alone completes
 the fixture, and no Memos layer or Podman runtime was exercised here.
+
+## Held validator (metadata and synthetic bytes verified)
+
+`python3 -B scripts/memos-seed-evidence.py /absolute/private/memos-dir`
+validates the fixed 1.1 dir transport, without network, extraction, import
+or mutation. The directory must be owned by the verifier, mode0700, and
+its path must have no symlink or parent traversal component; use the
+physical path (not a symlink alias). Files must be regular, singly linked,
+owned by the verifier and not group/world writable. File descriptors are
+anchored to the directory, and metadata/file identity is checked before
+and after reading. Keep staging isolated from concurrent writers; this
+is evidence about verified bytes, not a seal against subsequent modification.
+The bounded JSON receipt lists the observed expanded total and fixed
+file hashes; failures produce only one fixed refusal marker on stderr.
+No arbitrary source or alternate identity can be supplied.
+
+The parser accepts the exact OCI manifest/config key sets, including the
+actual 11 history records and sole declared VOLUME. Independent anonymous
+metadata-only fetch reran the actual parser against both exact pinned
+raw documents successfully. No layers were fetched. The streaming input
+reader uses one bounded gzip member and rejects trailing bytes (including
+padding), concatenation, truncation and CRC/size errors; total expansion
+and per-layer expansion are capped by the remaining 512 MiB budget.
+Synthetic tests validate the positive receipt, expansion boundaries,
+gzip and malformed metadata rejection, nofollow/single-link/mode/ownership
+policy and fixed CLI failure. Actual Memos gzip layout and expanded bytes
+remain unverified: the stricter single-member requirement must be proved
+on hosted acquisition and not weakened silently. No Skopeo/Podman import,
+volume ownership, or live workload result is implied.

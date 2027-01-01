@@ -645,3 +645,6 @@ mod tests {
         assert!(super::super::read_state(&path).is_ok());
     }
 }
+
+#[cfg(test)]
+mod transaction;

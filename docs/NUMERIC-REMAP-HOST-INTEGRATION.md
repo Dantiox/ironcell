@@ -536,3 +536,43 @@ recovery/control-only quarantine, monotonic durable retirement and
 publication guards must be integrated and tested **before** lifting the
 startup fence. Existing offline release Echo guest KVM acceptance does
 not prove any future host behavior.
+
+## Held actual-state transaction primitives (base 18a4eb42)
+
+The test-compiled `api/numeric_ledger/transaction.rs` stages the proposed
+fixed release Echo transitions over the **actual** typed persisted state
+reader/writer, not the earlier JSON-only projection. This is intentionally
+test-only: the production startup/save/planner/asset fences remain intact,
+no production constructor, promoter, transition API, guest call or VM
+operation exists. The test module uses synthetic independently verified
+artifact/storage/VMM/receipt inputs and an actual validated
+`NumericEchoObjectId`, not evidence from a running guest.
+
+The first reservation verifies the fixed artifact pin and separately
+verified absent storage/snapshots and aliases, then atomically persists
+schema10/cell/token/Reserved before issuing an in-memory nonserial fresh
+permission. Before guest mutation, a second successful durable write binds
+Posting and matching pending row to the exact source, IP, token and VMM
+process identity. Lost/cancelled/invalid proof or response leaves Posting,
+and the fresh/attempt permission cannot be recovered on restart. Only
+matching checked receipt, independently verified same-object proof and
+exact inventory permit registration. Stop/start/delete each record
+Stopping/Starting/Retiring with known object digest and observed unknown
+state before any proposed RPC; only a same-owner/same-ID result plus
+independent evidence completes the transition. A deleted receipt without
+explicitly verified empty inventory (including unknown/error) cannot retire.
+Retired keeps its immutable digest and cell binding; never retry or
+re-admit. Desired sets and all port intents remain false/absent.
+
+The disposable transaction refuses stale durable snapshots and latches
+write failure; a failed reservation write returns no permission and
+preserves the previous file, and a failed final save retains Posting and
+requires external reconciliation. Tests exercise exact state changes,
+first write failure, dropped post, wrong identity, unknown inventory,
+same-object lifecycle and permanent retirement. A real integration still
+needs the existing global mutation discipline, actual atomic writer
+failure latch, privately verified source/storage/VMM facts, exact strict
+transport results, no-portal/network lease policy, and safe control-only
+restart/reconciliation. Do not lift the startup fence merely because
+these tests pass. The separate proposed sealed acquisition/run lease will
+require its own closed variant/phases and actual packet/runtime acceptance.

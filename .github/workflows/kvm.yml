@@ -129,14 +129,24 @@ on:
         required: false
         type: boolean
         default: false
+  workflow_call:
+    inputs:
+      vikunja_private_candidate:
+        required: true
+        type: boolean
+      expected_vikunja_source:
+        required: true
+        type: string
 permissions:
   contents: read
 jobs:
   integration:
     if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.guest_kernel_candidate || inputs.guest_kernel_performance || inputs.guest_kernel_compile_check || inputs.guest_kernel_pinned_reuse || inputs.guest_kernel_readonly_recheck || inputs.guest_kernel_min_performance || inputs.guest_kernel_secureblue_performance || inputs.guest_kernel_secureblue_cpu128_performance || inputs.guest_kernel_direct_app_probe || inputs.guest_kernel_stock_init_free_diagnostic || inputs.ch_v55_config_oracle)) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate || inputs.memos_phase2_candidate) && 45 || 25 }}
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate || inputs.memos_phase2_candidate || inputs.vikunja_private_candidate) && 45 || 25 }}
     env:
+      IRONCELL_KVM_VIKUNJA_ACCEPTANCE: ${{ github.event_name == 'workflow_dispatch' && inputs.vikunja_private_candidate && 'vikunja-private-v1' || '' }}
+      EXPECTED_VIKUNJA_SOURCE: ${{ inputs.expected_vikunja_source }}
       IRONCELL_KVM_MEMOS_PHASE_TWO_ACCEPTANCE: ${{ github.event_name == 'workflow_dispatch' && inputs.memos_phase2_candidate && 'memos-phase2-v1' || '' }}
       IRONCELL_KVM_MEMOS_PHASE_ONE_ACCEPTANCE: ${{ github.event_name == 'workflow_dispatch' && inputs.memos_phase1_candidate && 'memos-phase1-v1' || '' }}
       IRONCELL_KVM_GUEST_ONLY_ACCEPTANCE: ${{ github.event_name == 'workflow_dispatch' && inputs.guest_only_candidate && 'guest-only-v1' || '' }}
@@ -156,8 +166,23 @@ jobs:
         with:
           persist-credentials: false
       - name: Require independent candidate dispatch
-        if: github.event_name == 'workflow_dispatch'
+        if: ${{ github.event_name == 'workflow_dispatch' || !startsWith(github.workflow_ref, format('{0}/.github/workflows/kvm.yml@', github.repository)) }}
         run: |
+          if [[ -n "$IRONCELL_KVM_VIKUNJA_ACCEPTANCE" || -n "$EXPECTED_VIKUNJA_SOURCE" || "$GITHUB_WORKFLOW_REF" != "$GITHUB_REPOSITORY/.github/workflows/kvm.yml@"* ]]; then
+            [[ "$GITHUB_ACTIONS" = true && "$RUNNER_ENVIRONMENT" = github-hosted &&
+               "$GITHUB_EVENT_NAME" = workflow_dispatch && "$GITHUB_REPOSITORY" = Dantiox/ironcell &&
+               "$GITHUB_REF" = refs/heads/feat/ironcell-roadmap && "$GITHUB_REF_TYPE" = branch &&
+               "$GITHUB_WORKFLOW_REF" = 'Dantiox/ironcell/.github/workflows/build.yml@refs/heads/feat/ironcell-roadmap' &&
+               "$IRONCELL_KVM_VIKUNJA_ACCEPTANCE" = vikunja-private-v1 &&
+               "$EXPECTED_VIKUNJA_SOURCE" =~ ^[0-9a-f]{40}$ &&
+               "$EXPECTED_VIKUNJA_SOURCE" != 0000000000000000000000000000000000000000 &&
+               "$GITHUB_SHA" = "$EXPECTED_VIKUNJA_SOURCE" && "$(git rev-parse HEAD)" = "$GITHUB_SHA" &&
+               "$(uname -m)" = x86_64 ]]
+            git show "$GITHUB_SHA:Cargo.lock" | cmp -s Cargo.lock
+            for old in "$IRONCELL_KVM_MEMOS_PHASE_TWO_ACCEPTANCE" "$IRONCELL_KVM_MEMOS_PHASE_ONE_ACCEPTANCE" "$IRONCELL_KVM_GUEST_ONLY_ACCEPTANCE" "$IRONCELL_KVM_INTERRUPTED_LAUNCH_ACCEPTANCE" "$IRONCELL_KVM_EGRESS_ACCEPTANCE" "$IRONCELL_KVM_CONTAINER_START_ACCEPTANCE" "$IRONCELL_KVM_CYBERCHEF_READONLY_ACCEPTANCE" "$IRONCELL_KVM_PRODUCTION_REMAP_ACCEPTANCE" "$IRONCELL_KVM_WHOAMI_READONLY_ACCEPTANCE" "$IRONCELL_KVM_REMAP_ACCEPTANCE" "$IRONCELL_KVM_STATEFUL_ACCEPTANCE" "$IRONCELL_KVM_PROVIDER_ACCEPTANCE" "$IRONCELL_KVM_READONLY_ACCEPTANCE" "$IRONCELL_KVM_PUBLIC_ACCEPTANCE"; do test -z "$old"; done
+            printf '%s\n' 'Exact feature private Vikunja reusable KVM source verified'
+          fi
+          # Existing direct-dispatch application exclusion.
           test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE" || test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE" || exit 1
           test -z "$IRONCELL_KVM_PROVIDER_ACCEPTANCE" || { test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE" && test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE"; } || exit 1
           test -z "$IRONCELL_KVM_READONLY_ACCEPTANCE" || { test -z "$IRONCELL_KVM_PROVIDER_ACCEPTANCE" && test -z "$IRONCELL_KVM_PUBLIC_ACCEPTANCE" && test -z "$IRONCELL_KVM_STATEFUL_ACCEPTANCE"; } || exit 1
@@ -194,6 +219,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y gnupg tar openssl
+          if [[ -n "$IRONCELL_KVM_VIKUNJA_ACCEPTANCE" ]]; then sudo apt-get install -y python3-yaml; fi
           /usr/bin/gpg --version
           /usr/bin/tar --version
       - name: Build and test Rust services
@@ -202,6 +228,7 @@ jobs:
           CARGO_PROFILE_TEST_DEBUG: '0'
         run: |
           python3 scripts/test-guest-assets.py
+          if [[ -n "$IRONCELL_KVM_VIKUNJA_ACCEPTANCE" ]]; then python3 -B scripts/test-kvm-vikunja-private-candidate.py; /usr/bin/python3 -B scripts/test-vikunja-workflow-gate.py; fi
           python3 -B scripts/test-web-browser-startup.py
           python3 -B scripts/test-whoami-readonly-candidate.py
           python3 -B scripts/test-production-remap-candidate.py
@@ -310,6 +337,7 @@ jobs:
             IRONCELL_KVM_PRODUCTION_REMAP_ACCEPTANCE="$IRONCELL_KVM_PRODUCTION_REMAP_ACCEPTANCE" \
             IRONCELL_KVM_MEMOS_PHASE_ONE_ACCEPTANCE="$IRONCELL_KVM_MEMOS_PHASE_ONE_ACCEPTANCE" \
             IRONCELL_KVM_MEMOS_PHASE_TWO_ACCEPTANCE="$IRONCELL_KVM_MEMOS_PHASE_TWO_ACCEPTANCE" \
+            IRONCELL_KVM_VIKUNJA_ACCEPTANCE="$IRONCELL_KVM_VIKUNJA_ACCEPTANCE" \
             IRONCELL_KVM_GUEST_ONLY_ACCEPTANCE="$IRONCELL_KVM_GUEST_ONLY_ACCEPTANCE" \
             IRONCELL_KVM_INTERRUPTED_LAUNCH_ACCEPTANCE="$IRONCELL_KVM_INTERRUPTED_LAUNCH_ACCEPTANCE" \
             IRONCELL_KVM_EGRESS_ACCEPTANCE="$IRONCELL_KVM_EGRESS_ACCEPTANCE" \
@@ -727,8 +755,31 @@ jobs:
       - name: Report opted-in Memos phase-two failure without raw logs
         if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.memos_phase2_candidate && steps.memos_phase2_fixture.outcome != 'success' }}
         run: echo 'Held Memos phase-two acceptance did not complete; no runtime claim.' >>"$GITHUB_STEP_SUMMARY"
+      - name: Run dedicated held Vikunja private project and persistence feasibility
+        id: vikunja_fixture
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.vikunja_private_candidate && steps.kvm.outcome == 'success' && steps.timing_evidence.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          if ! (
+            ulimit -c 0
+            python3 -B scripts/kvm-candidate-output.py vikunja-private -- sudo -n env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C LANG=C HOME=/root \
+              GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" \
+              GITHUB_REPOSITORY="$GITHUB_REPOSITORY" GITHUB_REF="$GITHUB_REF" GITHUB_REF_TYPE="$GITHUB_REF_TYPE" GITHUB_SHA="$GITHUB_SHA" \
+              IRONCELL_BUILD_COMMIT="$GITHUB_SHA" IRONCELL_KVM_VIKUNJA_ACCEPTANCE=vikunja-private-v1 \
+              timeout --foreground --kill-after=90 1500 bash scripts/kvm-vikunja-private-candidate.sh
+          ) 2>/dev/null; then
+            echo "Held Vikunja private fixture failed (raw diagnostics withheld)" >&2
+            exit 1
+          fi
+      - name: Summarize opted-in Vikunja private feasibility
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.vikunja_private_candidate && steps.vikunja_fixture.outcome == 'success' }}
+        run: |
+          echo 'Held Vikunja private KVM feasibility passed: immutable private checked deployment, two owner-scoped volumes, first user/project/task/attachment, exact bytes after fresh authentication, same-cell restart and same-owner recreation with registration disabled, private routed ingress denial and teardown. No catalog activation, setup transport, kernel UID or full backup claim.' >>"$GITHUB_STEP_SUMMARY"
+      - name: Report opted-in Vikunja private failure without raw logs
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.vikunja_private_candidate && steps.vikunja_fixture.outcome != 'success' }}
+        run: echo 'Held Vikunja private acceptance did not complete; no runtime claim.' >>"$GITHUB_STEP_SUMMARY"
       - name: Collect diagnostic logs
-        if: ${{ always() && !(github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate || inputs.memos_phase2_candidate)) }}
+        if: ${{ always() && !(github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate || inputs.memos_phase2_candidate || inputs.vikunja_private_candidate)) && startsWith(github.workflow_ref, format('{0}/.github/workflows/kvm.yml@', github.repository)) }}
         run: |
           mkdir -p diagnostics
           sudo bash -c '
@@ -743,7 +794,7 @@ jobs:
             tail -30 "$f"
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: ${{ always() && !(github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate || inputs.memos_phase2_candidate)) }}
+        if: ${{ always() && !(github.event_name == 'workflow_dispatch' && (inputs.stateful_candidate || inputs.public_catalog_candidate || inputs.provider_catalog_candidate || inputs.readonly_nginx_candidate || inputs.remap_candidate || inputs.whoami_readonly_candidate || inputs.production_remap_candidate || inputs.cyberchef_readonly_candidate || inputs.container_start_candidate || inputs.egress_internet_only_candidate || inputs.interrupted_launch_candidate || inputs.guest_only_candidate || inputs.memos_phase1_candidate || inputs.memos_phase2_candidate || inputs.vikunja_private_candidate)) && startsWith(github.workflow_ref, format('{0}/.github/workflows/kvm.yml@', github.repository)) }}
         with:
           name: kvm-diagnostics
           path: diagnostics/

@@ -52,13 +52,13 @@ class Contract(unittest.TestCase):
         direct_only=("guest_kernel_direct_app_probe",)
         allocator_only=("guest_kernel_stock_init_free_diagnostic",)
         oracle_only=("ch_v55_config_oracle",)
-        inputs=workflow.split("    inputs:",1)[1].split("permissions:",1)[0]
+        inputs=workflow.split("  workflow_dispatch:",1)[1].split("  workflow_call:",1)[0].split("    inputs:",1)[1]
         self.assertEqual(set(re.findall(r"^      ([a-z][a-z0-9_]*):$",inputs,re.M)),set(names+kernel+compile_only+reuse_only+recheck_only+min_only+secureblue_only+cpu128_only+direct_only+allocator_only+oracle_only))
         self.assertEqual(len(re.findall(r"^        type: boolean$",inputs,re.M)),25)
         self.assertEqual(len(re.findall(r"^        default: false$",inputs,re.M)),25)
         # Execute only the workflow's small shell guard, not a workflow/job.
         gate=workflow.split("      - name: Require independent candidate dispatch",1)[1].split("      - name: Check hardware virtualization",1)[0]
-        guard=textwrap.dedent(gate.split("        run: |",1)[1]).strip()
+        guard=textwrap.dedent(gate.split("          # Existing direct-dispatch application exclusion.\n",1)[1]).strip()
         atom=r'test -z "\$IRONCELL_KVM_[A-Z_]+_ACCEPTANCE"'
         clause=atom+r" \|\| (?:"+atom+r"|\{ "+atom+r"(?: && "+atom+r")*; \}) \|\| exit 1"
         self.assertTrue(all(re.fullmatch(clause,line.strip()) for line in guard.splitlines() if line.strip()))
@@ -128,7 +128,7 @@ class Contract(unittest.TestCase):
     def test_ch_oracle_registered_manual_mode_is_exclusive_before_checkout(self):
         workflow=(ROOT/".github/workflows/kvm.yml").read_text()
         self.assertFalse((ROOT/".github/workflows/ch-v55-config-oracle.yml").exists())
-        inputs=workflow.split("    inputs:",1)[1].split("permissions:",1)[0]
+        inputs=workflow.split("  workflow_dispatch:",1)[1].split("  workflow_call:",1)[0].split("    inputs:",1)[1]
         all_flags=set(re.findall(r"^      ([a-z][a-z0-9_]*):$",inputs,re.M))
         self.assertEqual(len(all_flags),25)
         other_flags=all_flags-{"ch_v55_config_oracle"}

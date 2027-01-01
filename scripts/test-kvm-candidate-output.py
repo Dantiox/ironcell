@@ -67,6 +67,7 @@ class Gate(unittest.TestCase):
                   "numeric-echo-sealed":"Numeric Echo sealed KVM acceptance failed at lease-revoke",
                   "numeric-echo-sealed-pinned-hosts":"Numeric Echo sealed pinned-hosts KVM acceptance failed at dns-refresh",
                   "memos-phase2":"Memos private phase-two KVM acceptance failed at preflight",
+                  "vikunja-private":"Vikunja private KVM feasibility failed at preflight",
                   "memos-phase1":"Memos private phase-one KVM acceptance failed at preflight",
                   "public-catalog":"Public catalog KVM acceptance failed at preflight",
                   "provider-catalog":"Provider catalog dual KVM acceptance failed at preflight"}
@@ -235,7 +236,8 @@ class Gate(unittest.TestCase):
         wf=(ROOT/".github/workflows/kvm.yml").read_text()
         sh=(ROOT/"scripts/kvm-test.sh").read_text()
         self.assertNotIn("grep -Ex",wf+sh)
-        self.assertEqual(wf.count("scripts/kvm-candidate-output.py "),14)
+        self.assertEqual(wf.count("scripts/kvm-candidate-output.py "),15)
+        self.assertIn("scripts/kvm-candidate-output.py vikunja-private --",wf)
         self.assertEqual(sh.count("scripts/kvm-candidate-output.py "),3)
         self.assertIn("set -euo pipefail",sh)
         # Each standalone hosted workflow run block that invokes the gate

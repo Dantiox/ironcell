@@ -60,14 +60,19 @@ access workflow and proven registration closure before any exposure.
 
 ## Held hosted integration plan
 
-No workflow input or dispatch is introduced here. An eventual distinct
-exclusive opt-in KVM lane should use the existing normal KVM preparation
-and timing gates first, exact source-pinned release/guest artifacts and
-only then this fixture, with IRONCELL_KVM_VIKUNJA_ACCEPTANCE=vikunja-private-v1
-and the exact feature source/branch and hosted disposable runner guards.
-Use a fixed success marker and exact allowlisted failure stages with the
-existing candidate-output gate; no raw stdout, app responses, credentials,
-or logs on failure. Preserve every existing optional lane and guard.
+The held exclusive mode uses the already registered `build.yml` manual
+input `vikunja_private_candidate=true`, with `expected_numeric_source`
+equal to the exact reviewed feature-branch commit and all nine other
+build-mode booleans false. It calls `kvm.yml` with its distinct
+`workflow_call` input, not a 26th manual KVM input. The existing normal KVM
+preparation, exact guest asset and 13-timing gates run first, followed by
+the private fixture with `IRONCELL_KVM_VIKUNJA_ACCEPTANCE=vikunja-private-v1`
+in the hosted disposable runner. The caller and called workflow both
+verify exact branch, source and exclusivity before any KVM setup.
+The fixed success marker and exact allowlisted failure stages cross the
+existing candidate-output gate; no raw app responses, credentials or
+candidate logs are uploaded. The ordinary bounded timing evidence remains
+separate. No OCI/ISO publication is part of this mode.
 The scripts have pure synthetic application response tests and Bash syntax
 checks; no live app pull, KVM, host routing, production registration, or
 release publication has been performed by this slice.

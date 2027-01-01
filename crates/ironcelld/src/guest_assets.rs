@@ -247,6 +247,7 @@ fn manifest(bytes: &[u8]) -> Result<BTreeMap<&str, &str>> {
 }
 
 fn evidence(bytes: &[u8], pinned_kernel: &str, rootfs_size: u64,variant:GuestVariant) -> Result<()> {
+    ensure!(variant!=GuestVariant::DisjointNumericEchoReleaseV1,"numeric release runtime unavailable");
     let mut fields = BTreeMap::new();
     let mut expected_fields = vec![
         "schema",
@@ -478,6 +479,7 @@ pub(crate) async fn verify_for_variant(cfg:&RuntimeConfig,variant:GuestVariant)-
     let (directory,cache)=match variant {
         GuestVariant::Standard=>(configured_directory(cfg).context("guest asset policy")?,&CACHE),
         GuestVariant::WorkloadRootRemapV1=>(PathBuf::from(REMAP_DIRECTORY),&REMAP_CACHE),
+        GuestVariant::DisjointNumericEchoReleaseV1=>bail!("numeric release runtime unavailable"),
     };
     // A timed-out hashing task retains the slot until it exits. Mutations
     // serialize spawn requests; they wait for a single diagnostic flight

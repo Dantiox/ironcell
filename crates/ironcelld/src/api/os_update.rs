@@ -611,7 +611,7 @@ mod tests {
             let mut registry=state.store.write().await;
             registry.schema_version=version;
             registry.numeric_remap_ledger=(version==super::super::NUMERIC_REMAP_STATE_SCHEMA_VERSION)
-                .then_some(super::super::inert_schema::EmptyNumericLedger{});
+                .then_some(super::super::numeric_ledger::Ledger::default());
             drop(registry);
             let new=constrain(&state,ready.clone()).await;
             assert!(new.can_check && !new.can_stage && !new.can_rollback);

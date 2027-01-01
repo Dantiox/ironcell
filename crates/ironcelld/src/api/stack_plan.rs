@@ -782,7 +782,7 @@ async fn apply_checked_request(state: &AppState, meta: &RequestMeta, body: Check
 /// Copy only planner-relevant records and desired intent, never guest tokens.
 /// Bound even pending port claims before allocating a snapshot.
 fn snapshot(store: &PersistedState) -> Option<PersistedState> {
-    store.validate_schema_marker().ok()?;
+    store.validate_startup_numeric_inert().ok()?;
     let count = store
         .cells
         .len()
@@ -806,7 +806,7 @@ fn snapshot(store: &PersistedState) -> Option<PersistedState> {
     }
     Some(PersistedState {
         schema_version: store.schema_version,
-        numeric_remap_ledger: store.numeric_remap_ledger,
+        numeric_remap_ledger: store.numeric_remap_ledger.clone(),
         cells: store.cells.clone(),
         containers: store.containers.clone(),
         port_forwards: store.port_forwards.clone(),
@@ -1308,7 +1308,7 @@ fn inert_schema10_snapshot_preserves_fence_without_promoting_legacy() {
     assert!(preview.numeric_remap_ledger.is_none());
     let state=PersistedState{
         schema_version:super::NUMERIC_REMAP_STATE_SCHEMA_VERSION,
-        numeric_remap_ledger:Some(super::inert_schema::EmptyNumericLedger{}),
+        numeric_remap_ledger:Some(super::numeric_ledger::Ledger::default()),
         ..Default::default()
     };
     let preview=snapshot(&state).unwrap();

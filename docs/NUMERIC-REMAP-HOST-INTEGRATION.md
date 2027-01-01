@@ -495,3 +495,44 @@ Existing volume/security observation predicates use the exact schema
 fence; the host updater blocks stage/rollback at 10 as before (>=2).
 This is an inert storage foundation, not admission, runtime or verified
 numeric remapping. The separate health-only bundle must remain unselected.
+
+## Held typed populated-ledger parser/writer (base 6009e40)
+
+This slice introduces a private actual persisted schema-10 record map
+while keeping all populated records **inert**. The previously accepted
+empty marker remains byte-compatible; the old inert daemon rejects
+nonempty marker objects, and schemas 1–9 never accept the marker or the
+new closed `disjoint_numeric_echo_release_v1` cell identity. No runtime
+selector, promoter, transition constructor or migration is introduced.
+All populated ledger state is refused at `AppState::load_state` before
+main creates auth/audit, configures networking or runs recovery. Runtime
+save and planner snapshot also reject populated state; the former latches
+persistence unhealthy. Numeric guest asset dispatch explicitly refuses
+spawn and does not fall back to ordinary/root-remap assets.
+
+The actual private typed parser/writer checks exact owner/canonical cell,
+IPv4, resource allocation, source/agent/init and guest bundle pins,
+fixed Echo manifest+config+descriptor, UID/GID mapping, distinct variant,
+private guest token and process metadata; no active/desired intent, no
+ordinary profile, volumes, guest-only, sharing or any published/pending
+port to the owner, cell or actual destination IP. Posting requires the
+exact pending row and VMM identity. Registered/Starting/Stopping/Retiring
+require the one exact registered row and known immutable object digest;
+transitional rows are unknown, desired false. Retired keeps its digest
+and no workload/pending/spec rows. Any unknown phases/fields, duplicate
+ledger keys or other ambiguous canonical JSON are refused. Existing old
+profile/volume/guest-only/state validation remains. The parser does not
+claim runtime proof or validate actual on-disk bundle contents.
+
+Direct internal file read/write tests use only disposable synthetic state,
+cover every phase, old schema/empty marker refusal for numeric cells,
+bad pin/owner/mapping/phase/count/intent aliases and stale publication
+IP, failed bounded write preserving the previous bytes, and fail-closed
+restart/no runtime save. No test creates a VM or modifies live state.
+No supported operational procedure generates a populated ledger yet.
+Future explicit reservation/transition functions, actual pinned artifact
+selection, verified disk/snapshot absence, private strict guest transport,
+recovery/control-only quarantine, monotonic durable retirement and
+publication guards must be integrated and tested **before** lifting the
+startup fence. Existing offline release Echo guest KVM acceptance does
+not prove any future host behavior.

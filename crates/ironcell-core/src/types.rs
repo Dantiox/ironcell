@@ -39,6 +39,7 @@ pub enum GuestVariant {
     #[default]
     Standard,
     WorkloadRootRemapV1,
+    DisjointNumericEchoReleaseV1,
 }
 impl GuestVariant {
     pub fn is_standard(&self) -> bool { *self == Self::Standard }

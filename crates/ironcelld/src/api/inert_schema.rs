@@ -1,34 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Empty schema-10 fence only. No runtime can create or populate a ledger.
+//! Strict canonical semantic schema-10 decoder.
 use serde::de::{DeserializeSeed, Error, MapAccess, SeqAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::Deserializer;
 use serde_json::Value;
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct EmptyNumericLedger {}
-
-pub(super) fn present<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<EmptyNumericLedger>, D::Error> {
-    // Explicit null, an array or a populated object are not absence.
-    // serde struct deserialization can accept a positional sequence, so
-    // require the representation to be exactly an empty JSON object.
-    struct Empty;
-    impl<'de> Visitor<'de> for Empty {
-        type Value = Option<EmptyNumericLedger>;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("an empty numeric remap ledger object")
-        }
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            if map.next_key::<serde::de::IgnoredAny>()?.is_some() {
-                return Err(A::Error::custom("numeric remap ledger must be empty"));
-            }
-            Ok(Some(EmptyNumericLedger {}))
-        }
-    }
-    deserializer.deserialize_map(Empty)
-}
 
 // Validate the original byte stream against a single canonical semantic tree
 // produced from the typed state. Consuming each map key exactly once rejects

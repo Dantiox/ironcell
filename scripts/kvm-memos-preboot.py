@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import pwd
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -127,7 +128,7 @@ def mkdir_private(parent, name):
         raise
 
 
-def copy_fixed(source, destination, expected_sha, cap, sparse=False):
+def copy_fixed(source, destination, expected_sha, cap, sparse=False, *, owner=None, parent_id=None, size=None):
     """Exclusive private copy from a verified open source, with readback."""
     require(spent.sha(expected_sha))
     src_parent, src = spent.open_regular(source, False)
@@ -139,6 +140,12 @@ def copy_fixed(source, destination, expected_sha, cap, sparse=False):
     try:
         spent.require_dir(dst_parent, True)
         before = spent.regular(src, False, cap)
+        if owner is not None:
+            require(before.st_uid == owner and os.fstat(src_parent).st_uid == owner)
+        if parent_id is not None:
+            require(spent.identity(os.fstat(src_parent)) == parent_id)
+        if size is not None:
+            require(before.st_size == size)
         fd = os.open(destination.name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                      0o600, dir_fd=dst_parent)
         try:
@@ -170,6 +177,74 @@ def copy_fixed(source, destination, expected_sha, cap, sparse=False):
             os.close(fd)
     finally:
         os.close(dst_parent); os.close(src); os.close(src_parent)
+
+
+def runner_uid(guard):
+    # The future root driver is invoked directly via sudo(8) from the
+    # commissioned runner. Never pass SUDO_UID/SUDO_USER as env inputs.
+    raw = os.environ.get("SUDO_UID", "")
+    require(os.geteuid() == 0 and re.fullmatch(r"[1-9][0-9]{0,9}",raw))
+    uid = int(raw)
+    require(uid < 2**32-1 and pwd.getpwuid(uid).pw_name == os.environ.get("SUDO_USER"))
+    guard._check_marker()
+    require(os.fstat(guard._temp).st_uid == uid)
+    return uid
+
+
+def handoff_seed(source, destination, uid, seed, expected_receipt_sha):
+    """Copy the exact nonroot acquisition to a fresh root-owned verified copy."""
+    require(spent.sha(expected_receipt_sha) and uid > 0)
+    require(source.name == destination.name == seed.DIR_NAME == "memos-dir")
+    require(seed.MANIFEST == MANIFEST and seed.CONFIG == CONFIG and len(seed.LAYERS) == 5)
+    files = {"manifest.json":(seed.MANIFEST_SIZE,MANIFEST[7:]),
+             CONFIG[7:]:(seed.CONFIG_SIZE,CONFIG[7:]),
+             "version":(len(seed.VERSION),hashlib.sha256(seed.VERSION).hexdigest()),
+             **{digest:(size,digest) for size,digest,_ in seed.LAYERS}}
+    require(len(files) == 8 and all(0 < size <= 32<<20 and spent.sha(h) for size,h in files.values()))
+    source_parent = spent.open_dir(source.parent)
+    try:
+        require(stat.S_IMODE(os.fstat(source_parent).st_mode) == 0o700 and os.fstat(source_parent).st_uid == uid)
+        source_fd = os.open(source.name,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=source_parent)
+        try:
+            require(stat.S_IMODE(os.fstat(source_fd).st_mode) == 0o700 and os.fstat(source_fd).st_uid == uid)
+            require(set(os.listdir(source_fd)) == set(files))
+            parent_id = spent.identity(os.fstat(source_fd))
+            stamps = {}
+            for name,(size,_) in files.items():
+                info = os.stat(name,dir_fd=source_fd,follow_symlinks=False)
+                require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == uid
+                        and not info.st_mode & 0o022 and info.st_size == size)
+                stamps[name] = spent.file_stamp(info)
+            parent = spent.open_dir(destination.parent)
+            try:
+                fd = mkdir_private(parent,destination.name)
+                os.close(fd)
+            finally:
+                os.close(parent)
+            for name,(size,h) in sorted(files.items()):
+                copy_fixed(source/name,destination/name,h,32<<20,owner=uid,parent_id=parent_id,size=size)
+                require(spent.file_stamp(os.stat(name,dir_fd=source_fd,follow_symlinks=False)) == stamps[name])
+            # The existing validator still requires current euid on the
+            # copied directory and each file; no parameter relaxes that.
+            observed = seed.verify(destination)
+            require(hashlib.sha256(canonical_json(observed)).hexdigest() == expected_receipt_sha)
+            require(observed["manifest_digest"] == MANIFEST and observed["config_digest"] == CONFIG
+                    and observed["layer_count"] == 5 and observed["declared_volumes"] == ["/var/opt/memos"]
+                    and observed["files"] == {name:"sha256:"+h for name,(_,h) in files.items()})
+            spent.entry_matches(source_parent,source.name,source_fd)
+            check = spent.open_dir(source)
+            try:
+                require(spent.identity(os.fstat(check)) == parent_id)
+            finally:
+                os.close(check)
+            require(set(os.listdir(source_fd)) == set(files))
+            require(all(spent.file_stamp(os.stat(name,dir_fd=source_fd,follow_symlinks=False)) == stamp
+                        for name,stamp in stamps.items()))
+            return observed
+        finally:
+            os.close(source_fd)
+    finally:
+        os.close(source_parent)
 
 
 def generation_record(guard, generation, descriptor_sha, token_sha):
@@ -287,16 +362,7 @@ def prepare(guard, expected_assets, fixture_sha, seed_receipt_sha, skopeo_receip
         tool = verify_skopeo(guard,skopeo_receipt_sha,expected_assets["GUEST-RPMS.txt"])
         seed_module = load("memos-seed-evidence")
         source_seed = guard.temp / SEED_DIR
-        seed_evidence = seed_module.verify(source_seed)
-        require(spent.sha(seed_receipt_sha) and hashlib.sha256(canonical_json(seed_evidence)).hexdigest() == seed_receipt_sha)
-        require(seed_evidence["manifest_digest"] == MANIFEST and seed_evidence["config_digest"] == CONFIG
-                and seed_evidence["layer_count"] == 5 and seed_evidence["declared_volumes"] == ["/var/opt/memos"])
-        files = seed_evidence["files"]
-        require(type(files) is dict and len(files) == 8 and files["manifest.json"] == MANIFEST
-                and files[CONFIG[7:]] == CONFIG and "version" in files
-                and all(re.fullmatch(r"(?:[a-f0-9]{64}|manifest\.json|version)",name)
-                        and isinstance(sha,str) and re.fullmatch(r"sha256:[a-f0-9]{64}",sha)
-                        for name,sha in files.items()))
+        uid = runner_uid(guard)
         work_fd = mkdir_private(guard._temp,guard.work.name)
         try:
             for name in ("original","staged","verify"):
@@ -310,8 +376,9 @@ def prepare(guard, expected_assets, fixture_sha, seed_receipt_sha, skopeo_receip
                 # the source verifier is not authority for mutable paths.
                 copy_fixed(agent,staged/"agent",fixture_sha,128<<20)
                 copy_fixed(tool,staged/"skopeo",SKOPEO,64<<20)
-                for name,sha in sorted(files.items()):
-                    copy_fixed(source_seed/name,staged/name,sha[7:],32<<20)
+                staged_seed = staged/"memos-dir"
+                seed_evidence = handoff_seed(source_seed,staged_seed,uid,seed_module,seed_receipt_sha)
+                files = seed_evidence["files"]
                 stage_record(staged_fd,"ready",ready)
                 require(checked_input(staged/"ready",4096)[0] == hashlib.sha256(ready).hexdigest())
                 identity = copy_fixed(guard.bundle,guard.clone,expected_assets["rootfs.ext4"],
@@ -364,7 +431,7 @@ def prepare(guard, expected_assets, fixture_sha, seed_receipt_sha, skopeo_receip
                 disk.absent(guard.clone,LAUNCH+"/used")
                 require(disk.directory_entries(guard.clone,LAUNCH) == {"ready"})
                 for index,(name,sha) in enumerate(sorted(files.items())):
-                    inject(guard.clone,SEED+"/"+name,staged/name,0o400,32<<20,sha[7:],verify/f"blob{index}")
+                    inject(guard.clone,SEED+"/"+name,staged_seed/name,0o400,32<<20,sha[7:],verify/f"blob{index}")
                     current_clone()
                 require(disk.directory_entries(guard.clone,SEED) == set(files))
                 require(disk.directory_entries(guard.clone,FIXTURE_PATH) == {"launch","memos-dir"})

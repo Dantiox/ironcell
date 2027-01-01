@@ -100,6 +100,57 @@ class Preboot(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             p.spent.Spent("a"*40,"123",self.temp,self.root)
 
+    def test_runner_seed_handoff_root_copy_and_refusal(self):
+        # Runs unprivileged with synthetic bytes. The mock validator checks
+        # destination current ownership; incorrect source UID is rejected
+        # without requiring chown or real root.
+        runner_stage=self.temp/"ironcell-memos-seed";runner_stage.mkdir(mode=0o700)
+        source=runner_stage/"memos-dir";source.mkdir(mode=0o700)
+        manifest=b"manifest";config=b"config";version=b"version"
+        manifest_pin="sha256:"+sha(manifest);config_pin="sha256:"+sha(config)
+        layers=[bytes([i])*5 for i in range(1,6)]
+        payload={"manifest.json":manifest,config_pin[7:]:config,"version":version,
+                 **{sha(blob):blob for blob in layers}}
+        for name,blob in payload.items():
+            (source/name).write_bytes(blob)
+            (source/name).chmod(0o600)
+        expected={"manifest_digest":manifest_pin,"config_digest":config_pin,"layer_count":5,
+                  "declared_volumes":["/var/opt/memos"],
+                  "files":{name:"sha256:"+sha(blob) for name,blob in payload.items()}}
+        def verify(dest):
+            self.assertEqual(dest.name,"memos-dir")
+            self.assertEqual(dest.stat().st_uid,os.geteuid())
+            self.assertEqual(dest.stat().st_mode & 0o777,0o700)
+            for name,blob in payload.items():
+                self.assertEqual((dest/name).read_bytes(),blob)
+                self.assertEqual((dest/name).stat().st_mode & 0o777,0o600)
+            return expected
+        seed=types.SimpleNamespace(DIR_NAME="memos-dir",MANIFEST=manifest_pin,CONFIG=config_pin,
+             MANIFEST_SIZE=len(manifest),CONFIG_SIZE=len(config),VERSION=version,
+             LAYERS=[(len(blob),sha(blob),"a"*64) for blob in layers],verify=verify)
+        before={name:p.spent.file_stamp((source/name).stat()) for name in payload}
+        uid=os.geteuid()
+        self.assertGreater(uid,0)
+        digest=sha(p.canonical_json(expected))
+        with patch.object(p,"MANIFEST",manifest_pin),patch.object(p,"CONFIG",config_pin):
+            with self.assertRaises(ValueError):
+                p.handoff_seed(source,self.output/"memos-dir",uid+1,seed,digest)
+            self.assertFalse((self.output/"memos-dir").exists())
+            observed=p.handoff_seed(source,self.output/"memos-dir",uid,seed,digest)
+            self.assertEqual(observed,expected)
+            self.assertEqual(before,{name:p.spent.file_stamp((source/name).stat()) for name in payload})
+            with self.assertRaises(FileExistsError):
+                p.handoff_seed(source,self.output/"memos-dir",uid,seed,digest)
+            other=self.output/"other";other.mkdir(mode=0o700)
+            with self.assertRaises(ValueError):
+                p.handoff_seed(source,other/"memos-dir",uid,seed,"0"*64)
+            # Original source hardlink is rejected, not followed or changed.
+            os.link(source/"version",runner_stage/"extra-link")
+            third=self.output/"third";third.mkdir(mode=0o700)
+            with self.assertRaises(ValueError):
+                p.handoff_seed(source,third/"memos-dir",uid,seed,digest)
+            self.assertFalse((third/"memos-dir").exists())
+
     def test_guest_directory_metadata(self):
         for kind,mode,uid,ok in ((b"directory",b"0700",b"0",True),(b"directory",b"0755",b"0",False),
                                   (b"directory",b"0777",b"0",False),(b"directory",b"0700",b"1",False),

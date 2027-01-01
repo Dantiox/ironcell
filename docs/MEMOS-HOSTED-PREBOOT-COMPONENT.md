@@ -70,3 +70,25 @@ owned VMM; no retry or repair. The root/runner rollback threat boundary
 remains unchanged. Nothing here establishes a production permit, app
 reachability, actual ext4 compatibility, selected-init runtime proof, or
 successful hosted KVM execution.
+
+### Explicit runner-to-root seed handoff
+
+The acquisition runs as the nonroot Actions runner and its seed validator
+requires current-owner files. The hosted root driver is a direct sudo
+invocation by that runner; sudo itself supplies SUDO_UID and SUDO_USER.
+The workflow must not inject or override either field (and must preserve
+the trusted sudo boundary if using a sanitized environment). The root
+guard corroborates the nonzero UID against the passwd name and the held,
+canonical RUNNER_TEMP directory owner. The acquired seed parent and
+memos-dir must be exact runner-owned mode0700 directories; all eight
+source files must be single-linked, runner-owned, non-world-writable
+regular files of their expected sizes. The helper pins and rechecks the
+source directory, inode and entry stamps, and copies each exact SHA via
+checked FDs into a new root-owned mode0700 staged/memos-dir with mode0600
+files. The original acquisition is not chmod'd, chown'd or modified.
+The unmodified existing seed verifier operates on the root-owned copy and
+must produce the independently selected canonical receipt hash before
+any clone injection. No imported layer is trusted merely because a
+runner receipt exists. Failed handoff consumes the attempt and never
+reuses a partial root copy. Tests use synthetic ordinary files and a
+mock verifier; they do not exercise an actual root privilege transition.

@@ -109,3 +109,37 @@ ELF dependency providers, including shadow-utils-subid/libsubid.so.6,
 are present in the prior guest RPM inventory and are still verified in
 the exact same builder before use. These are preparation corrections,
 not selected-init workload or deployment acceptance.
+
+## Accepted exact disconnected fixture (2027-01-01)
+
+The actual dedicated hosted run
+[53082904659](https://github.com/Dantiox/ironcell/actions/runs/53082904659)
+on exact source 849f186b50753f7bfe534fe0ae269a8c4040d458,
+attempt 1, passed all required stages. The preceding b82127b run had
+passed the signed seed and exact VMM but failed before clone at the fixture
+binary because Cargo's public debug output had an additional hardlink.
+A distinct owner-private, byte-identical single-link staging copy fixed
+that preflight without weakening the bounded artifact reader.
+
+The [bounded evidence archive](https://github.com/Dantiox/ironcell/actions/runs/53082904659/artifacts/18379011723)
+is 5,401 bytes, SHA-256
+cc5e5f5ae9198022c74d1fc3b57de070e088450ae061cf587165cda41e1dd7ea.
+Its closed receipt NUMERIC-ECHO-CI.json SHA-256 is
+db50b07eeb13c39d53eca599650a951d9ad093c1afeba3607e76f7248d539dbc.
+Both receipt and independently verified manifest evidence bind the source,
+attempt, exact CH 55.0 pins, signed Fedora Skopeo, and pinned image seed.
+The actual VM confirmed outer map counts 131072, child mapping base/count
+65536, selected init UID/GID 66536, separate user namespace, all capability
+sets zero, no-new-privileges, seccomp filter, pids limit 512, no ports,
+empty containers and volumes after removal, no uplink, egress guard,
+reaped VMM, unchanged source disk and authenticated replay denial.
+Full seed and disk hashes were verified in the hosted test; the small
+archive does not contain those payloads.
+
+This fixture acceptance is not the release guest. Its isolated offline
+seed, injected debug agent and signed Skopeo are not shipped. The separate
+schema4 release gate must demonstrate actual anonymous pinned registry
+acquisition and same-object lifecycle in a disposable hosted guest; the
+host admission path remains disabled until its own acceptance. No HTTP
+availability, blanket rootless/descendant, production signing or universal
+container deployment claim follows from this report.

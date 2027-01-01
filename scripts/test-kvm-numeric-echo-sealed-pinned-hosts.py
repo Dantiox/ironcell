@@ -70,11 +70,62 @@ class TestPinnedDriver(unittest.TestCase):
                 emit.assert_not_called();nft.assert_not_called();forward.assert_not_called()
             self.assertFalse(f.opened)
 
+    def test_bidirectional_tls_and_dns_zero_required(self):
+        f=object.__new__(d.Fence);f.addresses={host:["8.8.4.4"] for host in d.HOSTS};f.seconds=31
+        f.policy_rows=lambda:[]
+        for bits in ("0001","0010","1011","0111","0000","0011"):
+            with patch.object(d,"set_values"),patch.object(d,"failure_packet_presence",return_value=bits), \
+                 patch.object(d,"registry_packets",return_value=7):
+                if bits=="0011":
+                    self.assertEqual(f.assert_policy(False,require_tls=True),7)
+                else:
+                    with self.assertRaises(ValueError):f.assert_policy(False,require_tls=True)
+
+    def test_late_complete_close_never_authorizes_cache_or_run(self):
+        m=d.load("pinned_wire_late_close","kvm-numeric-echo-sealed-wire.py")
+        binding=m.GuardBinding(3,4,50,1234);proc=object();session=object();events=[]
+        f=object.__new__(d.Fence);f.opened=True;f.explicit=False;f.failed=False;f.deadline=1.0
+        f.directory=Path("/fixture/prepare");f.bind=lambda _:binding
+        def policy(opened,require_tls=False):
+            self.assertTrue(require_tls)
+            events.append("live-policy" if opened else "closed-policy")
+            return 7
+        f.assert_policy=policy
+        seq=m.SealedSequence(session,binding,lambda:0.0)
+        def reply(status,value):return status,["no-store"],json.dumps(value,separators=(",",":")).encode()
+        def call(method,path,body=None,timeout=None):
+            events.append(path)
+            if path==m.HEALTH_PATH:return reply(200,m.HEALTH)
+            if path==m.BASE:return reply(200,[])
+            if path==m.BASE+"/acquire":return reply(200,m._acquire_expected("b"*64))
+            raise AssertionError("cache/RUN must not be called")
+        seq.preflight(call,session);seq.acquire(call,session,0.0,1.0)
+        ticks=iter([0.1,0.2,0.3,1.01])
+        with patch.object(d.time,"monotonic",side_effect=lambda:next(ticks)), \
+             patch.object(d,"apply",side_effect=lambda *_:events.append("flush")), \
+             patch.object(d.Path,"write_text",side_effect=lambda *_:events.append("forward-off")), \
+             patch.object(d,"run",side_effect=lambda *_:events.append("physical")), \
+             patch.object(d.Path,"read_text",return_value="0\n"), \
+             patch.object(d,"read_link",return_value={"flags":[]}), \
+             patch.object(d.direct,"no_uplink",side_effect=lambda *_:events.append("route-readback")):
+            with self.assertRaises(ValueError):
+                seq.revoke_and_cache(call,session,lambda current:f.revoke(current,proc),lambda _:None)
+        self.assertIn("flush",events)
+        self.assertIn("closed-policy",events)
+        self.assertIn("route-readback",events)
+        self.assertFalse(f.explicit)
+        self.assertEqual(seq.phase,"failed")
+        with self.assertRaises(ValueError):seq.run(call,session,lambda _:None)
+        self.assertNotIn(m.BASE+"/"+m.NAME+"/run",events)
+        self.assertNotIn(m.BASE+"/"+m.NAME+"/cache-proof",events)
+
     def test_distinct_closed_receipt_has_no_normal_dns_claim(self):
         checks=d.expect_checks("a"*64,"b"*64,31)
         result=d.receipt({"schema":1},{"version":"v55.0"},checks)
         self.assertEqual(result["kind"],"ironcell_numeric_echo_sealed_pinned_hosts_kvm_v1")
         self.assertFalse(result["network"]["guest_dns"])
+        self.assertTrue(checks["tls_original_and_reply_observed"])
+        self.assertTrue(checks["explicit_close_before_host_deadline"])
         self.assertFalse(result["network"]["normal_resolver_claim"])
         self.assertFalse(result["network"]["causal_proof_claim"])
         self.assertEqual(result["network"]["outer_resolver"],"1.1.1.1:53/tcp")

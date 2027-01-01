@@ -407,10 +407,13 @@ class Fence:
         require(health.canonical_equal(normalized(bridge),self.bridge)
                 and health.canonical_equal(normalized(control),self.control),"physical/control rule drift")
         return rows
-    def assert_policy(self,opened):
+    def assert_policy(self,opened,require_tls=False):
         rows=self.policy_rows()
         for group in ("tls","dns"):set_values(rows,group,opened,self.addresses,self.seconds)
-        require(failure_packet_presence(rows)[:2]=="00","unexpected DNS forward")
+        bits=failure_packet_presence(rows)
+        require(bits[:2]=="00","unexpected DNS forward")
+        if require_tls:
+            require(bits=="0011","bidirectional TLS packet evidence missing")
         return registry_packets(rows)
     def bind(self,process):
         return self.contract.GuardBinding(self.indices[0],self.indices[1],process.pid,pid_start(process))
@@ -420,9 +423,9 @@ class Fence:
         stage("dns-refresh")
         print("RESOLVE",flush=True)
         refreshed=dns_transport.decode_wire(prior.read_line(0,20,dns_transport.MAX_PIPE))
-        stage("lease-open")
         start_ns=time.monotonic_ns()
         lease=dns_transport.proof.fresh_lease(self.prepared,refreshed,start_ns)
+        stage("lease-open")
         self.seconds=lease.kernel_seconds
         start=start_ns/1e9
         self.deadline=math.nextafter(lease.host_deadline_ns/1e9,start)
@@ -457,16 +460,25 @@ class Fence:
                 and self.deadline is not None and time.monotonic()<self.deadline,"exact current live lease binding")
         # The set flush must actually execute even if kernel timeout already
         # removed entries. Never substitute expiry for explicit revocation.
-        rows=nft_table("inet",TABLE)
-        before=registry_packets(rows)
-        require(before>0 and time.monotonic()<self.deadline,"no timely actual registry forward observed")
+        before=self.assert_policy(True,require_tls=True)
+        require(before>0 and self.bind(process)==binding and time.monotonic()<self.deadline,
+                "no timely bidirectional registry forward observed")
         apply(self.directory,"revoke.nft")
         require(time.monotonic()<self.deadline,"explicit revoke too late")
-        self.registry=self.assert_policy(False)
-        require(self.registry>=before,"registry counter drift")
         Path("/proc/sys/net/ipv4/ip_forward").write_text("0\n")
         run(["ip","route","del","default","via","10.0.2.2","dev",UPLINK])
         run(["ip","link","set",UPLINK,"down"])
+        # The entire explicit close, not only the flush, must be proven
+        # while the original host lease is still live. Any failure leaves
+        # explicit false; exercise's failure cleanup attempts closure and
+        # discards the VM, never reaches cache proof or RUN.
+        self.registry=self.assert_policy(False,require_tls=True)
+        require(self.registry>=before,"registry counter drift")
+        require(Path("/proc/sys/net/ipv4/ip_forward").read_text()=="0\n","forwarding not disabled")
+        link=read_link(UPLINK)
+        require(type(link.get("flags")) is list and "UP" not in link["flags"],"uplink still up")
+        direct.no_uplink({"lo",BRIDGE,TAP,UPLINK})
+        require(self.bind(process)==binding and time.monotonic()<self.deadline,"complete explicit close too late")
         self.explicit=True
     def failed_pull(self,binding,process):
         # Failure-only cleanup, never a successful revoke receipt. The
@@ -505,7 +517,7 @@ class Fence:
         return bits,closed
     def read_closed(self,binding,process):
         observed=self.bind(process)
-        require(self.explicit and not self.failed and observed==binding and self.assert_policy(False)==self.registry,"closed policy drift")
+        require(self.explicit and not self.failed and observed==binding and self.assert_policy(False,require_tls=True)==self.registry,"closed policy drift")
         require(Path("/proc/sys/net/ipv4/ip_forward").read_text()=="0\n","forwarding not disabled")
         link=read_link(UPLINK);require(type(link.get("flags")) is list and "UP" not in link["flags"],"uplink still up")
         direct.no_uplink({"lo",BRIDGE,TAP,UPLINK})
@@ -670,7 +682,7 @@ def expect_checks(digest,hosts_hash,seconds):
     require(type(hosts_hash) is str and re.fullmatch(r"[a-f0-9]{64}",hosts_hash) and hosts_hash!="0"*64
             and type(seconds) is int and 1<=seconds<=LEASE,"fixed mapping evidence")
     return {"object_sha256":digest,"hosts_sha256":hosts_hash,"lease_seconds":seconds,
-            "fresh_dns_mapping_equal":True,"guest_dns_sets_empty":True,"source_guest_init_agent_unchanged":True,"registry_forward_observed":True,"one_acquisition_lease":True,
+            "fresh_dns_mapping_equal":True,"guest_dns_sets_empty":True,"tls_original_and_reply_observed":True,"explicit_close_before_host_deadline":True,"source_guest_init_agent_unchanged":True,"registry_forward_observed":True,"one_acquisition_lease":True,
             "explicit_kernel_revoke_before_cache_proof":True,"same_cache_receipt":True,
             "kernel_readback_before_single_run":True,"established_marked_flow_fence_verified":True,
             "selected_init_proof":True,"same_object_restart":True,"same_object_reboot":True,"retired_reboot_denied":True,

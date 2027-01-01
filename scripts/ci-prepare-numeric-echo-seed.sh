@@ -42,10 +42,14 @@ for dep in containers-common glibc gpgme sqlite-libs; do
 done
 if grep -q '^skopeo'$'\t' "$work/builder-rpms"; then false; fi
 
-stage=fedora-key
+stage=fedora-key-read
+# Fedora45 fedora-gpg-keys 45-1 installs the RPM keys under /usr/share,
+# leaving /etc/pki/rpm-gpg as a directory; use only the packaged key.
 sudo -n podman run --rm --network=none --pull=never --read-only --entrypoint /bin/cat "$builder" \
-  /etc/pki/rpm-gpg/RPM-GPG-KEY-fedora-45-primary >"$work/fedora45.asc"
-test "$(stat -c %s "$work/fedora45.asc")" -le 16384
+  /usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-45-primary >"$work/fedora45.asc"
+stage=fedora-key-identity
+test "$(stat -c %s "$work/fedora45.asc")" = 1672
+printf '%s  %s\n' 846912c73a910dab32da8ef0c0d68cb89d11ff514f598d2d1dd96d04d58b2425 "$work/fedora45.asc" | sha256sum -c -
 mkdir -m700 "$work/gnupg"
 key=4F50A6114CD5C6976A7F1179655A4B02F577861E
 test "$(GNUPGHOME="$work/gnupg" gpg --batch --show-keys --with-colons "$work/fedora45.asc" | awk -F: '$1=="fpr"{print $10}')" = "$key"

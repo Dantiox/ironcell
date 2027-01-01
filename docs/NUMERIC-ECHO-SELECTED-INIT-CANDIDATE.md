@@ -66,3 +66,20 @@ release. The bounded result contains only small build/evidence files
 and exact typed receipt, source and same-run manifest/tool/seed/clone
 hashes, no full payloads or credentials. Clone hash is an observed
 hosted value, not externally rehashable from the small artifact.
+
+## Fedora45 packaged key relocation
+
+The first dedicated run on ef667c7 reached the verified schema3 bundle
+and stopped at the key-read stage before the RPM/image fetch. Fedora45's
+fedora-gpg-keys 45-1 package now stores the actual key in
+/usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-45-primary; the legacy /etc
+location is only a directory. This is documented by the
+[official file inventory](https://packages.fedoraproject.org/pkgs/fedora-repos/fedora-gpg-keys/fedora-45.html)
+and [Fedora45 package spec](https://src.fedoraproject.org/rpms/fedora-repos/raw/f45/f/fedora-repos.spec).
+Use that exact canonical key in the same pinned local builder, no fallback.
+Require 1672 bytes and SHA256
+846912c73a910dab32da8ef0c0d68cb89d11ff514f598d2d1dd96d04d58b2425
+before checking its full primary fingerprint. The independently obtained
+[official public key](https://src.fedoraproject.org/rpms/fedora-repos/raw/f45/f/RPM-GPG-KEY-fedora-45-primary)
+matches these constraints and contains one primary key, no subkeys.
+RPM signature gates and private sole-key database are unchanged.

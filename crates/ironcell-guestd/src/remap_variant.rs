@@ -13,6 +13,9 @@ const VARIANT: &str = "workload_root_remap_v1";
 const PROFILE: RuntimeProfile = RuntimeProfile::HttpEchoRemapV1;
 const LABEL: &str = "http_echo_remap_v1";
 const MAX_MAP: u64 = 128;
+// Prospective numeric proof is deliberately absent from release code.
+#[cfg(test)]
+mod numeric_identity_fixture;
 pub(super) const ARGS:&[&str]=&["--uidmap=0:65536:65536","--gidmap=0:65536:65536","--label=io.ironcell.runtime-profile=http_echo_remap_v1"];
 
 fn exact_map(bytes:&[u8],base:&str,count:&str)->bool{

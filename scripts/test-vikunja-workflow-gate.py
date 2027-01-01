@@ -39,7 +39,21 @@ class TestVikunjaGate(unittest.TestCase):
         self.assertEqual(call["uses"],"./.github/workflows/kvm.yml")
         self.assertEqual(call["needs"],"vikunja-private-preflight")
         self.assertEqual(call["with"],{FLAG:"true","expected_vikunja_source":"$"+"{{ inputs.expected_numeric_source }}"})
-        self.assertEqual(pre["permissions"],{"contents":"read"});self.assertEqual(call["permissions"],{"contents":"read"})
+        self.assertEqual(pre["permissions"],{"contents":"read"})
+        # GitHub statically validates the full called workflow, including
+        # conditional jobs that cannot run under the two typed call inputs.
+        # Grant only the exact read-only union on this single invocation,
+        # not globally or on the independent caller preflight.
+        self.assertEqual(BUILD["permissions"],{"contents":"read"})
+        self.assertEqual(KVM["permissions"],{"contents":"read"})
+        required=dict(KVM["permissions"])
+        for job in KVM["jobs"].values():
+            for key,level in job.get("permissions",{}).items():
+                self.assertEqual(level,"read")
+                required[key]=level
+        self.assertEqual(required,{"contents":"read","actions":"read"})
+        self.assertEqual(call["permissions"],required)
+        self.assertNotIn("permissions",KVM["jobs"]["integration"])
         self.assertNotIn("secrets",call);self.assertEqual(len(pre["steps"]),1)
         for key,job in jobs.items():
             if key not in ("vikunja-private-preflight","vikunja-private-candidate"):

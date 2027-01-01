@@ -115,6 +115,7 @@ jobs:
     needs: vikunja-private-preflight
     permissions:
       contents: read
+      actions: read
     uses: ./.github/workflows/kvm.yml
     with:
       vikunja_private_candidate: true

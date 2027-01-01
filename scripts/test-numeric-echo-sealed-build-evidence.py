@@ -65,6 +65,16 @@ class Schema5EvidenceTest(unittest.TestCase):
         with self.assertRaises(ValueError):self.capture()
 
 
+    def test_actual_fedora_gpg_pseudo_nevra_and_no_generic_parentheses(self):
+        keyrow=b"gpg-pubkey\t0:4f50a6114cd5c6976a7f1179655a4b02f577861e-6888bc98.(none)\n"
+        podman=b"podman\t5:6.2.1-1.fc45.x86_64\n"
+        self.update(rpms=keyrow+podman);self.capture()
+        for bad in (keyrow.replace(b"gpg-pubkey",b"other-package"),
+                    keyrow.replace(b"0:4f50",b"1:4f50"),keyrow.replace(b"6888bc98",b"6888bc9"),
+                    keyrow.replace(b".(none)",b".x86_64"), keyrow.replace(b"4f50",b"4F50")):
+            self.update(rpms=bad+podman)
+            with self.assertRaises(ValueError):self.capture()
+
     def test_writer_independently_requires_full_payload_verifier(self):
         # Metadata-only capture accepts small evidence; the writer must not.
         self.update()

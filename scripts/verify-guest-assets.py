@@ -229,7 +229,9 @@ def production_evidence(directory: Path, variant: str, expected_source: str | No
                     raise ValueError("invalid sealed numeric guest RPM inventory") from error
                 if (not rpm_inventory.endswith(b"\n") or rows != sorted(set(rows))
                     or not any(row.startswith("podman\t") for row in rows)
-                    or any(not re.fullmatch(r"[A-Za-z0-9+._-]+\t[A-Za-z0-9+.:_~^-]+", row)
+                    or any(not (re.fullmatch(r"gpg-pubkey\t0:[0-9a-f]{40}-[0-9a-f]{8}\.\(none\)", row)
+                        if row.startswith("gpg-pubkey\t") else
+                        re.fullmatch(r"[A-Za-z0-9+._-]+\t[A-Za-z0-9+.:_~^-]+", row))
                            or re.match(r"(?i)^(skopeo(?:-|\t)|qemu|libvirt-daemon-driver-qemu)", row)
                            for row in rows)):
                     raise ValueError("invalid sealed numeric guest RPM inventory")

@@ -438,6 +438,20 @@ class ProductionGuestEvidenceTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,error):
                     self.verify(variant)
             self.bundle(sealed=True)
+            # Actual public Fedora45 RPM6 inventory uses a pseudo-package
+            # key record with the literal architecture (none).
+            keyrow = "gpg-pubkey\t0:4f50a6114cd5c6976a7f1179655a4b02f577861e-6888bc98.(none)\n"
+            podman = "podman\t0:1.0-1.x86_64\n"
+            (self.directory/"GUEST-RPMS.txt").write_text(keyrow+podman)
+            v.write_manifest(self.directory)
+            self.verify(variant)
+            for bad in (keyrow.replace("gpg-pubkey", "other-package"), keyrow.replace("0:4f50", "1:4f50"),
+                        keyrow.replace("6888bc98", "6888bc9"), keyrow.replace(".(none)", ".x86_64"),
+                        keyrow.replace("4f50", "4F50")):
+                (self.directory/"GUEST-RPMS.txt").write_text(bad+podman)
+                v.write_manifest(self.directory)
+                with self.assertRaisesRegex(ValueError,"RPM"):
+                    self.verify(variant)
             for marker in ("skopeo","qemu-system-x86","libvirt-daemon-driver-qemu"):
                 (self.directory/"GUEST-RPMS.txt").write_text("podman\t0:1.0-1.x86_64\n"+marker+"\t0:1-1.x86_64\n")
                 v.write_manifest(self.directory)

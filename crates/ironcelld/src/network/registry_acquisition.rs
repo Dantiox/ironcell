@@ -396,6 +396,226 @@ mod tests {
             .map(|(h, ip)| (h.into(), vec![ip.into()]))
             .collect()
     }
+    // Actual packet-fixture bridge: deliberately ignored, fixed hosted
+    // namespace contract, only emits rendered text. The Python fixture
+    // owns every topology change and nft invocation.
+    fn safe_fixture_directory(path: &std::path::Path) -> bool {
+        let Some(name) = path.file_name().and_then(|x| x.to_str()) else {
+            return false;
+        };
+        let Some(suffix) = name.strip_prefix("ironcell-registry-lease.") else {
+            return false;
+        };
+        path.as_os_str() == std::path::Path::new("/tmp").join(name).as_os_str()
+            && suffix.len() == 8
+            && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+    }
+    fn safe_namespace(value: &str) -> bool {
+        value
+            .strip_prefix("net:[")
+            .and_then(|x| x.strip_suffix(']'))
+            .is_some_and(|x| {
+                !x.is_empty()
+                    && x.len() <= 20
+                    && x.bytes().all(|b| b.is_ascii_digit())
+                    && x.parse::<u64>().is_ok_and(|n| n > 0 && n.to_string() == x)
+            })
+    }
+    #[test]
+    fn packet_emitter_guard_rejects_nonfixed_directory_and_namespace() {
+        use std::path::Path;
+        assert!(safe_fixture_directory(Path::new(
+            "/tmp/ironcell-registry-lease.Abc123XY"
+        )));
+        for bad in [
+            "/tmp/ironcell-registry-lease.short",
+            "/tmp/ironcell-registry-lease.Abc123X!",
+            "/tmp/other.Abc123XY",
+            "/home/ironcell-registry-lease.Abc123XY",
+            "/tmp/../tmp/ironcell-registry-lease.Abc123XY",
+            "/tmp/./ironcell-registry-lease.Abc123XY",
+            "/tmp//ironcell-registry-lease.Abc123XY",
+            "ironcell-registry-lease.Abc123XY",
+            "/tmp/a/ironcell-registry-lease.Abc123XY",
+        ] {
+            assert!(!safe_fixture_directory(Path::new(bad)));
+        }
+        assert!(safe_namespace("net:[4026531992]"));
+        for bad in [
+            "net:[]",
+            "net:[-1]",
+            "net:[01]",
+            "net:[0]",
+            "net:[1];foo",
+            "net:[1/2]",
+            "net:[123456789012345678901]",
+            "pid:[1]",
+        ] {
+            assert!(!safe_namespace(bad));
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "exclusive real hosted disposable registry acquisition packet fixture emitter"]
+    async fn real_registry_acquisition_packet_planner() -> Result<()> {
+        use anyhow::Context;
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        use std::path::Path;
+        ensure!(
+            std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+                && std::env::var("GITHUB_EVENT_NAME").as_deref() == Ok("workflow_dispatch")
+                && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted")
+                && std::env::var("IRONCELL_REGISTRY_PACKET_FIXTURE").as_deref() == Ok("fixture-v1"),
+            "requires exclusive hosted registry packet fixture"
+        );
+        // SAFETY: geteuid has no pointer arguments.
+        ensure!(
+            unsafe { libc::geteuid() } == 0,
+            "requires disposable fixture root"
+        );
+        let outer = std::env::var("IRONCELL_REGISTRY_PACKET_OUTER_NETNS")?;
+        let current = std::fs::read_link("/proc/self/ns/net")?;
+        let current = current
+            .to_str()
+            .context("unexpected current network namespace")?;
+        ensure!(
+            safe_namespace(&outer) && safe_namespace(current) && current != outer,
+            "refusing outer network namespace"
+        );
+        let dir_path = std::env::var("IRONCELL_REGISTRY_PACKET_DIR")?;
+        let path = Path::new(&dir_path);
+        ensure!(
+            safe_fixture_directory(path),
+            "invalid fixed fixture directory"
+        );
+        let directory = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+        let metadata = directory.metadata()?;
+        ensure!(
+            metadata.uid() == 0 && metadata.mode() & 0o7777 == 0o700,
+            "fixture directory must be private root-owned"
+        );
+        let fd_path = std::path::PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
+        ensure!(
+            std::fs::read_dir(&fd_path)?.next().is_none(),
+            "fixture directory must be empty"
+        );
+        let (mark, seconds) = match std::env::var("IRONCELL_REGISTRY_PACKET_PHASE").as_deref() {
+            Ok("revoke") => (91, 30),
+            Ok("expiry") => (92, 8),
+            _ => anyhow::bail!("invalid fixed packet phase"),
+        };
+
+        let cfg = NetworkConfig {
+            bridge_name: "icbrtest".into(),
+            nft_table: "ic_test".into(),
+            external_interface: "icext".into(),
+            egress_policy: ironcell_core::EgressPolicy::Unrestricted,
+            ..Default::default()
+        };
+        let mut target = binding("echo");
+        let sibling = binding("sibling");
+        target.uplink = cfg.external_interface.clone();
+        target.mark = mark;
+        let links = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::super::inspect_links(),
+        )
+        .await
+        .context("fixture link observation timed out")??;
+        let expected: BTreeSet<_> = [
+            "lo",
+            cfg.bridge_name.as_str(),
+            target.tap.as_str(),
+            sibling.tap.as_str(),
+            target.uplink.as_str(),
+        ]
+        .into_iter()
+        .collect();
+        let actual: BTreeSet<_> = links.iter().filter_map(|x| x["ifname"].as_str()).collect();
+        ensure!(
+            actual == expected,
+            "unexpected disposable network interfaces"
+        );
+        let link = |name: &str| {
+            links
+                .iter()
+                .find(|x| x["ifname"].as_str() == Some(name))
+                .context("missing fixed interface")
+        };
+        let bridge = link(&cfg.bridge_name)?;
+        ensure!(
+            bridge["linkinfo"]["info_kind"] == "bridge" && bridge["master"].is_null(),
+            "invalid fixture bridge"
+        );
+        let index = |name: &str, master: Option<&str>| -> Result<u32> {
+            let value = link(name)?;
+            ensure!(
+                value["linkinfo"]["info_kind"] == "veth"
+                    && value["link_type"] == "ether"
+                    && value["master"].as_str() == master,
+                "invalid fixture veth identity"
+            );
+            ensure!(
+                value["flags"]
+                    .as_array()
+                    .is_some_and(|flags| !flags.iter().any(|flag| flag == "UP")),
+                "fixture veth must be down before rule rendering"
+            );
+            let index = u32::try_from(
+                value["ifindex"]
+                    .as_u64()
+                    .context("missing interface index")?,
+            )?;
+            ensure!(index > 0, "invalid interface index");
+            Ok(index)
+        };
+        target.tap_index = index(&target.tap, Some(&cfg.bridge_name))?;
+        target.uplink_index = index(&target.uplink, None)?;
+        let sibling_index = index(&sibling.tap, Some(&cfg.bridge_name))?;
+        let fence = ClosedFence::checked(&cfg, target)?;
+        let lease = fence.lease(&answers(), seconds)?;
+        let mut identities = super::super::identity_rules(
+            &cfg,
+            &fence.binding.tap,
+            fence.binding.tap_index,
+            &fence.binding.guest,
+            &fence.binding.mac,
+        )?;
+        identities.push_str(&super::super::identity_rules(
+            &cfg,
+            &sibling.tap,
+            sibling_index,
+            "10.77.0.101",
+            &sibling.mac,
+        )?);
+        let files = [
+            ("base.nft", super::super::base_rules(&cfg, false, false)?),
+            ("identities.nft", identities),
+            ("closed.nft", fence.render_closed()),
+            ("physical.nft", fence.render_physical()),
+            ("open.nft", lease.render_open()),
+            ("revoke.nft", fence.render_revoke()),
+        ];
+        for (name, contents) in files {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(fd_path.join(name))?;
+            file.write_all(contents.as_bytes())?;
+            file.sync_all()?;
+        }
+        directory.sync_all()?;
+        // Never run nft or print raw rule contents from this ignored helper.
+        Ok(())
+    }
+
     #[test]
     fn exact_owner_and_physical_binding() {
         let cfg = NetworkConfig::default();

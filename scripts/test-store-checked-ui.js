@@ -46,7 +46,7 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
         }]};
     }
     async function fixture(planReply = plan, applyReply = success, publicReply = null, role = "admin", inventoryReply = null) {
-        const calls = [], confirms = [], views = new Map(), confirmationText = [], clipboardWrites = [];
+        const calls = [], confirms = [], views = new Map(), confirmationText = [], clipboardWrites = [], navigation = [];
         let scope = 0;
         const IC = {
             el:(tag,attrs,...children)=>new Element(tag,attrs,children),
@@ -54,6 +54,7 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
             confirm:async message=>{confirmationText.push(message);return confirms.length ? confirms.shift() : true;},
             captureScope:()=>{const captured=scope;return ()=>captured===scope;},
             currentRole:()=>role,
+            openWorkload:name=>navigation.push(name),
             api:async(path,opts)=>{
                 calls.push({path,opts});
                 if(path === "/v1/containers" && inventoryReply) return inventoryReply();
@@ -81,7 +82,7 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
         function change(id,value) { const field=byId(id); field.value=String(value); field.handlers.input(); }
         async function review() { await byId("store-deploy-form").handlers.submit({preventDefault(){}}); }
         async function deploy() { await byAction("deploy-template").handlers.click(); }
-        return {host,calls,confirms,confirmationText,clipboardWrites,byId,byAction,select,acknowledgeImage,change,review,deploy,invalidateScope:()=>scope++,setRole:value=>{role=value;},state:()=>byId("store-deploy-form").dataset.state};
+        return {host,calls,confirms,confirmationText,clipboardWrites,navigation,byId,byAction,select,acknowledgeImage,change,review,deploy,invalidateScope:()=>scope++,setRole:value=>{role=value;},state:()=>byId("store-deploy-form").dataset.state};
     }
 
     // Explicit, nonmutating registered matching. A mutable tag/reference does
@@ -108,6 +109,9 @@ async function testStore(source, assert, cryptoProvider, Encoder) {
         const result=f.byId("store-instances-result");
         const rows=nodes(result).filter(n=>n.attrs["data-store-instance"]).map(n=>n.attrs["data-store-instance"]).sort();
         assert.deepEqual(rows,["kuma","memos","memos-other","nginx-ro","web"]);
+        const open=nodes(result).find(n=>n.attrs["data-open-workload"]==="memos");
+        open.attrs.onClick();assert.deepEqual(f.navigation,["memos"]);
+        assert.equal(f.calls.length,1);
         const output=visible(result);
         assert.ok(output.includes("Неизвестно")&&output.includes("Остановлен")&&output.includes("Только внутри гостя"));
         assert.ok(output.includes("Заявки отличаются"));

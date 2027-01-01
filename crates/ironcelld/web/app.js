@@ -548,7 +548,7 @@
     dom.content.replaceChildren();
   }
 
-  async function renderView(id, focus = false) {
+  async function renderView(id, focus = false, workloadName = null) {
     if (!signedIn || !initialized || !views.has(id)) return;
     closeConfirm(false);
     resetScope();
@@ -571,7 +571,9 @@
     if (focus) dom.title.focus();
 
     try {
-      await entry.renderFn(host);
+      // A workload name is passed directly to this render only; there is no
+      // shared route, persisted intent, or cross-session selection.
+      await entry.renderFn(host, id === "containers" ? workloadName : null);
       if (!signedIn || version !== viewVersion || session !== sessionVersion || !host.isConnected) return;
       const loading = host.querySelector(":scope > .loading");
       if (loading) loading.remove();
@@ -591,6 +593,13 @@
   }
 
   function refresh() { return renderView(activeView); }
+
+  function openWorkload(name) {
+    if (!signedIn || !initialized || typeof name !== "string" ||
+        name.length < 1 || name.length > 48 || !/^[a-z0-9][a-z0-9-]*$/.test(name) ||
+        /[^a-z0-9-]/.test(name)) return Promise.resolve();
+    return renderView("containers", true, name);
+  }
 
   function loginError(message) {
     dom.loginError.textContent = message || "";
@@ -783,7 +792,7 @@
   }
 
   window.IC = Object.freeze({
-    api, observeInitSecurity, el, view, notify, confirm: confirmAction, refresh, format, captureScope,
+    api, observeInitSecurity, el, view, notify, confirm: confirmAction, refresh, format, captureScope, openWorkload,
     // Presentation hint only: server authorizes every request.
     currentRole: () => signedIn && sessionIdentity &&
       (!sessionIdentity.expires_at || Date.parse(sessionIdentity.expires_at) > Date.now()) ? sessionIdentity.role : null,

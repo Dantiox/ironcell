@@ -1757,12 +1757,13 @@
             }
             state("ready","Совпадений: "+rows.length+". Снимок реестра на момент последнего ручного запроса; не обновляется автоматически.");
             output.replaceChildren(el("div",{className:"table-wrap"},el("table",{},
-                el("thead",{},el("tr",{},...["Шаблон / ссылка","Нагрузка","МикроВМ","Состояние реестра","Заявки","Порты","Сравнение заявок"].map(h=>el("th",{scope:"col"},h)))),
+                el("thead",{},el("tr",{},...["Шаблон / ссылка","Нагрузка","МикроВМ","Состояние реестра","Заявки","Порты","Сравнение заявок","Реестр"].map(h=>el("th",{scope:"col"},h)))),
                 el("tbody",{},...rows.map(row=>el("tr",{"data-store-instance":row.name},
                     el("td",{},catalog.find(t=>t.id===row.template).name),el("td",{},row.name),
                     el("td",{},row.cell),el("td",{},stateLabels[row.state]),el("td",{},String(row.volumeCount)),
                     el("td",{},portLabels[row.portMode]+" ("+row.portCount+")"),
-                    el("td",{},row.configurationMatches?"Тома и режим портов соответствуют шаблону":"Заявки отличаются от шаблона")))))));
+                    el("td",{},row.configurationMatches?"Тома и режим портов соответствуют шаблону":"Заявки отличаются от шаблона"),
+                    el("td",{},el("button",{type:"button",className:"btn","data-open-workload":row.name,onClick:()=>{if(live())void IC.openWorkload(row.name);}},"Открыть в контейнерах"))))))));
         }
         select.addEventListener("change",()=>{if(live())render();});
         refresh.addEventListener("click",async()=>{

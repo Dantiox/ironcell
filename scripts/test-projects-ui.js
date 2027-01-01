@@ -24,10 +24,10 @@ function text(n) {
     return n && typeof n==="object" ? n.children.map(text).join(" ") : String(n);
 }
 async function render(data,current=true) {
-    let handler; const calls=[];
+    let handler; const calls=[],navigation=[];
     const context={IC:{api:async(path,options)=>{calls.push([path,options]);return data;},
         el:node,view:(id,title,desc,fn)=>{assert.equal(id,"projects");handler=fn;},
-        captureScope:()=>()=>current}};
+        captureScope:()=>()=>current,openWorkload:name=>navigation.push(name)}};
     vm.runInNewContext(code,context);
     const root=node("main");
     await handler(root);
@@ -35,7 +35,7 @@ async function render(data,current=true) {
     assert.equal(calls[0][0],"/v1/projects");
     assert.equal(calls[0][1].method,undefined);
     assert.equal(calls[0][1].body,undefined);
-    return root;
+    root.navigation=navigation;return root;
 }
 (async()=>{
     const root=await render(fixture);
@@ -48,7 +48,11 @@ async function render(data,current=true) {
     assert.match(all,/pending/);
     assert.match(all,/retained/);
     const elements=walk(root);
-    assert.equal(elements.filter(n=>n.tag==="button").length,0);
+    const actions=elements.filter(n=>n.tag==="button");
+    assert.equal(actions.length,3);
+    assert.ok(actions.every(n=>n.attrs["data-open-workload"]));
+    actions.find(n=>n.attrs["data-open-workload"]==="db").attrs.onClick();
+    assert.deepEqual(root.navigation,["db"]);
     const filter=elements.find(n=>n.attrs.id==="project-filter");
     filter.value="standalone";filter.listeners.input();
     assert.doesNotMatch(text(root),/Стек: home/);

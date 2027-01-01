@@ -93,9 +93,9 @@ function fixture(options = {}) {
     const window = {IC}, document = {addEventListener(){},querySelector(){return null;}};
     new Function("window","IC","document","TextEncoder",workloads)(window,IC,document,TextEncoder);
     new Function("window","IC","document","TextEncoder",stacks)(window,IC,document,TextEncoder);
-    async function render(id) {
+    async function render(id, requestedName = null) {
         const host = new Element("div",{},[]);
-        await views.get(id)(host);
+        await views.get(id)(host,requestedName);
         return host;
     }
     return {window,render,calls,confirmations,notices,modalText,securitySignals,
@@ -103,6 +103,39 @@ function fixture(options = {}) {
 }
 const byId = (root,id) => nodes(root).find(item => item.id === id);
 const byName = (root,name) => nodes(root).find(item => item.attrs.name === name);
+
+test("exact workload navigation never broadens; local filter and clear do not fetch or mutate", async () => {
+    const rows=[
+        {name:"owner",image:"alpine",cell_name:"iso-owner",stack:"home",state:"stopped",vcpus:1,memory_mib:128,ports:[]},
+        {name:"owner-other",image:"alpine",cell_name:"plain-cell",stack:"other",state:"stopped",vcpus:1,memory_mib:128,ports:[]}
+    ];
+    const f=fixture({records:rows,role:"viewer"});
+    let root=await f.render("containers","owner");
+    const result=()=>byId(root,"workload-filter-results");
+    const names=()=>nodes(result()).filter(n=>n.attrs["data-container-name"]).map(n=>n.attrs["data-container-name"]);
+    assert.deepEqual(names(),["owner"]);
+    assert.equal(byId(root,"workload-filter-status").dataset.state,"exact");
+    const calls=f.calls.length;
+    const search=byId(root,"workload-filter");
+    assert.equal(search.disabled,true);
+    search.value="other";await search.trigger("input");assert.deepEqual(names(),["owner"]);
+    await byId(root,"workload-filter-clear").trigger("click");assert.deepEqual(names(),["owner","owner-other"]);
+    assert.equal(search.disabled,false);
+    search.value="plain-cell";await search.trigger("input");assert.deepEqual(names(),["owner-other"]);
+    search.value="home";await search.trigger("input");assert.deepEqual(names(),["owner"]);
+    assert.equal(f.calls.length,calls);
+    assert.ok(f.calls.every(c=>c.opts.method===undefined||c.opts.method==="GET"));
+    root=await f.render("containers","owne");
+    assert.equal(byId(root,"workload-filter-status").dataset.state,"missing");
+    assert.deepEqual(names(),[]);
+    root=await f.render("containers","owner\\n");
+    assert.equal(byId(root,"workload-filter-status").dataset.state,"missing");
+    assert.deepEqual(names(),[]);
+    const duplicates=fixture({records:[rows[0],rows[0]],role:"viewer"});
+    root=await duplicates.render("containers","owner");
+    assert.equal(byId(root,"workload-filter-status").dataset.state,"missing");
+    assert.deepEqual(names(),[]);
+});
 
 test("shared validator matches canonical backend claims and rejects namespace/options/overlaps", () => {
     const f = fixture();

@@ -372,6 +372,71 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
             allocation: metrics.allocation,
         }))""")
 
+    def exercise_workload_navigation():
+        # Synthetic rows augment only successful authenticated GET responses;
+        # they never create a workload, mutate the daemon or fake a write.
+        # Removing the selected row while retaining its substring sibling
+        # demonstrates that stale navigation cannot select another object.
+        cdp.evaluate("""(() => {
+            const original=window.fetch;
+            const image="docker.io/nginx/nginx-unprivileged:stable-alpine";
+            const a={name:"nav-target",cell_name:"iso-nav-target",image,state:"stopped",vcpus:1,memory_mib:128,ports:[],stack:"home",placement:{reason:"explicit_isolated"}};
+            const b={...a,name:"nav-target-other",cell_name:"iso-nav-other",stack:"other"};
+            const fixture={original,drop:false};
+            window.__navigationFixture=fixture;
+            window.fetch=async (input,options) => {
+                const path=new URL(typeof input==="string"?input:input.url,location.href).pathname;
+                const method=(options?.method||input.method||"GET").toUpperCase();
+                const res=await original(input,options);
+                if(method!=="GET"||!res.ok||!["/v1/containers","/v1/projects"].includes(path))return res;
+                let data=await res.json();
+                if(path==="/v1/containers"){
+                    if(!Array.isArray(data))throw Error("invalid fixture workload registry");
+                    data=[...data,...(fixture.drop?[b]:[a,b])];
+                }else{
+                    const w={name:a.name,image:a.image,cell_name:a.cell_name,state:"stopped",vcpus:1,memory_mib:128,
+                        volume_claim_count:0,publication:"none",port_count:0,has_error:false};
+                    const c={name:a.cell_name,kind:"isolated",state:"stopped",other_registered_workloads:0};
+                    data={...data,groups:[...data.groups,{stack:"home",workloads:[w],cells:[c],logical_vcpus:1,logical_memory_mib:128}]};
+                }
+                const headers=new Headers(res.headers);headers.delete("content-length");
+                return new Response(JSON.stringify(data),{status:200,headers});
+            };
+        })()""")
+        try:
+            start=mark()
+            navigate("store","#store-instances-refresh")
+            click("#store-instances-refresh")
+            wait_http(start,"GET","/v1/containers",200)
+            cdp.wait(exists('[data-open-workload="nav-target"]'),"matching store instance navigation")
+            start=mark()
+            click('[data-open-workload="nav-target"]')
+            cdp.wait(exists('#workload-filter-status[data-state="exact"]'),"exact store target")
+            wait_http(start,"GET","/v1/containers",200)
+            assert cdp.evaluate("!!document.querySelector('#workload-filter-results [data-container-name=nav-target]') && !document.querySelector('#workload-filter-results [data-container-name=nav-target-other]')")
+            assert cdp.evaluate("document.querySelector('#workload-filter').disabled")
+            click("#workload-filter-clear")
+            cdp.wait(exists('#workload-filter-results [data-container-name="nav-target-other"]'),"explicit clear restores sibling")
+            cdp.evaluate("document.querySelector('#workload-filter').value='iso-nav-other';document.querySelector('#workload-filter').dispatchEvent(new Event('input'))")
+            assert cdp.evaluate("!!document.querySelector('#workload-filter-results [data-container-name=nav-target-other]') && !document.querySelector('#workload-filter-results [data-container-name=nav-target]')")
+            assert writes_since(start)==[]
+            assert cdp.evaluate(f"window.__smokeHttp.slice({start}).every(r=>!/(security|logs|volumes)$/.test(r.path))")
+            start=mark()
+            navigate("projects","#project-groups")
+            cdp.wait(exists('#project-groups [data-open-workload="nav-target"]'),"project workload navigation")
+            cdp.evaluate("window.__navigationFixture.drop=true")
+            click('#project-groups [data-open-workload="nav-target"]')
+            cdp.wait(exists('#workload-filter-status[data-state="missing"]'),"stale exact target does not broaden")
+            assert cdp.evaluate("!document.querySelector('#workload-filter-results [data-container-name]')")
+            assert writes_since(start)==[]
+            assert cdp.evaluate(f"window.__smokeHttp.slice({start}).every(r=>!/(security|logs|volumes)$/.test(r.path))")
+            invalid=mark()
+            cdp.evaluate("IC.openWorkload('bad/name').then(()=>true)")
+            assert mark()==invalid
+        finally:
+            cdp.evaluate("window.fetch=window.__navigationFixture.original;delete window.__navigationFixture")
+            cdp.evaluate("IC.refresh().then(()=>true)")
+
     def exercise_store_instances():
         start=mark()
         navigate("store", "#store-instances-refresh")
@@ -903,6 +968,7 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     from web_init_security_browser_smoke import exercise_init_security
     exercise_init_security(cdp,navigate,click,mark,writes_since)
     exercise_store_instances()
+    exercise_workload_navigation()
     exercise_store(viewer=True)
     exercise_readonly_store(viewer=True)
     exercise_readonly_store(viewer=True, template="whoami")

@@ -1204,8 +1204,10 @@
             }));
     }
 
-    view("containers", "Контейнеры", "Развёртывание управляемых нагрузок Podman с автоматическим размещением в микроВМ.", async container => {
+    view("containers", "Контейнеры", "Развёртывание управляемых нагрузок Podman с автоматическим размещением в микроВМ.", async (container, requestedName = null) => {
+        const current = IC.captureScope();
         const [workloads, cells, p] = await Promise.all([api("/v1/containers"), api("/v1/cells"), readPolicy()]);
+        if (!current() || !container.isConnected) return;
         const logPanel = el("section", { className: "card stack" });
         logPanel.hidden = true;
         const securityPanel = initSecurityPanel();
@@ -1223,17 +1225,57 @@
             workload.placement?.reason ? placementLabel(workload.placement.reason) : "—",
             containerActions(workload, logPanel, cells.find(cell => cell.name === workload.cell_name), p, securityPanel),
         ]);
+        // A navigation target is exact, never a substring. Only an explicit
+        // clear action leaves exact mode; a missing/ambiguous record cannot
+        // silently select a different container. Ordinary search is local.
+        let exactName = requestedName === null ? null : validSlug(requestedName) ? requestedName : "";
+        const filter = el("input",{id:"workload-filter",type:"search",maxlength:48,
+            autocomplete:"off",placeholder:"Имя нагрузки, микроВМ или стека",disabled:exactName!==null});
+        filter.value=exactName??"";
+        const clear = el("button",{id:"workload-filter-clear",type:"button",className:"btn"},"Показать все");
+        const filterStatus = el("p",{id:"workload-filter-status",role:"status","aria-live":"polite",className:"muted"});
+        const filtered = el("div",{id:"workload-filter-results"});
+        const headers = ["Имя", "Образ", "МикроВМ", "Состояние", "Зарезервированные vCPU", "Память", "Порты (режим публикации)", "Заявленные тома", "Стек", "Причина размещения", "Действия"];
+        function renderFiltered() {
+            if (!current() || !container.isConnected) return;
+            let indices=[];
+            if (exactName!==null) {
+                indices=workloads.flatMap((w,i)=>w.name===exactName?[i]:[]);
+                if (!exactName || indices.length!==1) {
+                    filterStatus.dataset.state="missing";
+                    filterStatus.textContent="Выбранная нагрузка не найдена однозначно в текущем реестре. Другой экземпляр не выбран.";
+                    filtered.replaceChildren(empty("Проверьте имя или явно покажите все нагрузки."));
+                    return;
+                }
+                filterStatus.dataset.state="exact";
+                filterStatus.textContent="Выбрана точная запись: "+exactName+".";
+            } else {
+                const query = filter.value.trim().slice(0,48).toLowerCase();
+                indices=workloads.flatMap((w,i)=>!query || [w.name,w.cell_name,w.stack].some(v=>typeof v==="string"&&v.toLowerCase().includes(query))?[i]:[]);
+                filterStatus.dataset.state="filtered";
+                filterStatus.textContent="Записей: "+indices.length+" из "+workloads.length+".";
+            }
+            filtered.replaceChildren(table(headers,indices.map(i=>rows[i]),"Подходящих нагрузок нет."));
+        }
+        filter.addEventListener("input",()=>{if(exactName===null)renderFiltered();});
+        clear.addEventListener("click",()=>{
+            if(!current())return;
+            exactName=null;filter.value="";filter.disabled=false;renderFiltered();filter.focus();
+        });
+        const filterPanel=el("div",{className:"stack"},
+            el("div",{className:"toolbar"},el("label",{htmlFor:"workload-filter"},"Фильтр реестра"),filter,clear),
+            filterStatus,filtered);
         container.append(
             admissionPanel(p),
             card("Реестр контейнеров", "Состояние нагрузки и заявленные тома из реестра. Наблюдение выбранного главного процесса (init) доступно наблюдателю, оператору и администратору только по явному нажатию; автоматической проверки нет. Метаданные можно проверить явно для каждой нагрузки с заявками; автоматической проверки нет. Содержимое томов не проверяется. Запуск существующего контейнера доступен только для поддерживаемых типизированных профилей в уже работающей микроВМ; старые записи могут быть отклонены узлом. Проверка метаданных, журнал, запуск и остановка требуют прав оператора; удаление требует прав администратора и доступного гостя.",
-                table(["Имя", "Образ", "МикроВМ", "Состояние", "Зарезервированные vCPU", "Память", "Порты (режим публикации)", "Заявленные тома", "Стек", "Причина размещения", "Действия"],
-                    rows, "Нагрузки пока не развёрнуты.")),
+                filterPanel),
             pendingPanel(cells, p),
             securityPanel.panel,
             logPanel,
             stackPlanPanel(),
             card("Развернуть нагрузку", "Повторное развёртывание существующего имени возможно только при полном совпадении спецификации. API проверяет приём, ёмкость и изоляцию.",
                 containerDeployForm(cells, p)));
+        renderFiltered();
     });
 
     view("ports", "Опубликованные порты", "Просмотр опубликованных правил портов хоста в микроВМ.", async container => {

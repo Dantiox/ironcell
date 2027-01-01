@@ -74,17 +74,18 @@
             el("thead",{},el("tr",{},...headers.map(h=>el("th",{scope:"col"},h)))),
             el("tbody",{},...rows.map(r=>el("tr",{},...r.map(cell=>el("td",{},cell)))))));
     }
-    function groupCard(g) {
+    function groupCard(g,current) {
         const heading = g.stack === null ? "Без стека" : "Стек: "+g.stack;
         return el("section",{className:"card stack","data-project-stack":g.stack ?? ""},
             el("h2",{},heading),
             el("p",{className:"muted"},g.workloads.length+" нагрузок · "+g.cells.length+
                 " микроВМ · заявлено vCPU: "+(g.logical_vcpus ?? "неизвестно (старая запись)")+
                 " · заявленная память: "+g.logical_memory_mib+" МиБ"),
-            table(["Нагрузка","Образ","МикроВМ","Состояние реестра","vCPU","Память, МиБ","Заявки томов","Порты"],
+            table(["Нагрузка","Образ","МикроВМ","Состояние реестра","vCPU","Память, МиБ","Заявки томов","Порты","Реестр"],
                 g.workloads.map(w=>[w.name,w.image,w.cell_name,states[w.state]+(w.has_error?" · требуется внимание":""),
                     w.vcpus===null?"Неизвестно":String(w.vcpus),String(w.memory_mib),String(w.volume_claim_count),
-                    publications[w.publication]+" ("+w.port_count+")"]), "Нагрузок нет."),
+                    publications[w.publication]+" ("+w.port_count+")",
+                    el("button",{type:"button",className:"btn","data-open-workload":w.name,onClick:()=>{if(current())void IC.openWorkload(w.name);}},"Открыть в контейнерах")]), "Нагрузок нет."),
             table(["МикроВМ","Тип","Состояние реестра","Нагрузок других групп в этой микроВМ"],
                 g.cells.map(c=>[c.name,kinds[c.kind],states[c.state],String(c.other_registered_workloads)]),"МикроВМ нет."));
     }
@@ -102,7 +103,7 @@
             const needle = search.value.trim().toLowerCase();
             const selected = data.groups.filter(g=>!needle || (g.stack??"").includes(needle) ||
                 g.workloads.some(w=>w.name.includes(needle)||w.image.toLowerCase().includes(needle)||w.cell_name.includes(needle)));
-            list.replaceChildren(...(selected.length?selected.map(groupCard):[el("p",{className:"muted"},"Подходящих групп нет.")]));
+            list.replaceChildren(...(selected.length?selected.map(g=>groupCard(g,current)):[el("p",{className:"muted"},"Подходящих групп нет.")]));
         }
         search.addEventListener("input",render);
         container.append(el("section",{className:"card stack"},el("h2",{},"Общий пул приложений"),

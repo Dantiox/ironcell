@@ -407,3 +407,55 @@ observation and before the final pinned-kernel sample. This is not a
 claim that no ordinary container rootfs is mounted, nor a runtime result
 until the hosted acceptance actually executes the fixture. Shared
 cancellation/deadline applies to all commands.
+
+### Held debug-only executable entry
+
+This supersedes the earlier dormant-startup restriction only in the
+mutually exclusive development-only `kvm-memos-object-binding` binary.
+No standard or release guest entry is changed. The host must still
+independently prove the current owned isolated clone/TAP/VMM and seed
+before launching this binary. Stock init's exact ordinary arguments are
+required; the fixture instead binds only 192.0.2.2:9444. Its boot cmdline
+requires exactly one `ironcell.ip=192.0.2.2/30`, one
+`ironcell.port=9444` and no `ironcell.gw`, in addition to the previously
+specified unique source/run/attempt/generation/token fields. Guest
+checks actual outer UID/GID root/map65536, pids and vendor seccomp
+readiness, and exact single connected eth0 IPv4 route (no default).
+That is not independent proof of no host uplink, IPv6 isolation or
+pasta compatibility; the actual guarded host lane must demonstrate
+these separately, and must not add a default route as a workaround.
+
+Only the independently root-owned, singly linked, pinned mode0600
+`/run/ironcell-guest/token.sha256` file (exact lowercase nonzero 64 hex
+plus LF) supplies the configured bearer hash. No cmdline/file fallback,
+alternate paths or caller-provided override. It must match both the
+unique boot cmdline hash and launch record. Only after durable
+generation consumption can the server bind. All application responses
+are no-store. Only singleton `Authorization: Bearer <nonzero lowercase
+64hex>` is accepted; no query or nonempty request body.
+
+Authenticated GET `/guest/v1/health` returns the exact four-field object
+version 1, fixture marker, generation_sha256 and descriptor_sha256.
+This identifies the accepted generation, not a workload proof or
+a new permission. Only one authenticated empty POST to
+`/guest/v1/kvm/memos-object-binding` consumes the permit and persists
+Posting before storage effects. It returns HTTP200 only after exact
+offline image, complete inventory, full object ID, owner volume,
+configured guest port and selected init evidence, with the existing
+12-field closed receipt. Hash the raw full object ID internally, never
+return it. The fixed coarse error body is
+`{"error":"memos fixture unavailable"}` for 401/400/409/503;
+transport/body-limit errors are not proof. Replay after any consumed
+attempt returns409, without inspecting or adopting a name. No ordinary
+container/list/exec/stop/delete/quiesce routes exist.
+
+Request body reads are bounded to 1 byte and five seconds; application
+handler deadline is 370 seconds. One owned worker carries the existing
+360-second operation deadline and cancellation receiver. Handler
+drop/timeout closes its cancellation sender; no successful reply on
+uncertainty. Kernel/filesystem sync calls are not guaranteed interruptible,
+and TCP disconnect detection is not independently proven. The host
+must wait for owned VM cleanup and never retry. No actual guest startup,
+Podman, Skopeo, import, KVM or app workload has been executed by this
+change. The isolated loopback router tests use only spent state, never
+a runtime permit.

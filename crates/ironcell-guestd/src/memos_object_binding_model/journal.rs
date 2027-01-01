@@ -384,4 +384,4 @@ fn actual_one_shot_journal_injected_sync_failure_never_grants_retry() {
 
 #[cfg(feature = "kvm-memos-object-binding")]
 #[allow(dead_code)]
-mod generation;
+pub(super) mod generation;

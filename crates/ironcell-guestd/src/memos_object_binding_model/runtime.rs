@@ -9,6 +9,8 @@ use std::{process::Stdio, time::Duration};
 use tokio::{io::AsyncReadExt, process::Command, sync::oneshot};
 
 mod seed;
+mod entry;
+pub(super) use entry::serve;
 
 const SOURCE: &str = "dir:/var/lib/ironcell-fixture/memos-dir";
 const LOCAL: &str = "containers-storage:[vfs@/var/lib/containers/storage+/run/containers/storage]@a950c1e80f4f9df9baf7f65a21590b076bab594045b588e2b92aea8e155a3eb3";
@@ -649,6 +651,6 @@ mod tests {
         assert!(parse_inspection(&id, value.to_string().as_bytes(), false).is_none());
         value["digest"] = serde_json::json!(CONFIG);
         assert!(parse_inspection(&id, value.to_string().as_bytes(), true).is_none());
-        assert!(super::super::startup_disabled().is_err());
+
     }
 }

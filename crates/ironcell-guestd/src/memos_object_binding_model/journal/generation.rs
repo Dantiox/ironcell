@@ -50,6 +50,11 @@ impl BootContext {
             source_sha(&source_commit)
                 && self::run_id(&run_id)
                 && unique("ironcell.memos_run_attempt=")? == "1"
+                && unique("ironcell.ip=")? == "192.0.2.2/30"
+                && unique("ironcell.port=")? == "9444"
+                && !text
+                    .split_ascii_whitespace()
+                    .any(|p| p.starts_with("ironcell.gw="))
                 && full_id(&generation_sha256)
                 && full_id(&token_sha256)
                 && token_sha256 == authenticated_token_hash,
@@ -135,12 +140,18 @@ fn read_record(parent: &File, name: &CStr) -> Result<(Metadata, Vec<u8>)> {
 
 // Consume by no-replace rename, then durable re-read. No retry on failure;
 // the invocation may have renamed or synced even if its result is unknown.
-struct GenerationPermit {
+pub(in crate::memos_object_binding_model) struct GenerationPermit {
     parent: File,
     permit: FreshFixturePermit,
 }
 impl GenerationPermit {
-    fn claim(mut self) -> Result<PostedIntent> {
+    pub(in crate::memos_object_binding_model) fn generation(&self) -> &str {
+        self.permit
+            .generation
+            .as_deref()
+            .expect("verified generation")
+    }
+    pub(in crate::memos_object_binding_model) fn claim(mut self) -> Result<PostedIntent> {
         self.permit.claim(&self.parent)
     }
 }
@@ -184,7 +195,9 @@ fn consume(
 // Fixed guest files only; never called by the currently refused startup.
 // The separate host launch guard must ensure one launch of a fresh clone.
 // A trusted-root deletion/rollback is not detectable from this guest alone.
-fn consume_boot(authenticated_token_hash: &str) -> Result<GenerationPermit> {
+pub(in crate::memos_object_binding_model) fn consume_boot(
+    authenticated_token_hash: &str,
+) -> Result<GenerationPermit> {
     ensure!(uid() == 0, "fixture requires guest root");
     let mut raw = Vec::new();
     File::open("/proc/cmdline")?
@@ -203,6 +216,26 @@ fn consume_boot(authenticated_token_hash: &str) -> Result<GenerationPermit> {
     consume(parent, &boot, |dir| Ok(dir.sync_all()?))
 }
 
+pub(in crate::memos_object_binding_model) fn configured_token_hash() -> Result<String> {
+    ensure!(uid() == 0, "fixture requires guest root");
+    let mut parent = File::open("/")?;
+    for part in [c"run", c"ironcell-guest"] {
+        parent = relative(&parent, part, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
+        let m = parent.metadata()?;
+        ensure!(
+            m.uid() == 0 && m.mode() & 0o022 == 0,
+            "fixture auth parent unsafe"
+        );
+    }
+    let (_, bytes) = read_record(&parent, c"token.sha256")?;
+    let token = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|s| s.strip_suffix('\n'))
+        .filter(|s| full_id(s))
+        .context("fixture auth hash invalid")?;
+    Ok(token.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,7 +243,7 @@ mod tests {
     fn context() -> (String, String, BootContext) {
         let nonce = "a".repeat(64);
         let token = "b".repeat(64);
-        let cmd = format!("ironcell.memos_source={} ironcell.memos_run_id=123 ironcell.memos_run_attempt=1 ironcell.memos_generation_hash={} ironcell.token_hash={token}", "c".repeat(40), hash_token(&nonce));
+        let cmd = format!("ironcell.ip=192.0.2.2/30 ironcell.port=9444 ironcell.memos_source={} ironcell.memos_run_id=123 ironcell.memos_run_attempt=1 ironcell.memos_generation_hash={} ironcell.token_hash={token}", "c".repeat(40), hash_token(&nonce));
         let boot = BootContext::parse(cmd.as_bytes(), &token).unwrap();
         (nonce, cmd, boot)
     }

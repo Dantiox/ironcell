@@ -7,13 +7,13 @@ use serde::{Deserialize, Serialize};
 mod adapter;
 mod journal;
 #[cfg(feature="kvm-memos-object-binding")]
-// Intentionally uncalled until the external hosted launch guard is connected.
+// Only compiled into the closed disposable fixture.
 #[allow(dead_code)]
 mod runtime;
 
 #[cfg(feature="kvm-memos-object-binding")]
-pub(super) fn startup_disabled() -> anyhow::Result<()> {
-    anyhow::bail!("Memos object binding fixture unavailable: hosted guard not connected")
+pub(super) async fn serve() -> anyhow::Result<()> {
+    runtime::serve().await
 }
 
 const NAME: &str = "memos-binding-fixture";

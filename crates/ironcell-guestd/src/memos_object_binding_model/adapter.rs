@@ -169,7 +169,7 @@ pub(super) fn inspect_command(id: &str) -> Option<Command> {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct FixtureReceipt {
+pub(super) struct FixtureReceipt {
     version: u32,
     fixture: String,
     generation_sha256: String,
@@ -182,6 +182,27 @@ struct FixtureReceipt {
     owner_volume_verified: bool,
     guest_port_verified: bool,
     selected_init_verified: bool,
+}
+
+#[cfg(feature = "kvm-memos-object-binding")]
+pub(super) fn runtime_receipt(generation_sha256: String, id: &str) -> Option<FixtureReceipt> {
+    if !hex(&generation_sha256, 64) || !hex(id, 64) {
+        return None;
+    }
+    Some(FixtureReceipt {
+        version: 1,
+        fixture: MARKER.into(),
+        generation_sha256,
+        descriptor_sha256: descriptor_sha(),
+        manifest_digest: MANIFEST.into(),
+        config_digest: CONFIG.into(),
+        object_id_sha256: hash_token(id),
+        offline_content_verified: true,
+        exact_single_object: true,
+        owner_volume_verified: true,
+        guest_port_verified: true,
+        selected_init_verified: true,
+    })
 }
 
 // Fixed truthful scope: parse a guest receipt against the expected host

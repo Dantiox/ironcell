@@ -318,3 +318,54 @@ and local driver/scope, missing/extra/duplicate keys or nonempty options
 refuse, null/empty options accepted. The fixed Go template is still
 unverified by actual Podman in this feature. Existing ordinary volume
 inspection and ordinary selected-init handler remain unchanged.
+
+### Dormant one-intent offline import and fresh volume preparation
+
+Independent public metadata review (held 1a48da7,
+`MEMOS-OFFLINE-SEED-METADATA.md`) confirmed exact 1240-byte OCI child,
+2672-byte config, five ordered OCI gzip layers totaling 30,626,305 compressed
+bytes, and sole VOLUME `/var/opt/memos`. No layer was downloaded by that
+review. The dormant guest seed verifier now rehashes the exact manifest,
+config, dir-transport version and all five pinned compressed blobs before
+import. It requires a closed eight-file private directory, nofollow
+FD-relative path traversal, regular single-link owner files, exact sizes,
+bounded streaming bytes, identity and stable metadata checks. The host
+separate validator must verify expanded diff IDs, exact source and signed
+Skopeo provenance before injection. The guest also hashes the exact
+previously accepted Fedora Skopeo binary (28,201,048 bytes, pinned SHA) at
+its fixed absolute path before execution; this is not a new RPM signature
+verification. No raw image content or path is emitted.
+
+The same consumed PostedIntent and shared 360-second deadline cover
+storage initialization/check, complete preinventory, local import,
+image/volume preparation, run and postchecks. The fixed vfs graphroot and
+runroot are checked first; complete container, image, volume and explicit
+image-mount inventory must be empty. Only `podman --remote=false pull
+--quiet --policy=always --retry=0 dir:/var/lib/ironcell-fixture/memos-dir`
+is permitted, no registry or network fallback. The prior accepted Echo
+fixture used this transport with a different image/media type, and
+source-reviewed Podman/Skopeo v6.2.1/v1.25.1 support raw OCI dir-to-storage;
+Memos import is still not proven. Podman does not expose a
+preserve-digests pull option; exact successful local ID, raw stored
+manifest/config and sole declared VOLUME are checked afterward, never
+invent a RepoDigest. Recheck only the exact selected image exists and no
+container/volume/mount; create the single fixed common owner/claim/schema
+local-driver volume with **no --ignore** (no retained reuse or fallback),
+check exact stdout, complete expected inventory and strict owner/driver/
+scope/options projection. The same intent is consumed once, not separately
+for create. No recovery/cleanup by name or retry. Actual Go inventory
+projection formatting still requires disposable KVM verification.
+
+The exact pinned config's configured Entrypoint is
+`["/usr/local/memos/entrypoint.sh","/usr/local/memos/memos"]`, with no Cmd.
+The synthetic Podman inspect contract now expects .Path as the script and
+.Args as the binary followed by the five fixed app flags. This is
+configured argv, not a claim about the later exec'd process executable.
+Actual Podman output remains an acceptance gate; do not silently relax
+mismatches. No change to the actual launch command or ordinary runtime.
+
+All these primitives remain without a runnable entry: host spent/generation
+guard, startup permit, verified independent host seed staging, outer
+mapping/security prerequisites and disposable cleanup/receipt are still
+necessary. The standard and debug feature startup/route fences are unchanged.
+No Memos layers, Skopeo or Podman commands were executed during local tests.

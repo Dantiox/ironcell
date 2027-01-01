@@ -8,6 +8,8 @@ use sha2::{Digest, Sha256};
 use std::{process::Stdio, time::Duration};
 use tokio::{io::AsyncReadExt, process::Command, sync::oneshot};
 
+mod seed;
+
 const SOURCE: &str = "dir:/var/lib/ironcell-fixture/memos-dir";
 const LOCAL: &str = "containers-storage:[vfs@/var/lib/containers/storage+/run/containers/storage]@a950c1e80f4f9df9baf7f65a21590b076bab594045b588e2b92aea8e155a3eb3";
 const IMAGE_FORMAT: &str = r#"{"id":{{json .ID}},"volumes":{{json .Config.Volumes}}}"#;
@@ -149,10 +151,8 @@ fn local_content_id(bytes: &[u8]) -> Result<String> {
     Ok(CONFIG.into())
 }
 
-// PostedIntent is available only after the actual durable journal claim;
-// the feature has no non-test permit construction or host entry yet.
-// Import is deliberately not implemented: host seed and generation guards
-// are pending, and this function only accepts already-existing exact bytes.
+// Raw content checks after the one local import. PostedIntent is available
+// only after the durable claim; no non-test fresh permit or entry yet.
 async fn verify_offline_image(
     operation: &mut Operation,
     _intent: &PostedIntent,
@@ -244,6 +244,146 @@ async fn verify_inventory(
     Ok(())
 }
 
+const STORAGE_FORMAT: &str = r#"{"driver":{{json .Store.GraphDriverName}},"graphroot":{{json .Store.GraphRoot}},"runroot":{{json .Store.RunRoot}}}"#;
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Storage {
+    driver: String,
+    graphroot: String,
+    runroot: String,
+}
+fn exact_storage(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<Storage>(bytes).is_ok_and(|s| {
+        s.driver == "vfs"
+            && s.graphroot == "/var/lib/containers/storage"
+            && s.runroot == "/run/containers/storage"
+    })
+}
+
+fn images_command() -> Command {
+    let mut command = adapter::local_podman();
+    command.args([
+        "image",
+        "list",
+        "--all",
+        "--no-trunc",
+        "--format",
+        "{{.ID}}",
+    ]);
+    command
+}
+fn mounts_command() -> Command {
+    let mut command = adapter::local_podman();
+    command.args(["image", "mount", "--format", "json"]);
+    command
+}
+fn volumes_command() -> Command {
+    let mut command = adapter::local_podman();
+    command.args(["volume", "ls", "--format", "{{.Name}}"]);
+    command
+}
+fn image_inventory(bytes: &[u8], present: bool) -> bool {
+    if !present {
+        return bytes.is_empty();
+    }
+    bytes == format!("{CONFIG}\n").as_bytes()
+        || bytes == format!("{}\n", CONFIG.strip_prefix("sha256:").unwrap()).as_bytes()
+}
+fn volume_inventory(bytes: &[u8], present: bool) -> bool {
+    if !present {
+        return bytes.is_empty();
+    }
+    bytes == format!("{}\n", volume_name()).as_bytes()
+}
+fn empty_mounts(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<Vec<serde_json::Value>>(bytes).is_ok_and(|rows| rows.is_empty())
+}
+async fn verify_storage(operation: &mut Operation) -> Result<()> {
+    let mut command = adapter::local_podman();
+    command.args(["info", "--format", STORAGE_FORMAT]);
+    let bytes = operation
+        .bounded(command, Duration::from_secs(5), 4096)
+        .await?;
+    ensure!(exact_storage(&bytes), "fixture storage mismatch");
+    Ok(())
+}
+async fn verify_preparation_inventory(
+    operation: &mut Operation,
+    intent: &PostedIntent,
+    images: bool,
+    volumes: bool,
+) -> Result<()> {
+    verify_inventory(operation, intent, None).await?;
+    let raw = operation
+        .bounded(images_command(), Duration::from_secs(5), 8192)
+        .await?;
+    ensure!(
+        image_inventory(&raw, images),
+        "fixture image inventory mismatch"
+    );
+    let raw = operation
+        .bounded(volumes_command(), Duration::from_secs(5), 8192)
+        .await?;
+    ensure!(
+        volume_inventory(&raw, volumes),
+        "fixture volume inventory mismatch"
+    );
+    let raw = operation
+        .bounded(mounts_command(), Duration::from_secs(5), 8192)
+        .await?;
+    ensure!(empty_mounts(&raw), "fixture image mount inventory mismatch");
+    Ok(())
+}
+fn import_command() -> Command {
+    let mut command = adapter::local_podman();
+    // Exact local dir transport accepted for the earlier numeric fixture.
+    // Podman has no preserve-digests pull option; verify raw stored bytes
+    // immediately afterward and refuse any conversion or other identity.
+    command.args(["pull", "--quiet", "--policy=always", "--retry=0", SOURCE]);
+    command
+}
+fn create_volume_command() -> Result<Command> {
+    let mut command = adapter::local_podman();
+    command.args(crate::volumes::memos_fixture_create_args()?);
+    Ok(command)
+}
+async fn acquire_and_prepare(
+    operation: &mut Operation,
+    intent: &PostedIntent,
+) -> Result<adapter::OfflineImage> {
+    // Only callable inside the single consumed PostedIntent operation;
+    // no independent acquire/retry permit exists. Even read-side storage
+    // initialization follows the journal.
+    seed::verify(operation)?;
+    verify_storage(operation).await?;
+    verify_preparation_inventory(operation, intent, false, false).await?;
+    // Independent Skopeo raw verification before local import.
+    exact_raw(operation, ImageLocation::Source, false).await?;
+    exact_raw(operation, ImageLocation::Source, true).await?;
+    let stdout = operation
+        .bounded(import_command(), Duration::from_secs(90), 256)
+        .await?;
+    ensure!(
+        image_inventory(&stdout, true),
+        "fixture import identity mismatch"
+    );
+    verify_preparation_inventory(operation, intent, true, false).await?;
+    let image = verify_offline_image(operation, intent).await?;
+    verify_preparation_inventory(operation, intent, true, false).await?;
+    // No --ignore, reuse, rename or alternate mount. Empty volume inventory
+    // was required immediately before import and before this creation.
+    let stdout = operation
+        .bounded(create_volume_command()?, Duration::from_secs(15), 256)
+        .await?;
+    ensure!(
+        volume_inventory(&stdout, true),
+        "fixture volume create receipt mismatch"
+    );
+    verify_preparation_inventory(operation, intent, true, true).await?;
+    verify_owner_volume(operation, intent).await?;
+    Ok(image)
+}
+
 struct CapturedObject {
     id: String,
     first: super::InspectIdentity,
@@ -251,18 +391,16 @@ struct CapturedObject {
 }
 
 // Dormant executable primitive, not a fully guarded fixture entry.
-// Caller must still prove fresh image/volume/mount inventory, storage and
-// security readiness, acquire/import and create the sole managed volume
-// after the same intent. Never issue another permit on any failure.
+// Caller must still prove independently fresh generation, signed seed
+// provenance, ordinary outer mapping/security readiness and exclusive
+// mutation scope. Never issue another permit on any failure.
 async fn run_and_inspect(
     intent: PostedIntent,
     cancel: oneshot::Receiver<()>,
 ) -> Result<CapturedObject> {
-    let mut operation = Operation::new(cancel, Duration::from_secs(240));
-    verify_inventory(&mut operation, &intent, None).await?;
-    let image = verify_offline_image(&mut operation, &intent).await?;
-    verify_owner_volume(&mut operation, &intent).await?;
-    verify_inventory(&mut operation, &intent, None).await?;
+    let mut operation = Operation::new(cancel, Duration::from_secs(360));
+    let image = acquire_and_prepare(&mut operation, &intent).await?;
+    verify_preparation_inventory(&mut operation, &intent, true, true).await?;
     let bytes = operation
         .bounded(adapter::run_command(image), Duration::from_secs(60), 65)
         .await?;
@@ -317,6 +455,64 @@ mod tests {
         assert!(
             crate::volumes::verify_memos_fixture_volume(missing.to_string().as_bytes()).is_err()
         );
+    }
+
+    #[test]
+    fn preparation_inventory_and_fixed_local_no_reuse_commands() {
+        let volume = format!("{}\n", volume_name());
+        let image = format!("{CONFIG}\n");
+        assert!(image_inventory(b"", false) && volume_inventory(b"", false) && empty_mounts(b"[]"));
+        assert!(
+            image_inventory(image.as_bytes(), true) && volume_inventory(volume.as_bytes(), true)
+        );
+        assert!(image_inventory(
+            format!("{}\n", CONFIG.strip_prefix("sha256:").unwrap()).as_bytes(),
+            true
+        ));
+        for bad in [b"null".as_slice(), b"{}", &b"[{}]"[..], b"\xff"] {
+            assert!(!empty_mounts(bad));
+        }
+        assert!(!image_inventory(image.as_bytes(), false));
+        assert!(!image_inventory(format!("{image}{image}").as_bytes(), true));
+        assert!(!volume_inventory(volume.as_bytes(), false));
+        assert!(!volume_inventory(
+            format!("{volume}{volume}").as_bytes(),
+            true
+        ));
+        assert!(exact_storage(br#"{"driver":"vfs","graphroot":"/var/lib/containers/storage","runroot":"/run/containers/storage"}"#));
+        assert!(!exact_storage(br#"{"driver":"vfs","driver":"overlay","graphroot":"/var/lib/containers/storage","runroot":"/run/containers/storage"}"#));
+        let import = import_command();
+        assert_eq!(import.as_std().get_program(), "/usr/bin/podman");
+        assert_eq!(
+            import
+                .as_std()
+                .get_args()
+                .map(|a| a.to_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "--remote=false",
+                "pull",
+                "--quiet",
+                "--policy=always",
+                "--retry=0",
+                SOURCE
+            ]
+        );
+        let create = create_volume_command().unwrap();
+        let args = create
+            .as_std()
+            .get_args()
+            .map(|a| a.to_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            &args[..5],
+            ["--remote=false", "volume", "create", "--driver", "local"]
+        );
+        assert_eq!(args.last(), Some(&volume.trim_end()));
+        assert!(!args.contains(&"--ignore"));
+        assert!(args.contains(&"io.ironcell.volume.owner=memos-binding-fixture"));
+        assert!(args.contains(&"io.ironcell.volume.claim=data"));
+        assert!(args.contains(&"io.ironcell.volume.schema=1"));
     }
 
     #[test]

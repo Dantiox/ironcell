@@ -24,6 +24,11 @@ const ARGS: [&str; 5] = [
     "--trusted-proxies=none", "--config-apply=off",
 ];
 const MAX_SAMPLE: usize = 8192;
+const ENTRYPOINT:&str="/usr/local/memos/entrypoint.sh";
+fn configured_args()->Vec<String>{
+    std::iter::once("/usr/local/memos/memos").chain(ARGS).map(String::from).collect()
+}
+
 
 fn full_id(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -202,8 +207,8 @@ fn parse_inspection(id: &str, bytes: &[u8], offline: bool) -> Option<InspectIden
     if i.id != id || i.id == image_id || i.name != NAME || (i.digest != MANIFEST && !(offline && i.digest.is_empty()))
         || image_id != CONFIG.strip_prefix("sha256:")?
         || i.pid <= 1 || i.pid > i32::MAX as u32 || !i.running || i.status != "running"
-        || i.user != "10001:10001" || i.path != "/usr/local/memos/memos"
-        || !i.args.iter().map(String::as_str).eq(ARGS)
+        || i.user != "10001:10001" || i.path != ENTRYPOINT
+        || i.args != configured_args()
         || i.mounts.as_slice() != [InspectMount { kind: "volume".into(), name: volume_name(),
             destination: "/var/opt/memos".into(), writable: true }]
         || i.ports.bindings.len() != 1
@@ -224,7 +229,7 @@ fn inspect_fixture(id: &str) -> serde_json::Value {
     serde_json::json!({
         "id":id, "name":NAME, "digest":MANIFEST, "image_id":CONFIG.strip_prefix("sha256:").unwrap(),
         "pid":123, "running":true, "status":"running", "user":"10001:10001",
-        "path":"/usr/local/memos/memos", "args":ARGS,
+        "path":ENTRYPOINT, "args":configured_args(),
         "mounts":[{"Type":"volume","Name":volume_name(),"Destination":"/var/opt/memos","RW":true}],
         "ports":{"5230/tcp":[{"HostIp":"","HostPort":"5230"}]}
     })
@@ -385,8 +390,8 @@ fn valid_sample(sample: &Sample, id: &str) -> bool {
     full_id(id) && o.id == id && o.name == NAME
         && o.manifest_digest == MANIFEST && o.config_digest == CONFIG
         && o.running && o.status == "running" && o.pid > 1 && o.pid <= i32::MAX as u32
-        && o.user == "10001:10001" && o.path == "/usr/local/memos/memos"
-        && o.args.iter().map(String::as_str).eq(ARGS)
+        && o.user == "10001:10001" && o.path == ENTRYPOINT
+        && o.args == configured_args()
         && !o.privileged && !o.systemd && o.added_caps == 0
         && o.effective_caps == 0 && o.bounding_caps == 0
         && o.memory_bytes == 512 * 1024 * 1024 && o.cpu_period > 0 && o.cpu_quota == o.cpu_period
@@ -478,7 +483,7 @@ fn sample(id: &str) -> Sample {
         object: ObjectSample {
             id: id.into(), name: NAME.into(), manifest_digest: MANIFEST.into(), config_digest: CONFIG.into(),
             running: true, status: "running".into(), pid: 123, user: "10001:10001".into(),
-            path: "/usr/local/memos/memos".into(), args: ARGS.map(String::from).to_vec(),
+            path: ENTRYPOINT.into(), args: configured_args(),
             privileged: false, systemd: false, added_caps: 0, effective_caps: 0, bounding_caps: 0,
             memory_bytes: 512 * 1024 * 1024, cpu_period: 100000, cpu_quota: 100000,
             pids_limit: 512, network_mode: "pasta".into(), publish_all: false,

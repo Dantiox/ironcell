@@ -91,6 +91,17 @@ impl ManagedMount {
     }
 }
 
+// Fixture-only fresh volume creation: use the common generated owner args
+// but never its ordinary same-owner --ignore reuse behavior.
+#[cfg(feature="kvm-memos-object-binding")]
+pub(super) fn memos_fixture_create_args()->Result<Vec<String>>{
+    let claims=ironcell_core::volumes::parse_volume_claims(&["data:/var/opt/memos".into()])?;
+    let mut args=ManagedMount::new("memos-binding-fixture",&claims[0])?.create_args();
+    ensure!(args.get(2).map(String::as_str)==Some("--ignore"),"fixture volume argument mismatch");
+    args.remove(2);
+    Ok(args)
+}
+
 // Fixture-only strict projected owner metadata; normal inspection is unchanged.
 #[cfg(feature="kvm-memos-object-binding")]
 pub(super) fn verify_memos_fixture_volume(bytes: &[u8]) -> Result<()> {

@@ -78,6 +78,10 @@ ORDINARY_FIELDS = {"schema", "source_commit", "guest_base", "guest_base_original
 REMAP_FIELDS = {"guest_variant", "outer_uid_count", "outer_gid_count", "init_sha256"}
 KERNEL = "e9ddc7a90e57e9b193b8b00c9ab2d4df979f161277db9a912104f2e4c6330cdf"
 MARKER = b"workload_root_remap_v1"
+NUMERIC_MARKER = b"disjoint_numeric_v1"
+NUMERIC_VARIANT = "disjoint_numeric_v1"
+NUMERIC_DIRECTORY = "guest-remap-numeric-v1"
+SCHEMAS = {"standard": "1", "workload_root_remap_v1": "2", NUMERIC_VARIANT: "3"}
 OBSERVERS = (b"/guest/v1/kvm/remap-observe", b"/guest/v1/kvm/readonly-observe",
              b"/guest/v1/debug/whoami-readonly", b"io.ironcell.kvm.whoami-readonly",
              b"/guest/v1/debug/cyberchef-readonly", b"io.ironcell.kvm.cyberchef-readonly",
@@ -85,6 +89,13 @@ OBSERVERS = (b"/guest/v1/kvm/remap-observe", b"/guest/v1/kvm/readonly-observe",
 
 
 def production_evidence(directory: Path, variant: str, expected_source: str | None) -> None:
+    if variant not in SCHEMAS:
+        raise ValueError("unsupported production guest variant")
+    numeric = variant == NUMERIC_VARIANT
+    if numeric != (directory.name == NUMERIC_DIRECTORY) or (
+        numeric and (directory.is_symlink() or not directory.is_dir())
+    ):
+        raise ValueError("guest numeric variant asset directory mismatch")
     with (directory / "GUEST-BUILD.txt").open("rb") as stream:
         raw = stream.read(16385)
     if not raw or len(raw) > 16384 or not raw.endswith(b"\n"):
@@ -95,10 +106,10 @@ def production_evidence(directory: Path, variant: str, expected_source: str | No
         if not sep or not value or key in fields:
             raise ValueError("malformed or duplicate guest build field")
         fields[key] = value
-    remap = variant == "workload_root_remap_v1"
+    remap = variant != "standard"
     if fields.keys() != ORDINARY_FIELDS | (REMAP_FIELDS if remap else set()):
         raise ValueError("unexpected guest build evidence fields")
-    if fields["schema"] != ("2" if remap else "1"):
+    if fields["schema"] != SCHEMAS[variant]:
         raise ValueError("guest build evidence variant/schema mismatch")
     if not re.fullmatch(r"[0-9a-f]{40}", fields["source_commit"]) or (
         expected_source is not None and fields["source_commit"] != expected_source
@@ -133,13 +144,23 @@ def production_evidence(directory: Path, variant: str, expected_source: str | No
         expected = b"exec unshare --user --map-users=0:0:" + count + b" --map-groups=0:0:" + count + b" --mount --propagation private /usr/local/bin/ironcell-guestd "
         if len([line for line in init.splitlines() if b"--map-users=" in line or b"--map-groups=" in line]) != 1 or not any(line.startswith(expected) for line in init.splitlines()):
             raise ValueError("guest init map policy mismatch")
+        if numeric and init.splitlines()[-3:] != [
+            expected + bytes((92,)), b'  --listen "0.0.0.0:$AGENT_PORT" ' + bytes((92,)),
+            b"  --token-hash-file /run/ironcell-guest/token.sha256",
+        ]:
+            raise ValueError("numeric guest init invocation mismatch")
         if remap and digest(paths["/sbin/init"]) != fields["init_sha256"]:
             raise ValueError("guest init digest mismatch")
         agent = paths["/usr/local/bin/ironcell-guestd"]
         if agent.stat().st_size > 128 * 1048576 or digest(agent) != fields["guestd_sha256"]:
             raise ValueError("guest agent digest mismatch")
         binary = agent.read_bytes()
-        if (MARKER in binary) != remap or any(marker in binary for marker in OBSERVERS):
+        if (MARKER in binary) != (variant == "workload_root_remap_v1") or (
+            (NUMERIC_MARKER in binary) != numeric
+        ) or any(marker in binary for marker in OBSERVERS) or (
+            numeric and any(marker in binary for marker in
+                            (b"/guest/v1/debug/", b"/guest/v1/kvm/", b"io.ironcell.kvm."))
+        ):
             raise ValueError("guest binary variant marker/observer mismatch")
     print(f"Verified production guest variant {variant}: exact evidence and ext4 init/agent")
 
@@ -148,14 +169,23 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--write", action="store_true", help="create the manifest")
-    parser.add_argument("--production-variant", choices=("standard", "workload_root_remap_v1"))
+    parser.add_argument("--production-variant", choices=tuple(SCHEMAS))
     parser.add_argument("--expected-source")
     args = parser.parse_args()
     try:
+        # Do not advertise a new numeric manifest until its independent
+        # variant proof has succeeded. Ordinary checksum-only use is unchanged.
+        numeric = args.directory.name == NUMERIC_DIRECTORY or args.production_variant == NUMERIC_VARIANT
+        if numeric:
+            if args.production_variant != NUMERIC_VARIANT or not args.expected_source:
+                raise ValueError("numeric guest requires an explicit variant and source commit")
+            for name in ARTIFACTS:
+                require_regular(args.directory / name)
+            production_evidence(args.directory, args.production_variant, args.expected_source)
         if args.write:
             write_manifest(args.directory)
         verify(args.directory)
-        if args.production_variant:
+        if args.production_variant and not numeric:
             production_evidence(args.directory, args.production_variant, args.expected_source)
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         parser.exit(1, f"guest assets: {error}\n")

@@ -369,3 +369,41 @@ guard, startup permit, verified independent host seed staging, outer
 mapping/security prerequisites and disposable cleanup/receipt are still
 necessary. The standard and debug feature startup/route fences are unchanged.
 No Memos layers, Skopeo or Podman commands were executed during local tests.
+
+### Dormant generation consumption and complete post-run inventory
+
+The host spent marker is outside the cloned disk. The distinct launch handoff
+on the private clone is `/var/lib/ironcell-fixture/launch/ready` (root-owned
+0700 directory, single-link root-owned 0600 regular file; no links). Its
+bounded closed JSON fields are `schema_version:1`, `fixture` (the fixed
+`memos_object_binding_fixture_v1` marker), `source_commit`, `run_id`,
+`run_attempt:"1"`, `generation` (64 lowercase hexadecimal ASCII characters),
+`generation_sha256`, `descriptor_sha256`, `manifest_digest`,
+`config_digest`, and `token_sha256`. The two hashes and generation are
+not interchangeable.
+
+The separate trusted one-boot cmdline supplies each exact field once:
+`ironcell.memos_source`, `ironcell.memos_run_id`,
+`ironcell.memos_run_attempt=1`, `ironcell.memos_generation_hash`, and
+`ironcell.token_hash`. The latter must independently match the token hash
+configured for bearer authentication, not merely the record's value.
+The generation hash is over the ASCII representation, not decoded bytes.
+The fixed path is walked by nofollow directory FDs, the ready file is
+read through a pinned regular inode, and no-replace rename to sibling
+`used` and directory fsync must succeed before rereading exact bytes and
+granting one nonclone permit. The consumed file is never removed or
+replaced; the permit owns the pinned parent FD and adds the generation
+hash to the exclusive durable Posting journal. Crash/rename/fsync failure
+does not authorize retry; a missing file is not a permit. Host prohibition
+on booting an old clone is crucial: a root-level disk rollback (including
+a crash before directory fsync becomes durable) is not independently
+detectable from guest contents alone. No startup or HTTP caller exists.
+
+The post-run inventory now independently rechecks exact vfs storage,
+complete external/stopped-inclusive container list containing solely the
+captured full ID, sole exact config ID image, sole owner-scoped volume,
+and empty explicit image-mount list both before the first full-ID
+observation and before the final pinned-kernel sample. This is not a
+claim that no ordinary container rootfs is mounted, nor a runtime result
+until the hosted acceptance actually executes the fixture. Shared
+cancellation/deadline applies to all commands.

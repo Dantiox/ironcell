@@ -307,13 +307,15 @@ async fn verify_storage(operation: &mut Operation) -> Result<()> {
     ensure!(exact_storage(&bytes), "fixture storage mismatch");
     Ok(())
 }
-async fn verify_preparation_inventory(
+async fn verify_complete_inventory(
     operation: &mut Operation,
     intent: &PostedIntent,
+    container: Option<&str>,
     images: bool,
     volumes: bool,
 ) -> Result<()> {
-    verify_inventory(operation, intent, None).await?;
+    verify_storage(operation).await?;
+    verify_inventory(operation, intent, container).await?;
     let raw = operation
         .bounded(images_command(), Duration::from_secs(5), 8192)
         .await?;
@@ -356,7 +358,7 @@ async fn acquire_and_prepare(
     // initialization follows the journal.
     seed::verify(operation)?;
     verify_storage(operation).await?;
-    verify_preparation_inventory(operation, intent, false, false).await?;
+    verify_complete_inventory(operation, intent, None, false, false).await?;
     // Independent Skopeo raw verification before local import.
     exact_raw(operation, ImageLocation::Source, false).await?;
     exact_raw(operation, ImageLocation::Source, true).await?;
@@ -367,9 +369,9 @@ async fn acquire_and_prepare(
         image_inventory(&stdout, true),
         "fixture import identity mismatch"
     );
-    verify_preparation_inventory(operation, intent, true, false).await?;
+    verify_complete_inventory(operation, intent, None, true, false).await?;
     let image = verify_offline_image(operation, intent).await?;
-    verify_preparation_inventory(operation, intent, true, false).await?;
+    verify_complete_inventory(operation, intent, None, true, false).await?;
     // No --ignore, reuse, rename or alternate mount. Empty volume inventory
     // was required immediately before import and before this creation.
     let stdout = operation
@@ -379,7 +381,7 @@ async fn acquire_and_prepare(
         volume_inventory(&stdout, true),
         "fixture volume create receipt mismatch"
     );
-    verify_preparation_inventory(operation, intent, true, true).await?;
+    verify_complete_inventory(operation, intent, None, true, true).await?;
     verify_owner_volume(operation, intent).await?;
     Ok(image)
 }
@@ -400,12 +402,12 @@ async fn run_and_inspect(
 ) -> Result<CapturedObject> {
     let mut operation = Operation::new(cancel, Duration::from_secs(360));
     let image = acquire_and_prepare(&mut operation, &intent).await?;
-    verify_preparation_inventory(&mut operation, &intent, true, true).await?;
+    verify_complete_inventory(&mut operation, &intent, None, true, true).await?;
     let bytes = operation
         .bounded(adapter::run_command(image), Duration::from_secs(60), 65)
         .await?;
     let id = super::captured_id(true, &bytes).context("fixture creation outcome unavailable")?;
-    verify_inventory(&mut operation, &intent, Some(&id)).await?;
+    verify_complete_inventory(&mut operation, &intent, Some(&id), true, true).await?;
     let image = verify_offline_image(&mut operation, &intent).await?;
     let first = inspect_full_id(&mut operation, &intent, &image, &id).await?;
     operation.ready()?;
@@ -416,7 +418,7 @@ async fn run_and_inspect(
     let image = verify_offline_image(&mut operation, &intent).await?;
     let second = inspect_full_id(&mut operation, &intent, &image, &id).await?;
     ensure!(first == second, "fixture object changed");
-    verify_inventory(&mut operation, &intent, Some(&id)).await?;
+    verify_complete_inventory(&mut operation, &intent, Some(&id), true, true).await?;
     operation.ready()?;
     // Same pinned proc FD, independent second sample after exact ID inspect
     // and inventory. No receipt if either object/kernel facts drift.

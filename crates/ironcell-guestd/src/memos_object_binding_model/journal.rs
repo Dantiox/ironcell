@@ -122,6 +122,7 @@ pub(super) struct PostedIntent(());
 
 struct FreshFixturePermit {
     unused: bool,
+    generation: Option<String>,
 }
 impl FreshFixturePermit {
     fn claim(&mut self, parent: &File) -> Result<PostedIntent> {
@@ -138,7 +139,10 @@ impl FreshFixturePermit {
             "fixture attempt consumed"
         );
         private_directory(parent)?;
-        let expected = expected_record()?;
+        let mut expected = expected_record()?;
+        if let Some(generation) = &self.generation {
+            expected.extend_from_slice(format!("generation_sha256={generation}\n").as_bytes());
+        }
         // Never replace, repair or remove an existing directory, even if
         // empty because a prior process crashed before the file write.
         ensure!(
@@ -245,13 +249,19 @@ impl Drop for Fixture {
 fn actual_one_shot_journal_is_exclusive_and_reopening_never_grants_creation() {
     let f = Fixture::new();
     assert_eq!(reopen(&f.parent), Reopened::Unknown);
-    let mut permit = FreshFixturePermit { unused: true };
+    let mut permit = FreshFixturePermit {
+        unused: true,
+        generation: None,
+    };
     permit.claim(&f.parent).unwrap();
     assert_eq!(reopen(&f.parent), Reopened::Posting);
     let bytes = std::fs::read(f.record()).unwrap();
     assert_eq!(bytes, expected_record().unwrap());
     assert!(permit.claim(&f.parent).is_err());
-    let mut another = FreshFixturePermit { unused: true };
+    let mut another = FreshFixturePermit {
+        unused: true,
+        generation: None,
+    };
     assert!(another.claim(&f.parent).is_err());
     assert_eq!(std::fs::read(f.record()).unwrap(), bytes);
     std::fs::remove_file(f.record()).unwrap();
@@ -272,7 +282,10 @@ fn actual_one_shot_journal_interrupted_corrupt_and_wrong_type_are_unknown() {
         .create(f.journal())
         .unwrap();
     assert_eq!(reopen(&f.parent), Reopened::Unknown);
-    let mut permit = FreshFixturePermit { unused: true };
+    let mut permit = FreshFixturePermit {
+        unused: true,
+        generation: None,
+    };
     assert!(permit.claim(&f.parent).is_err());
     std::fs::write(f.record(), b"incomplete").unwrap();
     std::fs::set_permissions(f.record(), std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -299,7 +312,10 @@ fn actual_one_shot_journal_interrupted_corrupt_and_wrong_type_are_unknown() {
 fn actual_one_shot_journal_invalid_parent_burns_permit_before_effect() {
     use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new();
-    let mut permit = FreshFixturePermit { unused: true };
+    let mut permit = FreshFixturePermit {
+        unused: true,
+        generation: None,
+    };
     std::fs::set_permissions(&f.path, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(permit.claim(&f.parent).is_err());
     assert!(!f.journal().exists());
@@ -315,7 +331,10 @@ fn actual_one_shot_journal_race_allows_only_one_exclusive_claim() {
     let barrier = std::sync::Barrier::new(2);
     let results = std::thread::scope(|scope| {
         let run = || {
-            let mut permit = FreshFixturePermit { unused: true };
+            let mut permit = FreshFixturePermit {
+                unused: true,
+                generation: None,
+            };
             barrier.wait();
             permit.claim(&fixture.parent).is_ok()
         };
@@ -331,7 +350,10 @@ fn actual_one_shot_journal_race_allows_only_one_exclusive_claim() {
 fn actual_one_shot_journal_injected_sync_failure_never_grants_retry() {
     for fail_at in 1..=3 {
         let fixture = Fixture::new();
-        let mut permit = FreshFixturePermit { unused: true };
+        let mut permit = FreshFixturePermit {
+            unused: true,
+            generation: None,
+        };
         let mut calls = 0;
         assert!(permit
             .claim_with_sync(&fixture.parent, |file| {
@@ -342,7 +364,10 @@ fn actual_one_shot_journal_injected_sync_failure_never_grants_retry() {
             .is_err());
         assert_eq!(calls, fail_at);
         assert!(permit.claim(&fixture.parent).is_err());
-        let mut duplicate = FreshFixturePermit { unused: true };
+        let mut duplicate = FreshFixturePermit {
+            unused: true,
+            generation: None,
+        };
         assert!(duplicate.claim(&fixture.parent).is_err());
         // A visible Posting record after a failed sync is not an
         // acknowledgement of durability and never grants another permit.
@@ -356,3 +381,7 @@ fn actual_one_shot_journal_injected_sync_failure_never_grants_retry() {
         );
     }
 }
+
+#[cfg(feature = "kvm-memos-object-binding")]
+#[allow(dead_code)]
+mod generation;

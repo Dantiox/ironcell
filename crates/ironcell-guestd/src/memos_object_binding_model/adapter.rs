@@ -25,7 +25,7 @@ fn decimal(value: &str, max: usize) -> bool {
         && value.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn descriptor_sha() -> String {
+pub(super) fn descriptor_sha() -> String {
     let descriptor = ironcell_core::catalog::MemosCatalogRequest {
         name: NAME.into(),
         trusted_host_access_acknowledged: true,

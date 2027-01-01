@@ -125,10 +125,40 @@ fn offline_cli_verifies_without_api_and_requires_local_root_and_confirmation_for
             String::from_utf8_lossy(&exported.stderr)
         );
         assert!(!export(true).status.success());
+        let bundle=destination.join("alpha__first");
+        let manifest=fs::read(bundle.join("manifest.json")).unwrap();
+        let manifest_hash=hex::encode(Sha256::digest(&manifest));
+        fs::remove_dir_all(&source).unwrap(); // disposable fixture snapshot
+        let stage=|confirm:bool| {
+            let mut cmd=Command::new(cli);
+            cmd.args(["--api-url","http://127.0.0.1:1","snapshot","stage-import"]).arg(&bundle)
+                .arg("--state-dir").arg(&state).arg("--expected-sha256").arg(&digest)
+                .arg("--expected-manifest-sha256").arg(&manifest_hash);
+            if confirm{cmd.arg("--confirm");}
+            cmd.output().unwrap()
+        };
+        assert!(!stage(false).status.success());
+        let staged=stage(true);
+        assert!(staged.status.success(),"{}",String::from_utf8_lossy(&staged.stderr));
+        let report:serde_json::Value=serde_json::from_slice(&staged.stdout).unwrap();
+        assert_eq!(report["staged"],true);
+        assert_eq!(report["restore_authorized"],false);
+        assert_eq!(fs::read(state.join("snapshot-incoming/alpha/first/rootfs.ext4")).unwrap(),bytes);
+        assert_eq!(fs::read(state.join("snapshot-incoming/alpha/first/manifest.json")).unwrap(),manifest);
+        assert!(!source.exists());
+        assert!(!stage(true).status.success());
     } else {
         assert!(!confirmed.status.success());
         assert!(String::from_utf8_lossy(&confirmed.stderr).contains("local root administrator"));
         assert!(fs::read_dir(&destination).unwrap().next().is_none());
+        let staged=Command::new(cli)
+            .args(["--api-url","http://127.0.0.1:1","snapshot","stage-import"]).arg(&source)
+            .arg("--state-dir").arg(&state).arg("--expected-sha256").arg(&digest)
+            .arg("--expected-manifest-sha256").arg(hex::encode(Sha256::digest(fs::read(source.join("manifest.json")).unwrap())))
+            .arg("--confirm").output().unwrap();
+        assert!(!staged.status.success());
+        assert!(String::from_utf8_lossy(&staged.stderr).contains("local root administrator"));
+        assert!(!state.join("snapshot-incoming").exists());
     }
 }
 

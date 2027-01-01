@@ -545,6 +545,13 @@ fn read_manifest(dir: &Directory, name: &str, snapshot: &str) -> Result<Snapshot
 }
 
 fn read_manifest_file(file: &File, name: &str, snapshot: &str) -> Result<SnapshotMetadata> {
+    Ok(read_manifest_bytes(file, name, snapshot)?.0)
+}
+fn read_manifest_bytes(
+    file: &File,
+    name: &str,
+    snapshot: &str,
+) -> Result<(SnapshotMetadata, Vec<u8>)> {
     let before = file.metadata()?;
     ensure!(before.len() <= MAX_MANIFEST, "snapshot manifest too large");
     let mut bytes = Vec::new();
@@ -587,7 +594,7 @@ fn read_manifest_file(file: &File, name: &str, snapshot: &str) -> Result<Snapsho
                 .all(|pair| pair[0].name < pair[1].name),
         "snapshot manifest workload or allocation identity invalid"
     );
-    Ok(metadata)
+    Ok((metadata, bytes))
 }
 
 /// Only the two files created by the snapshot publisher are valid. Never
@@ -775,6 +782,160 @@ fn create_snapshot(cfg: &Config, cell: &CellIdentity, snapshot: &str) -> Result<
     Ok(manifest)
 }
 
+const MAX_IMPORT_DISK: u64 = 1 << 40;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportDigests {
+    expected_sha256: String,
+    expected_manifest_sha256: String,
+}
+impl ImportDigests {
+    fn valid(&self) -> bool {
+        [&self.expected_sha256, &self.expected_manifest_sha256]
+            .into_iter()
+            .all(|value| {
+                value.len() == 64
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+    }
+}
+fn local_file(file: &File) -> Result<()> {
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatfs(file.as_raw_fd(), &mut stat) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    ensure!(
+        matches!(
+            stat.f_type as u32,
+            0xef53 | 0x9123_683e | 0x5846_5342 | 0xf2f5_2010 | 0x0102_1994 | 0x794c_7630
+        ),
+        "unsupported local import filesystem"
+    );
+    Ok(())
+}
+fn incoming_directory(cfg: &Config, name: &str, snapshot: &str) -> Result<Directory> {
+    validate_cell_name(name)?;
+    validate_cell_name(snapshot)?;
+    let dir = Directory::open_absolute(&cfg.state_dir)?
+        .child("snapshot-incoming", true)?
+        .child(name, true)?
+        .child(snapshot, true)?;
+    local_file(&dir.0)?;
+    ensure!(
+        dir.all_entries()? == [MANIFEST, DISK],
+        "invalid staged bundle entries"
+    );
+    Ok(dir)
+}
+fn import_snapshot(
+    cfg: &Config,
+    cell: &CellIdentity,
+    snapshot: &str,
+    expected: &ImportDigests,
+    uncertain: &mut bool,
+) -> Result<SnapshotMetadata> {
+    ensure!(expected.valid(), "invalid independent digests");
+    ensure_no_interrupted_restore(cfg, &cell.name)?;
+    let vm = vm_directory(cfg, &cell.name)?;
+    let live = vm.regular(DISK, false)?;
+    let live_stat = live.metadata()?;
+    ensure_no_vmm_disk_handles(cfg, &live_stat)?;
+    let incoming = incoming_directory(cfg, &cell.name, snapshot)?;
+    let incoming_stat = incoming.0.metadata()?;
+    let manifest = incoming.regular(MANIFEST, true)?;
+    let disk = incoming.regular(DISK, true)?;
+    local_file(&manifest)?;
+    local_file(&disk)?;
+    let manifest_stat = manifest.metadata()?;
+    let disk_stat = disk.metadata()?;
+    let (metadata, bytes) = read_manifest_bytes(&manifest, &cell.name, snapshot)?;
+    ensure!(
+        hex::encode(Sha256::digest(&bytes)) == expected.expected_manifest_sha256
+            && metadata.sha256 == expected.expected_sha256,
+        "independent digest mismatch"
+    );
+    ensure!(
+        metadata.cell_created_at == cell.created_at
+            && metadata.workloads == cell.workloads
+            && metadata.cell_config_sha256 == cell.config_sha256,
+        "snapshot incarnation mismatch"
+    );
+    ensure!(
+        metadata.disk_bytes <= MAX_IMPORT_DISK
+            && disk_stat.len() == metadata.disk_bytes
+            && live_stat.len() == metadata.disk_bytes,
+        "snapshot disk length mismatch"
+    );
+    let snapshots = snapshot_directory(cfg, &cell.name, true)?;
+    local_file(&snapshots.0)?;
+    match snapshots.open_os(OsStr::new(snapshot), libc::O_PATH, 0) {
+        Ok(_) => bail!("snapshot already exists"),
+        Err(e)
+            if e.downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+        {}
+        Err(e) => return Err(e),
+    }
+    check_retention(cfg, &snapshots, &cell.name, metadata.disk_bytes)?;
+    let mut stage = Staging::new(&snapshots, format!(".stage-{}", Uuid::new_v4()))?;
+    ensure!(
+        copy_disk(&disk, stage.dir.new_file(DISK)?, &disk_stat)? == expected.expected_sha256,
+        "snapshot disk checksum mismatch"
+    );
+    let mut target = stage.dir.new_file(MANIFEST)?;
+    target.write_all(&bytes)?;
+    target.sync_all()?;
+    stage.dir.sync()?;
+    // Verify staged bytes and exact manifest before publish, independently of copy.
+    let staged_file = stage.dir.regular(DISK, true)?;
+    let staged_stat = staged_file.metadata()?;
+    let mut hash = Sha256::new();
+    let mut reader = &staged_file;
+    let mut buffer = vec![0u8; 1024 * 1024];
+    let mut read = 0u64;
+    while read < metadata.disk_bytes {
+        let n = (metadata.disk_bytes - read).min(buffer.len() as u64) as usize;
+        reader.read_exact(&mut buffer[..n])?;
+        hash.update(&buffer[..n]);
+        read += n as u64;
+    }
+    ensure!(
+        reader.read(&mut buffer[..1])? == 0
+            && metadata_unchanged(&staged_stat, &staged_file.metadata()?)
+            && hex::encode(hash.finalize()) == expected.expected_sha256,
+        "staged disk checksum mismatch"
+    );
+    let (_, staged_manifest) =
+        read_manifest_bytes(&stage.dir.regular(MANIFEST, true)?, &cell.name, snapshot)?;
+    ensure!(staged_manifest == bytes, "staged manifest mismatch");
+    let current_source = incoming_directory(cfg, &cell.name, snapshot)?;
+    let current_stat = current_source.0.metadata()?;
+    ensure!(
+        incoming_stat.dev() == current_stat.dev()
+            && incoming_stat.ino() == current_stat.ino()
+            && metadata_unchanged(
+                &manifest_stat,
+                &current_source.regular(MANIFEST, true)?.metadata()?
+            )
+            && metadata_unchanged(&disk_stat, &current_source.regular(DISK, true)?.metadata()?),
+        "incoming snapshot changed"
+    );
+    ensure!(
+        metadata_unchanged(&live_stat, &vm.regular(DISK, false)?.metadata()?),
+        "cell disk changed"
+    );
+    ensure_no_vmm_disk_handles(cfg, &live_stat)?;
+    snapshots.rename(&stage.id, &snapshots, snapshot, libc::RENAME_NOREPLACE)?;
+    stage.keep();
+    *uncertain = true;
+    snapshots.sync()?;
+    *uncertain = false;
+    Ok(metadata)
+}
+
 fn list_snapshots(cfg: &Config, name: &str) -> Result<Vec<SnapshotMetadata>> {
     let snapshots = match snapshot_directory(cfg, name, false) {
         Ok(dir) => dir,
@@ -921,6 +1082,99 @@ pub(super) async fn create(
     match result {
         Ok(metadata) => (StatusCode::CREATED, Json(metadata)).into_response(),
         Err(e) => json_err(StatusCode::CONFLICT, &format!("{e:#}"), &meta.request_id),
+    }
+}
+
+pub(super) async fn import(
+    State(state): State<AppState>,
+    ApiPath((name, snapshot)): ApiPath<(String, String)>,
+    req: Request,
+) -> Response {
+    let meta = meta_of(req.extensions());
+    if validate_cell_name(&name).is_err() || validate_cell_name(&snapshot).is_err() {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "invalid snapshot identity",
+            &meta.request_id,
+        );
+    }
+    if req
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        != Some("application/json")
+    {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "expected application/json",
+            &meta.request_id,
+        );
+    }
+    let Ok(Ok(bytes)) = tokio::time::timeout(std::time::Duration::from_secs(5),axum::body::to_bytes(req.into_body(),1024)).await else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "invalid import request",
+            &meta.request_id,
+        );
+    };
+    let Ok(expected) = serde_json::from_slice::<ImportDigests>(&bytes) else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "both independent digests required",
+            &meta.request_id,
+        );
+    };
+    if !expected.valid() {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "invalid independent digests",
+            &meta.request_id,
+        );
+    }
+    let cell = match stopped_identity(&state, &name).await {
+        Ok(cell) => cell,
+        Err((code, _)) => {
+            return json_err(
+                code,
+                "same stopped cell identity required",
+                &meta.request_id,
+            );
+        }
+    };
+    let mut uncertain = false;
+    let result = tokio::task::block_in_place(|| {
+        import_snapshot(&state.cfg, &cell, &snapshot, &expected, &mut uncertain)
+    });
+    if uncertain {
+        state.persistence_failed.store(true, Ordering::Release);
+    }
+    state
+        .audit
+        .record(&AuditEvent::new(
+            &meta.request_id,
+            &meta.actor,
+            &meta.source,
+            "cell.snapshot.import",
+            format!("{name}/{snapshot}"),
+            if result.is_ok() {
+                AuditOutcome::Success
+            } else {
+                AuditOutcome::Failure
+            },
+            None,
+        ))
+        .await;
+    match result {
+        Ok(metadata) => (StatusCode::CREATED, Json(metadata)).into_response(),
+        Err(_) => json_err(
+            if uncertain {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::CONFLICT
+            },
+            "snapshot import unavailable; verify the staged backup, identity, limits and existing names before manual reconciliation",
+            &meta.request_id,
+        ),
     }
 }
 
@@ -1089,6 +1343,30 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    fn import_rejects_symlink_and_retention_without_touching_live_disk() {
+        let mut f=Fixture::new();
+        let initial=f.write_initial();
+        create_snapshot(&f.cfg,&f.cell,"first").unwrap();
+        let manifest=fs::read(f.snapshot("first").join(MANIFEST)).unwrap();
+        let expected=ImportDigests{expected_sha256:hex::encode(Sha256::digest(&initial)),
+            expected_manifest_sha256:hex::encode(Sha256::digest(&manifest))};
+        let root=Directory::open_absolute(&f.cfg.state_dir).unwrap();
+        let incoming=root.mkdir("snapshot-incoming",true).unwrap().mkdir("alpha",true).unwrap().mkdir("first",true).unwrap();
+        incoming.new_file(MANIFEST).unwrap().write_all(&manifest).unwrap();
+        let incoming_path=f.cfg.state_dir.join("snapshot-incoming/alpha/first");
+        symlink(f.snapshot("first").join(DISK),incoming_path.join(DISK)).unwrap();
+        let mut uncertain=false;
+        assert!(import_snapshot(&f.cfg,&f.cell,"first",&expected,&mut uncertain).is_err());
+        fs::remove_file(incoming_path.join(DISK)).unwrap();
+        incoming.new_file(DISK).unwrap().write_all(&initial).unwrap();
+        delete_snapshot(&f.cfg,"alpha","first").unwrap();
+        f.cfg.snapshots.max_snapshots_per_cell=0;
+        assert!(import_snapshot(&f.cfg,&f.cell,"first",&expected,&mut uncertain).is_err());
+        assert!(!f.snapshot("first").exists() && !uncertain);
+        assert_eq!(fs::read(f.disk()).unwrap(),initial);
     }
 
     #[test]
@@ -1621,6 +1899,103 @@ mod tests {
                 .unwrap(),
         )
         .unwrap()
+    }
+
+    #[tokio::test(flavor="multi_thread")]
+    async fn imported_same_incarnation_restores_bytes_only_after_explicit_restore() {
+        let mut f=Fixture::new();
+        f.cfg.snapshots.max_snapshots_per_cell=1;
+        let initial=f.write_initial();
+        let state=app_state(&f);
+        // Same surviving registered stateful workload and dedicated owner pin.
+        {
+            let req:ironcell_core::DeployContainerRequest=serde_json::from_value(serde_json::json!({
+                "name":"database","image":"docker.io/library/postgres:17","placement":"isolated",
+                "vcpus":1,"memory_mib":128,"volumes":["data:/var/lib/postgresql/data"]
+            })).unwrap();
+            let mut store=state.store.write().await;
+            store.schema_version=2;
+            let cell=store.cells.get_mut("alpha").unwrap();
+            cell.volume_owner=Some(req.name.clone());
+            cell.container_count=1;cell.reserved_memory_mib=128;
+            let mut placement=ironcell_core::decide_placement(&req,&[],&state.cfg.placement);
+            placement.cell_name="alpha".into();
+            store.containers.insert(req.name.clone(),ironcell_core::ContainerInfo{
+                publication_scope:None,colocation_verified:false,runtime_profile:None,
+                name:req.name.clone(),image:req.image.clone(),cell_name:"alpha".into(),
+                state:"stopped".into(),ports:vec![],volumes:req.volumes.clone(),stack:None,
+                memory_mib:128,vcpus:Some(1),placement,created_at:Utc::now(),last_error:None
+            });
+        }
+        let app=crate::api::build_router(state.clone(),true);
+        let path="/v1/cells/alpha/snapshots/first";
+        let import_path="/v1/cells/alpha/snapshots/first/import";
+        let created=call(app.clone(),"POST",path,"admin-test","").await;
+        assert_eq!(created.status(),StatusCode::CREATED);
+        let snapshot=f.snapshot("first");
+        let manifest=fs::read(snapshot.join(MANIFEST)).unwrap();
+        let disk=fs::read(snapshot.join(DISK)).unwrap();
+        assert_eq!(disk,initial);
+        let expected=serde_json::json!({"expected_sha256":hex::encode(Sha256::digest(&disk)),
+            "expected_manifest_sha256":hex::encode(Sha256::digest(&manifest))});
+        let body=expected.to_string();
+        // Simulate an independently retained exact two-file exported bundle
+        // staged by the local CLI (its actual copy tested in ironcell-ctl).
+        let root=Directory::open_absolute(&f.cfg.state_dir).unwrap();
+        let incoming=root.mkdir("snapshot-incoming",true).unwrap().mkdir("alpha",true).unwrap().mkdir("first",true).unwrap();
+        for (name,data) in [(DISK,&disk),(MANIFEST,&manifest)] {
+            let mut file=incoming.new_file(name).unwrap();file.write_all(data).unwrap();file.sync_all().unwrap();
+        }
+        incoming.sync().unwrap();
+        // Existing local published snapshot is never replaced.
+        assert_eq!(call(app.clone(),"POST",import_path,"admin-test",&body).await.status(),StatusCode::CONFLICT);
+        assert_eq!(call(app.clone(),"DELETE",path,"admin-test","").await.status(),StatusCode::NO_CONTENT);
+        let mut changed=initial.clone();changed[..4].copy_from_slice(b"new!");
+        fs::write(f.disk(),&changed).unwrap();
+        for role in ["viewer","operator"] {
+            let reply=call(app.clone(),"POST","/v1/auth/credentials","admin-test",
+                &serde_json::json!({"label":role,"role":role,"ttl_seconds":3600}).to_string()).await;
+            let response=response_json(reply).await;
+            let token=response["token"].as_str().unwrap();
+            assert_eq!(call(app.clone(),"POST",import_path,token,&body).await.status(),StatusCode::FORBIDDEN);
+        }
+        assert_eq!(call(app.clone(),"POST",import_path,"bad-token",&body).await.status(),StatusCode::UNAUTHORIZED);
+        let wrong=serde_json::json!({"expected_sha256":expected["expected_sha256"],"expected_manifest_sha256":"0".repeat(64)});
+        assert_eq!(call(app.clone(),"POST",import_path,"admin-test",&wrong.to_string()).await.status(),StatusCode::CONFLICT);
+        state.store.write().await.cells.get_mut("alpha").unwrap().state=CellState::Running;
+        assert_eq!(call(app.clone(),"POST",import_path,"admin-test",&body).await.status(),StatusCode::CONFLICT);
+        state.store.write().await.cells.get_mut("alpha").unwrap().state=CellState::RecoveryRequired;
+        assert_eq!(call(app.clone(),"POST",import_path,"admin-test",&body).await.status(),StatusCode::CONFLICT);
+        state.store.write().await.cells.get_mut("alpha").unwrap().state=CellState::Stopped;
+        // Tampered contents with unchanged manifest are denied before publishing.
+        let staged=f.cfg.state_dir.join("snapshot-incoming/alpha/first/rootfs.ext4");
+        fs::write(&staged,&changed).unwrap();
+        assert_eq!(call(app.clone(),"POST",import_path,"admin-test",&body).await.status(),StatusCode::CONFLICT);
+        fs::write(&staged,&disk).unwrap();
+        let original_created=state.store.read().await.cells["alpha"].created_at;
+        state.store.write().await.cells.get_mut("alpha").unwrap().created_at=Utc::now()+chrono::Duration::days(1);
+        assert_eq!(call(app.clone(),"POST",import_path,"admin-test",&body).await.status(),StatusCode::CONFLICT);
+        state.store.write().await.cells.get_mut("alpha").unwrap().created_at=original_created;
+        let workload_created=state.store.read().await.containers["database"].created_at;
+        state.store.write().await.containers.get_mut("database").unwrap().created_at=Utc::now()+chrono::Duration::days(1);
+        assert_eq!(call(app.clone(),"POST",import_path,"admin-test",&body).await.status(),StatusCode::CONFLICT);
+        state.store.write().await.containers.get_mut("database").unwrap().created_at=workload_created;
+        state.store.write().await.cells.get_mut("alpha").unwrap().volume_owner=Some("other".into());
+        assert_eq!(call(app.clone(),"POST",import_path,"admin-test",&body).await.status(),StatusCode::CONFLICT);
+        state.store.write().await.cells.get_mut("alpha").unwrap().volume_owner=Some("database".into());
+        assert!(!snapshot.exists());
+        let receipt=call(app.clone(),"POST",import_path,"admin-test",&body).await;
+        assert_eq!(receipt.status(),StatusCode::CREATED);
+        assert_eq!(fs::read(snapshot.join(MANIFEST)).unwrap(),manifest);
+        assert_eq!(fs::read(snapshot.join(DISK)).unwrap(),disk);
+        assert_eq!(fs::read(f.disk()).unwrap(),changed);
+        assert!(f.recovery_entries().is_empty());
+        assert_eq!(fs::read(&staged).unwrap(),disk); // no implicit staged deletion
+        let restored=call(app.clone(),"POST","/v1/cells/alpha/snapshots/first/restore","admin-test","").await;
+        assert_eq!(restored.status(),StatusCode::OK);
+        let recovery=response_json(restored).await["recovery_id"].as_str().unwrap().to_owned();
+        assert_eq!(fs::read(f.disk()).unwrap(),initial);
+        assert_eq!(fs::read(f.disk().parent().unwrap().join(recovery).join(DISK)).unwrap(),changed);
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -296,6 +296,31 @@ enum SnapshotCmd {
         #[arg(long, default_value_t = backup::DEFAULT_MAX_CIPHERTEXT_BYTES)]
         max_bytes: u64,
     },
+    /// Root-only local staging of a verified off-node bundle; no daemon or live disk access.
+    StageImport {
+        bundle: PathBuf,
+        #[arg(long, default_value="/var/lib/ironcell")]
+        state_dir: PathBuf,
+        #[arg(long)]
+        expected_sha256: String,
+        #[arg(long)]
+        expected_manifest_sha256: String,
+        #[arg(long)]
+        confirm: bool,
+        #[arg(long, default_value_t=backup::DEFAULT_MAX_BYTES)]
+        max_bytes: u64,
+    },
+    /// Publish an already staged backup as a local snapshot of the same stopped cell.
+    Import {
+        cell:String,
+        id:String,
+        #[arg(long)]
+        expected_sha256:String,
+        #[arg(long)]
+        expected_manifest_sha256:String,
+        #[arg(long)]
+        confirm:bool,
+    },
     /// Read-only portable restore preflight against operator-declared target identity.
     PlanImport {
         /// Absolute path of the private, decrypted two-file bundle.
@@ -410,6 +435,12 @@ async fn main() -> Result<()> {
             SnapshotCmd::VerifyEncrypted { archive, expected_sha256, max_bytes } => {
                 let report = backup::verify_encrypted(archive, expected_sha256, *max_bytes)?;
                 println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(());
+            }
+            SnapshotCmd::StageImport { bundle,state_dir,expected_sha256,expected_manifest_sha256,confirm,max_bytes } => {
+                anyhow::ensure!(*confirm,"staging writes a plaintext sensitive snapshot copy; pass --confirm");
+                let report=backup::stage_import(bundle,state_dir,*max_bytes,expected_sha256,expected_manifest_sha256)?;
+                println!("{}",serde_json::to_string_pretty(&report)?);
                 return Ok(());
             }
             SnapshotCmd::PlanImport { bundle, expected_sha256, expected_manifest_sha256, target_cell, target_disk_bytes, target_created_at, target_config_sha256, target_workload, target_empty_workloads, max_bytes } => {
@@ -869,7 +900,16 @@ async fn main() -> Result<()> {
                 }
                 println!("{}", serde_json::to_string_pretty(&client.restore_snapshot(&cell, &id).await?)?);
             }
-            SnapshotCmd::Export { .. } | SnapshotCmd::Verify { .. } | SnapshotCmd::Encrypt { .. } | SnapshotCmd::PlanImport { .. } | SnapshotCmd::VerifyEncrypted { .. } => unreachable!("offline backup commands handled before API construction"),
+            SnapshotCmd::Import {cell,id,expected_sha256,expected_manifest_sha256,confirm} => {
+                anyhow::ensure!(confirm,"import publishes a local snapshot only; pass --confirm");
+                ironcell_core::validate_cell_name(&cell)?;
+                ironcell_core::validate_cell_name(&id)?;
+                let valid=|value:&str| value.len()==64 && value.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b));
+                anyhow::ensure!(valid(&expected_sha256)&&valid(&expected_manifest_sha256),"both digests must be 64 lowercase hexadecimal characters");
+                let response:ironcell_core::management::SnapshotMetadata=client.request("POST",&format!("/v1/cells/{cell}/snapshots/{id}/import"),Some(&serde_json::json!({"expected_sha256":expected_sha256,"expected_manifest_sha256":expected_manifest_sha256}))).await?;
+                println!("{}",serde_json::to_string_pretty(&response)?);
+            }
+            SnapshotCmd::StageImport{..} | SnapshotCmd::Export { .. } | SnapshotCmd::Verify { .. } | SnapshotCmd::Encrypt { .. } | SnapshotCmd::PlanImport { .. } | SnapshotCmd::VerifyEncrypted { .. } => unreachable!("offline backup commands handled before API construction"),
             SnapshotCmd::Delete { cell, id, confirm } => {
                 if !confirm {
                     anyhow::bail!("deletion permanently removes this named snapshot; review the snapshot and pass --confirm");

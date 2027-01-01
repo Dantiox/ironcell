@@ -727,6 +727,7 @@ pub fn build_router(state: AppState, is_unix: bool) -> Router {
         .route("/v1/cells/{name}/snapshots", get(snapshots::list))
         .route("/v1/cells/{name}/snapshots/{snapshot}", post(snapshots::create).delete(snapshots::delete))
         .route("/v1/cells/{name}/snapshots/{snapshot}/restore", post(snapshots::restore))
+        .route("/v1/cells/{name}/snapshots/{snapshot}/import", post(snapshots::import))
         .route("/v1/cells/{name}", delete(delete_cell))
         .route("/v1/containers", get(list_containers).post(deploy_container))
         .route("/v1/containers/batch", post(deploy_batch))

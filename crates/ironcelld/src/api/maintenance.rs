@@ -142,6 +142,7 @@ pub(super) fn allows_while_frozen(method: &Method, matched_path: &str) -> bool {
                     | "/v1/cells/{name}/stop"
                     | "/v1/cells/{name}/snapshots/{snapshot}"
                     | "/v1/cells/{name}/snapshots/{snapshot}/restore"
+                    | "/v1/cells/{name}/snapshots/{snapshot}/import"
                     | "/v1/containers/{name}/stop"
             )
             | (

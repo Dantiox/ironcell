@@ -870,6 +870,7 @@ fn route_template(path: &str) -> &'static str {
             match (parts.next(), parts.next()) {
                 (None, None) => "/v1/cells/{name}/snapshots/{snapshot}",
                 (Some("restore"), None) => "/v1/cells/{name}/snapshots/{snapshot}/restore",
+                (Some("import"), None) => "/v1/cells/{name}/snapshots/{snapshot}/import",
                 _ => "/unknown",
             }
         }

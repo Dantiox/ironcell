@@ -275,6 +275,20 @@ impl Directory {
         Ok(dir)
     }
 
+    fn mkdir_existing(&self, name: &str) -> Result<Self> {
+        match self.mkdir(name) {
+            Ok(dir) => Ok(dir),
+            Err(error)
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::AlreadyExists) =>
+            {
+                self.child(name)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn new_file(&self, name: &str) -> Result<File> {
         self.open_os(
             OsStr::new(name),
@@ -627,6 +641,121 @@ pub(super) fn verify(
     Ok(verified_files(bundle, max_bytes, expected_sha256)?.manifest.report(bundle, false))
 }
 
+#[derive(Debug, Serialize)]
+pub(super) struct StagedImport {
+    pub cell_name: String,
+    pub snapshot_id: String,
+    pub disk_bytes: u64,
+    pub sha256: String,
+    pub manifest_sha256: String,
+    pub staged: bool,
+    pub restore_authorized: bool,
+}
+pub(super) fn stage_import(
+    bundle: &Path,
+    state_dir: &Path,
+    max_bytes: u64,
+    expected_disk: &str,
+    expected_manifest: &str,
+) -> Result<StagedImport> {
+    ensure!(
+        effective_uid() == 0,
+        "snapshot staging requires the local root administrator (sudo); no remote token is accepted"
+    );
+    stage_import_local(
+        bundle,
+        state_dir,
+        max_bytes,
+        expected_disk,
+        expected_manifest,
+    )
+}
+fn stage_import_local(
+    bundle: &Path,
+    state_dir: &Path,
+    max_bytes: u64,
+    expected_disk: &str,
+    expected_manifest: &str,
+) -> Result<StagedImport> {
+    check_max(max_bytes)?;
+    ensure!(
+        lowercase_sha256(expected_disk) && lowercase_sha256(expected_manifest),
+        "both independently supplied digests must be 64 lowercase hexadecimal characters"
+    );
+    let state = Directory::open_absolute(state_dir, false, None)?;
+    state.require_local_filesystem()?;
+    let state_stat = state.0.metadata()?;
+    let source_dir = Directory::open_absolute(bundle, true, Some(&state_stat))?;
+    source_dir.require_local_filesystem()?;
+    let source_stat = source_dir.0.metadata()?;
+    let source = inspect(&source_dir, None, max_bytes)?;
+    let manifest_sha256 = hex::encode(Sha256::digest(&source.manifest_bytes));
+    ensure!(
+        source.manifest.sha256 == expected_disk && manifest_sha256 == expected_manifest,
+        "backup manifest or declared disk digest differs from independently supplied digest"
+    );
+    let cell = &source.manifest.cell_name;
+    let id = &source.manifest.snapshot_id;
+    let incoming = state.mkdir_existing("snapshot-incoming")?;
+    incoming.require_local_filesystem()?;
+    let cell_dir = incoming.mkdir_existing(cell)?;
+    cell_dir.require_local_filesystem()?;
+    let target_stat = cell_dir.0.metadata()?;
+    cell_dir.require_absent(id)?;
+    // No overwrite, direct publication to the daemon snapshot tree, or live
+    // disk/state access. Copy exactly the original two verified files.
+    let mut stage = Staging::new(&cell_dir)?;
+    ensure!(
+        hash_disk(&source, Some(stage.dir.new_file(DISK)?))? == expected_disk,
+        "backup disk digest mismatch"
+    );
+    let mut manifest = stage.dir.new_file(MANIFEST)?;
+    manifest.write_all(&source.manifest_bytes)?;
+    manifest.sync_all()?;
+    stage.dir.sync()?;
+    let staged = inspect(&stage.dir, Some((cell, id)), max_bytes)?;
+    ensure!(
+        staged.manifest_bytes == source.manifest_bytes
+            && hash_disk(&staged, None)? == expected_disk,
+        "staged backup differs"
+    );
+    recheck_source(&stage.dir, &staged)?;
+    let current_source = Directory::open_absolute(bundle, true, Some(&state_stat))?;
+    ensure!(
+        same_inode(&source_stat, &current_source.0.metadata()?)
+            && current_source.entries()? == [MANIFEST, DISK],
+        "backup source changed"
+    );
+    recheck_source(&current_source, &source)?;
+    let current_state = Directory::open_absolute(state_dir, false, None)?;
+    ensure!(
+        same_inode(&state_stat, &current_state.0.metadata()?)
+            && same_inode(
+                &target_stat,
+                &current_state
+                    .child("snapshot-incoming")?
+                    .child(cell)?
+                    .0
+                    .metadata()?
+            ),
+        "staging destination changed"
+    );
+    cell_dir.publish(&stage.name, id)?;
+    stage.published = true;
+    cell_dir
+        .sync()
+        .context("staged backup published but directory sync failed; inspect before import")?;
+    Ok(StagedImport {
+        cell_name: cell.clone(),
+        snapshot_id: id.clone(),
+        disk_bytes: source.manifest.disk_bytes,
+        sha256: expected_disk.into(),
+        manifest_sha256,
+        staged: true,
+        restore_authorized: false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -706,6 +835,42 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    fn export_then_deleted_snapshot_can_be_staged_with_both_independent_digests() {
+        let f=Fixture::new();
+        f.export().unwrap();
+        fs::remove_dir_all(&f.source).unwrap(); // disposable snapshot only
+        let manifest_hash=hex::encode(Sha256::digest(&f.manifest));
+        for (disk,manifest) in [("0".repeat(64),manifest_hash.clone()),(f.digest.clone(),"0".repeat(64))] {
+            assert!(stage_import_local(&f.bundle(),&f.state,DEFAULT_MAX_BYTES,&disk,&manifest).is_err());
+        }
+        let target=f.state.join("snapshot-incoming/alpha/first");
+        assert!(!target.exists());
+        let report=stage_import_local(&f.bundle(),&f.state,DEFAULT_MAX_BYTES,&f.digest,&manifest_hash).unwrap();
+        assert!(report.staged && !report.restore_authorized);
+        assert_eq!(report.manifest_sha256,manifest_hash);
+        assert_eq!(fs::read(target.join(DISK)).unwrap(),f.data);
+        assert_eq!(fs::read(target.join(MANIFEST)).unwrap(),f.manifest);
+        assert!(!f.source.exists());
+        assert!(stage_import_local(&f.bundle(),&f.state,DEFAULT_MAX_BYTES,&f.digest,&manifest_hash).is_err());
+        assert_eq!(fs::read(target.join(DISK)).unwrap(),f.data);
+    }
+
+    #[test]
+    fn staging_rejects_tampering_symlink_and_in_state_source() {
+        let f=Fixture::new();
+        f.export().unwrap();
+        let manifest_hash=hex::encode(Sha256::digest(&f.manifest));
+        assert!(stage_import_local(&f.source,&f.state,DEFAULT_MAX_BYTES,&f.digest,&manifest_hash).is_err());
+        let disk=f.bundle().join(DISK);
+        fs::write(&disk,vec![1u8;f.data.len()]).unwrap();
+        assert!(stage_import_local(&f.bundle(),&f.state,DEFAULT_MAX_BYTES,&f.digest,&manifest_hash).is_err());
+        fs::remove_file(&disk).unwrap();
+        symlink(f.source.join(DISK),&disk).unwrap();
+        assert!(stage_import_local(&f.bundle(),&f.state,DEFAULT_MAX_BYTES,&f.digest,&manifest_hash).is_err());
+        assert!(!f.state.join("snapshot-incoming/alpha/first").exists());
     }
 
     #[test]

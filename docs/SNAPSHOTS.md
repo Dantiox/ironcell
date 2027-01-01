@@ -10,16 +10,17 @@ information. Treat snapshot and recovery disks like the original guest disk.
 ## API
 
 These endpoints require the Admin role (legacy admin bearer, scoped admin,
-or configured trusted local Unix identity). They take no JSON request body:
+or configured trusted local Unix identity). Except import, they take no JSON request body:
 
 | Endpoint | Result |
 | --- | --- |
 | `POST /v1/cells/{name}/snapshots/{snapshot}` | 201: new snapshot metadata |
 | `GET /v1/cells/{name}/snapshots` | 200: array of metadata |
 | `POST /v1/cells/{name}/snapshots/{snapshot}/restore` | 200: restored checksum and recovery ID |
+| `POST /v1/cells/{name}/snapshots/{snapshot}/import` | 201: publish a staged same-incarnation backup as a local snapshot |
 | `DELETE /v1/cells/{name}/snapshots/{snapshot}` | 204: named snapshot removed; no response body |
 
-Both identifiers use the existing 1–48 character cell slug rules. Snapshot
+The import endpoint is the only one accepting a JSON request body, containing both independently trusted SHA-256 digests (see below). Both identifiers use the existing 1–48 character cell slug rules. Snapshot
 creation and restore require a successfully stopped, quiesced cell; the daemon
 rejects recorded active processes, desired-running cell state, non-stopped
 workloads, active port forwarding, socket/TAP remnants, and observable Cloud
@@ -345,6 +346,55 @@ recovery evidence is a separate acceptance requirement.
 
 ## Portable restore planning (read-only)
 
+### Restore an exported backup to its surviving original cell
+
+If the original cell incarnation and workload inventory still exist, a
+local root administrator can restore access to an exported backup even
+after the named local snapshot was deleted. This is **same-incarnation
+snapshot re-import**, not a portable cell import. Decrypt separately in
+trusted private storage if necessary. Record both the independent disk
+SHA-256 and exact original `manifest.json` SHA-256 when exporting.
+
+```bash
+sudo ironcellctl snapshot stage-import /mnt/backup/ironcell/alpha__before-update \
+  --expected-sha256 "$TRUSTED_DISK_SHA256" \
+  --expected-manifest-sha256 "$TRUSTED_MANIFEST_SHA256" --confirm
+ironcellctl cell stop alpha
+ironcellctl snapshot import alpha before-update \
+  --expected-sha256 "$TRUSTED_DISK_SHA256" \
+  --expected-manifest-sha256 "$TRUSTED_MANIFEST_SHA256" --confirm
+ironcellctl snapshot restore alpha before-update --confirm
+```
+
+Staging is local only, requires local root, no token or API, and uses the
+same strict backup reader and logical cap (default 32 GiB; maximum 1 TiB).
+It copies only the exact manifest and disk to the fixed private directory
+`snapshot-incoming/<cell>/<snapshot>` in the local state directory (default
+`/var/lib/ironcell`, override with `--state-dir`). No supplied arbitrary
+server path is accepted. The copy is hashed, verified again and synced,
+then atomically published without replacing any existing staged name.
+Staging does not open the target live disk or register a snapshot.
+
+Import is a separate Admin-only API mutation, allowed during maintenance,
+with exact JSON `{"expected_sha256":"...","expected_manifest_sha256":"..."}`.
+It verifies the same stopped original cell identity, allocation, workload
+incarnations and disk size with the existing snapshot/restore gates,
+requires local private two-file staging and independent digests, and
+applies named snapshot retention. The fully verified copy is atomically
+published as an ordinary named snapshot; it never replaces existing
+snapshot files, changes the live disk, starts the cell or deletes the
+staged backup. Import and restore are intentionally separate; restore
+retains the previous live disk as before. No automatic retries or
+cleanup of an ambiguous published snapshot.
+
+Staged incoming copies are sensitive plaintext, separate from the named
+snapshot budget, and intentionally retained after import. A local
+administrator must inspect and securely remove their explicit staged copy
+when no import/other operation is using it; no implicit recursive cleanup
+or API deletion is provided. Keep enough local space for incoming plus
+named snapshot plus retained restore recovery disk. Failed import does
+not authorize manual live disk replacement.
+
 A verified portable export is **not an importable cell**. Version-1
 snapshot metadata contains the source incarnation, allocation fingerprint,
 workload name/creation identities and disk digest, not a reconstruction
@@ -390,7 +440,7 @@ comparison is an operator-declared claim, not attestation.
 A valid plan returns JSON with individual `matches`, `mismatch` or
 `unknown` checks, independently matched digest indicators and a list
 of unresolved blockers. Mismatches and unknown checks are planning
-results, not command failures. **Every report has
+results, not command failures. **Every portable planning report has
 `import_supported:false` and `restore_authorized:false`**, even if
 `all_identity_checks_match:true`. A successful command exit only means
 that a valid plan was produced. Actual target quiescence, disk handles,
@@ -399,8 +449,9 @@ runtime compatibility are not checked. Version-1 does not carry
 reconstructable cell allocation/network configuration, deployment
 specifications or credential reprovisioning information. Existing
 daemon restoration remains restricted to its own stopped-cell snapshot
-tree. Never manually insert a bundle or replace a target disk based on
-this planning receipt.
+tree; the explicit same-incarnation re-import above can publish a verified
+backup into that tree. Never manually insert a bundle or replace a target disk
+based on this planning receipt.
 
 ## Verify encrypted transport without a private key
 

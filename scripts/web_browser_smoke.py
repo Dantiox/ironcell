@@ -940,6 +940,64 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
         assert mark() == before_export, "project export made an API request"
         dest.unlink()
 
+    def exercise_access_map():
+        # Browser-only registered fixture, real authorized GETs still hit the
+        # disposable mock daemon. No VM, port, app request or mutation.
+        cdp.evaluate("""(() => {
+            const original=window.fetch, t="2026-01-01T00:00:00Z";
+            const fixture={original,changed:false,mismatch:false};
+            window.__accessMapFixture=fixture;
+            const port=(host_port,container_port)=>({host_port,container_port,protocol:"tcp"});
+            const makeCell=(name,ip_address)=>({name,ip_address,created_at:t,kind:"isolated",state:"running",
+                container_count:1,vcpus:1,memory_mib:128,pending_deployments:[]});
+            const cells=[makeCell("iso-map-private","10.77.0.100"),makeCell("iso-map-web","10.77.0.101")];
+            const make=(name,cell_name,ports,publication_scope)=>({name,cell_name,ports,publication_scope,
+                created_at:t,image:"alpine",state:"running",stack:null,vcpus:1,memory_mib:128,placement:{reason:"explicit_isolated"}});
+            const workloads=[make("map-private",cells[0].name,[port(5230,5230)],"guest_only"),
+                make("map-web",cells[1].name,[port(8080,80)])];
+            const projects={version:1,groups:[{stack:null,cells:cells.map(c=>({name:c.name,kind:c.kind,state:c.state,other_registered_workloads:0})),
+                workloads:workloads.map(w=>({name:w.name,cell_name:w.cell_name,image:w.image,state:w.state,
+                    publication:w.publication_scope||"host_intent",port_count:1,has_error:false})),logical_vcpus:2,logical_memory_mib:256}],
+                pending:[],retained_volume_owners:[]};
+            window.fetch=async (input,options) => {
+                const path=new URL(typeof input==="string"?input:input.url,location.href).pathname;
+                const method=(options?.method||input.method||"GET").toUpperCase();
+                const res=await original(input,options);
+                if(method!=="GET"||!res.ok||!["/v1/ports","/v1/cells","/v1/containers","/v1/projects"].includes(path))return res;
+                const data=path==="/v1/ports"?[{...port(8080,80),container_name:"map-web",cell_name:cells[1].name,
+                    target_ip:fixture.mismatch?cells[0].ip_address:cells[1].ip_address,active:true}]:
+                    path==="/v1/cells"?cells:path==="/v1/projects"?projects:
+                    workloads.map(w=>fixture.changed&&w.name==="map-private"?{...w,created_at:"2026-01-02T00:00:00Z"}:w);
+                const headers=new Headers(res.headers);headers.delete("content-length");
+                return new Response(JSON.stringify(data),{status:200,headers});
+            };
+        })()""")
+        try:
+            start=mark()
+            navigate("ports",'#access-map-status[data-state="registered"]')
+            for path in ("/v1/ports","/v1/cells","/v1/containers","/v1/projects"):
+                wait_http(start,"GET",path,200)
+            assert cdp.evaluate("document.querySelector('#access-map-results').textContent.includes('Только внутри гостя') && !document.querySelector('#access-map-results').textContent.includes('10.77.0.')")
+            before=mark()
+            cdp.evaluate("""document.querySelector('#access-map-filter').value='5230';
+                document.querySelector('#access-map-filter').dispatchEvent(new Event('input'))""")
+            assert cdp.evaluate("document.querySelectorAll('#access-map-results [data-open-access-workload]').length===1")
+            assert mark()==before
+            click('[data-open-access-workload="map-private"]')
+            cdp.wait(exists('#workload-filter-status[data-state="exact"]'),"matching current registry incarnation")
+            assert cdp.evaluate("!!document.querySelector('#workload-filter-results [data-container-name=map-private]') && !document.querySelector('#workload-filter-results [data-container-name=map-web]')")
+            navigate("ports",'#access-map-status[data-state="registered"]')
+            cdp.evaluate("window.__accessMapFixture.changed=true")
+            click('[data-open-access-workload="map-private"]')
+            cdp.wait(exists('#workload-filter-status[data-state="missing"]'),"replaced registry incarnation denied")
+            assert cdp.evaluate("!document.querySelector('#workload-filter-results [data-container-name]')")
+            cdp.evaluate("window.__accessMapFixture.mismatch=true")
+            navigate("ports",'#access-map-status[data-state="unknown"]')
+            assert cdp.evaluate("!document.querySelector('[data-open-access-workload]')")
+            assert writes_since(start)==[]
+        finally:
+            cdp.evaluate("window.fetch=window.__accessMapFixture.original;delete window.__accessMapFixture")
+
     def exercise_host_update(viewer):
         start = mark()
         navigate("host-update", "#host-update-status")
@@ -1074,6 +1132,7 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     exercise_stacks(viewer=True)
     exercise_host_update(viewer=True)
     exercise_projects()
+    exercise_access_map()
     click("#logout")
     cdp.wait("document.querySelector('#sidebar-role').dataset.role === 'unknown' && "
              "document.querySelector('#sidebar-role').textContent === '' && "

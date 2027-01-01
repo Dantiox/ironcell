@@ -1228,7 +1228,9 @@
         // A navigation target is exact, never a substring. Only an explicit
         // clear action leaves exact mode; a missing/ambiguous record cannot
         // silently select a different container. Ordinary search is local.
-        let exactName = requestedName === null ? null : validSlug(requestedName) ? requestedName : "";
+        let exactName = requestedName === null ? null : validSlug(requestedName) ? requestedName :
+            validSlug(requestedName?.name) ? requestedName.name : "";
+        let exactBinding = requestedName && typeof requestedName === "object" ? requestedName.binding : null;
         const filter = el("input",{id:"workload-filter",type:"search",maxlength:48,
             autocomplete:"off",placeholder:"Имя нагрузки, микроВМ или стека",disabled:exactName!==null});
         filter.value=exactName??"";
@@ -1241,14 +1243,15 @@
             let indices=[];
             if (exactName!==null) {
                 indices=workloads.flatMap((w,i)=>w.name===exactName?[i]:[]);
-                if (!exactName || indices.length!==1) {
+                if (!exactName || indices.length!==1 || (exactBinding!==null &&
+                    (typeof exactBinding!=="string" || accessBinding(workloads[indices[0]],cells.find(c=>c.name===workloads[indices[0]].cell_name))!==exactBinding))) {
                     filterStatus.dataset.state="missing";
                     filterStatus.textContent="Выбранная нагрузка не найдена однозначно в текущем реестре. Другой экземпляр не выбран.";
                     filtered.replaceChildren(empty("Проверьте имя или явно покажите все нагрузки."));
                     return;
                 }
                 filterStatus.dataset.state="exact";
-                filterStatus.textContent="Выбрана точная запись: "+exactName+".";
+                filterStatus.textContent="Выбрана точная запись: "+exactName+"." + (exactBinding!==null ? " Совпала версия записи реестра, а не идентичность работающего объекта." : "");
             } else {
                 const query = filter.value.trim().slice(0,48).toLowerCase();
                 indices=workloads.flatMap((w,i)=>!query || [w.name,w.cell_name,w.stack].some(v=>typeof v==="string"&&v.toLowerCase().includes(query))?[i]:[]);
@@ -1260,7 +1263,7 @@
         filter.addEventListener("input",()=>{if(exactName===null)renderFiltered();});
         clear.addEventListener("click",()=>{
             if(!current())return;
-            exactName=null;filter.value="";filter.disabled=false;renderFiltered();filter.focus();
+            exactName=null;exactBinding=null;filter.value="";filter.disabled=false;renderFiltered();filter.focus();
         });
         const filterPanel=el("div",{className:"stack"},
             el("div",{className:"toolbar"},el("label",{htmlFor:"workload-filter"},"Фильтр реестра"),filter,clear),
@@ -1278,17 +1281,157 @@
         renderFiltered();
     });
 
-    view("ports", "Опубликованные порты", "Просмотр опубликованных правил портов хоста в микроВМ.", async container => {
-        const rules = await api("/v1/ports");
-        const rows = rules.map(rule => [
-            String(rule.host_port), String(rule.container_port), rule.protocol,
-            rule.container_name, rule.cell_name, rule.target_ip,
-            badge(rule.active === true ? "active" : rule.active === false ? "inactive" : "unknown"),
-        ]);
-        container.append(card("Правила перенаправления портов",
-            "Это реестр публикаций демона, а не редактор брандмауэра. Пробросы запрашиваются при развёртывании. Неактивные правила могут относиться к остановленным нагрузкам.",
-            table(["Порт хоста", "Порт контейнера", "Протокол", "Нагрузка", "МикроВМ", "IP гостя", "Состояние правила"],
-                rows, "Опубликованных правил нет.")));
+    const accessTimestamp = value => typeof value==="string" &&
+        /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/.test(value) && Number.isFinite(Date.parse(value));
+    const accessPort = v => Number.isSafeInteger(v) && v>=1 && v<=65535;
+    const accessProto = v => v==="tcp" || v==="udp";
+    const accessTuple = v => [v.host_port,v.container_port,v.protocol].join(":");
+    const accessIp = v => typeof v==="string" && v.split(".").length===4 &&
+        v.split(".").every(x=>/^(?:0|[1-9][0-9]{0,2})$/.test(x) && Number(x)<=255);
+    const accessMode = w => w.publication_scope==="guest_only" ? "guest_only" :
+        w.publication_scope==null ? (w.ports.length ? "host_intent" : "none") : null;
+    const accessImage = v => typeof v==="string" && imagePattern.test(v) && !/[\r\n]/.test(v);
+    function accessBinding(w,c) {
+        if(!w||!c||w.cell_name!==c.name||!accessTimestamp(w.created_at)||!accessTimestamp(c.created_at)
+            ||!accessImage(w.image)||!Array.isArray(w.ports)||w.ports.length>128||
+            !w.ports.every(p=>p&&accessPort(p.host_port)&&accessPort(p.container_port)&&accessProto(p.protocol)))return null;
+        if(!validSlug(w.name)||!validSlug(c.name)||!accessMode(w)||
+            (c.ip_address!=null&&!accessIp(c.ip_address))||
+            (c.pending_deployments!==undefined&&(!Array.isArray(c.pending_deployments)||c.pending_deployments.length)))return null;
+        return JSON.stringify([w.name,w.cell_name,w.created_at,c.created_at,w.image,accessMode(w),c.ip_address??null,
+            w.ports.map(accessTuple).sort()]);
+    }
+    function accessMap(workloads,cells,projects,rules) {
+        const bad=()=>{throw new Error("Несогласованная карта доступа");};
+        if(!Array.isArray(workloads)||workloads.length>1024||!Array.isArray(cells)||cells.length>512||
+            !Array.isArray(rules)||rules.length>4096||projects?.version!==1||!Array.isArray(projects.groups)||
+            projects.groups.length>1024||!Array.isArray(projects.pending)||projects.pending.length>1024)bad();
+        const unique=(items,key)=>{
+            const out=new Map();for(const item of items){if(!item||!validSlug(item[key])||out.has(item[key]))bad();out.set(item[key],item);}return out;
+        };
+        const ws=unique(workloads,"name"),cs=unique(cells,"name"),ps=new Map(),projectCells=new Map(),pending=new Map(),pendingNames=new Set();
+        for(const row of projects.pending){
+            if(!row||!validSlug(row.name)||!validSlug(row.cell_name)||ws.has(row.name)||!cs.has(row.cell_name)||pendingNames.has(row.name))bad();
+            pendingNames.add(row.name);
+            if(!pending.has(row.cell_name))pending.set(row.cell_name,[]);
+            pending.get(row.cell_name).push(row.name);
+        }
+        for(const group of projects.groups){
+            if(!group||(!validSlug(group.stack)&&group.stack!==null)||!Array.isArray(group.workloads)||
+                group.workloads.length>1024||!Array.isArray(group.cells)||group.cells.length>512)bad();
+            const local=new Set(),localCounts=new Map();
+            for(const cell of group.cells){
+                const current=cs.get(cell?.name);
+                if(!current||local.has(cell.name)||cell.kind!==current.kind||cell.state!==current.state)bad();
+                if(!Number.isSafeInteger(cell.other_registered_workloads)||cell.other_registered_workloads<0)bad();
+                local.add(cell.name);projectCells.set(cell.name,true);
+            }
+            for(const w of group.workloads){
+                if(!w||!validSlug(w.name)||ps.has(w.name)||!local.has(w.cell_name))bad();
+                ps.set(w.name,{w,stack:group.stack});
+                localCounts.set(w.cell_name,(localCounts.get(w.cell_name)||0)+1);
+            }
+            if(localCounts.size!==local.size)bad();
+            for(const cell of group.cells){
+                const total=workloads.filter(w=>w.cell_name===cell.name).length;
+                if(total-localCounts.get(cell.name)!==cell.other_registered_workloads)bad();
+            }
+        }
+        if(ps.size!==ws.size)bad();
+        const cellIp=new Map(),cellCounts=new Map(),mappings=new Map(),ruleMap=new Map(),hostKeys=new Set();
+        for(const c of cells){
+            if(c.ip_address!=null){
+                if(!accessIp(c.ip_address)||cellIp.has(c.ip_address))bad();
+                cellIp.set(c.ip_address,c.name);
+            }
+        }
+        for(const w of workloads){
+            const c=cs.get(w.cell_name),p=ps.get(w.name);
+            if(!c||!p||!projectCells.has(c.name)||!accessImage(w.image)||!Array.isArray(w.ports)||w.ports.length>128)bad();
+            const mode=accessMode(w),state=w.state==="exited"?"stopped":
+                ["running","stopped","starting","degraded"].includes(w.state)?w.state:"unknown";
+            if(!mode||p.w.cell_name!==w.cell_name||p.w.image!==w.image||p.w.state!==state||
+               p.stack!==(w.stack??null)||p.w.publication!==mode||p.w.port_count!==w.ports.length||
+               typeof p.w.has_error!=="boolean"||p.w.has_error!==(w.last_error!=null))bad();
+            cellCounts.set(c.name,(cellCounts.get(c.name)||0)+1);
+            const seen=new Set();
+            for(const port of w.ports){
+                if(!port||!accessPort(port.host_port)||!accessPort(port.container_port)||!accessProto(port.protocol)||seen.has(accessTuple(port)))bad();
+                seen.add(accessTuple(port));mappings.set(w.name+"/"+accessTuple(port),{w,c,port,mode});
+            }
+            if(mode==="guest_only"&&(c.kind!=="isolated"||!accessIp(c.ip_address)||w.ports.length!==1||w.ports[0].protocol!=="tcp"))bad();
+        }
+        for(const c of cells){
+            if(!Number.isSafeInteger(c.container_count)||c.container_count!==(cellCounts.get(c.name)||0))bad();
+            const pendingList=c.pending_deployments===undefined?[]:c.pending_deployments;
+            if(!Array.isArray(pendingList)||pendingList.some(n=>!validSlug(n))||
+                JSON.stringify([...pendingList].sort())!==JSON.stringify([...(pending.get(c.name)??[])].sort()))bad();
+        }
+        for(const row of rules){
+            if(!row||!validSlug(row.container_name)||!validSlug(row.cell_name)||!accessIp(row.target_ip)||
+                !accessPort(row.host_port)||!accessPort(row.container_port)||!accessProto(row.protocol)||typeof row.active!=="boolean")bad();
+            const key=row.container_name+"/"+accessTuple(row),item=mappings.get(key);
+            const hostKey=row.host_port+":"+row.protocol;
+            if(!item||item.mode!=="host_intent"||item.c.name!==row.cell_name||item.c.ip_address!==row.target_ip||
+                ruleMap.has(key)||hostKeys.has(hostKey)||
+                (row.active&&(item.w.state!=="running"||item.c.state!=="running"||item.w.last_error!=null||
+                    item.c.last_error!=null||pending.has(item.c.name))))bad();
+            ruleMap.set(key,row);hostKeys.add(hostKey);
+        }
+        const result=[];
+        for(const w of workloads){
+            const c=cs.get(w.cell_name),mode=accessMode(w);
+            if(mode==="guest_only"&&cellCounts.get(c.name)!==1)bad();
+            const binding=accessBinding(w,c);
+            if(!w.ports.length){result.push({w,c,port:null,mode,state:"—",binding});continue;}
+            for(const port of w.ports){
+                const rule=ruleMap.get(w.name+"/"+accessTuple(port));
+                if(mode==="host_intent"&&!rule)bad();
+                const state=pending.has(c.name)?"Неизвестно (незавершённое развёртывание)":
+                    mode==="guest_only"?"DNAT не зарегистрирован":rule.active?"Активное правило в реестре":"Неактивное правило в реестре";
+                result.push({w,c,port,mode,state,binding:pending.has(c.name)?null:binding});
+            }
+        }
+        if(result.length>4096)bad();
+        return result;
+    }
+
+    view("ports", "Карта доступа", "Заявленные порты нагрузок и зарегистрированные правила хоста; не проверка доступности.", async container => {
+        const current=IC.captureScope(),role=IC.currentRole();
+        const live=()=>current()&&container.isConnected&&IC.currentRole()===role;
+        let rows;
+        try{
+            const [rules,workloads,projects,cells]=await Promise.all([
+                api("/v1/ports",{responseLimit:1024*1024}),api("/v1/containers",{responseLimit:1024*1024}),
+                api("/v1/projects",{responseLimit:1024*1024}),api("/v1/cells",{responseLimit:1024*1024})]);
+            rows=accessMap(workloads,cells,projects,rules);
+        }catch(_){
+            if(live())container.append(card("Карта доступа","Сведения разных реестров не удалось согласовать. Доступность неизвестна; карта не показывает частичных или предположительных адресов.",
+                el("p",{id:"access-map-status",role:"alert","data-state":"unknown"},"Неизвестно")));
+            return;
+        }
+        if(!live())return;
+        const filter=el("input",{id:"access-map-filter",type:"search",maxlength:48,autocomplete:"off",placeholder:"Нагрузка, микроВМ или порт"});
+        const status=el("p",{id:"access-map-status",role:"status","aria-live":"polite","data-state":"registered",className:"muted"});
+        const output=el("div",{id:"access-map-results"});
+        const modeText={none:"Нет заявленных портов",guest_only:"Только внутри гостя; внешняя публикация не предусмотрена",host_intent:"Заявлено перенаправление хоста"};
+        const render=()=>{
+            if(!live())return;
+            const q=filter.value.trim().slice(0,48).toLowerCase();
+            const selected=rows.filter(({w,c,port})=>!q || [w.name,c.name,port&&String(port.host_port),port&&String(port.container_port)].some(v=>typeof v==="string"&&v.includes(q)));
+            status.textContent="Записей: "+selected.length+" из "+rows.length+".";
+            output.replaceChildren(table(["Нагрузка","МикроВМ","Режим","Порт узла (заявка)","Порт внутри гостя / контейнера","Правило реестра","Запись"],
+                selected.map(({w,c,port,mode,state,binding})=>[
+                    w.name,c.name,modeText[mode],mode==="host_intent"?String(port.host_port)+"/"+port.protocol:"—",
+                    port?(mode==="guest_only"?String(port.host_port)+" → ":"")+port.container_port+"/"+port.protocol:"—",state,
+                    binding&&["viewer","operator","admin"].includes(role)?el("button",{type:"button",className:"btn","data-open-access-workload":w.name,
+                        onClick:()=>{if(live())void IC.openWorkload(w.name,binding);}},"Открыть запись"):"—"
+                ]),"Нет подходящих записей."));
+        };
+        filter.addEventListener("input",render);
+        container.append(card("Карта доступа нагрузок","Только согласованные записи из отдельных ответов реестра, а не одновременное измерение. Активное правило не подтверждает доступность из сети; гостевой режим не создаёт DNAT узла. IP, URL, протокол приложения и фактическая идентичность контейнера не определяются. Нет проверок сети или изменения режимов.",
+            el("label",{htmlFor:"access-map-filter"},"Фильтр карты"),filter,status,output));
+        render();
     });
 
     function snapshotAllowed(cell, workloads, rules, p) {

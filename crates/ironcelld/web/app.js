@@ -768,11 +768,12 @@
 
   function refresh() { return renderView(activeView, false, activeView === "snapshots" ? snapshotTarget : null); }
 
-  function openWorkload(name) {
+  function openWorkload(name, binding = null) {
     if (!signedIn || !initialized || typeof name !== "string" ||
         name.length < 1 || name.length > 48 || !/^[a-z0-9][a-z0-9-]*$/.test(name) ||
         /[^a-z0-9-]/.test(name)) return Promise.resolve();
-    return renderView("containers", true, name);
+    if (binding !== null && (typeof binding !== "string" || binding.length > 32768)) return Promise.resolve();
+    return renderView("containers", true, binding === null ? name : {name, binding});
   }
 
   function openSnapshotCell(name, createdAt) {

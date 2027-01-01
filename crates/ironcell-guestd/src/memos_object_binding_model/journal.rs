@@ -120,6 +120,14 @@ struct FreshFixturePermit {
 }
 impl FreshFixturePermit {
     fn claim(&mut self, parent: &File) -> Result<()> {
+        self.claim_with_sync(parent, |file| Ok(file.sync_all()?))
+    }
+
+    fn claim_with_sync(
+        &mut self,
+        parent: &File,
+        mut sync: impl FnMut(&File) -> Result<()>,
+    ) -> Result<()> {
         ensure!(
             std::mem::replace(&mut self.unused, false),
             "fixture attempt consumed"
@@ -132,7 +140,7 @@ impl FreshFixturePermit {
             unsafe { libc::mkdirat(parent.as_raw_fd(), DIR.as_ptr(), 0o700) } == 0,
             "fixture attempt unavailable"
         );
-        parent.sync_all()?;
+        sync(parent)?;
         let dir = directory(parent)?;
         let dir_stat = private_directory(&dir)?;
         let mut file = relative(
@@ -143,8 +151,8 @@ impl FreshFixturePermit {
         )?;
         let file_stat = private_record(&file)?;
         file.write_all(&expected)?;
-        file.sync_all()?;
-        dir.sync_all()?;
+        sync(&file)?;
+        sync(&dir)?;
         ensure!(
             same_inode(&file_stat, &verify_posting(&dir, &expected)?),
             "journal identity mismatch"
@@ -291,4 +299,52 @@ fn actual_one_shot_journal_invalid_parent_burns_permit_before_effect() {
     assert!(permit.claim(&f.parent).is_err());
     assert_eq!(reopen(&f.parent), Reopened::Unknown);
     assert!(!f.journal().exists());
+}
+
+#[test]
+fn actual_one_shot_journal_race_allows_only_one_exclusive_claim() {
+    let fixture = Fixture::new();
+    let barrier = std::sync::Barrier::new(2);
+    let results = std::thread::scope(|scope| {
+        let run = || {
+            let mut permit = FreshFixturePermit { unused: true };
+            barrier.wait();
+            permit.claim(&fixture.parent).is_ok()
+        };
+        let a = scope.spawn(run);
+        let b = scope.spawn(run);
+        [a.join().unwrap(), b.join().unwrap()]
+    });
+    assert_eq!(results.into_iter().filter(|v| *v).count(), 1);
+    assert_eq!(reopen(&fixture.parent), Reopened::Posting);
+}
+
+#[test]
+fn actual_one_shot_journal_injected_sync_failure_never_grants_retry() {
+    for fail_at in 1..=3 {
+        let fixture = Fixture::new();
+        let mut permit = FreshFixturePermit { unused: true };
+        let mut calls = 0;
+        assert!(permit
+            .claim_with_sync(&fixture.parent, |file| {
+                calls += 1;
+                ensure!(calls != fail_at, "injected sync failure");
+                Ok(file.sync_all()?)
+            })
+            .is_err());
+        assert_eq!(calls, fail_at);
+        assert!(permit.claim(&fixture.parent).is_err());
+        let mut duplicate = FreshFixturePermit { unused: true };
+        assert!(duplicate.claim(&fixture.parent).is_err());
+        // A visible Posting record after a failed sync is not an
+        // acknowledgement of durability and never grants another permit.
+        assert_eq!(
+            reopen(&fixture.parent),
+            if fail_at == 1 {
+                Reopened::Unknown
+            } else {
+                Reopened::Posting
+            }
+        );
+    }
 }

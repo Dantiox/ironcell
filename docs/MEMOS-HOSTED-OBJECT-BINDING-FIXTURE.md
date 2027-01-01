@@ -1,0 +1,207 @@
+# Held design: one real disposable Memos object identity fixture
+
+This is the next acceptance experiment, not a feature or an approved setup
+transport. It deliberately tests a fixed private Memos object inside a
+standalone, disposable standard microVM. No ordinary deployment, host ledger,
+setup target, app account, reverse proxy, public port or production guest
+capability is implemented by this design.
+
+## Smallest build and boot
+
+Use a **new mutually exclusive debug feature**
+`kvm-memos-object-binding`, not an option of an existing production guest.
+The closest real precedent is
+`scripts/kvm-numeric-echo-proof.py` and its build steps in `build.yml`:
+a separately built agent, staged byte-verified regular file, private copied
+ext4, replaced agent via offline debugfs, independent extracted byte/metadata
+verification, fsck and one isolated Cloud Hypervisor invocation. The numeric
+fixture's 131072 outer map is not appropriate here. Build and verify the
+ordinary schema-1 guest bundle and preserve its exact ordinary
+`--map-users=0:0:65536 --map-groups=0:0:65536` init; no nested remap or
+security relaxation. Inject the debug binary into the private clone only.
+The production bundle and its source hashes must remain unchanged.
+Use the normal stock kernel, pinned CH/ch-remote hashes and Fedora guest
+RPM receipt; build the debug binary only in its own Cargo target, check
+exclusive route/marker and absence of every other debug/variant marker;
+also check the new marker/route absent in every release artifact.
+
+One new authenticated fixed empty POST route
+`/guest/v1/kvm/memos-object-binding`, exact marker
+`memos_object_binding_fixture_v1`, plus authenticated health only.
+No ordinary inventory, logs, generic run/start/stop/delete, quiesce or
+other debug routes. Compile error in release profile or any existing
+observer/remap/seed feature. Whole router no-store, bounded request/body and
+response; wrong token and forbidden methods/routes fail with no side
+effects. No caller-supplied name/image/mount/port or application credentials.
+
+## Fresh generation, one-use permission and durable intent
+
+Host outer preflight must require an exact hosted manual exclusive mode,
+source SHA, run-ID and attempt, private workspace and known stock artifact
+hashes, no existing fixture files or VM. Reuse the fixed signed/source
+asset checks and private clone helpers, but reserve a unique private
+run-attempt work directory and a mode-0600 exclusive host spent marker
+before boot. Sync marker and parent; any host crash leaves this attempt
+spent, not a resume. Reject duplicate invocation within the same run/attempt.
+Record the cloned regular singly linked private disk dev/inode, exact
+pre-boot hash (after authorized injections), kernel/agent hashes, owned
+VMM PID/start ticks, exact private socket and TAP identity. Keep the disk
+private until the owned VMM is reaped. Recheck identities before/after
+receiving proof; never switch a running disk or fall back.
+
+Inject one fixed-path private 32-byte random launch generation into
+the clone's private marker directory, verify original absence, readback and
+metadata; keep the expected SHA in the driver only. A fresh bearer is
+generated independently and only its hash goes in this one boot's cmdline.
+At startup the debug agent consumes the launch file by exact FD-relative
+no-replace rename into a fixed consumed filename, syncing the directory
+before granting its single process-local permit. Require the exact new
+ready file and absence of consumed marker; malformed, missing, failure or
+duplicate is not Fresh. No restart/reboot of that clone is allowed. The
+host always discards it, and never injects a new launch token into a used
+disk. Bind the generation hash to the health and proof replies (not a
+secret or authentication substitute). The host consumes its one POST
+permission before sending, never retries a timeout/lost response; a second
+POST is a deliberate negative after a confirmed first result only.
+
+After auth, under the try-locked exclusive guest mutation lock, verify
+launch permit and exact outer root mapping plus ordinary pids controller
+and vendor seccomp prerequisites. Consume the permit and persist the
+one-shot journal from the test model (**exclusive directory and exact
+Posting record, file and directory/parent fsync, no overwrite**).
+The journal parent is a fixed preverified private directory in this clone;
+no caller path. Bind the exact fixed owner, manifest/config, descriptor
+hash and generation hash. Any failure after consuming a permit is Unknown,
+with no repair or reissue. Persist intent **before** Podman storage
+initialization, acquisition, volume creation or run. Then verify complete
+empty inventory and fixed storage/credential environment; no side effects
+from a name lookup. A root-controlled disk wipe/rollback remains outside
+this proof; it cannot recreate the independently issued one-boot host permit.
+
+## Real selected object proof
+
+Use a fixed guest-only TCP5230 ordinary Memos descriptor derived from
+`MemosCatalogRequest::workload()` and the already KVM-tested ordinary
+request transformation in daemon `api.rs`. UID:GID10001:10001, 1 CPU/512 MiB,
+exact manifest/config pins from `MEMOS-OBJECT-BINDING-MODEL.md`, the five
+fixed arguments, empty user env overrides, one owner-scoped claim
+`data:/var/opt/memos`, no added capabilities or privilege. The five args
+append to the stock entrypoint; no custom shell.
+
+Avoid repeating the unstable registry DNS/lease experiment: for this
+object-proof fixture only, prefer no-uplink guest and fixed immutable
+offline content seed, using the accepted numeric Echo `dir:` transport,
+source-specific descriptor/layer hash verification and signed Fedora
+Skopeo provenance. Verify the Memos child media type, exact layer count,
+sizes and SHA-256 from the exact raw manifest first; do not assume Echo
+layer layout or convert Docker schema2 to OCI. Before importing, require
+the fixed local seed raw manifest/config hashes in guest, and complete
+empty image/container/volume/mount inventory; import only once in the
+private graphroot, verify local raw stored manifest/config using exact
+Skopeo containers-storage ID and all layer bytes at staging. Require sole
+immutable selected content ID. No registry association invented from an
+offline import and no production acceptance change. Require exact image
+VOLUME declarations compatible with the sole claim; the existing
+`offline_numeric_selected` assumes zero claims and must not be blindly
+generalized. If exact Memos media type/layer transfer or supported raw
+local verification cannot be established, hold this experiment rather than
+allow network fallback. The prior generic Memos KVM already separately
+tested actual normal registry acquisition and guest-only application
+setup; the offline fixture does not repeat those claims.
+
+Use exact fixed local absolute Podman `--remote=false` and bounded child
+helper with stderr discarded and no secret-bearing environmental output.
+Complete inventory includes `ps --all --external --no-trunc` with exact
+full IDs, no duplicates/stopped/sibling/external objects, plus image,
+image-mount and volume inventory. Source `kvm_numeric_echo_proof.rs::empty,
+images,storage,verify_raw` demonstrates checked empty lists and graphroot
+vfs path; review exact full-ID container and volume inventory formats
+against Podman v6.2.1 before gating. Use the existing volume name/labels
+(owner, claim, schema) and local-driver/no-options checks in
+`volumes.rs::ManagedMount`, not arbitrary mounts. Require exactly one
+created expected volume, inspect only its fixed metadata and exact
+mount target/driver/local scope/owner/labels/options. Do not expose mount
+sources or read application state. Use `podman_run_command` with fixed
+validated request and selected content ID, --pull=never, --image-volume=ignore,
+NNP, seccomp, caps drop, pasta and fixed resource/pids policy. Captured
+stdout has at most 66 bytes, exactly one 65-byte LF ID on zero exit; never
+recover by name. Use only `container inspect --format … <full ID>`, exact
+projection parser, independently checked complete inventory and volume
+facts. No raw inspect JSON or Config.Env. Strictly verify two complete
+samples around the existing procfd/cgroup2 selected init proof, including
+same full ID, PID/start ticks and exact cgroup leaf/membership, UID/GID
+and no root supplementary group, cap masks, NNP, seccomp and pids512.
+Existing helpers `init_security_observation.rs::inspect/sample/observe_live`
+are name-based; factor a **fixed-ID fixture-only** adapter to existing
+private kernel logic, not the public production handler. If exact inspected
+runtime metadata or actual UID/mount behavior differs, fail rather than
+expand allowances. This is selected init only, not descendants/rootless.
+
+Return one bounded no-store exact JSON receipt: version/fixture marker,
+generation hash, fixed descriptor hash, exact manifest/config, hash of the
+actual full object ID, and independently checked booleans. Never raw ID,
+PID, namespace/path, tokens, error chains, process or app content.
+Host compares the receipt to its exact boot and fixed values; no production
+target eligibility inferred. A repeated authenticated proof is useful only
+from the same current object; initial experiment need not implement a
+debug GET proof route or lifecycle mutation. Failure emits only one closed
+stage category; no raw stdout/stderr. Host records only fixed markers,
+hashes and bounded verified facts. No image content or private disk artifact.
+
+## Privacy and teardown boundary
+
+Use the existing disconnected namespace/TAP guard
+`kvm-direct-app-paired-probe.py::verify_guard_probe,tap,no_uplink`.
+Require initial private namespace contains only loopback, then only its
+owned fixed TAP /30; no default route, uplink, slirp, forwarding or DNAT.
+Verify the actual nft guard and separate synthetic denied packet witness;
+during guest boot/receipt verify no unexpected routes/interfaces/netfilter
+state and no external attempt counters. The prior synthetic witness is
+not an actual VM-originating packet or routed-client application denial.
+Do not claim production InternetOnly/routed privacy or app signup
+closure from this direct proof. No app HTTP request/session/account is
+needed. The ordinary Memos dedicated KVM gate independently covers its
+private publication boundary.
+
+On any failure do not call generic guest cleanup, retry, or adopt object.
+Shut down/reap only the exact owned VMM and remove only its owned TAP and
+private clone after proven process exit. Never delete an unreaped VMM's
+disk. Recheck original bundle hashes and namespace emptiness. No
+filesystem deletion outside disposable work directory. Existing accepted
+numeric proof shows this driver pattern; no production host changes.
+
+## Smallest file touch sequence and blockers
+
+1. **Guest fixture-only**: `crates/ironcell-guestd/Cargo.toml, src/main.rs`
+   fixed exclusive feature/router; new `src/kvm_memos_object_binding.rs`.
+   Move only actually reused pieces from test model into a private
+   feature-or-test module, not an exposed API; keep ordinary handlers
+   and existing release binaries byte behavior unchanged. Existing
+   `podman_run_command` is reusable unchanged except fixture pins
+   absolute local executable in its own caller. A small private adapter
+   in `image_policy.rs` for fixture-only verified offline claim-aware
+   content, `volumes.rs` access to owner metadata and fixed ID inspection,
+   and `init_security_observation.rs` reuse of private kernel sampling
+   is needed; do not refactor broad ordinary lifecycle. Exact Go
+   projection, actual kernel/volume metadata and no duplicate inventory
+   fields remain real acceptance prerequisites.
+2. **Hosted-only driver/seed**: fixed Memos seed manifest/config/layer
+   validator (source metadata and byte limits first), signed Skopeo
+   staging reuse; dedicated `scripts/kvm-memos-object-binding.py`, private
+   debug staging and exact cloned rootfs injection. Reuse underlying safe
+   disk/VMM/no-uplink helpers, not numeric identity/mapping assumptions.
+   Add offline guard/receipt/clone/parser tests including original
+   unchanged, no marker on production assets, lost receipt and second
+   invocation refusal.
+3. **CI wiring separately reviewed**: exclusive manual mode in existing
+   registered workflow, exact source and hosted-runner guards, build
+   normal bundle and independent debug agent, no ordinary ISO packaging
+   with debug bytes, fixed marker filter in `kvm-candidate-output.py`,
+   bounded evidence proving exact artifact/source, no private disk
+   upload. Include default and release marker scans in asset tests.
+   No dispatch or activation from this design.
+
+A larger production refactor is not needed to prove the disposable
+fixture. The actual host durable binding/authorization, reboot and
+snapshot-generation invalidation are separate future projects. Do not
+ship or expose a private setup link based on this experiment alone.

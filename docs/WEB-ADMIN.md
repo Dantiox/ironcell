@@ -489,7 +489,7 @@ compatibility first. Like the other readonly cards, browsing, selection,
 and plan preview do not deploy, and a separate explicit confirmation of
 a current checked plan is required.
 
-### Explicit start of an existing typed container (held integration)
+### Explicit start of an existing typed container
 
 The container inventory offers **Запустить** only as a candidate control
 for an operator or administrator, on a stopped registered closed-profile
@@ -512,7 +512,11 @@ A stopped cell must be started separately. Unknown results require
 inspection of inventory and ports; the CLI/UI never retries automatically,
 substitutes deploy, or silently restores missing proof. Existing stop,
 generic exact reapply, cell lifecycle, and historical volume recovery are
-unchanged.
+unchanged. The exact hosted typed-start gate passed on
+[948f33c, run 53055499925](https://github.com/Dantiox/ironcell/actions/runs/53055499925);
+the rebuilt remap bundle's separate compatibility boundary is in
+[REMAP-PROFILE.md](REMAP-PROFILE.md). This is not an installed-host or
+old-pin migration claim.
 
 ### Наблюдение процессов VMM
 В разделе «МикроВМ» отдельная таблица показывает RSS процесса Cloud
@@ -551,10 +555,17 @@ selection change, close, refresh, navigation or session change.
 No polling resumes; request another sample explicitly if needed.
 Only exact HTTP 200, at most 4096 response bytes in strict UTF-8 without
 BOM, duplicate-free JSON object keys (including escaped equivalence),
-and the exact literal integer version 1 are eligible for typed validation. Unknown, unsupported, malformed or
-stale responses show no individual facts. See
+and the exact literal integer version 1 are eligible for typed validation.
+Unknown, unsupported, malformed or stale responses show no individual facts. See
 [the precise endpoint contract](INIT-SECURITY-OBSERVATION.md).
 
 The disposable browser Viewer test uses the real production HTML/JS
 and same-origin API client with deterministic sanitized observation
-responses; it does not run a guest or replace actual KVM evidence.
+responses; it does not run a guest. Separately, actual ordinary
+host/guest API observation passed in the exact
+[70b9319 normal hosted KVM run 53058146979](https://github.com/Dantiox/ironcell/actions/runs/53058146979)
+for the fixed running zero-cap and explicit root/cap fixtures, stopped
+unknown and missing 404, and same-cell restart. This is not a live browser or
+CLI observation on an installed node, a remap observer, or a rootless
+engine guarantee. See [INIT-SECURITY-OBSERVATION.md](INIT-SECURITY-OBSERVATION.md)
+for exact evidence and limits.

@@ -1,4 +1,4 @@
-# Held ordinary init-process security observation
+# Ordinary init-process security observation
 
 This is read-only selected process observation, not an enforcement mechanism,
 profile certification, proof of the original request, rootless Podman
@@ -42,8 +42,9 @@ a substring, alternate layout or descendant. The basis is Podman v6.2.1
 [default parent](https://github.com/containers/podman/blob/v6.2.1/libpod/container.go#L30-L31),
 [parent selection](https://github.com/containers/podman/blob/v6.2.1/libpod/runtime_ctr.go#L389-L415)
 and [cgroupfs OCI path](https://github.com/containers/podman/blob/v6.2.1/libpod/container_internal_linux.go#L372-L375).
-Any unrecognized or unreadable layout is unknown; the actual packaged
-guest layout must still be confirmed in disposable KVM.
+Any unrecognized or unreadable layout is unknown. The exact packaged
+ordinary cgroupfs layout was confirmed for the selected disposable
+workloads in the normal hosted gate detailed below, not every layout.
 
 The host accepts only a running, coherent, registered standard guest and
 workload, no pending deployment in that cell, healthy persistence and the
@@ -70,12 +71,12 @@ vmm_unverified, guest_unavailable, guest_capability_unavailable and
 observation_unverified. Invalid names return 400, an absent registered
 name returns 404, missing authorization returns 401, and existing
 rate-limit/authorization behavior is unchanged. No state, desired intent,
-VM, disk, guest process, networking or schema is modified. No bootstrap,
-runtime, UI or catalog activation is claimed by this held host-only
-implementation; actual accepted guest/host integration and disposable
-KVM evidence are separate.
+VM, disk, guest process, networking or schema is modified. The route
+does not activate a new bootstrap/runtime policy or catalog feature.
+Its actual ordinary guest/host evidence and the separate local CLI/UI
+presentation tests are described below.
 
-## Hosted acceptance extension (held)
+## Accepted ordinary hosted API gate (exact source)
 
 The ordinary mandatory KVM workload sequence now includes the existing
 pinned BusyBox `cap-zero` numeric 1000:1000 workload and the existing
@@ -109,9 +110,30 @@ new VMM process identity, then must again produce the exact observed
 receipt and both HTTP checks. After explicit workload removal its
 observation returns 404. The existing named-placement denial, cleanup,
 kernel trial and 13 benchmark timing windows remain separate and
-unchanged. This is test-only held evidence pending an actual hosted run.
+unchanged.
 
-## One-shot CLI (held)
+The actual normal hosted KVM run
+[53058146979](https://github.com/Dantiox/ironcell/actions/runs/53058146979)
+(attempt 1, [job 164296298188](https://github.com/Dantiox/ironcell/actions/runs/53058146979/job/164296298188))
+on exact [70b9319](https://github.com/Dantiox/ironcell/commit/70b93191bb3f9731ac40c25bec08b8509243b641)
+passed. The fixed helper markers for zero, zero-stopped, zero-restarted,
+zero-missing and bind, plus the final authenticated selected-init
+verification marker, were independently observed exactly once each,
+with no failure marker. This proves actual host-to-guest ordinary API
+observations for the fixed running zero-cap and explicit low-port
+root/cap fixtures, stopped/missing fail-closed behavior, fresh VMM
+identity after restart, preservation of HTTP paths and unchanged
+registered state across each read, and cleanup. The independent
+13-window standard timing artifact
+[18367593893](https://github.com/Dantiox/ironcell/actions/runs/53058146979/artifacts/18367593893)
+was complete, with archive SHA-256
+4d9d6365be8d640f1b3993b1088a7b49fd18426c159d05d8aa0ed6b19cd78d65.
+
+This is disposable hosted evidence for the ordinary selected-init API
+path and fixed workloads, not a sampled installed node, remap guest
+observation, arbitrary profile, all-descendant or rootless guarantee.
+
+## One-shot CLI (local wire/fixture acceptance)
 
 Run `ironcellctl container security NAME` with the usual authorized
 management credential. This is a single Viewer+ GET; no deployment,
@@ -126,7 +148,8 @@ policy. A valid unknown receipt is printed (including JSON), but the
 command exits nonzero. Malformed, mismatched, unsupported, rejected or
 unavailable responses exit nonzero without echoing upstream response
 content, credentials or partial facts. The client uses one eight-second
-deadline including transport and reads at most 4096 response bytes.
+deadline including transport and accepts at most 4096 response bytes
+including HTTP framing (one extra byte detects oversize).
 Only HTTP/1.1 status 200 and a complete unambiguous JSON response are
 accepted: exactly one canonical Content-Length or plain chunked framing
 (with complete delimiters and no extensions/trailers). Redirects,
@@ -137,8 +160,10 @@ also omit endpoint and certificate path values.
 
 The combined CLI/UI implementation has local strict-wire and disposable
 API/browser fixture coverage using bounded synthetic receipts. The
-browser test is not a real guest security observation. The combined
-normal hosted KVM observation gate has not yet been established in
-this evidence record; specialized remap/typed-start acceptance on
-948f33c is separate and does not prove the ordinary observation route
-or its CLI/UI on a running guest.
+ordinary hosted gate above exercises the actual host/guest API via
+a direct authenticated fixture client, not a live CLI invocation of
+container security or an observed running guest in the browser. The
+local CLI and browser tests remain separate presentation/transport
+evidence. The specialized remap/typed-start acceptance on 948f33c is
+also distinct; it does not extend the ordinary observation route to
+remap workloads or establish installed or signed-release acceptance.

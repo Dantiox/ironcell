@@ -58,3 +58,32 @@ independent driver supplies and validates the following evidence.
 The pure receipt shape, fixed argv, projection and sequence tests can be run
 with `python3 -B scripts/test-kvm-memos-runtime-contract.py`. No KVM or actual
 network operation is required or permitted in those tests.
+
+## Held readback parser subset
+
+`kvm-memos-runtime-observe.py` projects bounded synthetic/raw observations
+without collecting them, running commands, or providing a launch path.
+Tagged upstream evidence: [Linux v6.8 tun fdinfo](https://github.com/torvalds/linux/blob/v6.8/drivers/net/tun.c#L3319-L3337)
+exports the attached interface name, and [Linux v6.8 UNIX table](https://github.com/torvalds/linux/blob/v6.8/net/unix/af_unix.c#L3102-L3139)
+reports listen flag, stream type, state and kernel socket inode with path.
+[Cloud Hypervisor v55.0 TAP open](https://github.com/cloud-hypervisor/cloud-hypervisor/blob/v55.0/net_util/src/tap.rs#L141-L180)
+uses the actual tun character device and retains/clones its descriptor.
+The parser therefore requires matching fixed TUN character device and exact
+iff, actual clone regular-file dev/inode, and a namespace-wide listening
+socket inode independently matched to an observed owned process FD.
+The socket pathname dev/inode is kept separate.
+
+The interface/address/all-table IPv4 route/default-policy/sysctl parsers
+reject unexpected or malformed rows and do not infer missing facts. This
+is a strict candidate projection, not evidence that the actual hosted
+iproute2 output will fit it. IPv6 and nft exact full rule/chain/counter
+projection and atomic actual proc collection are still outstanding.
+Do not set `nft_exact` from caller assertion or merely matching a baseline
+dump. Actual FD observations require an owned pidfd, fixed procdir and
+before/after process identity checks; this module accepts internal raw
+observations only. No raw proc table, paths, IDs or addresses leave the
+fixture. Prior numeric KVM gate provides only bounded marker-level evidence,
+not actual FD/nft JSON readback captured for this Memos contract.
+
+Run `python3 -B scripts/test-kvm-memos-runtime-observe.py` offline. No
+network or VM commands run.

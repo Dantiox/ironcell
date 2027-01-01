@@ -919,3 +919,7 @@ mod tests {
         assert!(allocate_guest_ip(&cfg, &BTreeSet::new()).is_err());
     }
 }
+
+// Held pure registry acquisition planner; no production call site.
+#[cfg(test)]
+mod registry_acquisition;

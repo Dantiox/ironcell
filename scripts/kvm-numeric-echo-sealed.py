@@ -225,8 +225,8 @@ def exact_anchor(rule,direction):
             and e[2]=={"jump":{"target":TAG+"_"+direction}},"exact forward anchor")
 
 def set_values(rows,group,open_state,addresses):
-    names={x.get("name"):x for x in objects(rows,"set")}
-    require(set(names)=={TAG+"_tls",TAG+"_dns"},"exact timed sets")
+    listed=objects(rows,"set");names={x.get("name"):x for x in listed}
+    require(len(listed)==2 and set(names)=={TAG+"_tls",TAG+"_dns"},"exact timed sets")
     item=names[TAG+"_"+group]
     require(item.get("type")=="ipv4_addr" and item.get("flags")==["timeout"],"kernel timeout set")
     elems=item.get("elem",[])
@@ -252,14 +252,37 @@ def checked_rules(rows):
     require(len(out)==8 and len(inc)==5 and terminal(out[-1]) and terminal(inc[-1]),"owner chain shape")
     for chain in (out,inc):
         require(verdict(chain[0],"drop") and '"dnat"' in expression_tokens(chain[0]),"DNAT deny first")
-        for rule in chain[1:-1]:
-            tokens=expression_tokens(rule)
-            require(verdict(rule,"accept") and '"mark"' in tokens and str(MARK) in tokens
-                    and '"@'+TAG+'_' in tokens and '"original"' in tokens
-                    and '"'+UPLINK+'"' in tokens and '"'+GUEST+'"' in tokens,"scoped marked tuple rule")
-    for index in (1,2):
-        tokens=expression_tokens(out[index])
-        require('"@'+TAG+'_tls"' in tokens and '"tcp"' in tokens and '443' in tokens,"exact TLS counter selector")
+    def check_tuple(rule,group,proto,port,direction,new=False):
+        expr=rule["expr"];tokens=expression_tokens(rule);setref="@"+TAG+"_"+group
+        # Both the packet tuple and original conntrack tuple must reference
+        # the same live timed set. Every marked accept, including established
+        # and reply, therefore loses its authorization when that set empties.
+        matches=[x["match"] for x in expr if type(x) is dict and "match" in x]
+        def match(left,right):
+            return sum(type(m) is dict and m.get("left")==left and m.get("right")==right
+                       and m.get("op") in ("==","in") for m in matches)==1
+        side="oifname" if direction=="original" else "iifname"
+        addr="saddr" if direction=="original" else "daddr"
+        remote="daddr" if direction=="original" else "saddr"
+        field="dport" if direction=="original" else "sport"
+        require(verdict(rule,"accept") and match({"meta":{"key":side}},UPLINK)
+                and match({"ct":{"key":"direction"}},direction)
+                and match({"payload":{"protocol":"ip","field":addr}},GUEST)
+                and match({"payload":{"protocol":"ip","field":remote}},setref)
+                and match({"payload":{"protocol":proto,"field":field}},port)
+                and tokens.count(json.dumps(setref))==2
+                and '"original"' in tokens and '"mark"' in tokens
+                and sum("counter" in x for x in expr)==1,"scoped marked tuple rule")
+        # Mark compare may be a zero-before-set for NEW, never a markless
+        # established/reply accept. Verify the exact fixed mark is present.
+        require(match({"ct":{"key":"mark"}},0 if new else MARK),"marked tuple compare")
+        if new:
+            require(any(x.get("mangle")=={"key":{"ct":{"key":"mark"}},"value":MARK} for x in expr),
+                    "exact new-flow mark")
+    for i,(group,proto,port) in enumerate((("tls","tcp",443),("dns","udp",53),("dns","tcp",53))):
+        check_tuple(out[1+2*i],group,proto,port,"original",True)
+        check_tuple(out[2+2*i],group,proto,port,"original")
+        check_tuple(inc[1+i],group,proto,port,"reply")
     return out,inc
 
 def registry_packets(rows):
@@ -296,6 +319,7 @@ class Fence:
     def __init__(self,directory,addresses,outer_ns,contract):
         self.directory=directory;self.addresses=addresses;self.contract=contract
         self.indices=assert_interfaces()
+        self.bridge_index=read_link(BRIDGE)["ifindex"]
         self.expected=emit(directory,addresses,outer_ns)
         # Exact emitter manifest is checked below by held integration tests;
         # never trust its addresses in place of independently resolved pins.
@@ -319,7 +343,7 @@ class Fence:
         expected=self.expected
         tls=sorted({x for v in self.addresses.values() for x in v},key=ipaddress.IPv4Address)
         manifest={"version":1,"source":os.environ["GITHUB_SHA"],"owner":NAME,"cell":"iso-"+NAME,
-                  "image":prior.IMAGE,"table":TABLE,"bridge":BRIDGE,"bridge_ifindex":read_link(BRIDGE)["ifindex"],
+                  "image":prior.IMAGE,"table":TABLE,"bridge":BRIDGE,"bridge_ifindex":self.bridge_index,
                   "tap":TAP,"tap_ifindex":self.indices[0],"guest_mac":MAC,"guest_ipv4":GUEST,"host_ipv4":HOST,
                   "uplink":UPLINK,"uplink_ifindex":self.indices[1],"mark":MARK,"lease_seconds":LEASE,
                   "tls_set":TAG+"_tls","dns_set":TAG+"_dns","out_chain":TAG+"_out","in_chain":TAG+"_in",
@@ -328,7 +352,7 @@ class Fence:
                   "tls_out_counter_rule_indexes":[1,2],"tls_in_counter_rule_index":1}
         require(health.canonical_equal(expected,manifest),"renderer manifest mismatch")
     def assert_policy(self,opened):
-        require(assert_interfaces()==self.indices,"interface drift")
+        require(assert_interfaces()==self.indices and read_link(BRIDGE)["ifindex"]==self.bridge_index,"interface drift")
         rows=nft_table("inet",TABLE);checked_rules(rows)
         require(health.canonical_equal(normalized(rows),self.base),"forward rule drift")
         bridge=nft_table("bridge",TABLE);control=nft_table("inet",CONTROL);verify_control(control)

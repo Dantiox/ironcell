@@ -31,6 +31,7 @@ pub mod tls_material;
 pub mod public_hub;
 pub mod public_quay;
 pub mod public_ghcr;
+pub mod numeric_echo;
 
 /// HTTP status is available to callers without printing an untrusted
 /// response body. Existing error formatting remains compatible.
@@ -492,6 +493,10 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
 /// unsupported extensions/trailers/encodings rather than guessing or
 /// treating EOF as a successful body delimiter.
 fn parse_strict_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>)> {
+    parse_strict_http_response_with_cache(raw, false)
+}
+
+fn parse_strict_http_response_with_cache(raw: &[u8], require_no_store: bool) -> Result<(u16, Vec<u8>)> {
     let sep = raw.windows(4).position(|w| w == b"\r\n\r\n")
         .context("missing HTTP header terminator")?;
     let head = std::str::from_utf8(&raw[..sep]).context("invalid HTTP header bytes")?;
@@ -509,6 +514,7 @@ fn parse_strict_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>)> {
     let mut chunked = false;
     let mut content_type = None;
     let mut connection_close = false;
+    let mut no_store = false;
     for line in lines {
         let (name,value) = line.split_once(':').context("malformed HTTP header")?;
         anyhow::ensure!(!name.is_empty() && name.bytes().all(|b|
@@ -528,6 +534,10 @@ fn parse_strict_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>)> {
             chunked = true;
         } else if name.eq_ignore_ascii_case("content-type") {
             anyhow::ensure!(content_type.replace(value).is_none(), "ambiguous HTTP content type");
+        } else if require_no_store && name.eq_ignore_ascii_case("cache-control") {
+            anyhow::ensure!(!no_store && value.eq_ignore_ascii_case("no-store"),
+                "ambiguous or unsupported HTTP cache policy");
+            no_store = true;
         } else if name.eq_ignore_ascii_case("connection") {
             anyhow::ensure!(!connection_close && value.eq_ignore_ascii_case("close"),
                 "ambiguous or unsupported HTTP connection option");
@@ -537,6 +547,7 @@ fn parse_strict_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>)> {
             bail!("unsupported HTTP trailers, content encoding or protocol upgrade");
         }
     }
+    anyhow::ensure!(!require_no_store || no_store, "missing HTTP no-store policy");
     anyhow::ensure!(length.is_some() != chunked, "missing or ambiguous HTTP body framing");
     if status == 200 {
         anyhow::ensure!(content_type.is_some_and(|value| value.eq_ignore_ascii_case("application/json")),

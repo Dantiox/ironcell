@@ -42,6 +42,7 @@ mod maintenance;
 mod os_update;
 mod metrics;
 mod cell_metrics;
+mod projects;
 mod request_metrics;
 pub use request_metrics::RequestMetrics;
 mod host_telemetry;
@@ -712,6 +713,7 @@ pub fn build_router(state: AppState, is_unix: bool) -> Router {
         .route("/v1/status", get(get_status))
         .route("/v1/metrics", get(metrics::json))
         .route("/v1/cell-metrics", get(cell_metrics::get))
+        .route("/v1/projects", get(projects::get))
         .route("/v1/metrics/prometheus", get(metrics::prometheus))
         .route("/v1/diagnostics", get(diagnostics::get))
         .route("/v1/maintenance", get(maintenance::status).post(maintenance::change))
@@ -786,6 +788,7 @@ pub fn build_router(state: AppState, is_unix: bool) -> Router {
             state.request_metrics.clone(),
             request_metrics::observe,
         ))
+        .layer(middleware::from_fn(projects::no_store))
         .layer(middleware::from_fn(public_hub::no_store))
         .layer(middleware::from_fn(stack_plan::memos_no_store))
         .layer(middleware::from_fn(security_observation::no_store))
@@ -3980,6 +3983,36 @@ mod persistence_tests {
             client.get_strict_json_200(path,4096)).await.unwrap().unwrap();
         assert_eq!(observation,serde_json::json!({"name":"owner","status":"unknown","reason":"vmm_unverified","observation":null}));
         serve.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn projects_viewer_no_store_read_only_and_invalid_projection() {
+        let dir = TestDir::new();
+        let state = fixture_state(&dir);
+        let app = build_router(state.clone(), false);
+        let (_, viewer) = issue_scoped(app.clone(), "fixture", "viewer", 3600).await;
+        let path = "/v1/projects";
+        let before = serde_json::to_vec(&*state.store.read().await).unwrap();
+        let denied = call(app.clone(), "GET", path, None, "").await;
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(denied.headers()[header::CACHE_CONTROL], "no-store");
+        let reply = call(app.clone(), "GET", path, Some(&viewer), "").await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert_eq!(reply.headers()[header::CACHE_CONTROL], "no-store");
+        let data = axum::body::to_bytes(reply.into_body(),4096).await.unwrap();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&data).unwrap(), serde_json::json!({
+            "version":1,"groups":[],"pending":[],"retained_volume_owners":[]
+        }));
+        let mutation = call(app.clone(), "POST", path, Some(&viewer), "{}").await;
+        assert!(!mutation.status().is_success());
+        assert_eq!(before, serde_json::to_vec(&*state.store.read().await).unwrap());
+        state.store.write().await.pending_deployments.insert("bad".into(),
+            serde_json::from_value(serde_json::json!({"cell_name":"private-invalid","vmm_identity":null})).unwrap());
+        let error = call(app, "GET", path, Some(&viewer), "").await;
+        assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error.headers()[header::CACHE_CONTROL], "no-store");
+        let data = axum::body::to_bytes(error.into_body(),4096).await.unwrap();
+        assert!(!String::from_utf8_lossy(&data).contains("private-invalid"));
     }
 
     #[tokio::test]

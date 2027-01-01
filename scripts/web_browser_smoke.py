@@ -763,6 +763,16 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
                                 "!document.querySelector('#stack-batch-preview').disabled")
             assert store_inventory() == changed, "stale checked apply changed inventory"
 
+    def exercise_projects():
+        start = mark()
+        navigate("projects", "#project-groups")
+        wait_http(start, "GET", "/v1/projects", 200)
+        localized("#project-groups", "localized empty registered project inventory")
+        localized('[data-view="projects"]', "localized projects navigation")
+        assert cdp.evaluate("!document.querySelector('#project-groups [data-project-stack]')")
+        assert cdp.evaluate("document.querySelector('#project-filter')?.type === 'search'")
+        assert writes_since(start) == []
+
     def exercise_host_update(viewer):
         start = mark()
         navigate("host-update", "#host-update-status")
@@ -888,6 +898,7 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     exercise_private_memos_store(viewer=True)
     exercise_stacks(viewer=True)
     exercise_host_update(viewer=True)
+    exercise_projects()
     click("#logout")
     cdp.wait("document.querySelector('#sidebar-role').dataset.role === 'unknown' && "
              "document.querySelector('#sidebar-role').textContent === '' && "
@@ -930,6 +941,7 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     from web_volume_browser_smoke import exercise_named_volume_panel
     exercise_named_volume_panel(cdp, navigate, click, mark, writes_since, wait_http)
     exercise_individual_start(cdp,navigate,click,mark,writes_since,wait_http,viewer=False)
+    exercise_projects()
     exercise_store(viewer=False)
     exercise_readonly_store(viewer=False)
     exercise_readonly_store(viewer=False, template="whoami")

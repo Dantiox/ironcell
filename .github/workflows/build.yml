@@ -1190,6 +1190,7 @@ jobs:
           node --version
           node --test scripts/test-updater-ui.mjs
           node scripts/test-checked-stack-ui.js
+          node scripts/test-projects-ui.js
           node scripts/test-store-checked-ui.js
           node --test scripts/test-named-volume-ui.mjs
           cargo clippy --workspace --all-targets --locked -- -D warnings

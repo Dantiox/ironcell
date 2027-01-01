@@ -362,7 +362,7 @@
 
   function routeGroup(id) {
     if (id === "dashboard" || id === "status" || id === "metrics") return "Обзор";
-    if (id === "store" || id === "stacks" || /^(cell|container|workload|port|network|snapshot)/.test(id)) return "Вычисления";
+    if (id === "store" || id === "stacks" || id === "projects" || /^(cell|container|workload|port|network|snapshot)/.test(id)) return "Вычисления";
     return "Администрирование";
   }
 
@@ -371,7 +371,7 @@
     if (id === "metrics") return "▥";
     if (id === "diagnostics") return "◉";
     if (id === "store") return "▧";
-    if (id === "stacks") return "▤";
+    if (id === "stacks" || id === "projects") return "▤";
     if (id.startsWith("cell")) return "▦";
     if (id.startsWith("container") || id.startsWith("workload")) return "◇";
     if (id.startsWith("port") || id.startsWith("network")) return "↔";

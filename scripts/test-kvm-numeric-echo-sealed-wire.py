@@ -77,6 +77,36 @@ class Fixture:
 
 
 class TestSealedWire(unittest.TestCase):
+    def test_acquire_fixed_diagnostic_stages_never_authorize_failure(self):
+        cases=[
+            ("acquire-health-transport",[TimeoutError("secret")]),
+            ("acquire-health-response",[reply(503,m.ERROR)]),
+            ("acquire-post-transport",[reply(200,m.HEALTH),ValueError("secret")]),
+            ("acquire-post-503",[reply(200,m.HEALTH),reply(503,m.ERROR)]),
+            ("acquire-post-non200",[reply(200,m.HEALTH),reply(409,{})]),
+            ("acquire-receipt",[reply(200,m.HEALTH),reply(200,{"secret":"not a receipt"})]),
+        ]
+        for stage,responses in cases:
+            with self.subTest(stage=stage):
+                f=Fixture();f.preflight();f.responses=list(responses)
+                with self.assertRaisesRegex(ValueError,"sealed runtime sequence failed") as err:
+                    f.seq.acquire(f.call,f.session,f.now,f.now+120)
+                self.assertNotIn("secret",str(err.exception))
+                self.assertEqual(f.seq.acquire_stage,stage)
+                self.assertEqual(f.seq.phase,"failed")
+                with self.assertRaises(ValueError):f.seq.run(f.call,f.session,f.read_closed)
+        f=Fixture();f.preflight()
+        with self.assertRaises(ValueError):f.seq.acquire(f.call,f.session,f.now,f.now)
+        self.assertEqual(f.seq.acquire_stage,"acquire-window")
+        f=Fixture();f.preflight()
+        def late():
+            f.now+=121
+            return reply(200,acquisition())
+        f.responses=[reply(200,m.HEALTH),late]
+        with self.assertRaises(ValueError):f.seq.acquire(f.call,f.session,f.now,f.now+120)
+        self.assertEqual(f.seq.acquire_stage,"acquire-deadline")
+        self.assertEqual(f.seq.phase,"failed")
+
     def test_exact_receipts_and_type_rejection(self):
         self.assertEqual(m.acquire_receipt(reply(200,acquisition())),CACHE)
         m.cache_proof(reply(200,acquisition()),CACHE)

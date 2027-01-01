@@ -215,6 +215,12 @@ class SealedSequence:
         self.__phase = "fresh"
         self.__deadline = None
         self.__cache = None
+        self.__acquire_stage = "acquire-window"
+
+    @property
+    def acquire_stage(self):
+        """Fixed local diagnostic only; not a receipt or authorization."""
+        return self.__acquire_stage
 
     @property
     def phase(self):
@@ -255,6 +261,7 @@ class SealedSequence:
             self.__phase = "preflight"
 
     def acquire(self, call, session, lease_opened_at, lease_deadline):
+        self.__acquire_stage = "acquire-window"
         with self._guard(session, "preflight"):
             now = self._now()
             require(_time_value(lease_opened_at) and _time_value(lease_deadline)
@@ -264,13 +271,28 @@ class SealedSequence:
             # Single posted attempt before any guest request; no receipt
             # recovered from a subsequent cache GET if this call is lost.
             self.__phase = "acquiring"
-            exact_health(call("GET", HEALTH_PATH, timeout=min(HEALTH_TIMEOUT, lease_deadline - now)))
+            self.__acquire_stage = "acquire-health-transport"
+            health_reply = call("GET", HEALTH_PATH, timeout=min(HEALTH_TIMEOUT, lease_deadline - now))
+            self.__acquire_stage = "acquire-health-response"
+            exact_health(health_reply)
             self._still("acquiring")
+            self.__acquire_stage = "acquire-window"
             remaining = lease_deadline - self._now()
             require(remaining > 0, "lease expired before acquire")
-            digest = acquire_receipt(call("POST", BASE + "/acquire", {"name": NAME},
-                                           timeout=min(ACQUIRE_TIMEOUT, remaining)))
+            self.__acquire_stage = "acquire-post-transport"
+            reply = call("POST", BASE + "/acquire", {"name": NAME},
+                         timeout=min(ACQUIRE_TIMEOUT, remaining))
+            # Classify only closed status categories. The original strict
+            # receipt check remains authoritative and rejects every non-200.
+            self.__acquire_stage = "acquire-receipt"
+            if type(reply) is tuple and len(reply) == 3 and type(reply[0]) is int:
+                if reply[0] == 503:
+                    self.__acquire_stage = "acquire-post-503"
+                elif reply[0] != 200:
+                    self.__acquire_stage = "acquire-post-non200"
+            digest = acquire_receipt(reply)
             self._still("acquiring")
+            self.__acquire_stage = "acquire-deadline"
             require(self._now() < lease_deadline, "acquisition response after lease expiry")
             self.__cache = digest
             self.__phase = "acquired"

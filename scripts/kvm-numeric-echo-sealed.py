@@ -59,7 +59,7 @@ HOSTS=prior.HOSTS
 LEASE=120
 MAX_DISK=8<<30
 STAGES=("preflight","bundle","vmm-pins","dns-allowlist","namespace","topology","renderer",
-        "closed-guard","disk-clone","boot","health","route-denial","lease-open","acquire",
+        "closed-guard","disk-clone","boot","health","route-denial","lease-open","acquire","acquire-window","acquire-health-transport","acquire-health-response","acquire-post-transport","acquire-post-503","acquire-post-non200","acquire-receipt","acquire-deadline","outer-result-read","outer-result-decode","outer-child-exit","outer-slirp-exit",
         "lease-revoke","cache-proof","run","identity","stop-start","reboot","retire",
         "retired-reboot","shutdown","cleanup","receipt")
 STAGE=STAGES[0]
@@ -442,7 +442,12 @@ def exercise(contract,call,boot,shutdown,fence,process,token):
     sequence=contract.SealedSequence(session,binding)
     sequence.preflight(call,session)
     stage("lease-open");opened,deadline=fence.open()
-    stage("acquire");sequence.acquire(call,session,opened,deadline)
+    stage("acquire")
+    try:
+        sequence.acquire(call,session,opened,deadline)
+    except (Exception, KeyboardInterrupt):
+        stage(sequence.acquire_stage)
+        raise
     # No extra mutation/probe while acquired. Lost response is never
     # authorized by a subsequent cache GET; exceptions fence permanently.
     stage("lease-revoke")
@@ -617,12 +622,16 @@ def outer(build,vmm):
         readable,_,_=select.select([ready_r],[],[],20)
         require(readable and os.read(ready_r,1)==b"1" and slirp.poll() is None and child.poll() is None,"slirp readiness")
         child.stdin.write(b"GO\n");child.stdin.flush();child.stdin.close()
-        stage("acquire")
+        stage("outer-result-read")
         message=prior.read_line(child.stdout.fileno(),1000,4096)
         if message.startswith(b"FAIL "):
             name=message[5:].decode("ascii");require(name in STAGES,"inner failure");stage(name);raise ValueError("inner failure")
+        stage("outer-result-decode")
         observed=health.decode(message)
-        require(child.wait(timeout=10)==0 and health.canonical_equal(observed,expect_checks(observed.get("object_sha256"))),"inner status")
+        require(type(observed) is dict and health.canonical_equal(observed,expect_checks(observed.get("object_sha256"))),"inner status")
+        stage("outer-child-exit")
+        require(child.wait(timeout=10)==0,"inner status")
+        stage("outer-slirp-exit")
         require(slirp.poll() is None,"slirp unexpected exit")
         os.close(exit_w);exit_w=None
         require(slirp.wait(timeout=10)==0,"slirp shutdown")

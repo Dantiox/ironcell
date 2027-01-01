@@ -67,7 +67,8 @@ pub(super) async fn observe(
         let token = store.guest_tokens.get(&info.cell_name).cloned();
         let pending = store.pending_deployments.contains_key(&name)
             || store.pending_deployments.values().any(|p| p.cell_name == info.cell_name);
-        let valid_owner_registry = super::schema_allows_named_volumes(store.schema_version)
+        let valid_owner_registry = store.validate_schema_marker().is_ok()
+            && super::schema_allows_named_volumes(store.schema_version)
             && store.containers.values().filter(|record| record.cell_name == info.cell_name).count() == 1;
         (info, cell, token, pending, valid_owner_registry)
     };

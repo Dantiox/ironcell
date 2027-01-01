@@ -455,3 +455,43 @@ an admission function for the inert reader.
 These are structural projections and design tests, not actual installed
 state migration, verified disk facts, runtime adoption, isolation,
 publication enforcement, or proof of host kernel behavior.
+
+## Held inert production parser slice (base cacf6f1)
+
+The only new production representation in this slice is the private
+`numeric_remap_ledger: {}` marker accepted at exact schema 10. There is
+no production promotion, no public API, variant or workload policy, and
+no numeric runtime. Schema 10 **must** contain that exact empty object,
+never null/array/populated; schemas 1–9 must omit it, and all unknown
+future schema versions are refused. Existing old schema defaults,
+named-volume-only migration, guest-only and typed profile semantics remain.
+Explicit existing schema 10 may retain ordinary legacy records, including
+standard guest-only ownership under the exact 9-or-10 predicate. Every
+existing schema increment is lower than 10 and either uses a monotonic
+max or the old schema-1-only migration; the plan snapshot retains the
+private marker. No code issues a marker or raises the floor.
+
+The schema-10 reader additionally compares the original JSON stream to
+the serialized typed semantic tree. Whitespace and object-field order do
+not matter; duplicate keys, unknown or omitted canonical fields, duplicate
+set entries, noncanonical typed values, and ignored numeric metadata fail
+closed. This is intentionally only the new schema, not a retroactive
+change to legacy JSON. The checker consumes the canonical tree during
+bounded deserialization, not a second unbounded raw tree; the existing
+64MiB limit, default serde_json recursion limit, private nofollow file
+read and atomic bounded write remain. The writer emits the canonical
+representation; all old ownership/profile/pending validations still run.
+No schema-10 file is generated from legacy load or intentionally migrated
+by this slice. Manual editing of private host state is not a supported
+activation mechanism.
+
+The actual disposable file parser/atomic-write tests cover old 1–9 load
+and serialization, explicit unknown/empty/null marker refusal on old
+schemas, malformed/unknown/duplicate metadata and schema-10 marker
+requirements, mixed old NGINX/Whoami/CyberChef/root-remap/guest-only
+named-volume/co-location records, unknown numeric variant refusal,
+unchanged bytes after failed writes and load, and retained private mode.
+Existing volume/security observation predicates use the exact schema
+fence; the host updater blocks stage/rollback at 10 as before (>=2).
+This is an inert storage foundation, not admission, runtime or verified
+numeric remapping. The separate health-only bundle must remain unselected.

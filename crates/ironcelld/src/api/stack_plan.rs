@@ -782,6 +782,7 @@ async fn apply_checked_request(state: &AppState, meta: &RequestMeta, body: Check
 /// Copy only planner-relevant records and desired intent, never guest tokens.
 /// Bound even pending port claims before allocating a snapshot.
 fn snapshot(store: &PersistedState) -> Option<PersistedState> {
+    store.validate_schema_marker().ok()?;
     let count = store
         .cells
         .len()
@@ -805,6 +806,7 @@ fn snapshot(store: &PersistedState) -> Option<PersistedState> {
     }
     Some(PersistedState {
         schema_version: store.schema_version,
+        numeric_remap_ledger: store.numeric_remap_ledger,
         cells: store.cells.clone(),
         containers: store.containers.clone(),
         port_forwards: store.port_forwards.clone(),
@@ -1293,4 +1295,29 @@ mod checked_tests {
         assert!(!same_decision(&entry, &changed));
         assert!(same_decision(&entry, &entry));
     }
+}
+
+// The preview copy must not discard the private inert schema fence before
+// projecting existing ordinary/guest-only admissions.
+#[cfg(test)]
+#[test]
+fn inert_schema10_snapshot_preserves_fence_without_promoting_legacy() {
+    let legacy=PersistedState::default();
+    let preview=snapshot(&legacy).unwrap();
+    assert_eq!(preview.schema_version,super::STATE_SCHEMA_VERSION);
+    assert!(preview.numeric_remap_ledger.is_none());
+    let state=PersistedState{
+        schema_version:super::NUMERIC_REMAP_STATE_SCHEMA_VERSION,
+        numeric_remap_ledger:Some(super::inert_schema::EmptyNumericLedger{}),
+        ..Default::default()
+    };
+    let preview=snapshot(&state).unwrap();
+    assert_eq!(preview.schema_version,super::NUMERIC_REMAP_STATE_SCHEMA_VERSION);
+    assert!(preview.validate_schema_marker().is_ok());
+    assert!(preview.numeric_remap_ledger.is_some());
+    let mut invalid=state;
+    invalid.numeric_remap_ledger=None;
+    assert!(snapshot(&invalid).is_none());
+    invalid.schema_version=11;
+    assert!(snapshot(&invalid).is_none());
 }

@@ -101,7 +101,7 @@ pub(super) async fn observe(
             return reply(name, Err(Reason::PersistenceUnhealthy));
         }
         let Some(cell) = store.cells.get(&info.cell_name) else { return reply(name, Err(Reason::InvalidRegistry)); };
-        if !(super::STATE_SCHEMA_VERSION..=super::GUEST_ONLY_STATE_SCHEMA_VERSION).contains(&store.schema_version)
+        if store.validate_schema_marker().is_err()
             || info.name != name || cell.name != info.cell_name || validate_cell_name(&cell.name).is_err()
         {
             return reply(name, Err(Reason::InvalidRegistry));

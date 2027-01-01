@@ -53,6 +53,7 @@ mod workload_admission;
 mod volume_observation;
 mod security_observation;
 mod stack_plan;
+mod inert_schema;
 mod public_hub;
 mod public_quay;
 mod quay_search;
@@ -71,14 +72,20 @@ const WHOAMI_PROFILE_STATE_SCHEMA_VERSION:u32=6;
 const REMAP_PROFILE_STATE_SCHEMA_VERSION:u32=7;
 const CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION:u32=8;
 const GUEST_ONLY_STATE_SCHEMA_VERSION:u32=9;
+// Reader/serialization fence only. No path raises the schema to 10 or
+// admits a numeric guest. Populated ledgers need a future lifecycle.
+const NUMERIC_REMAP_STATE_SCHEMA_VERSION:u32=10;
+fn supported_state_schema(version:u32)->bool{
+    version==STATE_SCHEMA_VERSION || schema_allows_named_volumes(version)
+}
 fn schema_allows_active_remap(version:u32)->bool{
-    matches!(version,REMAP_PROFILE_STATE_SCHEMA_VERSION|CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION|GUEST_ONLY_STATE_SCHEMA_VERSION)
+    matches!(version,REMAP_PROFILE_STATE_SCHEMA_VERSION|CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION|GUEST_ONLY_STATE_SCHEMA_VERSION|NUMERIC_REMAP_STATE_SCHEMA_VERSION)
 }
 /// Exact supported schemas with the durable named-volume downgrade fence.
 /// Do not infer support from a numerically higher unknown version.
 fn schema_allows_named_volumes(version: u32) -> bool {
     matches!(version, VOLUME_STATE_SCHEMA_VERSION | RUNTIME_PROFILE_STATE_SCHEMA_VERSION
-        | REMAP_STATE_SCHEMA_VERSION | COLOCATION_STATE_SCHEMA_VERSION | WHOAMI_PROFILE_STATE_SCHEMA_VERSION | REMAP_PROFILE_STATE_SCHEMA_VERSION | CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION | GUEST_ONLY_STATE_SCHEMA_VERSION)
+        | REMAP_STATE_SCHEMA_VERSION | COLOCATION_STATE_SCHEMA_VERSION | WHOAMI_PROFILE_STATE_SCHEMA_VERSION | REMAP_PROFILE_STATE_SCHEMA_VERSION | CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION | GUEST_ONLY_STATE_SCHEMA_VERSION|NUMERIC_REMAP_STATE_SCHEMA_VERSION)
 }
 
 
@@ -90,6 +97,8 @@ const MAX_PERSISTED_STATE_BYTES: usize = 64 * 1024 * 1024;
 pub struct PersistedState {
     #[serde(default = "state_schema_version")]
     pub schema_version: u32,
+    #[serde(default,skip_serializing_if="Option::is_none",deserialize_with="inert_schema::present")]
+    numeric_remap_ledger: Option<inert_schema::EmptyNumericLedger>,
     pub cells: BTreeMap<String, CellInfo>,
     pub containers: BTreeMap<String, ContainerInfo>,
     pub port_forwards: Vec<PortForwardRule>,
@@ -124,6 +133,7 @@ impl Default for PersistedState {
     fn default() -> Self {
         Self {
             schema_version: STATE_SCHEMA_VERSION,
+            numeric_remap_ledger:None,
             cells: BTreeMap::new(),
             containers: BTreeMap::new(),
             port_forwards: Vec::new(),
@@ -139,6 +149,12 @@ impl Default for PersistedState {
 }
 
 impl PersistedState {
+    fn validate_schema_marker(&self)->anyhow::Result<()> {
+        anyhow::ensure!(supported_state_schema(self.schema_version),"unsupported persisted state schema");
+        anyhow::ensure!((self.schema_version==NUMERIC_REMAP_STATE_SCHEMA_VERSION)==self.numeric_remap_ledger.is_some(),
+            "numeric remap ledger requires exact schema and an empty marker");
+        Ok(())
+    }
 
     fn has_named_volume_state(&self) -> bool {
         self.cells.values().any(|cell| cell.volume_owner.is_some())
@@ -301,8 +317,13 @@ fn read_state(path: &std::path::Path) -> anyhow::Result<PersistedState> {
         "persisted IronCell state changed while reading; operator recovery required");
     let state: PersistedState = serde_json::from_slice(&bytes)
         .context("invalid persisted IronCell state; refusing to initialize empty state")?;
-    anyhow::ensure!(matches!(state.schema_version, STATE_SCHEMA_VERSION | VOLUME_STATE_SCHEMA_VERSION | RUNTIME_PROFILE_STATE_SCHEMA_VERSION | REMAP_STATE_SCHEMA_VERSION | COLOCATION_STATE_SCHEMA_VERSION | WHOAMI_PROFILE_STATE_SCHEMA_VERSION | REMAP_PROFILE_STATE_SCHEMA_VERSION | CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION | GUEST_ONLY_STATE_SCHEMA_VERSION),
-        "unsupported persisted state schema {}", state.schema_version);
+    state.validate_schema_marker()?;
+    if state.schema_version==NUMERIC_REMAP_STATE_SCHEMA_VERSION {
+        // Match semantic canonical typed JSON, not whitespace/key ordering.
+        // This rejects repeated keys and ignored future metadata without
+        // making the historical schemas' deserialization stricter.
+        inert_schema::check_canonical(&bytes,&state)?;
+    }
     validate_guest_only(&state)?;
     validate_runtime_profiles(&state)?;
     validate_remap_reservations(&state)?;
@@ -438,7 +459,7 @@ fn check_guest_only_owner(store:&PersistedState,cell:&CellInfo,name:&str,scope:O
 fn validate_guest_only(state:&PersistedState)->anyhow::Result<()>{
     let marked=state.containers.values().any(|i|i.publication_scope.is_some())
         || state.pending_deployments.values().any(|p|p.publication_scope.is_some()) || !state.guest_only_owners.is_empty();
-    anyhow::ensure!(!marked || state.schema_version==GUEST_ONLY_STATE_SCHEMA_VERSION,"guest-only scope requires durable schema fence");
+    anyhow::ensure!(!marked || matches!(state.schema_version,GUEST_ONLY_STATE_SCHEMA_VERSION|NUMERIC_REMAP_STATE_SCHEMA_VERSION),"guest-only scope requires durable schema fence");
     let mut owners=BTreeSet::new();
     for (cell_name,owner) in &state.guest_only_owners{
         let cell=state.cells.get(cell_name).ok_or_else(||anyhow::anyhow!("guest-only cell missing"))?;
@@ -469,10 +490,10 @@ fn validate_guest_only(state:&PersistedState)->anyhow::Result<()>{
 
 fn profile_schema_allowed(version:u32,profile:ironcell_core::RuntimeProfile)->bool {
     match profile {
-        ironcell_core::RuntimeProfile::NginxReadonlyV1=>matches!(version,RUNTIME_PROFILE_STATE_SCHEMA_VERSION|REMAP_STATE_SCHEMA_VERSION|COLOCATION_STATE_SCHEMA_VERSION|WHOAMI_PROFILE_STATE_SCHEMA_VERSION|REMAP_PROFILE_STATE_SCHEMA_VERSION|CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION|GUEST_ONLY_STATE_SCHEMA_VERSION),
-        ironcell_core::RuntimeProfile::WhoamiReadonlyV1=>matches!(version,WHOAMI_PROFILE_STATE_SCHEMA_VERSION|REMAP_PROFILE_STATE_SCHEMA_VERSION|CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION|GUEST_ONLY_STATE_SCHEMA_VERSION),
+        ironcell_core::RuntimeProfile::NginxReadonlyV1=>matches!(version,RUNTIME_PROFILE_STATE_SCHEMA_VERSION|REMAP_STATE_SCHEMA_VERSION|COLOCATION_STATE_SCHEMA_VERSION|WHOAMI_PROFILE_STATE_SCHEMA_VERSION|REMAP_PROFILE_STATE_SCHEMA_VERSION|CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION|GUEST_ONLY_STATE_SCHEMA_VERSION|NUMERIC_REMAP_STATE_SCHEMA_VERSION),
+        ironcell_core::RuntimeProfile::WhoamiReadonlyV1=>matches!(version,WHOAMI_PROFILE_STATE_SCHEMA_VERSION|REMAP_PROFILE_STATE_SCHEMA_VERSION|CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION|GUEST_ONLY_STATE_SCHEMA_VERSION|NUMERIC_REMAP_STATE_SCHEMA_VERSION),
         ironcell_core::RuntimeProfile::HttpEchoRemapV1=>schema_allows_active_remap(version),
-        ironcell_core::RuntimeProfile::CyberchefReadonlyV1=>matches!(version,CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION|GUEST_ONLY_STATE_SCHEMA_VERSION),
+        ironcell_core::RuntimeProfile::CyberchefReadonlyV1=>matches!(version,CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION|GUEST_ONLY_STATE_SCHEMA_VERSION|NUMERIC_REMAP_STATE_SCHEMA_VERSION),
     }
 }
 fn validate_runtime_profiles(state:&PersistedState)->anyhow::Result<()> {
@@ -523,7 +544,7 @@ fn validate_remap_reservations(state:&PersistedState)->anyhow::Result<()> {
         }
         let owner=cell.remap_owner.as_ref().filter(|owner|validate_container_name(owner).is_ok())
             .ok_or_else(||anyhow::anyhow!("invalid remap owner"))?;
-        anyhow::ensure!(matches!(state.schema_version,REMAP_STATE_SCHEMA_VERSION|COLOCATION_STATE_SCHEMA_VERSION|WHOAMI_PROFILE_STATE_SCHEMA_VERSION|REMAP_PROFILE_STATE_SCHEMA_VERSION|CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION|GUEST_ONLY_STATE_SCHEMA_VERSION)
+        anyhow::ensure!(matches!(state.schema_version,REMAP_STATE_SCHEMA_VERSION|COLOCATION_STATE_SCHEMA_VERSION|WHOAMI_PROFILE_STATE_SCHEMA_VERSION|REMAP_PROFILE_STATE_SCHEMA_VERSION|CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION|GUEST_ONLY_STATE_SCHEMA_VERSION|NUMERIC_REMAP_STATE_SCHEMA_VERSION)
             && cell.kind==ironcell_core::CellKind::Isolated
             && cell.guest_bundle_pin.as_ref().is_some_and(ironcell_core::GuestBundlePin::valid)
             && cell.volume_owner.is_none(),"invalid remap reservation");
@@ -564,7 +585,7 @@ fn validate_remap_reservations(state:&PersistedState)->anyhow::Result<()> {
 
 fn validate_colocation_markers(state:&PersistedState)->anyhow::Result<()>{
     for item in state.containers.values().filter(|item|item.colocation_verified){
-        anyhow::ensure!(matches!(state.schema_version,COLOCATION_STATE_SCHEMA_VERSION|WHOAMI_PROFILE_STATE_SCHEMA_VERSION|REMAP_PROFILE_STATE_SCHEMA_VERSION|CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION|GUEST_ONLY_STATE_SCHEMA_VERSION)
+        anyhow::ensure!(matches!(state.schema_version,COLOCATION_STATE_SCHEMA_VERSION|WHOAMI_PROFILE_STATE_SCHEMA_VERSION|REMAP_PROFILE_STATE_SCHEMA_VERSION|CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION|GUEST_ONLY_STATE_SCHEMA_VERSION|NUMERIC_REMAP_STATE_SCHEMA_VERSION)
             && item.runtime_profile.is_none() && item.volumes.is_empty()
             && state.cells.get(&item.cell_name).is_some_and(|cell|cell.guest_variant.is_standard()
                 && matches!(cell.kind,ironcell_core::CellKind::Shared|ironcell_core::CellKind::Stack)),
@@ -591,7 +612,7 @@ impl std::io::Write for BoundedStateBuffer {
 }
 
 fn write_state_with_limit(path: &std::path::Path, state: &PersistedState, limit: usize) -> anyhow::Result<()> {
-    anyhow::ensure!(state.schema_version==STATE_SCHEMA_VERSION || schema_allows_named_volumes(state.schema_version),"unsupported persisted state schema");
+    state.validate_schema_marker()?;
     validate_remap_reservations(state)?;
     validate_colocation_markers(state)?;
     anyhow::ensure!(!state.has_named_volume_state() || schema_allows_named_volumes(state.schema_version),
@@ -3891,6 +3912,13 @@ mod persistence_tests {
         state.persistence_failed.store(false,Ordering::Release);
         state.store.write().await.cells.get_mut(&cell_name).unwrap().state=CellState::Stopped;
         assert_eq!(read(app.clone(),&viewer).await["reason"],"workload_not_running");
+        state.store.write().await.schema_version=NUMERIC_REMAP_STATE_SCHEMA_VERSION;
+        assert_eq!(read(app.clone(),&viewer).await["reason"],"invalid_registry");
+        state.store.write().await.numeric_remap_ledger=Some(inert_schema::EmptyNumericLedger{});
+        assert_eq!(read(app.clone(),&viewer).await["reason"],"workload_not_running");
+        {let mut guard=state.store.write().await;guard.schema_version=11;}
+        assert_eq!(read(app.clone(),&viewer).await["reason"],"invalid_registry");
+        {let mut guard=state.store.write().await;guard.schema_version=STATE_SCHEMA_VERSION;guard.numeric_remap_ledger=None;}
         state.store.write().await.cells.get_mut(&cell_name).unwrap().state=CellState::Running;
         state.store.write().await.cells.get_mut(&cell_name).unwrap().remap_owner=Some("owner".into());
         assert_eq!(read(app.clone(),&viewer).await["reason"],"unsupported_guest_variant");
@@ -3985,17 +4013,19 @@ mod persistence_tests {
         assert_eq!(observed, serde_json::json!({"name":"owner","declared_claims":["claim"],"status":"unknown","reason":"workload_not_running"}));
         assert_eq!(before, serde_json::to_vec(&*state.store.read().await).unwrap());
         for version in [VOLUME_STATE_SCHEMA_VERSION, RUNTIME_PROFILE_STATE_SCHEMA_VERSION,
-            REMAP_STATE_SCHEMA_VERSION, COLOCATION_STATE_SCHEMA_VERSION, WHOAMI_PROFILE_STATE_SCHEMA_VERSION, REMAP_PROFILE_STATE_SCHEMA_VERSION, CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION] {
-            state.store.write().await.schema_version = version;
+            REMAP_STATE_SCHEMA_VERSION, COLOCATION_STATE_SCHEMA_VERSION, WHOAMI_PROFILE_STATE_SCHEMA_VERSION, REMAP_PROFILE_STATE_SCHEMA_VERSION, CYBERCHEF_PROFILE_STATE_SCHEMA_VERSION,GUEST_ONLY_STATE_SCHEMA_VERSION,NUMERIC_REMAP_STATE_SCHEMA_VERSION] {
+            {let mut guard=state.store.write().await;
+            guard.schema_version=version;
+            guard.numeric_remap_ledger=(version==NUMERIC_REMAP_STATE_SCHEMA_VERSION).then_some(inert_schema::EmptyNumericLedger{});}
             let before = serde_json::to_vec(&*state.store.read().await).unwrap();
             assert_eq!(read(app.clone()).await, observed);
             assert_eq!(before, serde_json::to_vec(&*state.store.read().await).unwrap());
         }
-        for version in [0, STATE_SCHEMA_VERSION, GUEST_ONLY_STATE_SCHEMA_VERSION + 1, u32::MAX] {
+        for version in [0, STATE_SCHEMA_VERSION, NUMERIC_REMAP_STATE_SCHEMA_VERSION + 1, u32::MAX] {
             state.store.write().await.schema_version = version;
             assert_eq!(read(app.clone()).await["reason"], "invalid_registry");
         }
-        state.store.write().await.schema_version = COLOCATION_STATE_SCHEMA_VERSION;
+        {let mut guard=state.store.write().await;guard.schema_version=COLOCATION_STATE_SCHEMA_VERSION;guard.numeric_remap_ledger=None;}
         // A named-volume workload must never masquerade as co-location or
         // live remap metadata, even if an inconsistent in-memory marker exists.
         state.store.write().await.containers.get_mut("owner").unwrap().colocation_verified = true;
@@ -4554,6 +4584,155 @@ mod persistence_tests {
         assert_eq!(read_state(&path).unwrap().schema_version,STATE_SCHEMA_VERSION);
         write_private_file(&path,&serde_json::to_vec(&state).unwrap()).unwrap();
         assert!(read_state(&path).is_err());
+    }
+
+    #[test]
+    fn inert_schema10_exact_empty_marker_and_canonical_parser() {
+        let dir=TestDir::new();
+        let path=dir.0.join("state.json");
+        for version in [1,2,3,4,5,6,7,8,9] {
+            let state=PersistedState{schema_version:version,..Default::default()};
+            write_state(&path,&state).unwrap();
+            let wire=std::fs::read(&path).unwrap();
+            assert!(serde_json::from_slice::<serde_json::Value>(&wire).unwrap().get("numeric_remap_ledger").is_none());
+            assert_eq!(read_state(&path).unwrap().schema_version,version);
+            let mut raw=serde_json::from_slice::<serde_json::Value>(&wire).unwrap();
+            // The old reader still accepts unknown ordinary metadata and
+            // retains documented legacy behavior, without a new marker.
+            raw["legacy_unknown_fixture"]=true.into();
+            write_private_file(&path,&serde_json::to_vec(&raw).unwrap()).unwrap();
+            assert_eq!(read_state(&path).unwrap().schema_version,version);
+            for marker in [serde_json::json!({}),serde_json::Value::Null] {
+                raw["numeric_remap_ledger"]=marker;
+                write_private_file(&path,&serde_json::to_vec(&raw).unwrap()).unwrap();
+                assert!(read_state(&path).is_err());
+            }
+        }
+        let mut state=PersistedState{schema_version:NUMERIC_REMAP_STATE_SCHEMA_VERSION,
+            numeric_remap_ledger:Some(inert_schema::EmptyNumericLedger{}),..Default::default()};
+        state.guest_tokens.insert("fixture".into(),"synthetic".into());
+        state.desired_cells.insert("fixture".into());
+        write_state(&path,&state).unwrap();
+        let original=std::fs::read(&path).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode()&0o777,0o600);
+        let canonical=serde_json::to_value(&state).unwrap();
+        let compact=serde_json::to_string(&canonical).unwrap();
+        // Object-key order and whitespace are irrelevant.
+        write_private_file(&path,compact.as_bytes()).unwrap();
+        assert_eq!(serde_json::to_value(read_state(&path).unwrap()).unwrap(),canonical);
+        for bad in [
+            compact.replace("\"numeric_remap_ledger\":{}", "\"numeric_remap_ledger\":null"),
+            compact.replace("\"numeric_remap_ledger\":{}", "\"numeric_remap_ledger\":[]"),
+            compact.replace("\"numeric_remap_ledger\":{}", "\"numeric_remap_ledger\":{\"owner\":{}}"),
+            compact.replace("\"numeric_remap_ledger\":{}", "\"numeric_remap_ledger\":{},\"numeric_remap_ledger\":{}"),
+            compact.replace("\"numeric_remap_ledger\":{},",""),
+            compact.replace("\"schema_version\":10","\"schema_version\":11"),
+            compact.replace("\"schema_version\":10","\"schema_version\":9"),
+            compact.replace("\"schema_version\":10","\"schema_version\":10,\"foreign\":{}"),
+            compact.replace("\"fixture\":\"synthetic\"","\"fixture\":\"synthetic\",\"fixture\":\"synthetic\""),
+            compact.replace("\"desired_cells\":[\"fixture\"]","\"desired_cells\":[\"fixture\",\"fixture\"]"),
+        ]{
+            assert_ne!(bad,compact,"fixture modification must be effective");
+            write_private_file(&path,bad.as_bytes()).unwrap();
+            let before=std::fs::read(&path).unwrap();
+            assert!(read_state(&path).is_err(),"accepted malformed synthetic state");
+            assert_eq!(std::fs::read(&path).unwrap(),before);
+        }
+        write_private_file(&path,&original).unwrap();
+        let mut bad=read_state(&path).unwrap();
+        bad.schema_version=9;
+        assert!(write_state(&path,&bad).is_err());
+        bad.schema_version=10;bad.numeric_remap_ledger=None;
+        assert!(write_state(&path,&bad).is_err());
+        bad.schema_version=11;
+        assert!(write_state(&path,&bad).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(),original);
+        assert!(write_state_with_limit(&path,&state,original.len()-1).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(),original);
+        write_state(&path,&state).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(),original);
+        let cfg=Config{state_dir:dir.0.clone(),..Config::default()};
+        let loaded=AppState::load_state(&cfg).unwrap();
+        assert_eq!(loaded.schema_version,10);
+        assert_eq!(std::fs::read(&path).unwrap(),original);
+    }
+
+    #[test]
+    fn inert_schema10_preserves_real_mixed_profile_and_guest_only_registry() {
+        use ironcell_core::{GuestVariant,GuestBundlePin,RuntimeProfile,PublicationScope};
+        let dir=TestDir::new();
+        let path=dir.0.join("state.json");
+        let mut state=PersistedState{schema_version:9,..Default::default()};
+        let mut add=|name:&str,index:u8,profile:Option<RuntimeProfile>,guest_only:bool,colocated:bool|{
+            let spec=profile.map(RuntimeProfile::spec);
+            let image=spec.as_ref().map_or("docker.io/library/busybox:1",|s|s.image);
+            let memory=spec.as_ref().map_or(128,|s|s.memory_mib);
+            let cpu=spec.as_ref().map_or(1,|s|s.vcpus);
+            let req:DeployContainerRequest=serde_json::from_value(serde_json::json!({
+                "name":name,"image":image,"placement":"isolated","vcpus":cpu,"memory_mib":memory
+            })).unwrap();
+            let mut decision=ironcell_core::placement::decide_placement(&req,&[],&Config::default().placement);
+            if colocated{decision.cell_kind=ironcell_core::CellKind::Shared;}
+            let key=decision.cell_name.clone();
+            let remap=profile==Some(RuntimeProfile::HttpEchoRemapV1);
+            let ports=if guest_only{vec![ironcell_core::PortMapping{host_port:5230,container_port:5230,protocol:"tcp".into()}]}else{vec![]};
+            let volumes=if guest_only{vec!["data:/var/opt/memos".into()]}else{vec![]};
+            state.cells.insert(key.clone(),CellInfo{
+                guest_variant:if remap{GuestVariant::WorkloadRootRemapV1}else{GuestVariant::Standard},
+                guest_bundle_pin:remap.then(||GuestBundlePin{manifest_sha256:"a".repeat(64),kernel_sha256:"b".repeat(64),rootfs_sha256:"c".repeat(64)}),
+                remap_owner:remap.then(||name.into()),name:key.clone(),kind:decision.cell_kind,
+                state:CellState::Stopped,vcpus:2,memory_mib:1024,reserved_memory_mib:memory,disk_gib:8,
+                ip_address:Some(format!("10.77.0.{index}")),socket_path:"unused".into(),pid:None,process_identity:None,
+                container_count:1,pending_deployments:vec![],volume_owner:guest_only.then(||name.into()),created_at:Utc::now(),last_error:None
+            });
+            state.containers.insert(name.into(),ContainerInfo{
+                publication_scope:guest_only.then_some(PublicationScope::GuestOnly), runtime_profile:profile,
+                colocation_verified:colocated,name:name.into(),image:image.into(),cell_name:key.clone(),state:"stopped".into(),
+                ports,volumes,stack:None,memory_mib:memory,vcpus:Some(cpu),placement:decision,created_at:Utc::now(),last_error:None
+            });
+            if guest_only{state.guest_only_owners.insert(key,name.into());}
+            if remap{state.remap_container_ids.insert(name.into(),"d".repeat(64));}
+            state.spec_hashes.insert(name.into(),recovery::spec_hash(&req).unwrap());
+        };
+        add("nginx",10,Some(RuntimeProfile::NginxReadonlyV1),false,false);
+        add("whoami",11,Some(RuntimeProfile::WhoamiReadonlyV1),false,false);
+        add("echo",12,Some(RuntimeProfile::HttpEchoRemapV1),false,false);
+        add("cyberchef",13,Some(RuntimeProfile::CyberchefReadonlyV1),false,false);
+        add("memos",14,None,true,false);
+        add("shared",15,None,false,true);
+        write_state(&path,&state).unwrap();
+        let old=std::fs::read(&path).unwrap();
+        let cfg=Config{state_dir:dir.0.clone(),..Config::default()};
+        let mut state=AppState::load_state(&cfg).unwrap();
+        assert_eq!(state.schema_version,9);
+        assert_eq!(std::fs::read(&path).unwrap(),old);
+        // Explicit synthetic fixture only: there is no production promotion.
+        state.schema_version=10;
+        state.numeric_remap_ledger=Some(inert_schema::EmptyNumericLedger{});
+        write_state(&path,&state).unwrap();
+        let canonical=serde_json::to_value(&state).unwrap();
+        let loaded=AppState::load_state(&cfg).unwrap();
+        assert_eq!(serde_json::to_value(&loaded).unwrap(),canonical);
+        let original=std::fs::read(&path).unwrap();
+        assert_eq!(loaded.guest_only_owners.len(),1);
+        assert_eq!(loaded.remap_container_ids.len(),1);
+        assert_eq!(loaded.containers.len(),6);
+        for version in [1,2,3,4,5,6,7,8,9] {
+            let mut bad=read_state(&path).unwrap();bad.schema_version=version;
+            assert!(write_state(&path,&bad).is_err());
+        }
+        let raw=serde_json::to_string(&canonical).unwrap();
+        let bad=raw.replacen("\"guest_variant\":\"workload_root_remap_v1\"","\"guest_variant\":\"numeric_remap_v1\"",1);
+        assert_ne!(bad,raw);
+        write_private_file(&path,bad.as_bytes()).unwrap();
+        assert!(read_state(&path).is_err());
+        let bad=raw.replacen("\"guest_variant\":\"workload_root_remap_v1\"","\"guest_variant\":\"workload_root_remap_v1\",\"numeric_owner\":\"echo\"",1);
+        assert_ne!(bad,raw);
+        write_private_file(&path,bad.as_bytes()).unwrap();
+        assert!(read_state(&path).is_err());
+        write_private_file(&path,&original).unwrap();
+        write_state(&path,&loaded).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(),original);
     }
 
     #[test]

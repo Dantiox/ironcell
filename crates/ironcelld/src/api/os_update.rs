@@ -607,10 +607,16 @@ mod tests {
         let old = constrain(&state, ready.clone()).await;
         assert!(old.can_check && old.can_stage && old.maintenance_enabled);
         assert_eq!(old.reason, "ok");
-        state.store.write().await.schema_version = 2;
-        let new = constrain(&state, ready).await;
-        assert!(new.can_check && !new.can_stage && !new.can_rollback);
-        assert_eq!(new.reason, SCHEMA_COMPATIBILITY_UNVERIFIED);
+        for version in [2,super::super::NUMERIC_REMAP_STATE_SCHEMA_VERSION] {
+            let mut registry=state.store.write().await;
+            registry.schema_version=version;
+            registry.numeric_remap_ledger=(version==super::super::NUMERIC_REMAP_STATE_SCHEMA_VERSION)
+                .then_some(super::super::inert_schema::EmptyNumericLedger{});
+            drop(registry);
+            let new=constrain(&state,ready.clone()).await;
+            assert!(new.can_check && !new.can_stage && !new.can_rollback);
+            assert_eq!(new.reason,SCHEMA_COMPATIBILITY_UNVERIFIED);
+        }
         // Check is not fenced: with the fixture opt-out it returns the
         // normal disabled response without contacting any real helper.
         let err = perform(&state, Action::Check).await.unwrap_err();

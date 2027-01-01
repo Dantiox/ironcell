@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
 """Held Memos preboot preparation. No executable entry point or VM/network call."""
+from contextlib import redirect_stdout
 import hashlib
 import importlib.util
 import json
@@ -98,8 +99,12 @@ def stock_evidence(root, source, expected):
             require(checked_input(bundle / name, cap)[0] == expected[name])
         # Exact closed standard schema, independent source identity and
         # actual ext4 init/agent verification (read-only existing helper).
-        assets.verify(bundle)
-        assets.production_evidence(bundle, "standard", source)
+        # These CLI-oriented verifiers report successful checks on stdout.
+        # The enclosing runtime gate accepts only its own terminal marker;
+        # suppress these two nested messages, not their exceptions.
+        with open(os.devnull, "w") as quiet, redirect_stdout(quiet):
+            assets.verify(bundle)
+            assets.production_evidence(bundle, "standard", source)
         for name, cap in CAPS.items():
             require(checked_input(bundle / name, cap)[0] == expected[name])
         check = spent.open_dir(bundle)

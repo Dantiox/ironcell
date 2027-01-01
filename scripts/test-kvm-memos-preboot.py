@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
 """Pure/temporary regular-file tests only. Never invoke debugfs/resize/VM."""
+from contextlib import redirect_stdout
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import tempfile
+import subprocess
+import sys
 import types
 import unittest
 from unittest.mock import patch
@@ -87,6 +91,60 @@ class Preboot(unittest.TestCase):
             with self.assertRaises(ValueError):
                 p.stock_evidence(self.root,"a"*40,expected)
             verify.assert_not_called();evidence.assert_not_called()
+
+    def test_nested_stock_verification_preserves_singleton_gate_and_failures(self):
+        bundle=self.stock.parent
+        source="a"*40
+        guest_sha="b"*64
+        build=f"schema=1\nsource_commit={source}\nguestd_sha256={guest_sha}\n"
+        for name in p.CAPS:
+            if name=="GUEST-BUILD.txt":
+                (bundle/name).write_text(build,encoding="ascii")
+            elif name!="rootfs.ext4":
+                (bundle/name).write_bytes(b"synthetic")
+        expected={name:sha((bundle/name).read_bytes()) for name in p.CAPS}
+        success="Memos object-binding fixture passed"
+        failure="Memos object-binding fixture failed at preboot"
+        for failed in (None,"verify","production"):
+            with self.subTest(failed=failed):
+                error=ValueError("synthetic verifier failure")
+                def verify(path):
+                    print("Verified guest kernel, rootfs and build evidence SHA-256 checksums")
+                    self.assertEqual(path,bundle)
+                    if failed=="verify": raise error
+                def production(path,variant,commit):
+                    print("Verified production guest variant standard: exact evidence and ext4 init/agent")
+                    self.assertEqual((path,variant,commit),(bundle,"standard",source))
+                    if failed=="production": raise error
+                output=io.StringIO()
+                with patch.object(p.assets,"KERNEL",expected["vmlinux"]), \
+                     patch.object(p.assets,"verify",side_effect=verify) as first, \
+                     patch.object(p.assets,"production_evidence",side_effect=production) as second, \
+                     redirect_stdout(output):
+                    if failed:
+                        with self.assertRaises(ValueError) as caught:
+                            p.stock_evidence(self.root,source,expected)
+                        self.assertIs(caught.exception,error)
+                    else:
+                        self.assertEqual(p.stock_evidence(self.root,source,expected),guest_sha)
+                    first.assert_called_once_with(bundle)
+                    if failed=="verify": second.assert_not_called()
+                    else: second.assert_called_once_with(bundle,"standard",source)
+                    self.assertEqual(output.getvalue(),"")
+                    print(failure if failed else success)
+                # Reuse the actual unchanged process/marker gate with the
+                # captured enclosing fixture output (no VM/debugfs calls).
+                gate=Path(__file__).with_name("kvm-candidate-output.py")
+                result=subprocess.run([sys.executable,"-B",str(gate),"memos-object-binding","--",
+                    sys.executable,"-c","import sys; sys.stdout.write(sys.argv[1]);sys.exit(int(sys.argv[2]))",
+                    output.getvalue(),str(int(failed is not None))],capture_output=True,text=True,timeout=10)
+                self.assertEqual(result.returncode,int(failed is not None))
+                self.assertEqual(result.stderr,"")
+                if failed:
+                    self.assertIn(failure+"\n",result.stdout)
+                    self.assertNotIn(success,result.stdout)
+                else:
+                    self.assertEqual(result.stdout,success+"\n")
 
     def test_preboot_failure_burns_generation_before_mutation(self):
         guard=p.spent.Spent("a"*40,"123",self.temp,self.root)

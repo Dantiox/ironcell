@@ -3,6 +3,7 @@
 """Static workflow routing and read-only preflight tests; no runner build."""
 import os
 import hashlib
+import itertools
 import importlib.util
 from pathlib import Path
 import subprocess
@@ -16,9 +17,9 @@ ROOT = Path(__file__).resolve().parents[1]
 PREFLIGHT = ROOT / "scripts/ci-numeric-guest-build-preflight.sh"
 HEALTH_PREFLIGHT = ROOT / "scripts/ci-numeric-guest-health-preflight.sh"
 WORKFLOW = ROOT / ".github/workflows/build.yml"
-NUMERIC = "github.event_name == 'workflow_dispatch' && inputs.numeric_echo_release_build_only != true && inputs.numeric_echo_proof_only != true && (inputs.numeric_guest_build_only == true || (inputs.numeric_guest_health_only != true && inputs.expected_numeric_source != ''))"
-HEALTH = "github.event_name == 'workflow_dispatch' && inputs.numeric_echo_release_build_only != true && inputs.numeric_echo_proof_only != true && inputs.numeric_guest_health_only == true && inputs.numeric_guest_build_only != true"
-ORDINARY = "github.event_name != 'workflow_dispatch' || (inputs.numeric_guest_build_only != true && inputs.numeric_guest_health_only != true && inputs.numeric_echo_proof_only != true && inputs.numeric_echo_release_build_only != true && inputs.expected_numeric_source == '')"
+NUMERIC = "github.event_name == 'workflow_dispatch' && inputs.numeric_echo_release_runtime_only != true && inputs.numeric_echo_release_build_only != true && inputs.numeric_echo_proof_only != true && (inputs.numeric_guest_build_only == true || (inputs.numeric_guest_health_only != true && inputs.expected_numeric_source != ''))"
+HEALTH = "github.event_name == 'workflow_dispatch' && inputs.numeric_echo_release_runtime_only != true && inputs.numeric_echo_release_build_only != true && inputs.numeric_echo_proof_only != true && inputs.numeric_guest_health_only == true && inputs.numeric_guest_build_only != true"
+ORDINARY = "github.event_name != 'workflow_dispatch' || (inputs.numeric_guest_build_only != true && inputs.numeric_guest_health_only != true && inputs.numeric_echo_proof_only != true && inputs.numeric_echo_release_build_only != true && inputs.numeric_echo_release_runtime_only != true && inputs.expected_numeric_source == '')"
 PUBLICATION = "github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))"
 
 
@@ -28,14 +29,14 @@ class NumericGateTest(unittest.TestCase):
         dispatch = workflow["on"]["workflow_dispatch"]["inputs"]
         self.assertEqual(dispatch["numeric_guest_build_only"]["type"], "boolean")
         self.assertEqual(dispatch["numeric_guest_build_only"]["default"], "false")
-        self.assertEqual(set(dispatch), {"numeric_guest_build_only", "numeric_guest_health_only", "numeric_echo_proof_only", "numeric_echo_release_build_only", "expected_numeric_source"})
+        self.assertEqual(set(dispatch), {"numeric_guest_build_only", "numeric_guest_health_only", "numeric_echo_proof_only", "numeric_echo_release_build_only", "numeric_echo_release_runtime_only", "expected_numeric_source"})
         self.assertEqual(dispatch["numeric_guest_health_only"]["type"], "boolean")
         self.assertEqual(dispatch["numeric_guest_health_only"]["default"], "false")
         self.assertTrue(all(i["required"] == "false" for i in dispatch.values()))
         self.assertEqual(dispatch["expected_numeric_source"]["type"], "string")
         self.assertEqual(dispatch["expected_numeric_source"]["default"], "")
         jobs = workflow["jobs"]
-        self.assertEqual(set(jobs), {"numeric-guest-build-only", "numeric-guest-health-only", "numeric-echo-proof-only", "numeric-echo-release-build-only", "rust-build", "build-image-and-iso", "publish-release"})
+        self.assertEqual(set(jobs), {"numeric-guest-build-only", "numeric-guest-health-only", "numeric-echo-proof-only", "numeric-echo-release-build-only", "numeric-echo-release-runtime-only", "rust-build", "build-image-and-iso", "publish-release"})
         for name in ("rust-build", "build-image-and-iso"):
             self.assertEqual(jobs[name]["if"], ORDINARY)
         self.assertEqual(jobs["build-image-and-iso"]["needs"], "rust-build")
@@ -128,7 +129,7 @@ class NumericGateTest(unittest.TestCase):
     def test_schema4_release_build_lane_exclusive_and_private(self):
         workflow=yaml.load(WORKFLOW.read_text(),Loader=yaml.BaseLoader)
         gate=workflow["jobs"]["numeric-echo-release-build-only"]
-        self.assertEqual(gate["if"],"github.event_name == 'workflow_dispatch' && inputs.numeric_echo_release_build_only == true")
+        self.assertEqual(gate["if"],"github.event_name == 'workflow_dispatch' && inputs.numeric_echo_release_runtime_only != true && inputs.numeric_echo_release_build_only == true")
         self.assertEqual(gate["permissions"],{"contents":"read"})
         self.assertNotIn("needs",gate)
         self.assertEqual(gate["runs-on"],"ubuntu-24.04")
@@ -170,6 +171,119 @@ class NumericGateTest(unittest.TestCase):
                             echo_lane=not release and echo
                             self.assertEqual(sum((normal,build_lane,health_lane,echo_lane,release)),1)
 
+    def test_schema4_release_runtime_lane_exact_and_exclusive(self):
+        workflow=yaml.load(WORKFLOW.read_text(),Loader=yaml.BaseLoader)
+        jobs=workflow["jobs"]
+        gate=jobs["numeric-echo-release-runtime-only"]
+        self.assertEqual(gate["if"],"github.event_name == 'workflow_dispatch' && inputs.numeric_echo_release_runtime_only == true")
+        self.assertEqual(gate["permissions"],{"contents":"read"})
+        self.assertNotIn("needs",gate)
+        self.assertEqual(gate["runs-on"],"ubuntu-24.04")
+        self.assertEqual(gate["defaults"]["run"]["shell"],"bash")
+        self.assertEqual(workflow["on"]["workflow_dispatch"]["inputs"]["numeric_echo_release_runtime_only"]["default"],"false")
+        steps=gate["steps"]
+        self.assertEqual(steps[0]["uses"],"actions/checkout@11d5960a326750d5838078e36cf38b85af677262")
+        self.assertEqual(steps[0]["with"],{"ref":"$"+"{{ github.sha }}","persist-credentials":"false"})
+        self.assertEqual(steps[1]["run"],"bash scripts/ci-numeric-echo-release-runtime-preflight.sh")
+        self.assertEqual(set(steps[1]["env"]),{"NUMERIC_BUILD_ONLY","NUMERIC_HEALTH_ONLY","NUMERIC_ECHO_PROOF_ONLY",
+                                              "NUMERIC_ECHO_RELEASE_BUILD_ONLY","NUMERIC_ECHO_RELEASE_ONLY","EXPECTED_NUMERIC_SOURCE"})
+        names=[s.get("name","") for s in steps]
+        order=["Install pinned Rust toolchain","Install disposable build runner tools","Verify runtime-only guard and numeric asset contracts",
+               "Build separate numeric Echo release binary","Build and verify distinct numeric Echo release bundle before KVM",
+               "Prepare exact pinned VMM and disposable hardware","Run dedicated numeric Echo release lifecycle KVM acceptance",
+               "Independently verify bounded numeric Echo release lifecycle receipt",
+               "Upload numeric Echo release lifecycle evidence (no rootfs or kernel)"]
+        positions=[names.index(name) for name in order]
+        self.assertEqual(positions,sorted(positions));self.assertEqual(positions[0],2)
+        old=jobs["numeric-echo-release-build-only"]["steps"]
+        old_binary=next(x["run"] for x in old if x.get("name")=="Build separate numeric Echo release binary")
+        self.assertEqual(steps[positions[3]]["run"],old_binary)
+        tools=steps[positions[1]]["run"]
+        self.assertIn("slirp4netns",tools);self.assertIn("nftables",tools);self.assertIn("iproute2",tools)
+        build=steps[positions[4]]
+        self.assertEqual(set(build["env"]),{"NUMERIC_ECHO_RELEASE_ONLY","EXPECTED_NUMERIC_SOURCE"})
+        self.assertIn("dist/guest-remap-numeric-echo-v1 target/numeric-echo-release-v1/release/ironcell-guestd disjoint_numeric_echo_release_v1",build["run"])
+        self.assertIn("scripts/kvm-numeric-echo-release.py --capture-build-receipt",build["run"])
+        self.assertNotIn("scripts/numeric-echo-release-build-evidence.py",build["run"])
+        vmm=steps[positions[5]]["run"]
+        for literal in ("test -c /dev/kvm","test -c /dev/net/tun","cloud-hypervisor:CH_SHA256 ch-remote:CH_REMOTE_SHA256","sha256sum -c -"):
+            self.assertIn(literal,vmm)
+        run=steps[positions[6]]["run"]
+        self.assertIn("scripts/kvm-candidate-output.py numeric-echo-release --",run)
+        self.assertIn("sudo -n env -i",run)
+        self.assertIn("timeout --foreground --kill-after=90 1100 python3 -B scripts/kvm-numeric-echo-release.py",run)
+        self.assertNotIn("unshare",run)
+        self.assertIn("ulimit -c 0",run);self.assertIn("set -o pipefail",run)
+        self.assertEqual(steps[positions[7]]["run"],"python3 -B scripts/kvm-numeric-echo-release.py --verify-receipt")
+        self.assertEqual(steps[-1]["uses"],"actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02")
+        self.assertEqual(steps[-1]["with"]["if-no-files-found"],"error")
+        self.assertEqual(steps[-1]["with"]["path"].splitlines(),[
+            "dist/guest-remap-numeric-echo-v1/GUEST-BUILD.txt","dist/guest-remap-numeric-echo-v1/GUEST-RPMS.txt",
+            "dist/guest-remap-numeric-echo-v1/SHA256SUMS.txt","dist/guest-remap-numeric-echo-v1/NUMERIC-ECHO-RELEASE-BUILD-CI.json",
+            "dist/guest-remap-numeric-echo-v1/NUMERIC-ECHO-RELEASE-CI.json"])
+        for step in steps:
+            if "run" in step:
+                run=step["run"]
+                for forbidden in ("$"+"{{","secrets.","GITHUB_TOKEN","podman push","podman login","bootc-image-builder","scripts/kvm-test.sh",
+                                  "scripts/ci-prepare-numeric-echo-seed.sh","scripts/stage-numeric-echo-fixture.sh","--features kvm-numeric-echo-proof","target/debug/ironcelld"):
+                    self.assertNotIn(forbidden,run)
+                subprocess.run(["bash","-n"],input=run,text=True,check=True)
+        # Exact known predicates, all events, all five boolean inputs, both
+        # empty and supplied SHA and feature/main/tag refs. Runtime wins the
+        # routing only; its preflight rejects every dual/missing/wrong input.
+        flags=("numeric_guest_build_only","numeric_guest_health_only","numeric_echo_proof_only",
+               "numeric_echo_release_build_only","numeric_echo_release_runtime_only")
+        for event,values,source,ref in itertools.product(("workflow_dispatch","push","pull_request"),
+                  itertools.product((False,True),repeat=5),("","a"*40),("refs/heads/feat/ironcell-roadmap","refs/heads/main","refs/tags/v1")):
+            build,health,echo,release,runtime=values
+            env={"github.event_name":repr(event),"github.ref":repr(ref),"inputs.expected_numeric_source":repr(source)}
+            env.update({"inputs."+key:str(value) for key,value in zip(flags,values)})
+            enabled=[]
+            for name,job in jobs.items():
+                expr=job["if"].replace("&&"," and ").replace("||"," or ").replace("true","True").replace("false","False")
+                for key,value in env.items():expr=expr.replace(key,value)
+                if eval(expr,{"__builtins__":{},"startsWith":lambda text,prefix:text.startswith(prefix)}):enabled.append(name)
+            if event!="workflow_dispatch" or not any(values) and not source:
+                expected={"rust-build","build-image-and-iso"}
+                if event!="pull_request" and (ref=="refs/heads/main" or ref.startswith("refs/tags/v")):expected.add("publish-release")
+            elif runtime:expected={"numeric-echo-release-runtime-only"}
+            elif release:expected={"numeric-echo-release-build-only"}
+            elif echo:expected={"numeric-echo-proof-only"}
+            elif build or not health and source:expected={"numeric-guest-build-only"}
+            else:expected={"numeric-guest-health-only"}
+            self.assertEqual(set(enabled),expected,(event,values,source,ref))
+
+    def test_schema4_runtime_preflight_refuses_all_invalid_dispatches(self):
+        script=ROOT/"scripts/ci-numeric-echo-release-runtime-preflight.sh"
+        with tempfile.TemporaryDirectory() as work:
+            folder=Path(work)
+            def git(*args):
+                return subprocess.check_output(["git","-C",str(folder),*args],stderr=subprocess.DEVNULL).decode().strip()
+            git("init","-q")
+            (folder/"Cargo.lock").write_text("fixture lock\n")
+            git("add","Cargo.lock");git("-c","user.name=fixture","-c","user.email=fixture@localhost",
+                "-c","commit.gpgsign=false","commit","-qm","fixture")
+            sha=git("rev-parse","HEAD")
+            env=dict(os.environ,GITHUB_ACTIONS="true",RUNNER_ENVIRONMENT="github-hosted",
+                     GITHUB_EVENT_NAME="workflow_dispatch",GITHUB_REPOSITORY="Dantiox/ironcell",
+                     GITHUB_REF="refs/heads/feat/ironcell-roadmap",GITHUB_REF_TYPE="branch",
+                     EXPECTED_NUMERIC_SOURCE=sha,GITHUB_SHA=sha)
+            flags=("NUMERIC_BUILD_ONLY","NUMERIC_HEALTH_ONLY","NUMERIC_ECHO_PROOF_ONLY",
+                   "NUMERIC_ECHO_RELEASE_BUILD_ONLY","NUMERIC_ECHO_RELEASE_ONLY")
+            env.update(dict(zip(flags,("false","false","false","false","true"))))
+            def attempt(overrides=None,ok=False):
+                result=subprocess.run(["bash",str(script)],cwd=folder,env=env|(overrides or {}),capture_output=True,timeout=5)
+                self.assertEqual(result.returncode==0,ok)
+                if not ok:self.assertIn(b"Numeric Echo release runtime-only dispatch/source refused",result.stderr)
+            for values in itertools.product(("false","true"),repeat=5):
+                attempt(dict(zip(flags,values)),ok=values==("false","false","false","false","true"))
+            for key,value in (("EXPECTED_NUMERIC_SOURCE",""),("EXPECTED_NUMERIC_SOURCE","b"*40),("GITHUB_REF","refs/heads/main"),
+                              ("GITHUB_REF","refs/heads/beta"),("GITHUB_EVENT_NAME","push"),("GITHUB_REF_TYPE","tag"),
+                              ("RUNNER_ENVIRONMENT","self-hosted"),("GITHUB_REPOSITORY","fork/ironcell"),("GITHUB_ACTIONS","false")):
+                attempt({key:value})
+            (folder/"Cargo.lock").write_text("changed\n");attempt()
+            self.assertFalse((folder/"dist").exists())
+
     def test_schema4_exact_preflight_refuses_invalid_flags_or_source(self):
         script=ROOT/"scripts/ci-numeric-echo-release-build-preflight.sh"
         with tempfile.TemporaryDirectory() as work:
@@ -205,7 +319,7 @@ class NumericGateTest(unittest.TestCase):
     def test_echo_lane_exclusive_and_private(self):
         workflow=yaml.load(WORKFLOW.read_text(),Loader=yaml.BaseLoader)
         gate=workflow["jobs"]["numeric-echo-proof-only"]
-        self.assertEqual(gate["if"],"github.event_name == 'workflow_dispatch' && inputs.numeric_echo_release_build_only != true && inputs.numeric_echo_proof_only == true")
+        self.assertEqual(gate["if"],"github.event_name == 'workflow_dispatch' && inputs.numeric_echo_release_runtime_only != true && inputs.numeric_echo_release_build_only != true && inputs.numeric_echo_proof_only == true")
         self.assertEqual(gate["permissions"],{"contents":"read"})
         self.assertEqual(gate["runs-on"],"ubuntu-24.04")
         self.assertEqual(gate["defaults"]["run"]["shell"],"bash")

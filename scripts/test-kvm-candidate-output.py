@@ -45,6 +45,7 @@ class Gate(unittest.TestCase):
                   "kuma":"HOLD: Uptime Kuma acceptance failed at preflight",
                   "numeric-health":"Numeric guest health-only KVM acceptance failed at preflight",
                   "numeric-echo":"Numeric Echo selected-init KVM acceptance failed at selected-init-proof",
+                  "numeric-echo-release":"Numeric Echo release KVM acceptance failed at egress-revoke",
                   "memos-phase2":"Memos private phase-two KVM acceptance failed at preflight",
                   "memos-phase1":"Memos private phase-one KVM acceptance failed at preflight",
                   "public-catalog":"Public catalog KVM acceptance failed at preflight",
@@ -76,6 +77,29 @@ class Gate(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertNotIn(label, result.stdout)
             self.assertEqual(result.stderr, "")
+
+    def test_numeric_release_closed_stage_and_exact_success(self):
+        import ast
+        tree=ast.parse((ROOT/"scripts/kvm-numeric-echo-release.py").read_text())
+        declared=next(ast.literal_eval(n.value) for n in tree.body if isinstance(n,ast.Assign)
+                      and any(isinstance(t,ast.Name) and t.id=="STAGES" for t in n.targets))
+        mode="numeric-echo-release"
+        success,allowed=gate.SPECS[mode]
+        prefix="Numeric Echo release KVM acceptance failed at "
+        self.assertEqual(allowed,prefix+"("+"|".join(declared)+")")
+        for stage in declared:
+            label=prefix+stage
+            for status,body in ((1,label+"\n"),(0,label+"\n"+success+"\n")):
+                result=self.execute(mode,body,status)
+                self.assertNotEqual(result.returncode,0)
+                self.assertEqual(result.stdout,label+"\nDedicated KVM acceptance did not produce one verified success marker\n")
+                self.assertEqual(result.stderr,"")
+        for status,output in ((0,success+"\n"),(1,success+"\n"),(0,success+"\n"+success+"\n")):
+            result=self.execute(mode,output,status)
+            self.assertEqual(result.returncode==0,status==0 and output==success+"\n")
+        for raw in ("unknown","network-guard token","boot raw-secret"):
+            result=self.execute(mode,prefix+raw+"\n",1)
+            self.assertNotEqual(result.returncode,0);self.assertNotIn(raw,result.stdout)
 
     def test_typed_start_closed_stage_markers_linked_to_fixture(self):
         fixture=(ROOT/"scripts/kvm-container-start-candidate.sh").read_text()

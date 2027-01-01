@@ -1,8 +1,10 @@
-# Held private Vikunja feasibility candidate
+# Private Vikunja catalog acceptance
 
-Vikunja is an independent personal task and project dashboard. The proposed
-disposable fixture is not a catalog template, host exposure, installed
-acceptance, instance-admin bootstrap, or signed release.
+Vikunja is an independent personal task and project dashboard. The fixed
+private catalog route has passed dedicated disposable hosted KVM acceptance.
+This does not verify installed-host acceptance, public exposure,
+instance-admin bootstrap, automatic registration closure, universal
+rootless operation, or a signed release.
 
 ## Exact upstream evidence
 
@@ -14,7 +16,8 @@ ghcr.io/go-vikunja/vikunja@sha256:9b267e4fa1c8545c95cdd1431168b6eaff8e5227298e4a
 config SHA-256
 e6331f7da8f3aaf681640e2d04544cf768773f81d7756bc92317ae14d0348345.
 Actual public small manifest and config bytes were independently hashed;
-no image layers were retrieved. Config has USER 1000 (group unspecified),
+no image layers were retrieved during that metadata-only observation.
+Config has USER 1000 (group unspecified),
 entrypoint /app/vikunja/vikunja, no command, TCP3456 and no declared VOLUME.
 Upstream [installation](https://vikunja.io/docs/installing/) and
 [security hardening](https://vikunja.io/docs/security-hardening/) describe
@@ -22,7 +25,7 @@ nonroot operation and separately writable database and attachment paths.
 The fixture requests explicit UID:GID1000:1000, no extra capabilities or
 privilege, isolated 1 CPU/512 MiB and two owner-pinned managed claims
 db:/db and files:/app/vikunja/files, guest-only TCP3456 and no host publish.
-The exact generic checked-workload fixture passed [hosted KVM run 53164776886](https://github.com/Dantiox/ironcell/actions/runs/53164776886), including both claims, private first user, retained project/task/attachment data and closed registration. The dedicated catalog route is separate and still requires its own actual KVM acceptance.
+The exact generic checked-workload fixture passed [hosted KVM run 53164776886](https://github.com/Dantiox/ironcell/actions/runs/53164776886), including both claims, private first user, retained project/task/attachment data and closed registration. The dedicated catalog route subsequently passed its own exact hosted KVM gate, documented below.
 
 ## First private user and persistence
 
@@ -53,13 +56,13 @@ independently verify registration 404 and the same project/task/file
 receipts. If the platform rejects this explicit ownership-preserving
 configuration change, or the private setup path fails, discard the fixture;
 never enable public registration or use generic exec as fallback.
-This is feasibility of a controlled private setup, not generic public
-provisioning. A later catalog proposal needs an authorized trusted-host
-access workflow and proven registration closure before any exposure.
+This validates a controlled private setup, not generic public provisioning.
+The dedicated catalog requires a separately authorized trusted-host
+administration path. It does not expose the app, even after closure.
 
-## Held hosted integration plan
+## Hosted acceptance integration
 
-The held exclusive mode uses the already registered `build.yml` manual
+The exclusive mode uses the already registered `build.yml` manual
 input `vikunja_private_candidate=true`, with `expected_numeric_source`
 equal to the exact reviewed feature-branch commit and all nine other
 build-mode booleans false. It calls `kvm.yml` with its distinct
@@ -72,12 +75,13 @@ The fixed success marker and exact allowlisted failure stages cross the
 existing candidate-output gate; no raw app responses, credentials or
 candidate logs are uploaded. The ordinary bounded timing evidence remains
 separate. No OCI/ISO publication is part of this mode.
-The scripts have pure synthetic application response tests and Bash syntax
-checks; no live app pull, KVM, host routing, production registration, or
-release publication has been performed by this slice.
+The scripts also have separate synthetic application response tests and
+Bash syntax checks. Actual hosted KVM evidence is identified below;
+no production registration, installed-host validation or release
+publication is implied.
 
 
-## Held private catalog contract (dedicated hosted acceptance pending)
+## Private catalog contract (dedicated hosted acceptance passed)
 
 Admin-only POST `/v1/catalog/vikunja/plan` takes exactly a canonical name,
 `trusted_host_access_acknowledged:true` and
@@ -107,7 +111,7 @@ The catalog has no closure endpoint and does not attest that an application
 registration has been closed. Deleting the cell destroys its local retained
 data. Take a verified offline backup before risky data lifecycle changes.
 
-### Dedicated acceptance extension (held)
+### Dedicated catalog KVM acceptance
 
 The existing exclusive manual mode is reused on the new exact reviewed
 source. The earlier hosted feasibility run
@@ -127,9 +131,20 @@ ingress checks remain mandatory.
 Only the distinct singleton success marker
 `Vikunja private catalog KVM acceptance completed` with producer exit
 zero and all prior normal/timing gates constitutes this new hosted
-acceptance. The new route has not yet been accepted in real KVM.
+acceptance. This passed on exact feature source
+`3c163f0082bd1e8a04f6ca2fb9bef9468b1d48af` in
+[hosted run 53201445716](https://github.com/Dantiox/ironcell/actions/runs/53201445716),
+attempt 1, integration job 164749337666. All mandatory ordinary steps,
+the dedicated fixture and its summary succeeded; the distinct success
+marker and seven ordinary markers were each independently observed once,
+and the other 27 of 29 jobs were skipped. The
+[13-window timing artifact](https://github.com/Dantiox/ironcell/actions/runs/53201445716/artifacts/18426907888)
+was independently verified; ZIP SHA-256
+`d27a6da3f9eae4865a07899acf078b3cf8851efd3bfc81be6b69d3ffd78ef1b5`.
+These are test results for the exact dedicated catalog API and application
+fixture above, not for arbitrary workloads or a physical deployment.
 
-### Held Russian store integration
+### Russian store integration
 
 The private Vikunja card uses only the dedicated administrator plan/apply
 route, with two distinct unchecked acknowledgements, explicit reviewed
@@ -147,5 +162,8 @@ The Node fixture validates role, separate acknowledgements, bounded
 closed plan/apply receipts, cancellation, stale input and no fallback.
 Ordinary disposable browser smoke covers the real policy refusal on
 a default unrestricted node, without modifying its network policy.
-Dedicated actual private catalog KVM acceptance remains required before
-this card is published.
+The dedicated API KVM gate described above has passed. It is not a
+positive real-browser deployment of this card: the Node fixture is
+synthetic and the ordinary browser smoke covers the refusal path.
+No UI-level successful live application setup, account closure,
+public exposure, or release publication is claimed.

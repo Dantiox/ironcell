@@ -635,3 +635,50 @@ restart, failure or maintenance; no inference that these stored hashes are
 current proofs. Existing combined release schema4 KVM evidence is not
 sealed host evidence. Lift the startup fence only after all independently
 reviewed lifecycle/control-only cleanup and actual hosted gates succeed.
+
+## Held sealed transaction model over actual durable writer (base 58930a7)
+
+The test-compiled `api/sealed_ledger/transaction.rs` exercises the **actual**
+schema11 private typed state reader/writer with disposable files, not a
+second persisted format. No production constructor, startup un-fencing,
+network or guest call is introduced. Verified physical, DNS, bundle,
+storage, VMM and guest receipt facts are explicitly **synthetic projections**
+in this test module, not evidence from a running node.
+
+Nonclone/nonserialized permissions advance only from a successfully
+persisted Reserved before storage to ClosedFenceInstalled after the
+exact observed down-TAP permanent guard and **before** any UP/boot;
+LeaseOpening irrevocably burns a single opening attempt before nft
+mutation; Acquiring is durable before acquire POST only after same
+physical/generation/session/VMM and exact active timed lease readback.
+Strict exact ten-field cached-image receipt and same session can advance
+Acquired. Failed/unknown/only-expired revoke records uncertainty with
+known receipt or no receipt; it cannot grant run. Only independent
+verified permanent deny and empty TLS/DNS timed sets advance
+LeaseRevokedVerified; the same session and exact cache proof observed
+*after* revoke, plus fresh closed readback, precede RunPosted fsync.
+Only then may the nonserial run permission exist. A stored hash never
+reconstructs any acquire/run permission after cancellation or restart.
+
+Registration requires same-object checked running response, independent
+proof and exact inventory under closed guard. Starting/Stopping/Retiring
+persist unknown observed state and stable digest first; success requires
+same-object response, appropriate independent running proof or stopped
+inventory, and verified empty (not unknown) inventory for delete, while
+the exact same guard remains closed. Retired keeps its immutable digest
+and all lease history, never grants a new admission. Desired and port
+intents stay absent. The model tests wrong owner/session/cache/guard,
+timed expiry, dropped permissions, first reservation and lease burn
+write failure, failed verified revoke / RunPosted / final registration
+writes, stale mislabeled public destination, same-object lifecycle and
+unknown deletion. Writer failure latches the transaction unhealthy and
+preserves the previous authoritative bytes on bounded-write failures.
+Host startup remains refused for every populated phase.
+
+Actual production integration still requires exact source and current
+physical/VMM verification, cancellation-safe per-owner kernel commit
+and readback, actual strict sealed client nonserial permits, existing
+global mutation and maintenance discipline, control-only quarantine and
+cleanup after any uncertainty, and separate hosted packet and guest
+runtime acceptance. This held model provides no rootless, application
+readiness, host enforcement or current kernel proof.

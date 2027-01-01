@@ -973,3 +973,6 @@ mod tests {
         assert!(super::super::read_state(&path).is_err());
     }
 }
+
+#[cfg(test)]
+mod transaction;

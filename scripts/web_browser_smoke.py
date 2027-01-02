@@ -1200,6 +1200,8 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     exercise_individual_start(cdp,navigate,click,mark,writes_since,wait_http,viewer=True)
     from web_init_security_browser_smoke import exercise_init_security
     exercise_init_security(cdp,navigate,click,mark,writes_since)
+    from web_workload_log_browser_smoke import exercise_workload_logs
+    exercise_workload_logs(cdp,navigate,click,mark,writes_since,viewer=True)
     exercise_store_instances()
     exercise_workload_navigation()
     exercise_store(viewer=True)
@@ -1277,6 +1279,7 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     exercise_public_oci(cdp, navigate, click, mark, writes_since, wait_http)
     exercise_stacks(viewer=False)
     exercise_host_update(viewer=False)
+    exercise_workload_logs(cdp,navigate,click,mark,writes_since,viewer=False)
 
     # Actual UI routes and real API response rendering, without starting a
     # VMM: this smoke intentionally lacks guest assets. KVM exercises VMMs.

@@ -1192,6 +1192,150 @@
         return new Error(message);
     }
 
+    // The existing logs response has no source or object identifier. Compare
+    // registered fields around the explicit request, without asserting a live
+    // object identity or that the guest supplied the text.
+    const logDisplayLimit = 200000;
+    const logResponseLimit = 1048576;
+    function logOwner(workload) {
+        if (!volumeSlug(workload?.name) || !volumeSlug(workload.cell_name) ||
+            !accessTimestamp(workload.created_at) || !accessImage(workload.image)) return null;
+        return JSON.stringify([workload.name,workload.cell_name,workload.created_at,workload.image]);
+    }
+    function logOwnerMatches(rows,name,binding) {
+        if (!binding || !Array.isArray(rows) || rows.length>10000) return false;
+        const matching=rows.filter(row=>row?.name===name);
+        return matching.length===1 && logOwner(matching[0])===binding;
+    }
+    function logReceipt(result,name) {
+        if (!result || typeof result!=="object" || Array.isArray(result) ||
+            Object.keys(result).sort().join(",")!=="logs,name" || result.name!==name ||
+            typeof result.logs!=="string" || result.logs.length>logResponseLimit ||
+            new TextEncoder().encode(result.logs).byteLength>logResponseLimit) return null;
+        // Controls/bidi formatting are visible escapes, not interpreted markup
+        // or silently removed. Keep LF and tabs for readable multiline text.
+        const raw=result.logs;
+        let text=raw.slice(0,logDisplayLimit).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g,
+            char=>"\\u"+char.charCodeAt(0).toString(16).padStart(4,"0"));
+        let truncated=raw.length>logDisplayLimit || text.length>logDisplayLimit;
+        if (text.length>logDisplayLimit) text=text.slice(0,logDisplayLimit);
+        if (truncated && /[\ud800-\udbff]$/.test(text)) text=text.slice(0,-1);
+        return {text,truncated,fallback:/^container state: [^\r\n]{1,128}\nlast_error: /.test(raw)};
+    }
+    function initLogPanel(workloads) {
+        const panel=el("section",{id:"workload-log-panel",className:"card stack",hidden:true});
+        const title=el("h2",{id:"workload-log-title"},"Журнал нагрузки");
+        const close=el("button",{id:"workload-log-close",type:"button",className:"btn"},"Закрыть");
+        const refresh=el("button",{id:"workload-log-refresh",type:"button",className:"btn",disabled:true},"Запросить снова");
+        const status=el("p",{id:"workload-log-status",role:"status","aria-live":"polite",className:"muted","data-state":"idle"});
+        const search=el("input",{id:"workload-log-search",type:"search",maxlength:128,autocomplete:"off",disabled:true,placeholder:"Текст в полученном ответе"});
+        const detail=el("p",{id:"workload-log-detail",className:"muted"});
+        const count=el("p",{id:"workload-log-matches",className:"muted"});
+        const content=el("pre",{id:"workload-log-text",tabindex:0});
+        panel.append(el("div",{className:"toolbar"},title,refresh,close),
+            el("p",{className:"muted"},"Журнал может содержать секреты. Только явный запрос; нет автоматического обновления, скачивания или отправки. Проверка сверяет запись реестра, а не идентичность работающего объекта."),
+            status,detail,el("label",{htmlFor:"workload-log-search"},"Поиск в показанном тексте (с учётом регистра)"),search,count,content);
+        const scopeCurrent=IC.captureScope();
+        let generation=0, selected=null, receipt=null;
+        const role=()=>IC.currentRole();
+        const allowed=r=>r==="operator" || r==="admin";
+        const mounted=()=>scopeCurrent() && panel.isConnected;
+        const current=(id,owner)=>mounted() && !panel.hidden && generation===id && selected===owner;
+        function state(value,message) {
+            status.setAttribute("data-state",value);
+            status.textContent=message;
+        }
+        function clearText() {
+            receipt=null;search.value="";search.disabled=true;
+            content.replaceChildren();detail.textContent="";count.textContent="";
+        }
+        function hide() {
+            generation++;selected=null;panel.hidden=true;refresh.disabled=true;
+            panel.removeAttribute("aria-busy");clearText();title.textContent="Журнал нагрузки";
+            state("idle","");
+        }
+        close.addEventListener("click",hide);
+        function render() {
+            if (!mounted() || !selected || panel.hidden || !receipt) return;
+            if (role()!==selected.role || !allowed(role())) {hide();return;}
+            const query=search.value.slice(0,128);
+            const text=receipt.text;
+            if (!query) {content.textContent=text || "Текст ответа пуст.";count.textContent="";return;}
+            // Bound the number of DOM nodes even for very short repetitive queries.
+            let start=0,matches=0,next;
+            const parts=[];
+            while (matches<512 && (next=text.indexOf(query,start))!==-1) {
+                parts.push(text.slice(start,next));
+                const mark=el("mark",{});mark.textContent=text.slice(next,next+query.length);parts.push(mark);
+                start=next+query.length;matches++;
+            }
+            parts.push(text.slice(start));content.replaceChildren(...parts);
+            count.textContent="Совпадений выделено: "+matches+
+                (matches===512 && text.indexOf(query,start)!==-1?" (показаны первые 512)":"")+".";
+        }
+        search.addEventListener("input",render);
+        function unavailable(value,message) {
+            clearText();state(value,message);
+        }
+        async function fetchOwner(owner) {
+            const id=++generation;
+            clearText();selected=owner;panel.hidden=false;refresh.disabled=true;
+            panel.setAttribute("aria-busy","true");title.textContent="Журнал: "+owner.name;
+            panel.scrollIntoView?.({block:"nearest"});
+            const live=()=>{
+                if (!current(id,owner)) return false;
+                if (role()!==owner.role || !allowed(role())) {unavailable("denied","Требуются права оператора или администратора.");return false;}
+                return true;
+            };
+            try {
+                if (!live()) return;
+                if (!logOwnerMatches(workloads,owner.name,owner.binding)) {
+                    unavailable("stale","Запись реестра не подтверждена. Обновите раздел.");return;
+                }
+                state("loading","Проверяем выбранную запись и запрашиваем журнал…");
+                const before=await api("/v1/containers",{method:"GET",responseLimit:logResponseLimit});
+                if (!live()) return;
+                if (!logOwnerMatches(before,owner.name,owner.binding)) {
+                    unavailable("stale","Запись изменилась или отсутствует. Обновите раздел.");return;
+                }
+                const result=await api(containerPath(owner.name)+"/logs",{method:"GET",responseLimit:logResponseLimit});
+                if (!live()) return;
+                const parsed=logReceipt(result,owner.name);
+                if (!parsed) {unavailable("invalid-response","Формат или размер ответа журнала не подтверждён.");return;}
+                const after=await api("/v1/containers",{method:"GET",responseLimit:logResponseLimit});
+                if (!live()) return;
+                if (!logOwnerMatches(after,owner.name,owner.binding)) {
+                    unavailable("stale","Запись изменилась во время запроса. Текст скрыт; обновите раздел.");return;
+                }
+                receipt=parsed;
+                state(parsed.fallback?"possible-state":"received",parsed.fallback?
+                    "Получен текст, похожий на сводку состояния реестра. Источник не подтверждён.":
+                    "Ответ получен по запросу. Источник и время записей не подтверждены.");
+                detail.textContent=(parsed.truncated?"Показана только начальная часть ответа (ограничение 200 000 символов). ":"")+
+                    "Полнота журнала не гарантируется. Управляющие символы отображаются как \\uXXXX (кроме табуляции и перевода строки).";
+                search.disabled=false;render();
+            } catch(error) {
+                if (!current(id,owner) || error?.name==="AbortError") return;
+                if (!live()) return;
+                if ([401,403].includes(error?.status)) unavailable("denied","Требуются права оператора или администратора.");
+                else if (error?.status===404) unavailable("stale","Нагрузка не найдена. Обновите раздел.");
+                else unavailable("unknown","Не удалось получить или проверить ограниченный ответ. Автоматического повтора нет.");
+            } finally {
+                if (current(id,owner)) {
+                    panel.removeAttribute("aria-busy");
+                    refresh.disabled=!allowed(role()) || role()!==owner.role || !owner.binding ||
+                        status.getAttribute("data-state")==="stale";
+                }
+            }
+        }
+        function observe(workload) {
+            if (!mounted() || !volumeSlug(workload?.name)) return;
+            return fetchOwner({name:workload.name,binding:logOwner(workload),role:role()});
+        }
+        refresh.addEventListener("click",()=>{if (!refresh.disabled && selected && mounted()) return fetchOwner(selected);});
+        return {panel,observe};
+    }
+
     function containerActions(workload, logPanel, cell, p, securityPanel) {
         const name = workload.name;
         const reachable = cell?.state === "running" && Boolean(cell.ip_address);
@@ -1202,21 +1346,9 @@
                 disabled: !volumeSlug(name), action: "observe-init-security",
                 title: "Явное наблюдение главного процесса; доступно наблюдателю, оператору и администратору",
             }),
-            button("Журнал / состояние", async () => {
-                const result = await api(containerPath(name) + "/logs", { responseLimit: 1024 * 1024 });
-                if (!logPanel.isConnected) return;
-                if (result?.name !== name || typeof result.logs !== "string") throw new Error("Недопустимый ответ журнала.");
-                const logs = result.logs;
-                const visible = logs.length > 200000 ? logs.slice(0, 200000) + "\n[Display truncated]" : logs;
-                logPanel.replaceChildren(
-                    el("div", { className: "toolbar" },
-                        el("h2", {}, "Журнал: " + name),
-                        button("Закрыть журнал", () => { logPanel.hidden = true; logPanel.replaceChildren(); })),
-                    el("p", { className: "muted" }, "Журналы нагрузок могут содержать конфиденциальные данные. Если журнал гостя недоступен, API возвращает сведения о состоянии."),
-                    el("pre", {}, visible || "Журнал пуст."));
-                logPanel.hidden = false;
-                logPanel.scrollIntoView({ block: "nearest" });
-            }, { title: "Требуются права оператора", action: "logs" }),
+            button("Журнал / состояние", () => logPanel.observe(workload), {
+                disabled: !volumeSlug(name), title: "Требуются права оператора", action: "logs",
+            }),
             button("Запустить", async () => {
                 if (!individualStartAllowed(workload,cell,p)) return;
                 const current = IC.captureScope();
@@ -1274,8 +1406,7 @@
         const scoped=cellTarget?cellDrilldown(cells,workloads,requestedName):null;
         if(cellTarget&&!scoped){unknownCell();return;}
         const listedWorkloads=scoped?scoped.members:workloads;
-        const logPanel = el("section", { className: "card stack" });
-        logPanel.hidden = true;
+        const logPanel = initLogPanel(workloads);
         const securityPanel = initSecurityPanel();
         const rows = listedWorkloads.map(workload => [
             el("div", {}, el("strong", {}, workload.name),
@@ -1301,7 +1432,7 @@
                     clearCell(),
                     el("div",{id:"cell-drilldown-results"},table(["Имя","Образ","МикроВМ","Состояние","Зарезервированные vCPU","Память",
                         "Порты (режим публикации)","Заявленные тома","Стек","Причина размещения","Действия"],rows,"Зарегистрированных нагрузок нет."))),
-                securityPanel.panel,logPanel);
+                securityPanel.panel,logPanel.panel);
             return;
         }
         // A navigation target is exact, never a substring. Only an explicit
@@ -1353,7 +1484,7 @@
                 filterPanel),
             pendingPanel(cells, p),
             securityPanel.panel,
-            logPanel,
+            logPanel.panel,
             stackPlanPanel(),
             card("Развернуть нагрузку", "Повторное развёртывание существующего имени возможно только при полном совпадении спецификации. API проверяет приём, ёмкость и изоляцию.",
                 containerDeployForm(cells, p)));

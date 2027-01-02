@@ -483,6 +483,8 @@ input:focus,select:focus,textarea:focus {border-color:var(--focus)}
 input::placeholder,textarea::placeholder {color:var(--muted)}
 input[type="checkbox"],input[type="radio"] {accent-color:var(--brand)}
 pre {background:var(--control-bg);color:var(--code);border-radius:6px}
+#workload-log-text {max-height:28rem;overflow:auto;min-width:0}
+#workload-log-text mark {background:var(--brand-strong);color:var(--brand-ink)}
 .table-wrap {border-radius:6px}
 th {background:var(--panel-raised);color:var(--muted-strong);font-size:11px;letter-spacing:.03em}
 th,td {padding:11px 12px}

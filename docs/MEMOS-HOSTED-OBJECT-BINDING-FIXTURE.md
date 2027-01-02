@@ -677,7 +677,11 @@ explicit disposable candidate, never by an ordinary workflow:
    `Memos object-binding fixture passed` on exit0 or
    `Memos object-binding fixture failed at <stage>` on nonzero, with
    stage limited to preflight, prerequisites, preboot, namespace,
-   network, boot, binding, health, proof, replay, shutdown, cleanup.
+   network, boot, binding, health, proof, replay, shutdown, cleanup,
+   or a fixed preflight substage: invocation, mode, env-keys,
+   hosted-identity, env-apply, namespace-read, namespace-pin,
+   workspace-devices, host-state, source, pins (each prefixed
+   `preflight-`). No exception, environment name or value is emitted.
    A refusal in the runner wrapper emits only the fixed diagnostic
    `Fixed Memos runtime launcher refused at <stage>`, where stage is
    host-source, outer-namespace, handoff, receipts, fixture, vmm, devices,

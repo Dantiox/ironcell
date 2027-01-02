@@ -108,6 +108,52 @@ class Tests(unittest.TestCase):
         with patch.object(M.os,"readlink",side_effect=["net:[20]",PermissionError("synthetic")]):
             self.assertRaises(PermissionError,M.namespace,"net:[10]")
 
+    def test_preflight_closed_substage_each_refusal_before_reservation(self):
+        from contextlib import ExitStack
+        import sys
+        class Env(dict):
+            def update(self,*args,**kw):
+                if failed=="env-apply":raise ValueError("private synthetic exception")
+                super().update(*args,**kw)
+        phases=("invocation","mode","env-keys","hosted-identity","env-apply",
+                "namespace-read","namespace-pin","workspace-devices","host-state","source","pins")
+        self.assertEqual(tuple("preflight-"+p for p in phases),tuple(
+            p for p in M.STAGES if p.startswith("preflight-")))
+        for failed in (*phases,None):
+            with self.subTest(failed=failed),ExitStack() as stack:
+                env=Env({**M.P.spent.HOSTED,**dict.fromkeys(M.P.spent.COMPETITORS,"false"),
+                    **dict.fromkeys(M.ENV_KEYS,"c"*64),"GITHUB_SHA":"a"*40,"GITHUB_WORKFLOW_SHA":"a"*40,
+                    "EXPECTED_MEMOS_SOURCE":"a"*40,"GITHUB_RUN_ID":"12","MEMOS_RUNTIME_ONLY":"true",
+                    "MEMOS_SEED_PREREQUISITE_ONLY":"false","MEMOS_OUTER_NETNS":"net:[10]",
+                    "MEMOS_EXPECTED_BUILDER_ID":"sha256:"+"b"*64})
+                if failed=="env-keys":env["PRIVATE_SYNTHETIC_KEY"]="private synthetic value"
+                if failed=="hosted-identity":env["GITHUB_RUN_ATTEMPT"]="2"
+                if failed=="pins":env[M.ENV_KEYS[0]]="0"*64
+                stack.enter_context(patch.object(M.os,"environ",env))
+                stack.enter_context(patch.object(sys,"argv",["fixture","bad" if failed=="invocation" else "--inner"]))
+                stack.enter_context(patch.object(M.os,"geteuid",return_value=1000 if failed=="mode" else 0))
+                reads=["net:[20]",PermissionError("private synthetic exception")] if failed=="namespace-read" else [
+                    "net:[20]","net:[11]" if failed=="namespace-pin" else "net:[10]"]
+                read=stack.enter_context(patch.object(M.os,"readlink",side_effect=reads))
+                stack.enter_context(patch.object(M.Path,"cwd",return_value=Path("/wrong") if failed=="workspace-devices" else M.ROOT))
+                stack.enter_context(patch.object(M.Path,"is_char_device",return_value=True))
+                stack.enter_context(patch.object(M.Path,"exists",return_value=failed=="host-state"))
+                stack.enter_context(patch.object(M.Path,"is_symlink",return_value=False))
+                stack.enter_context(patch.object(M.H,"check_source",side_effect=ValueError("private synthetic exception") if failed=="source" else None))
+                stack.enter_context(patch.object(M.os,"umask"))
+                reserve=stack.enter_context(patch.object(M.P.spent,"reserve"))
+                fresh=stack.enter_context(patch.object(M,"fresh_namespace"))
+                if failed:
+                    with self.assertRaises((ValueError,PermissionError)):M.run_inner()
+                    self.assertEqual(M.STAGE,"preflight-"+failed)
+                else:
+                    source,run_id,outer,ns,pins,builder=M.preflight()
+                    self.assertEqual((source,run_id,outer,ns),("a"*40,"12","net:[10]","net:[20]"))
+                    self.assertEqual(set(pins),set(M.ENV_KEYS))
+                    self.assertEqual(builder,"sha256:"+"b"*64)
+                    self.assertEqual([x.args[0] for x in read.call_args_list],["/proc/self/ns/net","/proc/1/ns/net"])
+                reserve.assert_not_called();fresh.assert_not_called()
+
     def test_scoped_command_whitelist_mock(self):
         calls=[]
         with patch.object(M,"namespace",return_value="net:[20]"),patch.object(M.DIRECT,"run",side_effect=lambda *a,**k:calls.append((a,k)) or b"{}"),patch.object(M.os,"stat") as st:

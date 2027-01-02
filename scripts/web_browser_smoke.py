@@ -785,6 +785,31 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
                 !('env' in row) && !('command' in row) && !('volumes' in row) && !('cap_add' in row);
         })()""")
         assert mark() == local_start
+        # Native Chromium download of only the verified visual subset.
+        # The disposable download directory is already private and isolated.
+        dest = downloads / "ironcell-stack-draft.json"
+        assert not dest.exists()
+        cdp.evaluate("document.querySelector('#stack-draft-download').scrollIntoView({block:'center'})")
+        position = cdp.evaluate("(()=>{const r=document.querySelector('#stack-draft-download').getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2]})()")
+        assert cdp.evaluate(f"document.elementFromPoint({position[0]},{position[1]})?.id === 'stack-draft-download'")
+        cdp.call("Input.dispatchMouseEvent",type="mousePressed",x=position[0],y=position[1],button="left",clickCount=1)
+        cdp.call("Input.dispatchMouseEvent",type="mouseReleased",x=position[0],y=position[1],button="left",clickCount=1)
+        deadline=time.monotonic()+15
+        while not dest.is_file() and time.monotonic()<deadline: time.sleep(.1)
+        assert dest.is_file() and 0<dest.stat().st_size<=256*1024
+        saved=dest.read_text(encoding="utf-8")
+        assert json.loads(saved)==json.loads(cdp.evaluate("document.querySelector('#stack-batch-manifest').value"))
+        assert set(json.loads(saved))=={"containers"} and "plan_digest" not in saved
+        dest.unlink()
+        click("#stack-batch-clear")
+        cdp.evaluate("""(() => {
+            const file=document.querySelector('#stack-local-file');
+            const dt=new DataTransfer();
+            dt.items.add(new File(["""+json.dumps(saved)+"""],'ironcell-stack-draft.json',{type:'application/json'}));
+            file.files=dt.files;file.dispatchEvent(new Event('change'));
+        })()""")
+        cdp.wait("document.querySelector('#stack-batch-manifest').value === "+json.dumps(saved),"downloaded stack draft round trips")
+        assert mark()==local_start
         click("#stack-batch-clear")
         imported = '{"containers":[{"name":"web-import","image":"alpine","env":{"FIXTURE_ONLY":"value"}}]}'
         cdp.evaluate("""(() => {
@@ -794,7 +819,7 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
             file.files=dt.files;file.dispatchEvent(new Event('change'));
         })()""")
         cdp.wait("document.querySelector('#stack-batch-manifest').value === "+json.dumps(imported), "local JSON import")
-        assert cdp.evaluate("document.querySelector('#stack-row-save').disabled")
+        assert cdp.evaluate("document.querySelector('#stack-row-save').disabled && document.querySelector('#stack-draft-download').disabled")
         assert mark() == local_start
         cdp.evaluate("""(() => {
             const file=document.querySelector('#stack-local-file');

@@ -343,7 +343,13 @@ draft (replacement requires confirmation), with no upload, persistence
 or automatic preview. Invalid/unknown/duplicate fields leave the existing
 draft unchanged. Editing a row only updates the raw draft when saved
 and invalidates any prior review. Apply remains the separate confirmed
-checked operation.
+checked operation. Explicit **Скачать черновик JSON** saves only a fully
+validated visual draft as `ironcell-stack-draft.json` in the user's browser
+download location. Pending edits/imports, advanced raw manifests and busy
+operations disable export. The file contains only the reusable typed draft,
+not server inventory, plan digests, tokens, or arbitrary commands/env/volumes.
+Names/images can still be sensitive; inspect before sharing. Reopening the
+file is local and requires a fresh checked plan before any apply.
 
 The **Стэки** view previews and applies a typed JSON manifest using the
 authenticated checked stack endpoint. Preview and apply require separate

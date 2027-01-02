@@ -297,6 +297,7 @@
         const output = el("div", { id: "stack-batch-result", className: "stack", "aria-live": "polite" });
         const localFile = el("input", {id:"stack-local-file", type:"file"});
         localFile.accept = ".json,application/json";
+        const download = el("button",{id:"stack-draft-download",type:"button",className:"btn",disabled:true},"Скачать черновик JSON");
         const composerStatus = el("p", {id:"stack-composer-status", className:"muted", role:"status", "aria-live":"polite"}, "");
         const rowList = el("div", {id:"stack-composer-rows", className:"stack"});
         const rowFields = {
@@ -327,11 +328,13 @@
                 "Тома: volumes — массив NAME:/абсолютный/путь, до 8 на нагрузку, только placement: isolated. " + window.ICVolumeClaims.retentionNotice :
                 "Проверка именованных томов недоступна; манифесты с томами заблокированы."),
             el("label", {}, "Открыть локальный JSON (без отправки)", localFile),
+            el("div",{className:"toolbar"},download),
+            el("p",{className:"muted"},"Скачивание только сохранённого черновика конструктора: без плана, данных сервера, переменных среды или команд. Имена и образы могут быть чувствительными. При повторном открытии требуется новая проверка плана."),
             editor,
             el("label", {}, "Манифест JSON (расширенный редактор)", input),
             el("div", { className: "toolbar" }, preview, apply, clear), status, output);
         container.append(panel);
-        let busy = false, reviewed = null, generation = 0, denied = false, fileRead = 0, editing = null;
+        let busy = false, reviewed = null, generation = 0, denied = false, fileRead = 0, editing = null, importing = false, downloading = false;
         const scopeCurrent = IC.captureScope();
         const current = () => scopeCurrent() && panel.isConnected;
         const live = (captured, raw) => current() && generation === captured && input.value === raw;
@@ -342,10 +345,47 @@
             rowFields.guestPort.value=""; rowFields.containerPort.value="";
             saveRow.textContent="Добавить в черновик";
         };
+        const pendingRow = () => editing!==null || rowFields.name.value!=="" || rowFields.image.value!=="" ||
+            rowFields.user.value!=="1000:1000" || rowFields.vcpus.value!=="1" || rowFields.memory.value!=="128" ||
+            rowFields.guestPort.value!=="" || rowFields.containerPort.value!=="";
+        const downloadable = rows => current() && !busy && !denied && !importing && !downloading &&
+            !pendingRow() && Array.isArray(rows) && rows.length>0;
+        function downloadControl(rows=visualDraft(input.value)) {
+            download.disabled=!downloadable(rows);
+        }
+        for(const field of Object.values(rowFields)) field.addEventListener("input",()=>downloadControl());
+        download.addEventListener("click",()=>{
+            const rows=visualDraft(input.value);
+            if (download.disabled || !downloadable(rows)) return;
+            let url,link;
+            try {
+                const raw=JSON.stringify({containers:rows},null,2)+"\n";
+                // Recheck the exported shape with the same strict local
+                // import validator; export only this exact draft, not plan state.
+                if (!visualDraft(raw)?.length || encoder.encode(raw).length>LIMIT) throw new Error();
+                const blob=new Blob([raw],{type:"application/json"});
+                if (blob.size>LIMIT || !downloadable(rows)) return;
+                downloading=true;
+                downloadControl(rows);
+                url=URL.createObjectURL(blob);
+                link=document.createElement("a");
+                link.href=url;
+                link.download="ironcell-stack-draft.json";
+                panel.append(link);
+                link.click();
+            } catch(_) {
+                if (current()) composerStatus.textContent="Не удалось скачать локальный черновик.";
+            } finally {
+                link?.remove();
+                if (url) setTimeout(()=>{URL.revokeObjectURL(url);downloading=false;if(current())downloadControl();},1000);
+                else {downloading=false;if(current())downloadControl();}
+            }
+        });
         function drawComposer() {
             if (!current()) return;
             const drawnRaw=input.value, rows=visualDraft(drawnRaw);
             const blocked=busy || denied || rows===null;
+            downloadControl(rows);
             for (const field of Object.values(rowFields)) field.disabled=blocked;
             saveRow.disabled=blocked;
             cancelRow.disabled=blocked || editing===null;
@@ -408,6 +448,7 @@
             localFile.value="";
             if (!file || !current() || busy || denied) return;
             const sequence=++fileRead,captured=generation,previous=input.value;
+            importing=true; downloadControl();
             try {
                 const raw=await readLocalManifest(file);
                 if (!live(captured,previous) || sequence!==fileRead || busy || denied) return;
@@ -418,6 +459,8 @@
                 if (live(captured,previous) && sequence===fileRead && !busy && !denied) {
                     composerStatus.textContent=error.message?.startsWith("Запись №")?"Файл содержит неподдерживаемое поле. Черновик не изменён.": "Не удалось открыть корректный манифест UTF-8 .json до 256 КиБ. Черновик не изменён.";
                 }
+            } finally {
+                if (sequence===fileRead) { importing=false; if (current()) downloadControl(); }
             }
         });
         function controls() {

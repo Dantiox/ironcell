@@ -45,7 +45,7 @@ async function testCheckedStack(source, assert, Encoder, Decoder = TextDecoder) 
     ] };
 
     async function fixture(planReply, applyReply) {
-        const calls = [], views = new Map(), confirmations = [], confirmationText=[];
+        const calls = [], views = new Map(), confirmations = [], confirmationText=[], downloads=[], revoked=[];
         let active = true;
         const IC = {
             el: (tag, attrs, ...children) => new Element(tag, attrs, children),
@@ -60,7 +60,16 @@ async function testCheckedStack(source, assert, Encoder, Decoder = TextDecoder) 
                 return result;
             },
         };
-        new Function("window", "IC", "TextEncoder", "TextDecoder", source)({IC}, IC, Encoder, Decoder);
+        let blob;
+        const mockURL={createObjectURL: value=>{blob=value;return "blob:local-fixture";},revokeObjectURL:value=>revoked.push(value)};
+        class MockBlob {constructor(parts,opts){this.raw=parts.join("");this.type=opts.type;this.size=new Encoder().encode(this.raw).length;}}
+        const mockDocument={createElement: tag=>{
+            assert.equal(tag,"a");const link=new Element(tag,{},[]);
+            link.click=()=>downloads.push({name:link.download,href:link.href,raw:blob.raw,type:blob.type});
+            link.remove=()=>{};return link;
+        }};
+        new Function("window", "IC", "TextEncoder", "TextDecoder", "URL", "Blob", "document", "setTimeout", source)
+            ({IC}, IC, Encoder, Decoder, mockURL, MockBlob, mockDocument, callback=>callback());
         const host = new Element("div", {}, []);
         await views.get("stacks")(host);
         const byId = id => nodes(host).find(element => element.id === id);
@@ -76,7 +85,7 @@ async function testCheckedStack(source, assert, Encoder, Decoder = TextDecoder) 
             field.files=[{name,size:size??bytes.byteLength,arrayBuffer:async()=>{if(wait) await wait;return bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength);}}];
             await field.handlers.change();
         };
-        return { calls, confirmations, confirmationText, input, preview, apply, status, output, enter, doPreview, doApply, byId, selectFile,
+        return { calls, confirmations, confirmationText, input, preview, apply, status, output, enter, doPreview, doApply, byId, selectFile, downloads, revoked,
             expire:()=>{active=false;}, host };
     }
 
@@ -227,6 +236,44 @@ async function testCheckedStack(source, assert, Encoder, Decoder = TextDecoder) 
     assert.equal(f.input.value,JSON.stringify(manifest));
     const opening2=f.selectFile(raw);f.expire();await opening2;
     assert.equal(f.input.value,JSON.stringify(manifest));
+    assert.equal(f.calls.length,0);
+
+    f=await fixture(plan,complete);
+    let download=f.byId("stack-draft-download");
+    assert.equal(download.disabled,true);
+    f.enter(JSON.stringify(local));
+    assert.equal(download.disabled,false);
+    download.handlers.click();
+    assert.equal(f.downloads.length,1);
+    assert.deepEqual(f.downloads[0],{name:"ironcell-stack-draft.json",href:"blob:local-fixture",raw:JSON.stringify(local,null,2)+"\n",type:"application/json"});
+    assert.deepEqual(f.revoked,["blob:local-fixture"]);
+    assert.equal(f.calls.length,0);
+    const exported=f.downloads[0].raw;
+    assert.ok(!exported.includes("plan_digest")&&!exported.includes("SECRET_"));
+    f.enter("");
+    await f.selectFile(exported,"ironcell-stack-draft.json");
+    assert.deepEqual(JSON.parse(f.input.value),local);
+    assert.equal(download.disabled,false);
+    f.byId("stack-row-name").value="unsaved";
+    f.byId("stack-row-name").handlers.input();
+    assert.equal(download.disabled,true);download.handlers.click();
+    assert.equal(f.downloads.length,1);
+    f.enter(exported);
+    nodes(f.host).find(n=>n.attrs["data-stack-edit"]==="0").handlers.click();
+    assert.equal(download.disabled,true);download.handlers.click();
+    f.byId("stack-row-cancel").handlers.click();
+    assert.equal(download.disabled,false);
+    let done; const delay=new Promise(resolve=>{done=resolve;});
+    const openingDownload=f.selectFile(exported,"ironcell-stack-draft.json",null,delay);
+    assert.equal(download.disabled,true);download.handlers.click();
+    done();await openingDownload;assert.equal(download.disabled,false);
+    for(const extras of [{env:{}},{command:[]},{volumes:[]},{cap_add:[]},{stack:"foo"}]) {
+        f.enter(JSON.stringify({containers:[{...local.containers[0],...extras}]}));
+        assert.equal(download.disabled,true);download.handlers.click();
+    }
+    f.enter(exported);
+    f.expire();download.handlers.click();
+    assert.equal(f.downloads.length,1);
     assert.equal(f.calls.length,0);
 
     // Rejected or malformed digest never enables apply.

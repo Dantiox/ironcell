@@ -1581,6 +1581,47 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     assert [str(entry["request_id"]) for entry in envelope["events"]] == older_ids
     click("#audit-reload")
     cdp.wait(exists('#audit-summary[data-status="ready"][data-page="1"]'), "return to newest page")
+    # Real authorized audit GET, then bounded synthetic page for exact local
+    # action/outcome/search combinations; prior actual export remains intact.
+    cdp.evaluate("""(() => {
+        const original=window.fetch;window.__auditActionFixture=original;
+        const entry={ts:"2027-01-01T00:00:00Z",actor:"synthetic",source:"unix",
+            target:"fixture",request_id:"fixture",detail:"details omitted"};
+        window.fetch=async (input,options) => {
+            const response=await original(input,options);
+            const path=new URL(typeof input==="string"?input:input.url,location.href).pathname;
+            if(path!=="/v1/audit/page"||!response.ok||(options?.method||"GET")!=="GET")return response;
+            const events=[{...entry,action:"container.deploy",outcome:"success"},
+                {...entry,action:"container.deploy",outcome:"failure"},
+                {...entry,action:"cell.stop",outcome:"success"},
+                {...entry,action:"future.action",outcome:"denied"},
+                {...entry,action:"unknown",outcome:"failure"}];
+            return new Response(JSON.stringify({events,next_cursor:null}),{status:200,headers:{"content-type":"application/json"}});
+        };
+    })()""")
+    try:
+        start=mark()
+        click("#audit-reload")
+        cdp.wait(exists('#audit-summary[data-status="ready"][data-count="5"]'),"synthetic authorized audit page")
+        wait_http(start,"GET","/v1/audit/page",200)
+        before=mark()
+        click("#audit-clear-filters")
+        assert cdp.evaluate("document.querySelector('#audit-summary').dataset.filtered==='5'")
+        for control,value,event,count in (("action","container.deploy","change",2),
+                                          ("outcome","failure","change",1),
+                                          ("search","Развёртывание","input",1),
+                                          ("search","not present","input",0)):
+            cdp.evaluate("document.querySelector('#audit-"+control+"').value="+json.dumps(value)+
+                         ";document.querySelector('#audit-"+control+"').dispatchEvent(new Event("+json.dumps(event)+"))")
+            assert cdp.evaluate(f"document.querySelector('#audit-summary').dataset.filtered==='{count}'")
+        click("#audit-clear-filters")
+        assert cdp.evaluate("document.querySelector('#audit-summary').dataset.filtered==='5'")
+        cdp.evaluate("document.querySelector('#audit-action').value='__other__';"
+                     "document.querySelector('#audit-action').dispatchEvent(new Event('change'))")
+        assert cdp.evaluate("document.querySelector('#audit-summary').dataset.filtered==='2' && !document.querySelector('#audit-action option[value=\"future.action\"]')")
+        assert mark()==before and writes_since(start)==[]
+    finally:
+        cdp.evaluate("window.fetch=window.__auditActionFixture;delete window.__auditActionFixture")
     assert cdp.evaluate("localStorage.length === 0 && sessionStorage.length === 0 && document.cookie === ''")
 
     # Reload must require fresh login rather than revive the credential.

@@ -976,6 +976,7 @@
   });
 
   view("audit", "Журнал аудита", "Просмотр и экспорт событий аудита узла через API с аутентификацией.", async (container) => {
+    const scopeCurrent = IC.captureScope();
     const panel = card("События аудита", "Сначала последние сохранённые события. Размер каждой страницы ограничен; старые страницы могут стать недоступны при ротации журнала. Этот локальный журнал не имеет независимой защиты от подделки.");
     panel.id = "audit-panel";
     const pageSizes = [10, 50, 100, 200];
@@ -989,7 +990,16 @@
       el("option", { value: "denied" }, "Отказано"),
       el("option", { value: "failure" }, "Ошибка"));
     outcome.id = "audit-outcome";
-    const search = el("input", { name: "search", type: "search", placeholder: "Участник, действие, цель, ID запроса…" });
+    // Only fixed localized actions become options; other/unknown wire values
+    // share one group and are never copied into new controls.
+    const knownAction = value => typeof value === "string" && value !== "unknown" && Object.hasOwn(actionLabels,value);
+    const action = el("select", { id: "audit-action", name: "action" },
+      el("option", { value: "" }, "Все действия"),
+      ...Object.keys(actionLabels).filter(knownAction).map(key =>
+        el("option", { value: key }, actionLabels[key])),
+      el("option", { value: "__other__" }, "Другие / неизвестные"));
+    const clear = el("button", { id: "audit-clear-filters", className: "btn", type: "button" }, "Сбросить фильтры");
+    const search = el("input", { name: "search", type: "search", maxlength: 128, placeholder: "Участник, действие, цель, ID запроса…" });
     search.id = "audit-search";
     search.autocomplete = "off";
     const newest = button("Последние");
@@ -1005,8 +1015,9 @@
     panel.append(
       el("div", { className: "toolbar" },
         el("label", {}, "Размер страницы ", limit),
-        el("label", {}, "Фильтр ", outcome),
-        el("label", {}, "Поиск ", search), newest, older, download),
+        el("label", {}, "Результат ", outcome),
+        el("label", {}, "Действие ", action),
+        el("label", {}, "Поиск ", search), clear, newest, older, download),
       summary, wrapper,
       el("p", { className: "muted" }, "Скачивается вся полученная страница, а не только результаты фильтра. События аудита содержат конфиденциальную информацию об операциях; храните экспорт в защищённом месте."));
     container.replaceChildren(panel);
@@ -1016,17 +1027,21 @@
     let page = 1;
     let loaded = false;
     let pending = false;
+    const current = () => scopeCurrent() && panel.isConnected;
     function syncControls() {
       newest.disabled = pending;
       limit.disabled = pending;
       older.disabled = pending || !loaded || cursor === null;
       download.disabled = pending || !loaded;
+      outcome.disabled = action.disabled = search.disabled = clear.disabled = pending || !loaded;
     }
     function applyFilters() {
-      if (!loaded) return;
-      const needle = search.value.trim().toLowerCase();
+      if (!loaded || !current()) return;
+      const needle = search.value.slice(0,128).trim().toLowerCase();
       const filtered = events.filter((entry) => {
         if (outcome.value && entry.outcome !== outcome.value) return false;
+        if (action.value === "__other__" ? knownAction(entry.action) :
+            action.value && (!knownAction(action.value) || entry.action !== action.value)) return false;
         return !needle || [entry.ts, entry.outcome, entry.actor, entry.source, entry.action, entry.target, entry.request_id, entry.detail,
           localizedLabel(outcomeLabels, entry.outcome), localizedLabel(actorLabels, entry.actor),
           localizedLabel(sourceLabels, entry.source), auditAction(entry.action), localizedLabel(detailLabels, entry.detail)]
@@ -1052,7 +1067,7 @@
       }
     }
     async function loadEvents(before = null, number = 1) {
-      if (pending) return;
+      if (pending || !current()) return;
       pending = true;
       loaded = false;
       events = [];
@@ -1076,21 +1091,21 @@
               result.next_cursor.length > 0 && result.next_cursor.length <= 2048))) {
           throw new Error("недопустимая страница аудита");
         }
-        if (!panel.isConnected) return;
+        if (!current()) return;
         events = result.events;
         cursor = result.next_cursor;
         page = number;
         loaded = true;
         applyFilters();
       } catch (error) {
-        if (!panel.isConnected) return;
+        if (!current()) return;
         summary.dataset.status = error?.status === 403 ? "denied" : error?.status === 410 ? "expired" : "error";
         summary.textContent = error?.status === 410
           ? "Эта страница журнала устарела. Нажмите «Последние», чтобы начать заново с сохранённых записей."
           : messageFor(error, "Журнал аудита", true);
       } finally {
         pending = false;
-        syncControls();
+        if (current()) syncControls();
       }
     }
     newest.addEventListener("click", () => loadEvents());
@@ -1098,8 +1113,14 @@
     limit.addEventListener("change", () => loadEvents());
     outcome.addEventListener("change", applyFilters);
     search.addEventListener("input", applyFilters);
+    action.addEventListener("change", applyFilters);
+    clear.addEventListener("click", () => {
+      if (!loaded || pending || !current()) return;
+      outcome.value = action.value = search.value = "";
+      applyFilters();
+    });
     download.addEventListener("click", () => {
-      if (!loaded || pending || !panel.isConnected) return;
+      if (!loaded || pending || !current()) return;
       // Only a locally generated blob, never a server-controlled href or
       // external destination. The operator explicitly chooses to persist
       // this bounded page; no audit data goes into browser storage.

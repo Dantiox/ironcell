@@ -584,15 +584,65 @@
             el("div", { id: "cell-vmm-metrics" }, table(["МикроВМ", "RSS процесса VMM", "Время CPU процесса VMM (накоплено)"], rows, "МикроВМ пока нет.")));
     }
 
+    function exactCellRecord(cells,name,createdAt) {
+        if(!Array.isArray(cells)||cells.length>512||!validSlug(name)||!accessTimestamp(createdAt)||/[\r\n]/.test(createdAt))return null;
+        const seen=new Set();
+        for(const cell of cells){
+            if(!cell||!validSlug(cell.name)||seen.has(cell.name))return null;
+            seen.add(cell.name);
+        }
+        const cell=cells.find(c=>c.name===name);
+        return cell?.created_at===createdAt&&["shared","stack","isolated"].includes(cell.kind)&&
+            ["stopped","starting","running","degraded","recovery_required"].includes(cell.state)&&
+            Number.isSafeInteger(cell.container_count)&&cell.container_count>=0&&cell.container_count<=1024?cell:null;
+    }
+
+    function cellDrilldown(cells,workloads,target) {
+        if(!target||!Array.isArray(workloads)||workloads.length>1024)return null;
+        const cell=exactCellRecord(cells,target.cellName,target.cellCreatedAt);
+        if(!cell)return null;
+        const cellNames=new Set(cells.map(c=>c.name)),seen=new Set(),members=[];
+        for(const item of workloads){
+            if(!item||!validSlug(item.name)||seen.has(item.name)||!cellNames.has(item.cell_name))return null;
+            seen.add(item.name);
+            if(item.cell_name===cell.name){
+                if(!accessTimestamp(item.created_at)||/[\r\n]/.test(item.created_at)||!accessImage(item.image)||!Array.isArray(item.ports)||
+                    item.ports.length>128||!item.ports.every(p=>p&&accessPort(p.host_port)&&accessPort(p.container_port)&&accessProto(p.protocol))||
+                    new Set(item.ports.map(accessTuple)).size!==item.ports.length||!accessMode(item)||
+                    (item.publication_scope==="guest_only"&&(item.ports.length!==1||item.ports[0].protocol!=="tcp"))||
+                    !["running","stopped","exited","starting","degraded","unknown"].includes(item.state)||
+                    declaredVolumes(item)===null||(item.stack!=null&&!validSlug(item.stack))||
+                    !Number.isSafeInteger(item.memory_mib)||item.memory_mib<=0||
+                    (item.vcpus!=null&&(!Number.isSafeInteger(item.vcpus)||item.vcpus<=0)))return null;
+                members.push(item);
+            }
+        }
+        const pending=cell.pending_deployments===undefined?[]:cell.pending_deployments;
+        if(!Array.isArray(pending)||pending.length>1024||pending.some(n=>!validSlug(n)||seen.has(n))||
+            new Set(pending).size!==pending.length||members.length!==cell.container_count)return null;
+        return {cell,members,pendingCount:pending.length};
+    }
+
+    function cellDrilldownButton(cells,cell,current,role) {
+        if(!exactCellRecord(cells,cell?.name,cell?.created_at)||!["viewer","operator","admin"].includes(role))return null;
+        return el("button",{type:"button",className:"btn","data-open-cell-workloads":cell.name,
+            onClick:()=>{if(current()&&IC.currentRole()===role)void IC.openCellWorkloads(cell.name,cell.created_at);}},
+            "Контейнеры этой микроВМ");
+    }
+
     view("cells", "МикроВМ", "Создание, просмотр и управление микроВМ Cloud Hypervisor.", async container => {
+        const current=IC.captureScope(),role=IC.currentRole();
         const [cells, p, observations] = await Promise.all([api("/v1/cells"), readPolicy(),
             api("/v1/cell-metrics").catch(error => { if (error?.status === 401) throw error; return null; })]);
+        if(!current()||!container.isConnected)return;
+        const live=()=>current()&&container.isConnected;
         const rows = cells.map(cell => [
             el("div", {}, el("strong", {}, cell.name),
                 recoveryRequired(cell) ? el("p", { className: "error", "data-recovery-cell": cell.name }, recoveryNotice) :
                     cell.last_error ? el("p", { className: "error" }, "Узел сообщает об ошибке. Проверьте диагностику или защищённый журнал аудита.") : null,
                 pendingNames(cell).length ? el("p", { className: "error", "data-pending-cell": cell.name },
-                    "Требуется восстановление развёртывания: " + pendingNames(cell).join(", ")) : null),
+                    "Требуется восстановление развёртывания: " + pendingNames(cell).join(", ")) : null,
+                cellDrilldownButton(cells,cell,live,role)),
             stateLabel(cell.kind), badge(cell.state), cell.ip_address,
             String(cell.vcpus),
             cell.reserved_memory_mib + " / " + cell.memory_mib + " МиБ",
@@ -1206,12 +1256,28 @@
 
     view("containers", "Контейнеры", "Развёртывание управляемых нагрузок Podman с автоматическим размещением в микроВМ.", async (container, requestedName = null) => {
         const current = IC.captureScope();
-        const [workloads, cells, p] = await Promise.all([api("/v1/containers"), api("/v1/cells"), readPolicy()]);
-        if (!current() || !container.isConnected) return;
+        const cellTarget=requestedName&&typeof requestedName==="object"&&Object.hasOwn(requestedName,"cellName");
+        const live=()=>current()&&container.isConnected;
+        const clearCell=()=>el("button",{type:"button",id:"cell-drilldown-clear",className:"btn",
+            onClick:()=>{if(live())void IC.refresh();}},"Показать все контейнеры");
+        const unknownCell=()=>{
+            if(live())container.append(card("Контейнеры выбранной микроВМ",
+                "Не удалось согласовать текущую запись микроВМ и список её зарегистрированных нагрузок. Другой экземпляр не выбран.",
+                el("p",{id:"cell-drilldown-status",role:"alert","data-state":"unknown"},"Неизвестно"),clearCell()));
+        };
+        let workloads,cells,p;
+        try{
+            const opts=cellTarget?{responseLimit:1024*1024}:undefined;
+            [workloads,cells,p]=await Promise.all([api("/v1/containers",opts),api("/v1/cells",opts),readPolicy()]);
+        }catch(error){if(!cellTarget)throw error;unknownCell();return;}
+        if(!live())return;
+        const scoped=cellTarget?cellDrilldown(cells,workloads,requestedName):null;
+        if(cellTarget&&!scoped){unknownCell();return;}
+        const listedWorkloads=scoped?scoped.members:workloads;
         const logPanel = el("section", { className: "card stack" });
         logPanel.hidden = true;
         const securityPanel = initSecurityPanel();
-        const rows = workloads.map(workload => [
+        const rows = listedWorkloads.map(workload => [
             el("div", {}, el("strong", {}, workload.name),
                 workload.last_error ? el("p", { className: "error" }, "Узел сообщает об ошибке. Проверьте диагностику или защищённый журнал аудита.") : null),
             workload.image, workload.cell_name, badge(workload.state),
@@ -1225,6 +1291,19 @@
             workload.placement?.reason ? placementLabel(workload.placement.reason) : "—",
             containerActions(workload, logPanel, cells.find(cell => cell.name === workload.cell_name), p, securityPanel),
         ]);
+        if(scoped){
+            container.append(admissionPanel(p),
+                card("Контейнеры микроВМ: "+scoped.cell.name,
+                    "Совпала текущая запись реестра микроВМ. Список — только зарегистрированные нагрузки этой записи, а не наблюдение гостя или доказательство идентичности работающего объекта.",
+                    el("p",{id:"cell-drilldown-status",role:"status","aria-live":"polite","data-state":"exact"},
+                        "Зарегистрировано: "+scoped.members.length+"."+
+                        (scoped.pendingCount?" Незавершённых развёртываний: "+scoped.pendingCount+". Они не входят в этот список.":"")),
+                    clearCell(),
+                    el("div",{id:"cell-drilldown-results"},table(["Имя","Образ","МикроВМ","Состояние","Зарезервированные vCPU","Память",
+                        "Порты (режим публикации)","Заявленные тома","Стек","Причина размещения","Действия"],rows,"Зарегистрированных нагрузок нет."))),
+                securityPanel.panel,logPanel);
+            return;
+        }
         // A navigation target is exact, never a substring. Only an explicit
         // clear action leaves exact mode; a missing/ambiguous record cannot
         // silently select a different container. Ordinary search is local.

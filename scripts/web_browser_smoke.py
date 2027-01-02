@@ -1029,6 +1029,55 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
         finally:
             cdp.evaluate("window.fetch=window.__accessMapFixture.original;delete window.__accessMapFixture")
 
+    def exercise_cell_drilldown():
+        # Browser-only typed registry fixtures; actual authorized GETs still
+        # hit the disposable mock daemon. No guest, VM, log or mutation.
+        cdp.evaluate("""(() => {
+            const original=window.fetch, t="2026-01-01T00:00:00Z";
+            const fixture={original,mode:"valid"};window.__cellDrilldownFixture=fixture;
+            const makeCell=(name,count,ip_address)=>({name,kind:"isolated",state:"running",created_at:t,container_count:count,
+                pending_deployments:[],vcpus:1,memory_mib:512,reserved_memory_mib:128,disk_gib:8,ip_address});
+            const cells=[makeCell("drill-cell",2,"10.77.0.100"),makeCell("drill-cell-other",1,"10.77.0.101")];
+            const make=(name,cell_name)=>({name,cell_name,created_at:t,image:"alpine",state:"running",vcpus:1,memory_mib:128,
+                ports:[],stack:null,placement:{reason:"explicit_isolated"}});
+            const workloads=[make("drill-one",cells[0].name),make("drill-two",cells[0].name),make("drill-other",cells[1].name)];
+            window.fetch=async (input,options) => {
+                const path=new URL(typeof input==="string"?input:input.url,location.href).pathname;
+                const method=(options?.method||input.method||"GET").toUpperCase();
+                const res=await original(input,options);
+                if(method!=="GET"||!res.ok||!["/v1/cells","/v1/containers"].includes(path))return res;
+                let data=path==="/v1/cells"?cells:workloads;
+                if(path==="/v1/cells"&&fixture.mode==="replaced")data=[{...cells[0],created_at:"2026-01-02T00:00:00Z"},cells[1]];
+                if(path==="/v1/cells"&&fixture.mode==="duplicate")data=[...cells,cells[0]];
+                if(path==="/v1/cells"&&fixture.mode==="count")data=[{...cells[0],container_count:3},cells[1]];
+                const headers=new Headers(res.headers);headers.delete("content-length");
+                return new Response(JSON.stringify(data),{status:200,headers});
+            };
+        })()""")
+        try:
+            start=mark()
+            navigate("cells",'[data-open-cell-workloads="drill-cell"]')
+            click('[data-open-cell-workloads="drill-cell"]')
+            cdp.wait(exists('#cell-drilldown-status[data-state="exact"]'),"exact selected cell members")
+            assert cdp.evaluate("""!!document.querySelector('#cell-drilldown-results [data-container-name=drill-one]') &&
+                !!document.querySelector('#cell-drilldown-results [data-container-name=drill-two]') &&
+                !document.querySelector('#cell-drilldown-results [data-container-name=drill-other]') &&
+                !document.querySelector('#container-deploy-form')""")
+            for mode in ("replaced","duplicate","count"):
+                cdp.evaluate("window.__cellDrilldownFixture.mode='valid'")
+                navigate("cells",'[data-open-cell-workloads="drill-cell"]')
+                cdp.evaluate("window.__cellDrilldownFixture.mode="+json.dumps(mode))
+                click('[data-open-cell-workloads="drill-cell"]')
+                cdp.wait(exists('#cell-drilldown-status[data-state="unknown"]'),"uncertain selected cell registry refused")
+                assert cdp.evaluate("!document.querySelector('#cell-drilldown-results [data-container-name]')")
+            cdp.evaluate("window.__cellDrilldownFixture.mode='valid'")
+            click("#cell-drilldown-clear")
+            cdp.wait(exists('#workload-filter-results [data-container-name="drill-other"]'),"explicit clear restores ordinary inventory")
+            assert writes_since(start)==[]
+            assert cdp.evaluate(f"window.__smokeHttp.slice({start}).every(r=>!/(security|logs|volumes)$/.test(r.path))")
+        finally:
+            cdp.evaluate("window.fetch=window.__cellDrilldownFixture.original;delete window.__cellDrilldownFixture")
+
     def exercise_host_update(viewer):
         start = mark()
         navigate("host-update", "#host-update-status")
@@ -1164,6 +1213,7 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
     exercise_host_update(viewer=True)
     exercise_projects()
     exercise_access_map()
+    exercise_cell_drilldown()
     click("#logout")
     cdp.wait("document.querySelector('#sidebar-role').dataset.role === 'unknown' && "
              "document.querySelector('#sidebar-role').textContent === '' && "

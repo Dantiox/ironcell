@@ -776,6 +776,15 @@
     return renderView("containers", true, binding === null ? name : {name, binding});
   }
 
+  function openCellWorkloads(name, createdAt) {
+    if (!signedIn || !initialized || activeView !== "cells" ||
+        !["viewer", "operator", "admin"].includes(window.IC.currentRole()) ||
+        typeof name !== "string" || !/^[a-z0-9][a-z0-9-]{0,47}$/.test(name) || /[^a-z0-9-]/.test(name) ||
+        typeof createdAt !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/.test(createdAt) ||
+        /[\r\n]/.test(createdAt) || !Number.isFinite(Date.parse(createdAt))) return Promise.resolve();
+    return renderView("containers", true, Object.freeze({cellName:name, cellCreatedAt:createdAt}));
+  }
+
   function openSnapshotCell(name, createdAt) {
     if (!signedIn || !initialized || window.IC.currentRole() !== "admin" || activeView !== "backup-center" ||
         typeof name !== "string" || !/^[a-z0-9][a-z0-9-]{0,47}$/.test(name) || /[^a-z0-9-]/.test(name) ||
@@ -982,7 +991,7 @@
   }
 
   window.IC = Object.freeze({
-    api, observeInitSecurity, importSnapshot, readBackupInventory, el, view, notify, confirm: confirmAction, refresh, format, captureScope, openWorkload, openSnapshotCell, showAllSnapshotCells,
+    api, observeInitSecurity, importSnapshot, readBackupInventory, el, view, notify, confirm: confirmAction, refresh, format, captureScope, openWorkload, openCellWorkloads, openSnapshotCell, showAllSnapshotCells,
     // Presentation hint only: server authorizes every request.
     currentRole: () => signedIn && sessionIdentity &&
       (!sessionIdentity.expires_at || Date.parse(sessionIdentity.expires_at) > Date.now()) ? sessionIdentity.role : null,

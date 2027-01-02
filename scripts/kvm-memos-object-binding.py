@@ -29,7 +29,8 @@ DIRECT=load("kvm-direct-app-paired-probe")
 SEED=load("memos-seed-evidence")
 need=D.need
 SUCCESS="Memos object-binding fixture passed"
-STAGES=("preflight","preflight-invocation","preflight-mode","preflight-env-keys",
+# preflight-env-projection is emitted only by the fixed post-sudo shim.
+STAGES=("preflight","preflight-env-projection","preflight-invocation","preflight-mode","preflight-env-keys",
         "preflight-hosted-identity","preflight-env-apply","preflight-namespace-read",
         "preflight-namespace-pin","preflight-workspace-devices","preflight-host-state",
         "preflight-source","preflight-pins","prerequisites","preboot","namespace","network",

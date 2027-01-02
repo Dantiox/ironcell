@@ -653,12 +653,17 @@ explicit disposable candidate, never by an ordinary workflow:
    `GITHUB_WORKFLOW_SHA`, `GITHUB_RUN_ID`, `EXPECTED_MEMOS_SOURCE`,
    and the five expected receipt/fixture SHA names above. Its pure
    `runtime_handoff` rejects missing or malformed values, zero
-   digests and conflicting mode flags and drops every other key. Do not clear the actual sudo-generated
-   `SUDO_UID`, `SUDO_GID` and `SUDO_USER` with an inner env-i;
-   never take these values from caller input or preserve a caller's
-   same-named variables. Require truthful generated IDs/name and
-   runner temp ownership before accepting transfer. If exact sudo
-   preservation is not available, refuse. The fixed 1200-second
+   digests and conflicting mode flags and drops every other key. Immediately
+   after sudo a fixed inline system Python `-I -S -B -c` shim, importing
+   only os/sys, revalidates the required fields and reconstructs a closed
+   environment before execve of the fixed timeout/unshare/inner command.
+   It preserves only canonical actual sudo-generated `SUDO_UID`, `SUDO_GID`
+   and `SUDO_USER`, never caller copies or ambient PAM/loader/proxy/token
+   variables. The inner strict environment, namespace, source and ownership
+   checks remain mandatory, including the runner temp owner and NSS identity.
+   The shim failure emits only `Memos object-binding fixture failed at preflight-env-projection`;
+   no values or raw diagnostics. System sudo/PAM/loader are trusted.
+   The fixed 1200-second
    timeout with 60-second kill-after runs inside sudo and owns only
    its launcher process group; the independent output gate has a
    1900-second ceiling. A timeout or uncertain teardown never means

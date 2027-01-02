@@ -33,6 +33,65 @@ RUNTIME_INPUTS = ("MEMOS_RUNTIME_ONLY", "MEMOS_SEED_PREREQUISITE_ONLY", "MEMOS_E
 # SUDO_UID/GID/USER or a bearer/token. Actual sudo must generate its own.
 SUDO_PRESERVE = tuple(sorted(set(spent.HOSTED)|set(spent.COMPETITORS)|set(DIGEST_INPUTS)|set(RUNTIME_INPUTS)))
 
+# This exact literal runs under the system Python immediately after sudo.
+# It imports only os/sys before rebuilding the environment, never checkout
+# modules or caller-supplied code. sudo/PAM and the system loader are trusted.
+# Tests independently compare its fixed input names with SUDO_PRESERVE.
+PRIVILEGED_SHIM = r"""import os,sys
+def need(ok):
+    if not ok: raise ValueError()
+def decimal(value,limit,zero=False):
+    return (0<len(value)<=limit and all(c in "0123456789" for c in value)
+            and (value=="0" if value[0]=="0" else True) and (zero or value!="0"))
+def sha(value,n):
+    return len(value)==n and value!="0"*n and all(c in "0123456789abcdef" for c in value)
+def path(value):
+    return (0<len(value)<=4096 and value.startswith("/") and value!="/"
+            and all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./-" for c in value)
+            and value==os.path.normpath(value) and ".." not in value.split("/"))
+def run():
+    need(sys.argv==["-c"] and os.getuid()==os.geteuid()==0)
+    fixed={
+        "GITHUB_ACTIONS":"true","RUNNER_ENVIRONMENT":"github-hosted",
+        "GITHUB_EVENT_NAME":"workflow_dispatch","GITHUB_REPOSITORY":"Dantiox/ironcell",
+        "GITHUB_REF":"refs/heads/feat/ironcell-roadmap","GITHUB_REF_TYPE":"branch",
+        "MEMOS_OBJECT_BINDING_ONLY":"true","GITHUB_RUN_ATTEMPT":"1",
+        "GITHUB_WORKFLOW_REF":"Dantiox/ironcell/.github/workflows/build.yml@refs/heads/feat/ironcell-roadmap",
+        "MEMOS_RUNTIME_ONLY":"true","MEMOS_SEED_PREREQUISITE_ONLY":"false",
+        "NUMERIC_BUILD_ONLY":"false","NUMERIC_HEALTH_ONLY":"false","NUMERIC_ECHO_PROOF_ONLY":"false",
+        "NUMERIC_ECHO_RELEASE_BUILD_ONLY":"false","NUMERIC_ECHO_RELEASE_ONLY":"false","REGISTRY_PACKET_ONLY":"false",
+        "NUMERIC_ECHO_SEALED_BUILD_ONLY":"false","NUMERIC_ECHO_SEALED_RUNTIME_ONLY":"false",
+        "NUMERIC_ECHO_SEALED_PINNED_HOSTS_ONLY":"false","VIKUNJA_ONLY":"false"}
+    digests=("MEMOS_EXPECTED_STOCK_RECEIPT_SHA","MEMOS_EXPECTED_SKOPEO_RECEIPT_SHA",
+             "MEMOS_EXPECTED_SEED_RECEIPT_SHA","MEMOS_EXPECTED_PREREQUISITES_SHA","MEMOS_EXPECTED_FIXTURE_SHA")
+    inputs=tuple(fixed)+digests+("MEMOS_EXPECTED_BUILDER_ID","MEMOS_OUTER_NETNS","GITHUB_WORKSPACE",
+            "RUNNER_TEMP","GITHUB_SHA","GITHUB_WORKFLOW_SHA","GITHUB_RUN_ID","EXPECTED_MEMOS_SOURCE")
+    clean={key:os.environ[key] for key in inputs}
+    need(all(clean[key]==value for key,value in fixed.items()))
+    source=clean["GITHUB_SHA"]
+    need(sha(source,40) and clean["GITHUB_WORKFLOW_SHA"]==source and clean["EXPECTED_MEMOS_SOURCE"]==source)
+    need(decimal(clean["GITHUB_RUN_ID"],20) and all(sha(clean[key],64) for key in digests))
+    builder=clean["MEMOS_EXPECTED_BUILDER_ID"]
+    need(builder.startswith("sha256:") and sha(builder[7:],64))
+    ns=clean["MEMOS_OUTER_NETNS"]
+    need(ns.startswith("net:[") and ns.endswith("]") and decimal(ns[5:-1],20))
+    need(path(clean["GITHUB_WORKSPACE"]) and path(clean["RUNNER_TEMP"]) and clean["GITHUB_WORKSPACE"]!=clean["RUNNER_TEMP"])
+    uid=os.environ["SUDO_UID"];gid=os.environ["SUDO_GID"];user=os.environ["SUDO_USER"]
+    need(decimal(uid,10) and int(uid)<4294967295 and decimal(gid,10,True) and int(gid)<4294967295)
+    need(0<len(user)<=64 and all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-" for c in user)
+         and user[0] in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_")
+    clean.update({"SUDO_UID":uid,"SUDO_GID":gid,"SUDO_USER":user,
+                  "PATH":"/usr/bin:/bin","LC_ALL":"C","LANG":"C"})
+    argv=("/usr/bin/timeout","--kill-after=60","1200","/usr/bin/unshare","--net","--",
+          "/usr/bin/python3","-I","-B","scripts/kvm-memos-object-binding.py","--inner")
+    os.execve(argv[0],argv,clean)
+    raise ValueError()
+try: run()
+except BaseException:
+    print("Memos object-binding fixture failed at preflight-env-projection",flush=True)
+    sys.exit(1)
+"""
+
 
 def runtime_handoff(env):
     """Pure closed input projection, not a command, privilege grant or live verifier."""
@@ -65,13 +124,13 @@ def runtime_command_plan(env, readlink=os.readlink):
     """Construct only the proposed closed argv; no subprocess or sudo execution."""
     handoff=runtime_handoff(env)
     require(handoff["MEMOS_OUTER_NETNS"]==outer_namespace(readlink))
-    # Clear ambient state before sudo, not after. sudo generates its own
-    # SUDO_UID/GID/USER; none may come from the caller or preserve list.
+    # Clear ambient state before sudo; sudo generates its own identities.
+    # Rebuild the closed environment immediately after sudo/PAM, before
+    # timeout/unshare and the unchanged strict privileged inner checks.
     return ("/usr/bin/env","-i","PATH=/usr/bin:/bin","LC_ALL=C",
             *(key+"="+handoff[key] for key in SUDO_PRESERVE),
             "/usr/bin/sudo","-n","--preserve-env="+",".join(SUDO_PRESERVE),"--",
-            "/usr/bin/timeout","--kill-after=60","1200",
-            "/usr/bin/unshare","--net","--","/usr/bin/python3","-I","-B",LAUNCHER,"--inner")
+            "/usr/bin/python3","-I","-S","-B","-c",PRIVILEGED_SHIM)
 
 
 def hash_fd(fd, size):

@@ -118,7 +118,7 @@ class Tests(unittest.TestCase):
         phases=("invocation","mode","env-keys","hosted-identity","env-apply",
                 "namespace-read","namespace-pin","workspace-devices","host-state","source","pins")
         self.assertEqual(tuple("preflight-"+p for p in phases),tuple(
-            p for p in M.STAGES if p.startswith("preflight-")))
+            p for p in M.STAGES if p.startswith("preflight-") and p!="preflight-env-projection"))
         for failed in (*phases,None):
             with self.subTest(failed=failed),ExitStack() as stack:
                 env=Env({**M.P.spent.HOSTED,**dict.fromkeys(M.P.spent.COMPETITORS,"false"),

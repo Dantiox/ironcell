@@ -1048,6 +1048,7 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
                 if(method!=="GET"||!res.ok||!["/v1/cells","/v1/containers"].includes(path))return res;
                 let data=path==="/v1/cells"?cells:workloads;
                 if(path==="/v1/cells"&&fixture.mode==="replaced")data=[{...cells[0],created_at:"2026-01-02T00:00:00Z"},cells[1]];
+                if(path==="/v1/cells"&&fixture.mode==="missing")data=[cells[1]];
                 if(path==="/v1/cells"&&fixture.mode==="duplicate")data=[...cells,cells[0]];
                 if(path==="/v1/cells"&&fixture.mode==="count")data=[{...cells[0],container_count:3},cells[1]];
                 const headers=new Headers(res.headers);headers.delete("content-length");
@@ -1063,6 +1064,14 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
                 !!document.querySelector('#cell-drilldown-results [data-container-name=drill-two]') &&
                 !document.querySelector('#cell-drilldown-results [data-container-name=drill-other]') &&
                 !document.querySelector('#container-deploy-form')""")
+            for mode in ("replaced","missing"):
+                cdp.evaluate("window.__cellDrilldownFixture.mode="+json.dumps(mode))
+                click("#refresh-view")
+                cdp.wait(exists('#cell-drilldown-status[data-state="unknown"]'),"shell refresh preserves exact selection")
+                assert not cdp.evaluate("document.querySelector('[data-container-name=drill-other]')!==null")
+            cdp.evaluate("window.__cellDrilldownFixture.mode='valid'")
+            click("#refresh-view")
+            cdp.wait(exists('#cell-drilldown-status[data-state="exact"]'),"shell refresh rebinds original selection")
             for mode in ("replaced","duplicate","count"):
                 cdp.evaluate("window.__cellDrilldownFixture.mode='valid'")
                 navigate("cells",'[data-open-cell-workloads="drill-cell"]')

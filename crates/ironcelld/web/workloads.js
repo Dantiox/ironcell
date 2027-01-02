@@ -1392,18 +1392,21 @@
         const cellTarget=requestedName&&typeof requestedName==="object"&&Object.hasOwn(requestedName,"cellName");
         const live=()=>current()&&container.isConnected;
         const clearCell=()=>el("button",{type:"button",id:"cell-drilldown-clear",className:"btn",
-            onClick:()=>{if(live())void IC.refresh();}},"Показать все контейнеры");
+            onClick:()=>{if(live())void IC.showAllCellWorkloads();}},"Показать все контейнеры");
         const unknownCell=()=>{
             if(live())container.append(card("Контейнеры выбранной микроВМ",
                 "Не удалось согласовать текущую запись микроВМ и список её зарегистрированных нагрузок. Другой экземпляр не выбран.",
                 el("p",{id:"cell-drilldown-status",role:"alert","data-state":"unknown"},"Неизвестно"),clearCell()));
         };
+        const allowed=()=>["viewer","operator","admin"].includes(IC.currentRole());
+        if(cellTarget&&!allowed()){unknownCell();return;}
         let workloads,cells,p;
         try{
             const opts=cellTarget?{responseLimit:1024*1024}:undefined;
             [workloads,cells,p]=await Promise.all([api("/v1/containers",opts),api("/v1/cells",opts),readPolicy()]);
         }catch(error){if(!cellTarget)throw error;unknownCell();return;}
         if(!live())return;
+        if(cellTarget&&!allowed()){unknownCell();return;}
         const scoped=cellTarget?cellDrilldown(cells,workloads,requestedName):null;
         if(cellTarget&&!scoped){unknownCell();return;}
         const listedWorkloads=scoped?scoped.members:workloads;

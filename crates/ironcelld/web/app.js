@@ -24,6 +24,7 @@
   let viewVersion = 0;
   let activeView = "dashboard";
   let snapshotTarget = null;
+  let cellTarget = null;
   let scope = new AbortController();
   let pendingConfirm = null;
   let sessionIdentity = null;
@@ -131,6 +132,7 @@
   function replaceToken(value) {
     token = value;
     snapshotTarget = null;
+    cellTarget = null;
     displayIdentity(null);
     sessionVersion++;
     resetScope();
@@ -788,6 +790,8 @@
     const session = sessionVersion;
     activeView = id;
     snapshotTarget = id === "snapshots" ? target : null;
+    cellTarget = id === "containers" && target && typeof target === "object" &&
+      Object.hasOwn(target, "cellName") ? target : null;
     const entry = views.get(id);
 
     // Every render owns a new detached-on-navigation node. A slow component
@@ -804,7 +808,7 @@
     if (focus) dom.title.focus();
 
     try {
-      // Exact snapshot target stays inside this active view; no URL or saved intent.
+      // Exact snapshot/cell targets stay inside their active view; no URL or saved intent.
       await entry.renderFn(host, id === "containers" || id === "snapshots" ? target : null);
       if (!signedIn || version !== viewVersion || session !== sessionVersion || !host.isConnected) return;
       const loading = host.querySelector(":scope > .loading");
@@ -824,7 +828,10 @@
     }
   }
 
-  function refresh() { return renderView(activeView, false, activeView === "snapshots" ? snapshotTarget : null); }
+  function refresh() {
+    return renderView(activeView, false, activeView === "snapshots" ? snapshotTarget :
+      activeView === "containers" ? cellTarget : null);
+  }
 
   function openWorkload(name, binding = null) {
     if (!signedIn || !initialized || typeof name !== "string" ||
@@ -841,6 +848,13 @@
         typeof createdAt !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/.test(createdAt) ||
         /[\r\n]/.test(createdAt) || !Number.isFinite(Date.parse(createdAt))) return Promise.resolve();
     return renderView("containers", true, Object.freeze({cellName:name, cellCreatedAt:createdAt}));
+  }
+
+  function showAllCellWorkloads() {
+    if (signedIn && initialized && activeView === "containers" && cellTarget &&
+        ["viewer", "operator", "admin"].includes(window.IC.currentRole()))
+      return renderView("containers", true);
+    return Promise.resolve();
   }
 
   function openSnapshotCell(name, createdAt) {
@@ -871,6 +885,7 @@
     loginBusy = false;
     activeView = "dashboard";
     snapshotTarget = null;
+    cellTarget = null;
     clearNotifications();
     document.dispatchEvent(new Event("ironcell:session-ended"));
     if (!dom) return;
@@ -1049,7 +1064,7 @@
   }
 
   window.IC = Object.freeze({
-    api, observeInitSecurity, importSnapshot, readBackupInventory, readWorkloadLogs, el, view, notify, confirm: confirmAction, refresh, format, captureScope, openWorkload, openCellWorkloads, openSnapshotCell, showAllSnapshotCells,
+    api, observeInitSecurity, importSnapshot, readBackupInventory, readWorkloadLogs, el, view, notify, confirm: confirmAction, refresh, format, captureScope, openWorkload, openCellWorkloads, showAllCellWorkloads, openSnapshotCell, showAllSnapshotCells,
     // Presentation hint only: server authorizes every request.
     currentRole: () => signedIn && sessionIdentity &&
       (!sessionIdentity.expires_at || Date.parse(sessionIdentity.expires_at) > Date.now()) ? sessionIdentity.role : null,

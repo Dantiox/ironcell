@@ -636,11 +636,13 @@ explicit disposable candidate, never by an ordinary workflow:
 4. The reviewed launcher interface is
    `scripts/kvm-memos-object-binding.py --inner`, inside
    `/usr/bin/unshare --net -- /usr/bin/python3 -I -B` with
-   `MEMOS_OUTER_NETNS` independently read before entry. The inert
-   `outer_namespace` seam requires the exact same initial
-   /proc/self/ns/net and /proc/1/ns/net identity, and
-   `runtime_command_plan` validates that pin and constructs only the
-   closed argv, without subprocess execution. Use a sanitized
+   `MEMOS_OUTER_NETNS` independently read before entry. The
+   unprivileged `outer_namespace` seam pins canonical /proc/self/ns/net only,
+   because reading /proc/1/ns/net may be denied to a nonroot runner.
+   `runtime_command_plan` rechecks that exact self pin and constructs only the
+   closed argv, without subprocess execution. The privileged inner driver
+   independently requires /proc/1/ns/net to equal the pinned outer identity
+   and its own private namespace to differ, before reservation or effects. Use a sanitized
    `env -i` **before** `/usr/bin/sudo -n` and explicitly preserve
    only the reviewed nonsecret names listed in the pure
    `memos-runtime-ci-contract.py:SUDO_PRESERVE` projection: exact
@@ -676,6 +678,13 @@ explicit disposable candidate, never by an ordinary workflow:
    `Memos object-binding fixture failed at <stage>` on nonzero, with
    stage limited to preflight, prerequisites, preboot, namespace,
    network, boot, binding, health, proof, replay, shutdown, cleanup.
+   A refusal in the runner wrapper emits only the fixed diagnostic
+   `Fixed Memos runtime launcher refused at <stage>`, where stage is
+   host-source, outer-namespace, handoff, receipts, fixture, vmm, devices,
+   command-boundary or gate. Unknown stages and other staging commands use
+   the existing generic refusal; no exception text or namespace ID is emitted.
+   A failed inner gate retains its existing closed failure output and nonzero
+   exit; no success or retry is inferred.
    It deliberately has no root-to-runner file receipt or object
    hash/ID output. The existing bounded candidate-output reader now
    requires the exact sole success marker and producer exit0, rejects

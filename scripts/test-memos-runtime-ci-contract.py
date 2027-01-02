@@ -61,10 +61,13 @@ class Contract(unittest.TestCase):
         calls=[]
         def fixed(path):
             calls.append(path)
+            if path=="/proc/1/ns/net":
+                raise PermissionError("synthetic nonroot cannot read PID1")
             return "net:[1234]"
+        self.assertEqual(c.outer_namespace(fixed),"net:[1234]")
         argv=c.runtime_command_plan({**env,"SUDO_UID":"9999","SUDO_GID":"9999","SUDO_USER":"fake",
                                       "GITHUB_TOKEN":"synthetic"},fixed)
-        self.assertEqual(calls,["/proc/self/ns/net","/proc/1/ns/net"])
+        self.assertEqual(calls,["/proc/self/ns/net","/proc/self/ns/net"])
         self.assertEqual(argv[:4],("/usr/bin/env","-i","PATH=/usr/bin:/bin","LC_ALL=C"))
         start=argv.index("/usr/bin/sudo")
         self.assertEqual(argv[4:start],tuple(key+"="+env[key] for key in c.SUDO_PRESERVE))
@@ -74,10 +77,11 @@ class Contract(unittest.TestCase):
                      "scripts/kvm-memos-object-binding.py","--inner"))
         self.assertFalse(any("SUDO_UID" in arg or "SUDO_GID" in arg or "SUDO_USER" in arg
                              or "GITHUB_TOKEN" in arg for arg in argv))
-        for own,initial in (("net:[9]","net:[8]"),("net:[0]","net:[0]"),
-                            ("net:[5678]","net:[5678]")):
+        for own in ("net:[9]","net:[0]","net:[5678]","net:[01234]","net:[1234]\n"):
             with self.assertRaises(ValueError):
-                c.runtime_command_plan(env,lambda path:own if path=="/proc/self/ns/net" else initial)
+                c.runtime_command_plan(env,lambda path:own)
+        with self.assertRaises(PermissionError):
+            c.outer_namespace(lambda path: (_ for _ in ()).throw(PermissionError("synthetic self denied")))
         self.assertEqual(c.DEBUG_BUILD_ARGV,("cargo","build","--locked","-p","ironcell-guestd","--features",
                          "kvm-memos-object-binding","--target-dir","target/memos-object-binding-fixture"))
         self.assertNotIn("--release",c.DEBUG_BUILD_ARGV)

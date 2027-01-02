@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
 """Pure mocks and temporary local bytes: never fetch, sudo, unshare or boot."""
+from contextlib import ExitStack, redirect_stdout, redirect_stderr
 from email.message import Message
 import hashlib
 import importlib.util
@@ -149,13 +150,65 @@ class Stage(unittest.TestCase):
             with self.assertRaises(ValueError):m.launch("a"*40,"12",self.temp,env)
             gate.assert_not_called()
 
+    def test_closed_runner_phase_failure_diagnostics_and_gate_once(self):
+        env=self.env()
+        patches={
+            "host-source":(m,"hosted",("a"*40,"12",self.temp)),
+            "outer-namespace":(m.C,"outer_namespace","net:[12]"),
+            "handoff":(m.C,"runtime_handoff",{**env,"MEMOS_OUTER_NETNS":"net:[12]"}),
+            "receipts":(m,"runner_receipt_contract",None),
+            "fixture":(m.P,"check_fixture_binary",None),
+            "vmm":(m.D.H,"vmm_pins",{"pin":1}),
+            "devices":(Path,"is_char_device",True),
+            "command-boundary":(m.C,"runtime_command_plan",("fixed","argv")),
+            "gate":(m.GATE,"run",0),
+        }
+        self.assertEqual(tuple(patches),m.LAUNCH_STAGES)
+        fixed_success="Memos object-binding fixture passed"
+        for failing in (*m.LAUNCH_STAGES,None):
+            with self.subTest(failing=failing),ExitStack() as stack:
+                stack.enter_context(patch.object(sys,"argv",[m.__file__,"--launch"]))
+                stack.enter_context(patch.dict(os.environ,env,clear=True))
+                stack.enter_context(patch.object(m.os,"umask"))
+                stack.enter_context(patch.object(m.resource,"setrlimit"))
+                stack.enter_context(patch.object(m,"source_pins",return_value={"pin":1}))
+                mocks={}
+                for phase,(obj,key,value) in patches.items():
+                    if phase==failing:
+                        # Gate refusals must fail even when the child exit
+                        # marker reader returns normally with status one.
+                        mock=patch.object(obj,key,return_value=1) if phase=="gate" else patch.object(
+                            obj,key,side_effect=ValueError("private synthetic exception"))
+                    elif phase=="gate":
+                        def success(*_):print(fixed_success);return 0
+                        mock=patch.object(obj,key,side_effect=success)
+                    else:mock=patch.object(obj,key,return_value=value)
+                    mocks[phase]=stack.enter_context(mock)
+                output=io.StringIO();errors=io.StringIO()
+                with redirect_stdout(output),redirect_stderr(errors):
+                    self.assertEqual(m.entrypoint(),int(failing is not None))
+                if failing:
+                    self.assertEqual(errors.getvalue(),"Fixed Memos runtime launcher refused at "+failing+"\n")
+                    self.assertEqual(output.getvalue(),"")
+                    if failing!="gate":mocks["gate"].assert_not_called()
+                    else:mocks["gate"].assert_called_once()
+                else:
+                    self.assertEqual(errors.getvalue(),"")
+                    self.assertEqual(output.getvalue(),fixed_success+"\n")
+                    mocks["gate"].assert_called_once()
+        with patch.object(m,"LAUNCH_STAGE","unknown private"),patch.object(
+                m,"main",side_effect=RuntimeError("private")),redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(m.entrypoint(),1)
+            self.assertEqual(errors.getvalue(),"Fixed Memos runtime stage refused\n")
+
     def test_direct_local_cli_refuses_all_stages(self):
         for mode in ("--stage-fixture","--stage-vmm","--launch"):
             result=subprocess.run([sys.executable,"-B",m.__file__,mode],env={"PATH":"/usr/bin:/bin"},
                                   capture_output=True,timeout=10)
             self.assertNotEqual(result.returncode,0)
             self.assertEqual(result.stdout,b"")
-            self.assertEqual(result.stderr,b"Fixed Memos runtime stage refused\n")
+            self.assertEqual(result.stderr,b"Fixed Memos runtime launcher refused at host-source\n"
+                             if mode=="--launch" else b"Fixed Memos runtime stage refused\n")
 
 
 if __name__=="__main__":

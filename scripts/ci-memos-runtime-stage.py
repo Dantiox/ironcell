@@ -41,6 +41,15 @@ CAP=128<<20
 STOCK_PATHS={b"?? dist/guest/GUEST-BUILD.txt",b"?? dist/guest/GUEST-RPMS.txt",b"?? dist/guest/SHA256SUMS.txt"}
 BIN_PATHS={b"?? dist/bin/cloud-hypervisor",b"?? dist/bin/ch-remote"}
 
+LAUNCH_STAGES=("host-source","outer-namespace","handoff","receipts","fixture","vmm","devices","command-boundary","gate")
+LAUNCH_STAGE=None
+
+
+def launch_stage(value):
+    global LAUNCH_STAGE
+    need(value in LAUNCH_STAGES)
+    LAUNCH_STAGE=value
+
 
 def hosted(env,with_vmm):
     need(P.spent.prerequisite_scope(env)==P.spent.RUNTIME_PREREQUISITE_SCOPE)
@@ -137,17 +146,30 @@ def runner_receipt_contract(source,run_id,temp,env):
 
 
 def launch(source,run_id,temp,env):
-    # No externally supplied namespace pin. Observe initial identity now,
-    # then the fixed plan independently checks it once before unshare.
+    # No externally supplied namespace pin. Read the runner's own namespace
+    # now and recheck it before sudo; the privileged inner driver independently
+    # compares PID1 to the pin and its private self to PID1 before effects.
+    launch_stage("outer-namespace")
     need("MEMOS_OUTER_NETNS" not in env)
     env={**env,"MEMOS_OUTER_NETNS":C.outer_namespace()}
+    launch_stage("handoff")
     handoff=C.runtime_handoff(env)
+    launch_stage("receipts")
     runner_receipt_contract(source,run_id,temp,handoff)
+    launch_stage("fixture")
     P.check_fixture_binary(ROOT/C.STAGED_BINARY,handoff["MEMOS_EXPECTED_FIXTURE_SHA"])
+    launch_stage("vmm")
     need(D.H.vmm_pins()==source_pins(ROOT))
+    launch_stage("devices")
     need(Path("/dev/kvm").is_char_device() and Path("/dev/net/tun").is_char_device())
+    launch_stage("command-boundary")
     resource.setrlimit(resource.RLIMIT_CORE,(0,0))
-    return GATE.run("memos-object-binding",C.runtime_command_plan(handoff))
+    command=C.runtime_command_plan(handoff)
+    launch_stage("gate")
+    # Keep the inner gate's exact marker/exit checks unchanged. A gate
+    # refusal also gets a fixed runner phase, never the child stderr.
+    need(GATE.run("memos-object-binding",command)==0)
+    return 0
 
 
 def timeout(*_):
@@ -155,8 +177,11 @@ def timeout(*_):
 
 
 def main():
+    global LAUNCH_STAGE
+    LAUNCH_STAGE=None
     need(len(sys.argv)==2 and sys.argv[1] in ("--stage-fixture","--stage-vmm","--launch"))
     mode=sys.argv[1]
+    if mode=="--launch":launch_stage("host-source")
     source,run_id,temp=hosted(os.environ,mode=="--launch")
     os.umask(0o077)
     if mode=="--stage-fixture":
@@ -172,8 +197,16 @@ def main():
     return launch(source,run_id,temp,os.environ)
 
 
-if __name__=="__main__":
+def entrypoint():
     try:
-        sys.exit(main())
+        return main()
     except Exception:
-        sys.exit("Fixed Memos runtime stage refused")
+        if LAUNCH_STAGE in LAUNCH_STAGES:
+            print("Fixed Memos runtime launcher refused at "+LAUNCH_STAGE,file=sys.stderr)
+        else:
+            print("Fixed Memos runtime stage refused",file=sys.stderr)
+        return 1
+
+
+if __name__=="__main__":
+    sys.exit(entrypoint())

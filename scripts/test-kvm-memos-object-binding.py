@@ -93,6 +93,21 @@ class Tests(unittest.TestCase):
         with patch.object(M.P,"checked_input",side_effect=lambda path,cap:("b"*64 if path.name=="GUEST-RPMS.txt" else assets[path.name],1)):
             self.assertRaises(ValueError,M.verify_stock_assets,guard,assets)
 
+    def test_privileged_namespace_still_requires_exact_pid1_outer_and_distinct_private_self(self):
+        for own,initial,outer,expected,good in (
+                ("net:[20]","net:[10]","net:[10]","net:[20]",True),
+                ("net:[10]","net:[10]","net:[10]",None,False),
+                ("net:[20]","net:[11]","net:[10]",None,False),
+                ("net:[20]","net:[10]","net:[10]","net:[21]",False),
+                ("net:[20]","net:[10]","net:[0]",None,False)):
+            with self.subTest(own=own,initial=initial,outer=outer,expected=expected),patch.object(
+                    M.os,"readlink",side_effect=[own,initial]) as read:
+                if good:self.assertEqual(M.namespace(outer,expected),"net:[20]")
+                else:self.assertRaises(ValueError,M.namespace,outer,expected)
+                self.assertEqual([x.args[0] for x in read.call_args_list],["/proc/self/ns/net","/proc/1/ns/net"])
+        with patch.object(M.os,"readlink",side_effect=["net:[20]",PermissionError("synthetic")]):
+            self.assertRaises(PermissionError,M.namespace,"net:[10]")
+
     def test_scoped_command_whitelist_mock(self):
         calls=[]
         with patch.object(M,"namespace",return_value="net:[20]"),patch.object(M.DIRECT,"run",side_effect=lambda *a,**k:calls.append((a,k)) or b"{}"),patch.object(M.os,"stat") as st:

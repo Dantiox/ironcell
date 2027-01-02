@@ -50,10 +50,14 @@ def runtime_handoff(env):
 
 
 def outer_namespace(readlink=os.readlink):
-    """Fixed initial namespace observation; never creates or modifies a namespace."""
+    """Pin the unprivileged runner's own namespace without a PID1 read.
+
+    /proc/1/ns/net may require ptrace permission unavailable to the runner.
+    The privileged inner driver independently compares this pin against PID1
+    and rejects its own namespace if not distinct before reservation/effects.
+    """
     current=readlink("/proc/self/ns/net")
-    initial=readlink("/proc/1/ns/net")
-    require(current==initial and re.fullmatch(r"net:\[[1-9][0-9]{0,19}\]",current))
+    require(re.fullmatch(r"net:\[[1-9][0-9]{0,19}\]",current))
     return current
 
 

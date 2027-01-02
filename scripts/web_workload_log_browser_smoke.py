@@ -7,7 +7,7 @@ No real workload, log bytes, credential collection, network or mutation.
 def exercise_workload_logs(cdp, navigate, click, mark, writes_since, viewer):
     cdp.evaluate(r"""(() => {
         const original=window.fetch, t="2026-01-01T00:00:00Z";
-        const fixture={original,replaced:false,changeAfter:false,reads:0};
+        const fixture={original,replaced:false,changeAfter:false,reads:0,bad:null};
         window.__logFixture=fixture;
         const cell={name:"iso-log-fixture",created_at:t,kind:"isolated",state:"running",
             container_count:1,vcpus:1,memory_mib:128,pending_deployments:[]};
@@ -25,6 +25,12 @@ def exercise_workload_logs(cdp, navigate, click, mark, writes_since, viewer):
                 data=[cell];
             }else if(path==="/v1/containers/log-fixture/logs"&&res.status===404){
                 fixture.reads++;
+                if(fixture.bad==="duplicate")return new Response('{"name":"log-fixture","logs":"x","lo\\u0067s":"y"}',
+                    {status:200,headers:{"content-type":"application/json"}});
+                if(fixture.bad==="partial")return new Response('{"name":"log-fixture","logs":"x"}',
+                    {status:206,headers:{"content-type":"application/json"}});
+                if(fixture.bad==="type")return new Response('{"name":"log-fixture","logs":"x"}',
+                    {status:200,headers:{"content-type":"text/plain"}});
                 data={name:workload.name,logs:fixture.reads===1?
                     "<img src=x onerror=alert(1)>\x1b[31m\nfixture fixture":
                     "container state: stopped\nlast_error: none"};
@@ -59,7 +65,13 @@ def exercise_workload_logs(cdp, navigate, click, mark, writes_since, viewer):
             click("#workload-log-refresh")
             cdp.wait("document.querySelector('#workload-log-status')?.dataset.state==='possible-state'",
                      "fallback-like response truthfully labelled")
-            cdp.evaluate("window.__logFixture.changeAfter=true")
+            for bad in ("duplicate", "partial", "type"):
+                cdp.evaluate("window.__logFixture.bad='" + bad + "'")
+                click("#workload-log-refresh")
+                cdp.wait("document.querySelector('#workload-log-status')?.dataset.state==='invalid-response'",
+                         "strict malformed log wire rejected")
+                assert cdp.evaluate("!document.querySelector('#workload-log-text').textContent")
+            cdp.evaluate("window.__logFixture.bad=null;window.__logFixture.changeAfter=true")
             click("#workload-log-refresh")
             cdp.wait("document.querySelector('#workload-log-status')?.dataset.state==='stale'",
                      "observed registry replacement hides response")

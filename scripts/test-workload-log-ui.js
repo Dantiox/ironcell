@@ -24,9 +24,10 @@ const walk=x=>x instanceof Node?[x,...x.children.flatMap(walk)]:[];
 function setup(initial=rows,role="admin"){
  const state={role,current:true,inventory:rows,answer:{name:"alpha",logs:"first"},calls:[]};
  const IC={el:(...args)=>new Node(...args),view(){},captureScope:()=>()=>state.current,currentRole:()=>state.role,
-   api:async(path,opts)=>{state.calls.push([path,opts]);return path==="/v1/containers"?
-      typeof state.inventory==="function"?state.inventory():state.inventory:
-      typeof state.answer==="function"?state.answer(path):state.answer;}};
+   api:async(path,opts)=>{state.calls.push([path,opts]);assert.equal(path,"/v1/containers");
+      return typeof state.inventory==="function"?state.inventory():state.inventory;},
+   readWorkloadLogs:async name=>{const path="/v1/containers/"+name+"/logs";state.calls.push([path,{method:"GET",responseLimit:1048576}]);
+      return typeof state.answer==="function"?state.answer(path):state.answer;}};
  const window={IC};
  const instrumented=source.replace(/\}\)\(\);\s*$/,"window.__fixture={initLogPanel,logReceipt,logOwner};})();");
  vm.runInNewContext(instrumented,{window,IC,TextEncoder,AbortController,document:{addEventListener(){}}});

@@ -1298,7 +1298,7 @@
                 if (!logOwnerMatches(before,owner.name,owner.binding)) {
                     unavailable("stale","Запись изменилась или отсутствует. Обновите раздел.");return;
                 }
-                const result=await api(containerPath(owner.name)+"/logs",{method:"GET",responseLimit:logResponseLimit});
+                const result=await IC.readWorkloadLogs(owner.name);
                 if (!live()) return;
                 const parsed=logReceipt(result,owner.name);
                 if (!parsed) {unavailable("invalid-response","Формат или размер ответа журнала не подтверждён.");return;}
@@ -1317,7 +1317,8 @@
             } catch(error) {
                 if (!current(id,owner) || error?.name==="AbortError") return;
                 if (!live()) return;
-                if ([401,403].includes(error?.status)) unavailable("denied","Требуются права оператора или администратора.");
+                if (error?.name==="WorkloadLogResponseError") unavailable("invalid-response","Формат или размер ответа журнала не подтверждён.");
+                else if ([401,403].includes(error?.status)) unavailable("denied","Требуются права оператора или администратора.");
                 else if (error?.status===404) unavailable("stale","Нагрузка не найдена. Обновите раздел.");
                 else unavailable("unknown","Не удалось получить или проверить ограниченный ответ. Автоматического повтора нет.");
             } finally {

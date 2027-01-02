@@ -302,12 +302,54 @@
     return JSON.parse(raw);
   }
 
+  const WORKLOAD_LOG_POLICY = Symbol("workload logs");
+  function workloadLogResponseError() {
+    const error = new ApiError(0, "Формат или размер ответа журнала не подтверждён.");
+    error.name = "WorkloadLogResponseError";
+    return error;
+  }
+  // The log wire is one closed object of two strings. Scan bounded tokens
+  // before accepting them; JSON.parse of an entire object drops duplicate
+  // decoded names. A linear string scan avoids recursion on long log text.
+  function parseWorkloadLogs(raw, expectedName) {
+    if (typeof raw !== "string" || raw.length > 1048576) throw workloadLogResponseError();
+    let offset = 0;
+    function space() { while (offset < raw.length && /[ \t\r\n]/.test(raw[offset])) offset++; }
+    function take(char) {
+      space(); if (raw[offset] !== char) throw workloadLogResponseError(); offset++;
+    }
+    function string() {
+      space();
+      const start = offset;
+      if (raw[offset++] !== '"') throw workloadLogResponseError();
+      while (offset < raw.length) {
+        const c = raw[offset++];
+        if (c === '"') return JSON.parse(raw.slice(start, offset));
+        if (c === "\\") offset++;
+      }
+      throw workloadLogResponseError();
+    }
+    const result = {};
+    take("{");
+    for (let i=0; i<2; i++) {
+      if (i) take(",");
+      const key = string();
+      if (!["name","logs"].includes(key) || Object.hasOwn(result,key)) throw workloadLogResponseError();
+      take(":"); result[key] = string();
+    }
+    take("}"); space();
+    if (offset !== raw.length || result.name !== expectedName || typeof result.logs !== "string") throw workloadLogResponseError();
+    return result;
+  }
+
   async function api(path, { method = "GET", body, responseLimit } = {}, observationPolicy = null) {
     const initObservation = observationPolicy?.marker === INIT_OBSERVATION_POLICY;
     const snapshotImport = observationPolicy?.marker === SNAPSHOT_IMPORT_POLICY;
     const backupInventory = observationPolicy?.marker === BACKUP_INVENTORY_POLICY;
-    const strictReceipt = initObservation || snapshotImport || backupInventory;
-    const strictError = initObservation ? observationResponseError : backupInventory ? backupInventoryResponseError : snapshotImportResponseError;
+    const workloadLog = observationPolicy?.marker === WORKLOAD_LOG_POLICY;
+    const strictReceipt = initObservation || snapshotImport || backupInventory || workloadLog;
+    const strictError = initObservation ? observationResponseError : backupInventory ? backupInventoryResponseError :
+      workloadLog ? workloadLogResponseError : snapshotImportResponseError;
     if (!token) throw new ApiError(401, "Подключитесь к узлу, прежде чем отправлять запрос.");
     if (typeof path !== "string" || !path.startsWith("/v1/") || /[\\\u0000-\u001f\u007f]/.test(path)) {
       throw new ApiError(0, "Недопустимый путь API управления.");
@@ -362,7 +404,7 @@
     try {
       response = await fetch(url.pathname + url.search, options);
       if (strictReceipt && response.ok && (response.status !== (snapshotImport ? 201 : 200) ||
-          ((snapshotImport || backupInventory) && response.headers.get("content-type") !== "application/json"))) {
+          ((snapshotImport || backupInventory || workloadLog) && response.headers.get("content-type") !== "application/json"))) {
         // Never accept another successful-looking status (e.g. partial 206).
         void response.body?.cancel().catch(() => {});
         throw strictError();
@@ -414,7 +456,8 @@
       if (!live()) throw interrupted();
       if ((initObservation && error?.name === "ObservationResponseError") ||
           (snapshotImport && error?.name === "SnapshotImportResponseError") ||
-          (backupInventory && error?.name === "BackupInventoryResponseError")) throw error;
+          (backupInventory && error?.name === "BackupInventoryResponseError") ||
+          (workloadLog && error?.name === "WorkloadLogResponseError")) throw error;
       setConnection(false);
       throw new ApiError(0, "Не удалось связаться с API управления. Проверьте подключение к узлу.");
     }
@@ -425,6 +468,8 @@
       try { data = parseInitObservation(raw); } catch { throw observationResponseError(); }
     } else if (backupInventory && response.status === 200) {
       try { data = parseBackupInventory(raw); } catch { throw backupInventoryResponseError(); }
+    } else if (workloadLog && response.status === 200) {
+      try { data = parseWorkloadLogs(raw, observationPolicy.expectedName); } catch { throw workloadLogResponseError(); }
     } else if (snapshotImport && response.status === 201) {
       try { data = parseSnapshotImport(raw); } catch { throw snapshotImportResponseError(); }
     } else if (raw) {
@@ -532,6 +577,19 @@
         interruptedWait,
       ]);
     } finally { clearTimeout(timer); signal.removeEventListener("abort",cancelWait); }
+  }
+
+  // Private policy for the fixed log GET only; ordinary API responses retain
+  // their existing behavior. The caller still rechecks the owner and scope.
+  async function readWorkloadLogs(name) {
+    if (typeof name !== "string" || !/^[a-z0-9][a-z0-9-]{0,47}$/.test(name) ||
+        /[\r\n]/.test(name)) throw workloadLogResponseError();
+    if (!["operator","admin"].includes(sessionIdentity?.role) ||
+        (sessionIdentity.expires_at && Date.parse(sessionIdentity.expires_at) <= Date.now())) {
+      throw new ApiError(403, statusMessage(403));
+    }
+    return api("/v1/containers/" + encodeURIComponent(name) + "/logs", {method:"GET",responseLimit:1048576},
+      {marker:WORKLOAD_LOG_POLICY,signal:scope.signal,expectedName:name});
   }
 
   function routeGroup(id) {
@@ -991,7 +1049,7 @@
   }
 
   window.IC = Object.freeze({
-    api, observeInitSecurity, importSnapshot, readBackupInventory, el, view, notify, confirm: confirmAction, refresh, format, captureScope, openWorkload, openCellWorkloads, openSnapshotCell, showAllSnapshotCells,
+    api, observeInitSecurity, importSnapshot, readBackupInventory, readWorkloadLogs, el, view, notify, confirm: confirmAction, refresh, format, captureScope, openWorkload, openCellWorkloads, openSnapshotCell, showAllSnapshotCells,
     // Presentation hint only: server authorizes every request.
     currentRole: () => signedIn && sessionIdentity &&
       (!sessionIdentity.expires_at || Date.parse(sessionIdentity.expires_at) > Date.now()) ? sessionIdentity.role : null,

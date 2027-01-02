@@ -34,12 +34,14 @@ COMMAND_SECONDS=3
 SAMPLE_SECONDS=15
 
 
-def nft_objects(raw):
+def nft_objects(raw,*,diagnostic=D.no_diagnostic):
+    diagnostic("binding-nft-guard-json")
     need(type(raw) is bytes and 0<len(raw)<=COMMAND_MAX)
     value=json.loads(raw.decode("utf-8","strict"),object_pairs_hook=D.unique,parse_constant=lambda _:need(False))
     need(type(value) is dict and set(value)=={"nftables"})
     rows=value["nftables"]
     need(type(rows) is list and 1<=len(rows)<=16 and all(type(x) is dict and len(x)==1 for x in rows))
+    diagnostic("binding-nft-guard-meta")
     meta=rows[0].get("metainfo")
     need(type(meta) is dict and set(meta)=={"version","release_name","json_schema_version"}
          and meta["version"]=="1.0.9" and type(meta["json_schema_version"]) is int and meta["json_schema_version"]==1
@@ -63,14 +65,15 @@ def match(proto,field,value,op="=="):
 def guard_rules():
     """Exact intended four-rule projection, no semantic broadening.
 
-    Ubuntu 1.0.9 JSON schema documents payload/match/prefix/counter.
-    Actual emission of these particular EtherType/ARP symbols must match
-    this candidate; no fallback if the observed representation differs.
+    nftables 1.0.9 removes the redundant EtherType dependency when listing
+    the later ARP protocol payload match (netlink_delinearize.c and payload.c,
+    see https://www.netfilter.org/projects/nftables/files/nftables-1.0.9.tar.xz).
+    Kernel guard creation is unchanged; require the exact canonical listing,
+    not a normalization or alternative expression list.
     """
     mac=match("ether","saddr",D.MAC)
     return [
-        [mac,match("ether","type","arp"),match("arp","saddr ip",D.GUEST),
-         match("arp","daddr ip",D.HOST),{"accept":None}],
+        [mac,match("arp","saddr ip",D.GUEST),match("arp","daddr ip",D.HOST),{"accept":None}],
         [mac,match("ip","saddr",D.GUEST),match("ip","daddr",D.HOST),{"accept":None}],
         [match("ether","type","ip"),{"counter":"denied"},{"drop":None}],
         [match("ip6","daddr",{"prefix":{"addr":"fe80::","len":10}},"!="),
@@ -79,36 +82,83 @@ def guard_rules():
     ]
 
 
-def exact_guard(raw,table_handle):
-    rows=nft_objects(raw)
+def explain_guard_mismatch(rules,expected,diagnostic):
+    """Closed failure-only categories; no raw values, reads, or acceptance changes."""
+    diagnostic("binding-nft-guard-expression")
+    for i,(actual,wanted) in enumerate(zip(rules,expected)):
+        if json.dumps(actual,sort_keys=True,separators=(",",":"))==json.dumps(wanted,sort_keys=True,separators=(",",":")):
+            continue
+        if type(actual) is not list or len(actual)!=len(wanted):
+            match i:
+                case 0:diagnostic("binding-nft-guard-rule-1-count")
+                case 1:diagnostic("binding-nft-guard-rule-2-count")
+                case 2:diagnostic("binding-nft-guard-rule-3-count")
+                case 3:diagnostic("binding-nft-guard-rule-4-count")
+            return
+        for j,(value,expression) in enumerate(zip(actual,wanted)):
+            if json.dumps(value,sort_keys=True,separators=(",",":"))!=json.dumps(expression,sort_keys=True,separators=(",",":")):
+                match i,j:
+                    case (0,0):diagnostic("binding-nft-guard-rule-1-expr-1")
+                    case (0,1):diagnostic("binding-nft-guard-rule-1-expr-2")
+                    case (0,2):diagnostic("binding-nft-guard-rule-1-expr-3")
+                    case (0,3):diagnostic("binding-nft-guard-rule-1-expr-4")
+                    case (1,0):diagnostic("binding-nft-guard-rule-2-expr-1")
+                    case (1,1):diagnostic("binding-nft-guard-rule-2-expr-2")
+                    case (1,2):diagnostic("binding-nft-guard-rule-2-expr-3")
+                    case (1,3):diagnostic("binding-nft-guard-rule-2-expr-4")
+                    case (2,0):diagnostic("binding-nft-guard-rule-3-expr-1")
+                    case (2,1):diagnostic("binding-nft-guard-rule-3-expr-2")
+                    case (2,2):diagnostic("binding-nft-guard-rule-3-expr-3")
+                    case (3,0):diagnostic("binding-nft-guard-rule-4-expr-1")
+                    case (3,1):diagnostic("binding-nft-guard-rule-4-expr-2")
+                    case (3,2):diagnostic("binding-nft-guard-rule-4-expr-3")
+                    case (3,3):diagnostic("binding-nft-guard-rule-4-expr-4")
+                return
+        return
+
+def exact_guard(raw,table_handle,*,diagnostic=D.no_diagnostic):
+    rows=nft_objects(raw,diagnostic=diagnostic)
+    diagnostic("binding-nft-guard-rows")
     need(len(rows)==7 and [next(iter(x)) for x in rows].count("rule")==4)
     seen=set();rules=[];handles=[]
     for row in rows:
         kind,value=next(iter(row.items()))
+        diagnostic("binding-nft-guard-row-shape")
         need(type(value) is dict and D.integer(value.get("handle")) and value.get("family")=="netdev")
         if kind=="table":
+            diagnostic("binding-nft-guard-table")
             need(kind not in seen and value=={"family":"netdev","name":TABLE,"handle":table_handle})
         else:
             need(value.get("table")==TABLE)
             if kind=="chain":
+                diagnostic("binding-nft-guard-chain")
                 need(kind not in seen and set(value)=={"family","table","name","handle","type","hook","prio","dev","policy"}
                      and value["name"]=="ingress" and value["type"]=="filter" and value["hook"]=="ingress"
                      and type(value["prio"]) is int and value["prio"]==0 and value["dev"]==D.TAP and value["policy"]=="drop")
             elif kind=="counter":
+                diagnostic("binding-nft-guard-counter-shape")
                 need(kind not in seen and set(value)=={"family","table","name","handle","packets","bytes"}
-                     and value["name"]=="denied" and type(value["packets"]) is int and value["packets"]==0
-                     and type(value["bytes"]) is int and value["bytes"]==0)
+                     and value["name"]=="denied" and type(value["packets"]) is int)
+                diagnostic("binding-nft-guard-counter-nonzero");need(value["packets"]==0)
+                diagnostic("binding-nft-guard-counter-shape");need(type(value["bytes"]) is int)
+                diagnostic("binding-nft-guard-counter-nonzero");need(value["bytes"]==0)
             elif kind=="rule":
+                diagnostic("binding-nft-guard-rule-shape")
                 need(set(value)=={"family","table","chain","handle","expr"} and value["chain"]=="ingress")
                 rules.append(value["expr"]);handles.append(value["handle"])
             else:
                 need(False)
         seen.add(kind)
+    diagnostic("binding-nft-guard-inventory")
     need(seen=={"table","chain","counter","rule"} and len(handles)==len(set(handles)))
     # compare JSON bytes to avoid Python bool/int equality accepting a
     # differently typed nested match value.
-    need(json.dumps(rules,sort_keys=True,separators=(",",":"))==
-         json.dumps(guard_rules(),sort_keys=True,separators=(",",":")))
+    actual_json=json.dumps(rules,sort_keys=True,separators=(",",":"))
+    expected=guard_rules()
+    expected_json=json.dumps(expected,sort_keys=True,separators=(",",":"))
+    if actual_json!=expected_json:
+        explain_guard_mismatch(rules,expected,diagnostic)
+    need(actual_json==expected_json)
     return True
 
 
@@ -143,7 +193,8 @@ def collect_network(*,outer,current,read_command,read_forward,clock=time.monoton
     diagnostic("binding-nft-table")
     table=table_identity(read("tables"))
     diagnostic("binding-nft-guard")
-    guard=exact_guard(read("guard"),table)
+    diagnostic("binding-nft-guard-read")
+    guard=exact_guard(read("guard"),table,diagnostic=diagnostic)
     # Sysctls can be read only through fixed adapter labels. No writes.
     def read_sysctl(label):
         need(current()==initial)

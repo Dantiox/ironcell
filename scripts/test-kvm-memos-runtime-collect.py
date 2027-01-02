@@ -14,10 +14,25 @@ OUT="net:[10]";IN="net:[20]"
 
 def enc(x):return json.dumps(x).encode()
 def nft(rows):return enc({"nftables":[META,*rows]})
+def canonical_expressions():
+    # Hand-written listing fixture, independent of production projection.
+    # nftables 1.0.9 omits the redundant EtherType dependency in rule 1.
+    return json.loads("""[
+        [{"match":{"op":"==","left":{"payload":{"protocol":"ether","field":"saddr"}},"right":"02:00:00:00:00:42"}},
+         {"match":{"op":"==","left":{"payload":{"protocol":"arp","field":"saddr ip"}},"right":"192.0.2.2"}},
+         {"match":{"op":"==","left":{"payload":{"protocol":"arp","field":"daddr ip"}},"right":"192.0.2.1"}},{"accept":null}],
+        [{"match":{"op":"==","left":{"payload":{"protocol":"ether","field":"saddr"}},"right":"02:00:00:00:00:42"}},
+         {"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":"192.0.2.2"}},
+         {"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"daddr"}},"right":"192.0.2.1"}},{"accept":null}],
+        [{"match":{"op":"==","left":{"payload":{"protocol":"ether","field":"type"}},"right":"ip"}},{"counter":"denied"},{"drop":null}],
+        [{"match":{"op":"!=","left":{"payload":{"protocol":"ip6","field":"daddr"}},"right":{"prefix":{"addr":"fe80::","len":10}}}},
+         {"match":{"op":"!=","left":{"payload":{"protocol":"ip6","field":"daddr"}},"right":{"prefix":{"addr":"ff02::","len":16}}}},
+         {"counter":"denied"},{"drop":null}]
+    ]""")
 def guard():
-    return [T,{"counter":{**COMMON,"name":"denied","handle":2,"packets":0,"bytes":0}},
+    return [{"table":dict(T["table"])},{"counter":{**COMMON,"name":"denied","handle":2,"packets":0,"bytes":0}},
        {"chain":{**COMMON,"name":"ingress","handle":3,"type":"filter","hook":"ingress","prio":0,"dev":D.TAP,"policy":"drop"}},
-       *[{"rule":{**COMMON,"chain":"ingress","handle":4+i,"expr":x}} for i,x in enumerate(C.guard_rules())]]
+       *[{"rule":{**COMMON,"chain":"ingress","handle":4+i,"expr":x}} for i,x in enumerate(canonical_expressions())]]
 def network():
     links=[{"ifname":"lo","ifindex":1,"flags":["UP","LOOPBACK"],"link_type":"loopback"},
       {"ifname":D.TAP,"ifindex":2,"flags":["UP"],"link_type":"ether","linkinfo":{"info_kind":"tun","info_data":{"type":"tap"}}}]
@@ -74,14 +89,69 @@ class Tests(unittest.TestCase):
         self.assertRaises(ValueError,collect,network(),lambda:next(observations))
         times=iter([1,1,17])
         self.assertRaises(ValueError,collect,network(),lambda:(IN,OUT),lambda:next(times))
+    def test_canonical_arp_projection_only(self):
+        self.assertEqual(C.guard_rules(),canonical_expressions())
+        self.assertTrue(C.exact_guard(nft(guard()),1))
+        for index in (0,1,2):
+            bad=guard();bad[3]["rule"]["expr"].pop(index)
+            with self.assertRaises(ValueError):C.exact_guard(nft(bad),1)
+        bad=guard();expr=bad[3]["rule"]["expr"];expr[1],expr[2]=expr[2],expr[1]
+        with self.assertRaises(ValueError):C.exact_guard(nft(bad),1)
+        for etype in ("arp","ip","ip6",2054):
+            extra={"match":{"op":"==","left":{"payload":{"protocol":"ether","field":"type"}},"right":etype}}
+            bad=guard();bad[3]["rule"]["expr"].insert(1,extra)
+            with self.assertRaises(ValueError):C.exact_guard(nft(bad),1)
+            bad=guard();bad[3]["rule"]["expr"][1]=extra
+            with self.assertRaises(ValueError):C.exact_guard(nft(bad),1)
+        bad=guard();bad[3]["rule"]["expr"][1]["match"]["right"]="192.0.2.3"
+        with self.assertRaises(ValueError):C.exact_guard(nft(bad),1)
+
+    def test_closed_nft_guard_substages_and_exact_expressions(self):
+        prefix="binding-nft-guard-"
+        def check(raw,expected):
+            seen=[]
+            with self.assertRaises((ValueError,TypeError)):
+                C.exact_guard(raw,1,diagnostic=seen.append)
+            self.assertEqual(seen[-1],prefix+expected)
+        seen=[]
+        self.assertTrue(C.exact_guard(nft(guard()),1,diagnostic=seen.append))
+        self.assertEqual(seen[-1],prefix+"inventory")
+        check(b"malformed","json")
+        check(enc({"nftables":[{"metainfo":{}},*guard()]}),"meta")
+        check(nft(guard()[:-1]),"rows")
+        bad=guard();bad[0]["table"]["family"]="inet";check(nft(bad),"row-shape")
+        bad=guard();bad[0]["table"]["name"]="other";check(nft(bad),"table")
+        bad=guard();bad[2]["chain"]["policy"]="accept";check(nft(bad),"chain")
+        bad=guard();bad[1]["counter"]["packets"]=True;check(nft(bad),"counter-shape")
+        bad=guard();bad[1]["counter"]["bytes"]=1;check(nft(bad),"counter-nonzero")
+        bad=guard();bad[1]["counter"]["bytes"]=False;check(nft(bad),"counter-shape")
+        bad=guard();bad[1]["counter"]["packets"]=1;check(nft(bad),"counter-nonzero")
+        bad=guard();bad[3]["rule"]["chain"]="other";check(nft(bad),"rule-shape")
+        bad=guard();bad[4]["rule"]["handle"]=bad[3]["rule"]["handle"];check(nft(bad),"inventory")
+        for i,row in enumerate(guard()[3:],1):
+            with self.subTest(rule=i):
+                n=len(row["rule"]["expr"])
+                bad=guard();bad[2+i]["rule"]["expr"].pop();check(nft(bad),f"rule-{i}-count")
+                bad=guard();bad[2+i]["rule"]["expr"]={};check(nft(bad),f"rule-{i}-count")
+                for j in range(1,n+1):
+                    bad=guard();bad[2+i]["rule"]["expr"][j-1]={"drop":False}
+                    check(nft(bad),f"rule-{i}-expr-{j}")
+
     def test_closed_network_stage_each_mock_refusal(self):
         expected=("binding-namespace","binding-net-links","binding-net-addresses","binding-net-route4",
                   "binding-net-route6","binding-net-policy","binding-nft-table","binding-nft-guard",
-                  "binding-net-forward4","binding-net-forward6","binding-network-contract")
+                  "binding-nft-guard-read","binding-nft-guard-json","binding-nft-guard-meta","binding-nft-guard-rows",
+                  "binding-nft-guard-row-shape","binding-nft-guard-table","binding-nft-guard-row-shape",
+                  "binding-nft-guard-counter-shape","binding-nft-guard-counter-nonzero",
+                  "binding-nft-guard-counter-shape","binding-nft-guard-counter-nonzero",
+                  "binding-nft-guard-row-shape","binding-nft-guard-chain",
+                  *("binding-nft-guard-row-shape","binding-nft-guard-rule-shape")*4,
+                  "binding-nft-guard-inventory","binding-net-forward4","binding-net-forward6",
+                  "binding-network-contract")
         seen=[]
         self.assertEqual(collect(network(),diagnostic=seen.append),(IN,2))
         self.assertEqual(tuple(seen),expected)
-        for label in expected:
+        for label in set(expected):
             with self.subTest(label=label):
                 seen=[]
                 def refuse(stage):
@@ -91,7 +161,7 @@ class Tests(unittest.TestCase):
                 self.assertEqual(seen, list(expected[:expected.index(label)+1]))
         for key,label in (("links","binding-net-links"),("addresses","binding-net-addresses"),
                           ("route4","binding-net-route4"),("route6","binding-net-route6"),
-                          ("policy4","binding-net-policy"),("tables","binding-nft-table"),("guard","binding-nft-guard")):
+                          ("policy4","binding-net-policy"),("tables","binding-nft-table"),("guard","binding-nft-guard-json")):
             data=network();data[key]=b"invalid";seen=[]
             with self.assertRaises(ValueError):collect(data,diagnostic=seen.append)
             self.assertEqual(seen[-1],label)

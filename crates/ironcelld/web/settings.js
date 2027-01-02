@@ -564,11 +564,34 @@
     return panel;
   }
 
+  // The filters describe the already received check list only. They neither
+  // request fresh diagnostics nor derive node readiness from local counts.
+  function diagnosticInventory(report) {
+    if (!Array.isArray(report?.checks) || report.checks.length > 128) return null;
+    const ids = new Set(), counts = { pass: 0, warn: 0, fail: 0, unknown: 0 };
+    const rows = [];
+    for (const check of report.checks) {
+      if (!check || typeof check !== "object" || Array.isArray(check) ||
+          typeof check.id !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,80}$/.test(check.id) ||
+          /[\r\n]/.test(check.id) || ids.has(check.id) ||
+          typeof check.status !== "string" || check.status.length > 64 ||
+          typeof check.summary !== "string") return null;
+      ids.add(check.id);
+      const status = Object.hasOwn(diagnosticStates, check.status) ? check.status : "unknown";
+      counts[status]++;
+      rows.push({ id: check.id, status, summary: check.summary });
+    }
+    return { rows, counts };
+  }
+
   view("diagnostics", "Диагностика", "Готовность узла к запуску нагрузок и результаты отдельных проверок.", async (container) => {
-    const diagnostic = await api("/v1/diagnostics");
-    const checks = Array.isArray(diagnostic?.checks) ? diagnostic.checks : [];
+    const current = IC.captureScope();
+    const diagnostic = await api("/v1/diagnostics", { responseLimit: 32768 });
+    if (!current() || !container.isConnected) return;
+    const inventory = diagnosticInventory(diagnostic);
+    const checks = inventory?.rows || [];
     const readiness = diagnostic?.ready_for_workloads;
-    const ready = readiness === true && checks.length > 0;
+    const ready = readiness === true && inventory !== null && checks.length > 0;
     const knownNotReady = readiness === false;
     const title = ready ? "Готов к нагрузкам по отчёту" : knownNotReady ? "Не готов к нагрузкам" : "Готовность неизвестна";
     const kind = ready ? "success" : knownNotReady ? "danger" : "warning";
@@ -580,12 +603,40 @@
     }, title)));
     const panel = card("Предпусковые проверки", "Изучите результаты всех проверок. Устраните ошибки и проверьте предупреждения, прежде чем использовать узел.");
     panel.id = "diagnostics-checks";
-    if (checks.length === 0) {
-      panel.append(el("p", { className: "empty" }, "Узел не вернул подробные результаты проверок."));
+    if (inventory === null) {
+      panel.append(el("p", { className: "error", id: "diagnostics-filter-status", "data-state": "invalid" },
+        "Список проверок не подтверждён: формат или количество нарушены. Итоги не вычислены."));
+    } else if (checks.length === 0) {
+      panel.append(el("p", { className: "empty", id: "diagnostics-filter-status", "data-state": "empty" },
+        "Узел не вернул подробные результаты проверок."));
     } else {
+      const filter = el("select", { id: "diagnostics-filter" },
+        el("option", { value: "all" }, "Все проверки (" + checks.length + ")"),
+        ...["fail","warn","unknown","pass"].map(state =>
+          el("option", { value: state }, diagnosticStates[state].label + " (" + inventory.counts[state] + ")")));
+      const status = el("p", { id: "diagnostics-filter-status", className: "muted", role: "status", "aria-live": "polite" });
       const { wrapper, body } = table(["Проверка", "Статус", "Результат и дальнейшие действия"]);
-      body.append(...checks.map(diagnosticRow));
-      panel.append(wrapper);
+      body.id = "diagnostics-check-rows";
+      const none = el("p", { className: "empty", id: "diagnostics-no-matches", hidden: true }, "Нет проверок с выбранным статусом.");
+      const controls = el("div", { className: "toolbar" }, el("label", { htmlFor: "diagnostics-filter" }, "Фильтр по статусу"), filter);
+      function render() {
+        if (!current() || !container.isConnected || !panel.isConnected) return;
+        const state = filter.value;
+        const selected = Object.hasOwn(diagnosticStates, state) ? checks.filter(check => check.status === state) : checks;
+        status.textContent = "Показано " + selected.length + " из " + checks.length +
+          ". Всего: ошибок " + inventory.counts.fail + ", предупреждений " + inventory.counts.warn +
+          ", неизвестных " + inventory.counts.unknown + ", пройденных " + inventory.counts.pass +
+          ". Фильтр не меняет готовность по отчёту.";
+        status.dataset.state = selected.length ? "filtered" : "no-matches";
+        body.replaceChildren(...selected.map(diagnosticRow));
+        wrapper.hidden = !selected.length;
+        none.hidden = Boolean(selected.length);
+      }
+      filter.addEventListener("change", render);
+      panel.append(controls, status, wrapper, none);
+      container.replaceChildren(summary, panel, supportPanel());
+      render();
+      return;
     }
     container.replaceChildren(summary, panel, supportPanel());
   });

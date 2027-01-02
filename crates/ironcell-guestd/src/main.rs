@@ -623,15 +623,25 @@ async fn run_container(
     if let Some(profile)=req.runtime_profile.filter(|profile|checked_start::supported(*profile)) {
         let spec=profile.spec();
         selected.verify_exact(spec.image,spec.config_digest)
-            .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "fixed runtime profile image identity not verified; no workload created".into()))?;
+            .map_err(|_| {
+                #[cfg(debug_assertions)]
+                let _=std::io::Write::write_all(&mut std::io::stderr(),b"IronCell guest admission failed at profile-identity\n");
+                err_resp(StatusCode::BAD_GATEWAY, "fixed runtime profile image identity not verified; no workload created".into())
+            })?;
     }
     let mounts = volumes::prepare(&req.name, &claims).await
-        .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "managed named volume preparation failed; local volume state requires reconciliation".into()))?;
+        .map_err(|_| {
+            #[cfg(debug_assertions)]
+            let _=std::io::Write::write_all(&mut std::io::stderr(),b"IronCell guest admission failed at volume-prepare\n");
+            err_resp(StatusCode::BAD_GATEWAY, "managed named volume preparation failed; local volume state requires reconciliation".into())
+        })?;
 
     let env_file = if req.env.is_empty() {
         None
     } else {
         Some(EnvironmentFile::new(&req.env).map_err(|e| {
+            #[cfg(debug_assertions)]
+            let _=std::io::Write::write_all(&mut std::io::stderr(),b"IronCell guest admission failed at environment\n");
             err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("secure environment transport failed: {e}"))
         })?)
     };
@@ -641,17 +651,34 @@ async fn run_container(
         .kill_on_drop(true)
         .output()
         .await
-        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("podman run failed: {e}")))?;
+        .map_err(|e| {
+            #[cfg(debug_assertions)]
+            let _=std::io::Write::write_all(&mut std::io::stderr(),b"IronCell guest admission failed at run-spawn\n");
+            err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("podman run failed: {e}"))
+        })?;
     // Podman has already parsed the environment at this point.
     drop(env_file);
     if !output.status.success() {
+        #[cfg(debug_assertions)]
+        let _=std::io::Write::write_all(&mut std::io::stderr(),b"IronCell guest admission failed at run-nonzero\n");
         return Err(command_failed(StatusCode::INTERNAL_SERVER_ERROR, "podman run", output.status));
     }
-    verify_running(&req.name).await?;
+    verify_running(&req.name).await.inspect_err(|_| {
+        #[cfg(debug_assertions)]
+        let _=std::io::Write::write_all(&mut std::io::stderr(),b"IronCell guest admission failed at running-proof\n");
+    })?;
     image_policy::verify_container(&req.name, &selected).await
-        .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "guest did not confirm immutable image identity".into()))?;
+        .map_err(|_| {
+            #[cfg(debug_assertions)]
+            let _=std::io::Write::write_all(&mut std::io::stderr(),b"IronCell guest admission failed at image-proof\n");
+            err_resp(StatusCode::BAD_GATEWAY, "guest did not confirm immutable image identity".into())
+        })?;
     volumes::verify_container(&req.name, &mounts).await
-        .map_err(|_| err_resp(StatusCode::BAD_GATEWAY, "guest did not confirm the requested named volume mounts".into()))?;
+        .map_err(|_| {
+            #[cfg(debug_assertions)]
+            let _=std::io::Write::write_all(&mut std::io::stderr(),b"IronCell guest admission failed at volume-proof\n");
+            err_resp(StatusCode::BAD_GATEWAY, "guest did not confirm the requested named volume mounts".into())
+        })?;
     Ok((
         StatusCode::CREATED,
         Json(GuestContainerSummary {

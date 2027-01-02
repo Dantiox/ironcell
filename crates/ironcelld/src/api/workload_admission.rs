@@ -203,14 +203,31 @@ pub(super) async fn create_guest_workload(
         ),
     )
     .await
-    .map_err(|_| (
-        StatusCode::GATEWAY_TIMEOUT,
-        "guest deployment timed out; pending admission retained, explicitly delete this workload to reconcile".into(),
-    ))?
-    .map_err(|e| (
-        StatusCode::BAD_GATEWAY,
-        format!("{e}; pending admission retained, explicitly delete this workload to reconcile"),
-    ))
+    .map_err(|_| {
+        #[cfg(debug_assertions)]
+        let _=std::io::Write::write_all(&mut std::io::stderr(),b"IronCell host admission failed at guest-post-timeout\n");
+        (
+            StatusCode::GATEWAY_TIMEOUT,
+            "guest deployment timed out; pending admission retained, explicitly delete this workload to reconcile".into(),
+        )
+    })?
+    .map_err(|e| {
+        #[cfg(debug_assertions)]
+        {
+            let marker:&[u8]=if e.downcast_ref::<ironcell_client::ApiHttpError>().is_some() {
+                b"IronCell host admission failed at guest-post-http\n"
+            } else if e.downcast_ref::<serde_json::Error>().is_some() {
+                b"IronCell host admission failed at guest-post-invalid-receipt\n"
+            } else {
+                b"IronCell host admission failed at guest-post-transport-or-framing\n"
+            };
+            let _=std::io::Write::write_all(&mut std::io::stderr(),marker);
+        }
+        (
+            StatusCode::BAD_GATEWAY,
+            format!("{e}; pending admission retained, explicitly delete this workload to reconcile"),
+        )
+    })
 }
 
 fn validate_inventory<'a>(

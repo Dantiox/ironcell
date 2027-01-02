@@ -1662,6 +1662,8 @@ async fn confirm_and_publish_guest(
 )->Result<Option<String>,(StatusCode,String)>{
     if observed.name!=name || observed.status!="running"
         || (profile==Some(ironcell_core::RuntimeProfile::HttpEchoRemapV1) && observed.image!=image){
+        #[cfg(debug_assertions)]
+        let _=std::io::Write::write_all(&mut std::io::stderr(),b"IronCell host admission failed at guest-receipt-identity\n");
         return Err((StatusCode::BAD_GATEWAY,"guest did not confirm the requested running workload; pending admission retained".into()));
     }
     if profile==Some(ironcell_core::RuntimeProfile::HttpEchoRemapV1){

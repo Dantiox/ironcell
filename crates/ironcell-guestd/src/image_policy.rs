@@ -136,10 +136,24 @@ const IMAGE_FORMAT:&str=r#"{"id":{{json .ID}},"digest":{{json .Digest}},"repo_di
 pub(super) async fn select(requested:&str,claims:&[VolumeMount])->Result<SelectedImage> {
     // Preserve former run default pull=missing, but use the full ID returned
     // by this explicit pull, never resolve the mutable name a second time.
-    let bytes=command(&["pull","--policy=missing","--quiet","--",requested],PULL_TIMEOUT,256).await?;
-    let selected=pull_id(&bytes)?;
-    let metadata=command(&["image","inspect","--format",IMAGE_FORMAT,&selected],INSPECT_TIMEOUT,LIMIT).await?;
-    let manifest=check_metadata(&metadata,&selected,requested,claims)?;
+    let bytes=command(&["pull","--policy=missing","--quiet","--",requested],PULL_TIMEOUT,256).await
+        .inspect_err(|_| {
+            #[cfg(debug_assertions)]
+            let _=std::io::Write::write_all(&mut std::io::stderr(),b"IronCell guest admission failed at image-pull\n");
+        })?;
+    let selected=pull_id(&bytes).inspect_err(|_| {
+        #[cfg(debug_assertions)]
+        let _=std::io::Write::write_all(&mut std::io::stderr(),b"IronCell guest admission failed at image-id\n");
+    })?;
+    let metadata=command(&["image","inspect","--format",IMAGE_FORMAT,&selected],INSPECT_TIMEOUT,LIMIT).await
+        .inspect_err(|_| {
+            #[cfg(debug_assertions)]
+            let _=std::io::Write::write_all(&mut std::io::stderr(),b"IronCell guest admission failed at image-inspect\n");
+        })?;
+    let manifest=check_metadata(&metadata,&selected,requested,claims).inspect_err(|_| {
+        #[cfg(debug_assertions)]
+        let _=std::io::Write::write_all(&mut std::io::stderr(),b"IronCell guest admission failed at image-metadata\n");
+    })?;
     Ok(SelectedImage{id:selected,manifest})
 }
 // Release numeric Echo only. Fixed local Podman, clean guest environment,

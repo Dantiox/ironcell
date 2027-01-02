@@ -319,11 +319,11 @@ container_port = 5432
 TOML
 fresh_digest=$(checked_plan /tmp/stack.toml create 4 /tmp/ironcell-stack-fresh-plan.json)
 stack_fresh_started=$(benchmark_now)
-ctl stack /tmp/stack.toml --apply-plan "$fresh_digest" >/tmp/ironcell-stack-fresh-apply.json || failed=1
-cat /tmp/ironcell-stack-fresh-apply.json
-jq -e '.mode == "checked_registered_apply" and .complete and .live_guest_checked == false
-  and (.entries | length == 4 and all(.action == "created" and .reason == "registered_deployment_created" and .registered_state == "running"))' \
-  /tmp/ironcell-stack-fresh-apply.json || failed=1
+apply_status=0
+ctl stack /tmp/stack.toml --apply-plan "$fresh_digest" >/tmp/ironcell-stack-fresh-apply.json 2>/dev/null || apply_status=$?
+# Stop before follow-on HTTP probes when the initial apply failed. The
+# bounded typed receipt exposes only fixed stage/status/pending facts.
+python3 -B scripts/kvm-first-apply-receipt.py /tmp/ironcell-stack-fresh-apply.json "$apply_status"
 benchmark_finish stack_fresh_apply "$stack_fresh_started"
 ctl cell list
 ctl ports

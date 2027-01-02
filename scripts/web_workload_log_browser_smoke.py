@@ -41,6 +41,10 @@ def exercise_workload_logs(cdp, navigate, click, mark, writes_since, viewer):
     })()""")
     try:
         navigate("containers", "#workload-filter-results")
+        # The preceding fixture can leave Containers active; clicking its
+        # active navigation button is intentionally a no-op. Refresh once
+        # to read this fixture's inventory instead of the prior rendered DOM.
+        cdp.evaluate("IC.refresh().then(()=>true)")
         action = '[data-container-name="log-fixture"] [data-action="logs"]'
         cdp.wait("!!document.querySelector('" + action + "')", "synthetic exact log workload")
         start = mark()

@@ -1159,6 +1159,44 @@ def exercise_panel(cdp, admin_token, viewer_token, downloads):
                                       "persistence_healthy", "maintenance_enabled", "host"}
     assert len(report["diagnostics"]["checks"]) == 16
     assert all(set(check) == {"id", "status"} for check in report["diagnostics"]["checks"])
+    # Real authorized diagnostics GET followed by bounded synthetic rows;
+    # filtering and counts are only a client presentation test.
+    cdp.evaluate("""(() => {
+        const original=window.fetch;
+        const fixture={original,invalid:false};window.__diagnosticFilterFixture=fixture;
+        window.fetch=async (input,options) => {
+            const response=await original(input,options);
+            const path=new URL(typeof input==="string"?input:input.url,location.href).pathname;
+            if(path!=="/v1/diagnostics"||!response.ok||(options?.method||"GET")!=="GET")return response;
+            const checks=[{id:"kvm",status:"fail",summary:"Synthetic failure"},
+                {id:"firmware",status:"warn",summary:"Synthetic warning"},
+                {id:"future_check",status:"future",summary:"Synthetic unknown"}];
+            if(fixture.invalid)checks.push(checks[0]);
+            return new Response(JSON.stringify({ready_for_workloads:true,checks}),
+                {status:200,headers:{"content-type":"application/json"}});
+        };
+    })()""")
+    try:
+        start=mark()
+        cdp.evaluate("IC.refresh()")
+        cdp.wait(exists('#diagnostics-filter-status[data-state="filtered"]') +
+                 " && document.querySelectorAll('#diagnostics-check-rows tr').length===3", "synthetic diagnostic inventory")
+        wait_http(start,"GET","/v1/diagnostics",200)
+        before=mark()
+        for state, count in (("fail",1),("warn",1),("unknown",1),("pass",0),("all",3)):
+            cdp.evaluate("document.querySelector('#diagnostics-filter').value=" + json.dumps(state) +
+                         ";document.querySelector('#diagnostics-filter').dispatchEvent(new Event('change'))")
+            assert cdp.evaluate(f"document.querySelectorAll('#diagnostics-check-rows tr').length==={count}")
+            assert cdp.evaluate("document.querySelector('#diagnostics-filter-status').textContent.includes('ошибок 1, предупреждений 1, неизвестных 1, пройденных 0')")
+            assert cdp.evaluate("document.querySelector('#diagnostics-readiness [data-ready]').dataset.ready==='true'")
+            assert cdp.evaluate(f"document.querySelector('#diagnostics-no-matches').hidden==={'true' if count else 'false'}")
+        assert mark()==before and writes_since(start)==[]
+        cdp.evaluate("window.__diagnosticFilterFixture.invalid=true;IC.refresh()")
+        cdp.wait(exists('#diagnostics-filter-status[data-state="invalid"]'), "duplicate diagnostic record refuses totals")
+        assert cdp.evaluate("!document.querySelector('#diagnostics-filter') && document.querySelector('#diagnostics-readiness [data-ready]').dataset.ready==='unknown'")
+        assert writes_since(start)==[]
+    finally:
+        cdp.evaluate("window.fetch=window.__diagnosticFilterFixture.original;delete window.__diagnosticFilterFixture")
     start = mark()
     navigate("credentials", "#view-content")
     wait_http(start, "GET", "/v1/auth/credentials", 403)

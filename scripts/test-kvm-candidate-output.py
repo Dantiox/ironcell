@@ -94,6 +94,9 @@ class Gate(unittest.TestCase):
                 result=self.execute("memos-object-binding",body,status)
                 self.assertNotEqual(result.returncode,0)
                 self.assertNotIn(success,result.stdout)
+                self.assertIn(prefix+stage+"\n",result.stdout)
+        result=self.execute("memos-object-binding",success+"\n",0)
+        self.assertEqual((result.returncode,result.stdout),(0,success+"\n"))
         for unknown in ("unknown","proof raw-private","binding-token"):
             result=self.execute("memos-object-binding",prefix+unknown+"\n",1)
             self.assertNotEqual(result.returncode,0)

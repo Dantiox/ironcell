@@ -34,12 +34,12 @@ def network():
       "policy4":enc(policy+[{"priority":32767,"src":"all","table":"default"}]),"policy6":enc(policy),
       "tables":nft([T]),"guard":nft(guard())}
 
-def collect(data,current=lambda:(IN,OUT),clock=lambda:1):
+def collect(data,current=lambda:(IN,OUT),clock=lambda:1,diagnostic=D.no_diagnostic):
     lookup={v:k for k,v in C.COMMANDS.items()}
     def read(argv,timeout,cap,env):
         assert argv in lookup and 0<timeout<=3 and cap==65536 and env==C.ENV
         return 0,data[lookup[argv]]
-    return C.collect_network(outer=OUT,current=current,read_command=read,read_forward=lambda *_:b"0\n",clock=clock)
+    return C.collect_network(outer=OUT,current=current,read_command=read,read_forward=lambda *_:b"0\n",clock=clock,diagnostic=diagnostic)
 
 def proc():
     argv=D.fixed_argv(Path("/repo"),Path("/tmp/ironcell-memos-object-binding-12"),"a"*40,"12","b"*64,"c"*64)
@@ -74,6 +74,51 @@ class Tests(unittest.TestCase):
         self.assertRaises(ValueError,collect,network(),lambda:next(observations))
         times=iter([1,1,17])
         self.assertRaises(ValueError,collect,network(),lambda:(IN,OUT),lambda:next(times))
+    def test_closed_network_stage_each_mock_refusal(self):
+        expected=("binding-namespace","binding-net-links","binding-net-addresses","binding-net-route4",
+                  "binding-net-route6","binding-net-policy","binding-nft-table","binding-nft-guard",
+                  "binding-net-forward4","binding-net-forward6","binding-network-contract")
+        seen=[]
+        self.assertEqual(collect(network(),diagnostic=seen.append),(IN,2))
+        self.assertEqual(tuple(seen),expected)
+        for label in expected:
+            with self.subTest(label=label):
+                seen=[]
+                def refuse(stage):
+                    seen.append(stage)
+                    if stage==label:raise RuntimeError("mock refusal")
+                with self.assertRaises(RuntimeError):collect(network(),diagnostic=refuse)
+                self.assertEqual(seen, list(expected[:expected.index(label)+1]))
+        for key,label in (("links","binding-net-links"),("addresses","binding-net-addresses"),
+                          ("route4","binding-net-route4"),("route6","binding-net-route6"),
+                          ("policy4","binding-net-policy"),("tables","binding-nft-table"),("guard","binding-nft-guard")):
+            data=network();data[key]=b"invalid";seen=[]
+            with self.assertRaises(ValueError):collect(data,diagnostic=seen.append)
+            self.assertEqual(seen[-1],label)
+
+    def test_closed_process_and_owned_fd_stages(self):
+        argv,a,s=proc()
+        def run(sample=s,diagnostic=D.no_diagnostic):
+            return C.collect_process(pid=9,network=(IN,2),expected_argv=argv,clone_id=(1,3),exe_id=(1,9),
+                  anchor=lambda:a,inspect=lambda:sample,clock=lambda:1,diagnostic=diagnostic)
+        seen=[]
+        self.assertEqual(run(diagnostic=seen.append),run())
+        expected={"binding-process-before","binding-unix-listener","binding-owned-fds","binding-owned-disk",
+                  "binding-owned-socket","binding-owned-tap","binding-process-contract","binding-process-after"}
+        self.assertEqual(set(seen),expected)
+        for label in expected:
+            seen=[]
+            def refuse(stage):
+                seen.append(stage)
+                if stage==label:raise RuntimeError("mock refusal")
+            with self.assertRaises(RuntimeError):run(diagnostic=refuse)
+            self.assertEqual(seen[-1],label)
+        for missing,label in enumerate(("binding-owned-disk","binding-owned-socket","binding-owned-tap")):
+            seen=[]
+            with self.assertRaises(ValueError):
+                run(dict(s,fds=[row for i,row in enumerate(s["fds"]) if i!=missing]),seen.append)
+            self.assertEqual(seen[-1],label)
+
     def test_pidfd_and_recheck(self):
         argv,a,s=proc()
         def run(anchor=lambda:a,inspect=lambda:s):

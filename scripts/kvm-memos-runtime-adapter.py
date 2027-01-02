@@ -115,7 +115,8 @@ class Adapter:
     preboot clone/source pins before launch. The adapter does not launch,
     mutate network, or signal the VMM. Caller owns safe teardown.
     """
-    def __init__(self,guard,process,outer,token_sha,exe_identity):
+    def __init__(self,guard,process,outer,token_sha,exe_identity,*,diagnostic=D.no_diagnostic):
+        diagnostic("binding-guard")
         need(os.geteuid()==0 and D.namespace(outer) and D.sha(token_sha) and D.identity(exe_identity))
         source,run_id=S.hosted_identity(os.environ)
         need(type(process) is subprocess.Popen and process.poll() is None and D.integer(process.pid))
@@ -127,12 +128,15 @@ class Adapter:
         need(tuple(process.args)==self.argv)
         self.fds=[]
         try:
+            diagnostic("binding-proc-open")
             self.proc=self._own(os.open("/proc",DIR_FLAGS))
             self.selfproc=self._own(fixed_dir(self.proc,str(os.getpid())))
             self.parent1=self._own(fixed_dir(self.proc,"1"))
             self.selfns=self._own(fixed_dir(self.selfproc,"ns"))
             self.initns=self._own(fixed_dir(self.parent1,"ns"))
+            diagnostic("binding-namespace")
             self.namespace=self.current()
+            diagnostic("binding-pidfd")
             self.pidfd=self._own(os.pidfd_open(process.pid,0))
             self.procdir=self._own(fixed_dir(self.proc,str(process.pid)))
             self.procns=self._own(fixed_dir(self.procdir,"ns"))
@@ -140,13 +144,17 @@ class Adapter:
             self.procfd=self._own(fixed_dir(self.procdir,"fd"))
             self.procinfo=self._own(fixed_dir(self.procdir,"fdinfo"))
             self.selfinfo=self._own(fixed_dir(self.selfproc,"fdinfo"))
+            diagnostic("binding-clone-exe")
             self.workfd=self._own(S.open_dir(guard.work))
             need(S.require_dir(self.workfd,True)==identity(os.fstat(self.workfd)))
             self.clone_id=identity(os.stat("rootfs.ext4",dir_fd=self.workfd,follow_symlinks=False))
             need(D.identity(self.clone_id) and self.clone_id==guard._clone_identity)
             exe=os.stat(ROOT/"dist/bin/cloud-hypervisor")
             need(stat.S_ISREG(exe.st_mode) and identity(exe)==exe_identity)
-            C.process_anchor(self.anchor(),process.pid)
+            diagnostic("binding-anchor-read")
+            sample=self.anchor()
+            diagnostic("binding-anchor-contract")
+            C.process_anchor(sample,process.pid)
         except BaseException:
             self.close()
             raise
@@ -209,13 +217,15 @@ class Adapter:
         need(no_events(self.pidfd) and self.process.poll() is None and result["namespace"]==self.namespace[0])
         return result
 
-    def inspect(self):
+    def inspect(self,*,diagnostic=D.no_diagnostic):
         start=time.monotonic()
+        diagnostic("binding-process-paths")
         self.current();self.guard.recheck()
         need(identity(os.stat("rootfs.ext4",dir_fd=self.workfd,follow_symlinks=False))==self.clone_id)
         exe=identity(os.stat("exe",dir_fd=self.procdir))
         argv=cmdline(bounded_read(self.procdir,"cmdline",8192))
         info=os.stat("api.sock",dir_fd=self.workfd,follow_symlinks=False)
+        diagnostic("binding-process-fds")
         rows=[]
         names=decimal_fds(self.procfd)
         for fd in names:
@@ -229,6 +239,7 @@ class Adapter:
             need(os.readlink(fd,dir_fd=self.procfd)==target and identity(os.stat(fd,dir_fd=self.procfd))==identity(st))
             rows.append((int(fd),target,st.st_mode,st.st_dev,st.st_ino,rdev,raw))
         need(decimal_fds(self.procfd)==names)
+        diagnostic("binding-unix-read")
         unix=bounded_read(self.procnet,"unix",128*1024)
         again=os.stat("api.sock",dir_fd=self.workfd,follow_symlinks=False)
         need((identity(again),again.st_uid,again.st_mode)==(identity(info),info.st_uid,info.st_mode))
@@ -236,11 +247,15 @@ class Adapter:
         return {"argv":argv,"exe":exe,"clone":self.clone_id,"socket_path":identity(info),
                 "socket_owner":info.st_uid,"socket_mode":info.st_mode,"unix_raw":unix,"fds":rows}
 
-    def observe(self):
-        """Actual read-only sample for future reviewed runner, no launch."""
+    def observe(self,*,diagnostic=D.no_diagnostic):
+        """Actual read-only sample. Only the initial call supplies a stage callback."""
+        diagnostic("binding-guard")
         self.guard.recheck()
-        net=C.collect_network(outer=self.outer,current=self.current,read_command=self.read_command,read_forward=self.read_forward)
+        net=C.collect_network(outer=self.outer,current=self.current,read_command=self.read_command,read_forward=self.read_forward,
+                              diagnostic=diagnostic)
         result=C.collect_process(pid=self.process.pid,network=net,expected_argv=self.argv,
-                 clone_id=self.clone_id,exe_id=self.exe_identity,anchor=self.anchor,inspect=self.inspect)
+                 clone_id=self.clone_id,exe_id=self.exe_identity,anchor=self.anchor,
+                 inspect=lambda:self.inspect(diagnostic=diagnostic),diagnostic=diagnostic)
+        diagnostic("binding-final-guard")
         self.guard.recheck()
         return result

@@ -108,6 +108,33 @@ class Tests(unittest.TestCase):
         with patch.object(M.os,"readlink",side_effect=["net:[20]",PermissionError("synthetic")]):
             self.assertRaises(PermissionError,M.namespace,"net:[10]")
 
+    def test_binding_stage_labels_exact_first_observation_only(self):
+        import ast
+        directory=Path(__file__).parent
+        names=("kvm-memos-runtime-adapter.py","kvm-memos-runtime-collect.py","kvm-memos-runtime-observe.py")
+        labels=set()
+        for name in names:
+            tree=ast.parse((directory/name).read_text())
+            for node in ast.walk(tree):
+                if isinstance(node,ast.Call) and isinstance(node.func,ast.Name) and node.func.id=="diagnostic":
+                    self.assertEqual(len(node.args),1)
+                    self.assertIsInstance(node.args[0],ast.Constant)
+                    labels.add(node.args[0].value)
+        self.assertEqual(labels,{x for x in M.STAGES if x.startswith("binding-")})
+        self.assertEqual(len(M.STAGES),len(set(M.STAGES)))
+        tree=ast.parse((directory/"kvm-memos-object-binding.py").read_text())
+        driver=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=="run_inner")
+        calls=[n for n in ast.walk(driver) if isinstance(n,ast.Call) and isinstance(n.func,ast.Attribute)
+               and n.func.attr in ("Adapter","observe")]
+        supplied=[n for n in calls if any(k.arg=="diagnostic" for k in n.keywords)]
+        self.assertEqual([n.func.attr for n in supplied],["Adapter","observe"])
+        self.assertTrue(all(isinstance(n.keywords[0].value,ast.Name) and n.keywords[0].value.id=="stage" for n in supplied))
+        self.assertGreater(len(calls),len(supplied))
+        # Unknown stages fail without updating the public category.
+        M.stage("binding")
+        with self.assertRaises(ValueError):M.stage("binding-raw-private")
+        self.assertEqual(M.STAGE,"binding")
+
     def test_preflight_closed_substage_each_refusal_before_reservation(self):
         from contextlib import ExitStack
         import sys

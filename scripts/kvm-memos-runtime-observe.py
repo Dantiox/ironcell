@@ -58,7 +58,7 @@ def unix_listener(raw,path):
     return matched[0]
 
 
-def owned_fds(entries,clone_identity,socket_inode):
+def owned_fds(entries,clone_identity,socket_inode,*,diagnostic=D.no_diagnostic):
     """Project actual readlink/stat/fdinfo from bounded one-process FD inventory.
 
     entries are internal observed tuples (fd, target, mode, dev, ino, rdev,
@@ -68,9 +68,11 @@ def owned_fds(entries,clone_identity,socket_inode):
     listener inode (not socket pathname inode). Linux CH can clone TAP FDs,
     so multiple same fixed TAP handles are safe; any other TAP is denied.
     """
+    diagnostic("binding-owned-fds")
     need(type(entries) is list and 0<len(entries)<=MAX_FDS and D.identity(clone_identity) and D.integer(socket_inode))
     seen=set();disks=0;socks=0;taps=0
     for row in entries:
+        diagnostic("binding-owned-fds")
         need(type(row) is tuple and len(row)==7)
         fd,target,mode,dev,ino,rdev,info=row
         need(type(fd) is int and 0<=fd<1<<20 and fd not in seen and type(target) is str
@@ -78,13 +80,18 @@ def owned_fds(entries,clone_identity,socket_inode):
              and type(dev) is int and dev>=0 and type(rdev) is tuple and len(rdev)==2)
         seen.add(fd)
         if (dev,ino)==clone_identity:
+            diagnostic("binding-owned-disk")
             need(stat.S_ISREG(mode) and not target.endswith(" (deleted)"));disks+=1
         if target==f"socket:[{socket_inode}]":
+            diagnostic("binding-owned-socket")
             need(stat.S_ISSOCK(mode) and ino==socket_inode);socks+=1
         if target=="/dev/net/tun" or rdev==(10,200):
+            diagnostic("binding-owned-tap")
             need(stat.S_ISCHR(mode) and target=="/dev/net/tun" and rdev==(10,200))
             need(fdinfo_iff(info)==D.TAP);taps+=1
-    need(disks>0 and socks>0 and taps>0)
+    diagnostic("binding-owned-disk");need(disks>0)
+    diagnostic("binding-owned-socket");need(socks>0)
+    diagnostic("binding-owned-tap");need(taps>0)
     return clone_identity,socket_inode,D.TAP
 
 

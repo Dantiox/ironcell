@@ -34,6 +34,10 @@ def need(ok):
         raise ValueError("fixed Memos runtime contract rejected")
 
 
+def no_diagnostic(_label):
+    """Default: preserve the caller's lifecycle stage."""
+
+
 def sha(s, n=64):
     return type(s) is str and re.fullmatch(r"[a-f0-9]{%d}" % n, s) is not None and s != "0"*n
 

@@ -34,7 +34,16 @@ STAGES=("preflight","preflight-env-projection","preflight-invocation","preflight
         "preflight-hosted-identity","preflight-env-apply","preflight-namespace-read",
         "preflight-namespace-pin","preflight-workspace-devices","preflight-host-state",
         "preflight-source","preflight-pins","prerequisites","preboot","namespace","network",
-        "boot","binding","health","proof","replay","shutdown","cleanup")
+        "boot","binding",
+        "binding-guard","binding-proc-open","binding-namespace","binding-pidfd",
+        "binding-clone-exe","binding-anchor-read","binding-anchor-contract","binding-net-links",
+        "binding-net-addresses","binding-net-route4","binding-net-route6","binding-net-policy",
+        "binding-nft-table","binding-nft-guard","binding-net-forward4","binding-net-forward6",
+        "binding-network-contract","binding-process-before","binding-process-paths","binding-process-fds",
+        "binding-unix-read","binding-unix-listener","binding-owned-fds","binding-owned-disk",
+        "binding-owned-socket","binding-owned-tap","binding-process-contract","binding-process-after",
+        "binding-final-guard",
+        "health","proof","replay","shutdown","cleanup")
 STAGE=STAGES[0]
 HEAD_MAX=8192
 ENV_KEYS=("MEMOS_EXPECTED_PREREQUISITES_SHA","MEMOS_EXPECTED_STOCK_RECEIPT_SHA",
@@ -360,8 +369,8 @@ def run_inner():
         while not sock.exists():
             need(process.poll() is None and not sock.is_symlink() and time.monotonic()<end)
             time.sleep(.1)
-        stage("binding");adapter=A.Adapter(guard,process,outer,token_sha,exe_id)
-        binding=adapter.observe()
+        stage("binding");adapter=A.Adapter(guard,process,outer,token_sha,exe_id,diagnostic=stage)
+        binding=adapter.observe(diagnostic=stage)
         stage("health")
         # No auth request until actual host binding is established. Only
         # connection refusal during startup is retried, never any POST.

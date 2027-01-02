@@ -112,12 +112,13 @@ def exact_guard(raw,table_handle):
     return True
 
 
-def collect_network(*,outer,current,read_command,read_forward,clock=time.monotonic):
+def collect_network(*,outer,current,read_command,read_forward,clock=time.monotonic,diagnostic=D.no_diagnostic):
     """Private adapter seam. Recheck actual namespace before/after each read.
 
     read_command receives exactly a tuple of fixed argv, timeout, stdout cap,
     fixed env and must enforce them while running. The tests use no commands.
     """
+    diagnostic("binding-namespace")
     need(D.namespace(outer))
     initial=current();need(type(initial) is tuple and len(initial)==2 and D.namespace(initial[0])
                            and initial[0]!=outer and initial[1]==outer)
@@ -129,12 +130,20 @@ def collect_network(*,outer,current,read_command,read_forward,clock=time.monoton
         need(type(result) is tuple and len(result)==2 and type(result[0]) is int and result[0]==0
              and type(result[1]) is bytes and 0<len(result[1])<=COMMAND_MAX and clock()<end and current()==initial)
         return result[1]
+    diagnostic("binding-net-links")
     observed_links=M.links(read("links"))
+    diagnostic("binding-net-addresses")
     addr=M.addresses(read("addresses"),observed_links)
+    diagnostic("binding-net-route4")
     r4=M.routes4(read("route4"),observed_links)
+    diagnostic("binding-net-route6")
     need(M.load_rows(read("route6"))==[])
+    diagnostic("binding-net-policy")
     M.default_policy_rules(read("policy4"),read("policy6"))
-    table=table_identity(read("tables"));guard=exact_guard(read("guard"),table)
+    diagnostic("binding-nft-table")
+    table=table_identity(read("tables"))
+    diagnostic("binding-nft-guard")
+    guard=exact_guard(read("guard"),table)
     # Sysctls can be read only through fixed adapter labels. No writes.
     def read_sysctl(label):
         need(current()==initial)
@@ -142,7 +151,11 @@ def collect_network(*,outer,current,read_command,read_forward,clock=time.monoton
         raw=read_forward(label,min(COMMAND_SECONDS,remaining),16)
         need(current()==initial and clock()<end)
         return M.forwarding(raw)
-    forward4=read_sysctl("ipv4");forward6=read_sysctl("ipv6")
+    diagnostic("binding-net-forward4")
+    forward4=read_sysctl("ipv4")
+    diagnostic("binding-net-forward6")
+    forward6=read_sysctl("ipv6")
+    diagnostic("binding-network-contract")
     need(current()==initial and clock()<end)
     return D.check_network({"namespace":initial[0],"pid1_namespace":initial[1],"links":observed_links,
          "addresses":addr,"routes4":r4,"routes6":[],"forward4":forward4,"forward6":forward6,
@@ -171,25 +184,30 @@ def process_anchor(sample,pid):
             D.process_start(sample["stat"],pid),sample["namespace"])
 
 
-def collect_process(*,pid,network,expected_argv,clone_id,exe_id,anchor,inspect,clock=time.monotonic):
+def collect_process(*,pid,network,expected_argv,clone_id,exe_id,anchor,inspect,clock=time.monotonic,diagnostic=D.no_diagnostic):
     """Before/after held-pidfd process identity, no actual proc or socket open.
 
     The future private inspect adapter must use the held procdir FD and
     readlink/stat/FD enumeration with these exact expected immutable paths.
     It cannot accept arbitrary process IDs from a public caller.
     """
+    diagnostic("binding-process-before")
     need(D.integer(pid))
     start=clock();before=process_anchor(anchor(),pid)
     need(before[3]==network[0] and clock()-start<5)
     sample=inspect()
+    diagnostic("binding-process-contract")
     need(type(sample) is dict and set(sample)=={"argv","exe","clone","socket_path","socket_owner","socket_mode",
                                                "unix_raw","fds"})
+    diagnostic("binding-unix-listener")
     inode=M.unix_listener(sample["unix_raw"],expected_argv[2])
-    disk,socket,tap=M.owned_fds(sample["fds"],clone_id,inode)
+    disk,socket,tap=M.owned_fds(sample["fds"],clone_id,inode,diagnostic=diagnostic)
+    diagnostic("binding-process-contract")
     observed={"pid":pid,"start_ticks":before[2],"pidfd_live":True,"namespace":before[3],"tap_index":network[1],
               "argv":sample["argv"],"exe":sample["exe"],"clone":sample["clone"],"clone_fd":disk,
               "socket_path":sample["socket_path"],"socket_owner":sample["socket_owner"],"socket_mode":sample["socket_mode"],
               "socket_table_inode":inode,"socket_fd_inode":socket,"tap_fd_iff":tap}
     result=D.check_process(observed,network,expected_argv,clone_id,exe_id)
+    diagnostic("binding-process-after")
     need(process_anchor(anchor(),pid)==before and clock()-start<5)
     return result
